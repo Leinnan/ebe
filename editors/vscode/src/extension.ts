@@ -8,6 +8,8 @@ import { ClientManager, LspPin } from "./clients";
 import { MANIFEST, clearRootCache, findRoot } from "./roots";
 import { EbeTaskProvider, TASK_TYPE, pickProgram, pickRoot, runCommand } from "./tasks";
 import { debugTest } from "./debugTest";
+import { TypeLayout, layoutHtml } from "./layoutView";
+import { FETCH_COMMAND, SERVER_FETCH, fetchRoot } from "./serverCommands";
 
 let manager: ClientManager | undefined;
 
@@ -217,6 +219,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<EbeApi
     vscode.commands.registerCommand("ebe.runDocTest", (root: string, name: string) =>
       runCommand("test", { root, args: ["--doc", "--exact", name] }),
     ),
+    // the quick fix of a dependency that is not fetched yet, and the same from the palette:
+    // the server of the project runs `ebe fetch` and reads the manifests again
+    vscode.commands.registerCommand(FETCH_COMMAND, async (requested?: unknown) => {
+      const document = vscode.window.activeTextEditor?.document;
+      const active = document?.uri.scheme === "file" ? findRoot(document.uri.fsPath) : undefined;
+      const root = fetchRoot(requested, active, clients.roots());
+      const client = root ? clients.get(root) : undefined;
+      if (!root || !client) {
+        void vscode.window.showWarningMessage(
+          "Ebe: no language server is running for the project whose dependencies are to be fetched. Open one of its files first.",
+        );
+        return;
+      }
+      try {
+        await client.sendRequest("workspace/executeCommand", { command: SERVER_FETCH, arguments: [] });
+      } catch (error) {
+        output.error(`fetching the dependencies of ${root} failed: ${String(error)}`);
+        void vscode.window.showErrorMessage(`Ebe: fetching the dependencies failed: ${String(error)}`);
+      }
+    }),
     vscode.commands.registerCommand("ebe.inspect", async () => {
       const root = await pickRoot();
       if (!root) {
@@ -324,6 +346,51 @@ export async function activate(context: vscode.ExtensionContext): Promise<EbeApi
       editor.setDecorations(dropDecoration, reply.dropRanges.map(toRange));
       vscode.window.setStatusBarMessage(`Ebe slice: ${reply.targetName} (${reply.direction})`, 4000);
     }),
+  );
+
+  // The memory layout of the type at the cursor, drawn from the `ebe/typeLayout` request.
+  let layoutPanel: vscode.WebviewPanel | undefined;
+  context.subscriptions.push(
+    vscode.commands.registerCommand("ebe.showLayout", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== "ebe") {
+        return;
+      }
+      const root = findRoot(editor.document.uri.fsPath);
+      const client = root ? clients.get(root) : undefined;
+      if (!client) {
+        void vscode.window.showWarningMessage("Ebe language server is not running for this file.");
+        return;
+      }
+      const position = editor.selection.active;
+      let layout: TypeLayout | null;
+      try {
+        layout = await client.sendRequest<TypeLayout | null>("ebe/typeLayout", {
+          textDocument: { uri: editor.document.uri.toString() },
+          position: { line: position.line, character: position.character },
+        });
+      } catch {
+        void vscode.window.showWarningMessage("Ebe could not work out a memory layout for this file.");
+        return;
+      }
+      if (!layout) {
+        void vscode.window.showInformationMessage("Nothing with a memory layout at the cursor: put it on a type, a variable or a field.");
+        return;
+      }
+      if (!layoutPanel) {
+        layoutPanel = vscode.window.createWebviewPanel(
+          "ebe.layout",
+          "Ebe layout",
+          { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
+          { enableScripts: false },
+        );
+        layoutPanel.onDidDispose(() => { layoutPanel = undefined; });
+      }
+      layoutPanel.title = `Layout: ${layout.name}`;
+      layoutPanel.webview.html = layoutHtml(layout);
+      layoutPanel.reveal(undefined, true);
+    }),
+    { dispose: () => layoutPanel?.dispose() },
   );
 
   for (const document of vscode.workspace.textDocuments) {

@@ -1,5 +1,18 @@
-//! Dear ImGui on the engine: the tools of a game (an inspector, a console, sliders for what
-//! is being tuned) drawn into one of its passes.
+//! Dear ImGui for ebegine: a game's tools, such as an inspector, a console and tuning
+//! sliders, drawn into one of its render passes on the desktop and in a browser.
+//!
+//! Windows and widgets come from the `imgui` library (Dear ImGui 1.93.1, docking branch).
+//! Window events reach ImGui through its SDL3 platform backend. This library draws ImGui's
+//! output with `ebegine::gpu`, so it runs wherever ebegine runs. Start with these items:
+//!
+//! - [Imgui]: the ImGui context and renderer. [Imgui::new] creates it for the app's window.
+//! - [Imgui::begin]: starts an ImGui frame. Build windows and widgets with the `imgui`
+//!   library after it.
+//! - [Imgui::claim]: takes the keyboard and the mouse from the game's input while ImGui
+//!   uses them.
+//! - [Imgui::draw]: draws the frame's windows into a render pass.
+//! - [Imgui::texture] and [image]: show a game texture in a tool window. A [Preview] is a
+//!   texture that the game draws into for a tool window, such as an editor's map view.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec4;
@@ -19,28 +32,34 @@
 //! }
 //! imgui::end();
 //! tools.claim(&mut input);
-//! // ... in the last pass of the frame, over everything else:
+//! // ... in the last render pass of the frame, over everything else:
 //! tools.draw(app.gpu(), &pass);
 //! ```
 //!
-//! The windows and widgets are made with the `imgui` package between [Imgui::begin] and
-//! [Imgui::draw]. The window's events reach ImGui through its own SDL3 backend; what it draws
-//! is drawn here with `ebegine::gpu`, into a pass whose colour target has the format and the
-//! samples the [Imgui] was made for ([Imgui::new]: the frame's own view).
+//! # Render targets and colors
 //!
-//! ImGui's colours are sRGB. For a target that takes linear light they are decoded, so they
-//! look as ImGui means them to; what is see-through is then mixed in linear light, a little
-//! lighter than ImGui's own mixing.
+//! [Imgui::draw] needs a render pass whose color target has the format and the sample count
+//! that the [Imgui] was created for. [Imgui::new] uses the format of the window's frame,
+//! and [Imgui::with] takes another format and sample count. [Imgui::without_window] creates
+//! a context with no window, for which the program sets the size each frame
+//! ([Imgui::begin_sized]) and passes the input itself.
 //!
-//! A game's textures are shown with [Imgui::texture] and [image]; a [Preview] is a texture
-//! the game draws into for a tool window, such as an editor's map. Keyboard and gamepad
-//! navigation are off, so that the keys stay the game's until a field is typed in: turn
-//! them on with `imgui::io().set_config_flags(..)`. No `imgui.ini` is kept unless the program
-//! names one (`imgui::io().set_ini_filename(Some(path))`); [Imgui::layout] and
-//! [Imgui::load_layout] keep the windows' arrangement where the program likes.
+//! ImGui's colors are sRGB. For a target in linear color space they are decoded first, so
+//! they look as ImGui intends. Semi-transparent colors are then blended in linear color
+//! space, which looks slightly lighter than ImGui's own blending.
 //!
-//! With docking on (`imgui::enable_docking`), tools docked round the game in a dock space
-//! over the window leave it the room [Imgui::dock_view] gives, in pixels of the frame.
+//! # Input and layout
+//!
+//! Keyboard and gamepad navigation are off, so the keys stay with the game until the player
+//! types in a text field. Turn them on with `imgui::io().set_config_flags(..)`.
+//!
+//! No `imgui.ini` file is kept unless the program sets one
+//! (`imgui::io().set_ini_filename(Some(path))`). [Imgui::layout] and [Imgui::load_layout]
+//! save and restore the window layout wherever the program chooses.
+//!
+//! With docking on (`imgui::enable_docking`), tools can dock around the game in a dock
+//! space over the window. [Imgui::dock_view] returns the area left for the game, in pixels
+//! of the frame.
 
 use ebegine::app::{App, Frame};
 use ebegine::gpu;
@@ -100,17 +119,19 @@ fn decode(c: vec3f) -> vec3f {
 }
 ";
 
-/// The bytes of one of ImGui's vertices: a place, a place in the texture, a colour.
+/// The bytes of one of ImGui's vertices: a place, a place in the texture, a color.
 const VERTEX: usize = 20;
 
 /// A texture ImGui draws with, and how it is bound.
 struct Slot {
-    /// ImGui's own (its fonts); a game's texture stays the game's.
+    /// The texture, when this package created it (ImGui's fonts). `None` for a texture that the
+    /// game owns.
     own: Option<Texture>,
     group: BindGroup,
 }
 
-/// A texture of the game that ImGui can show: what [Imgui::texture] gives and [image] takes.
+/// A handle to one of the game's textures that ImGui can draw. [Imgui::texture] returns it, and
+/// [image] draws it.
 #[copy]
 pub struct Image {
     id: u64,
@@ -128,25 +149,25 @@ impl Image {
     }
 }
 
-/// A widget that is `image`, `size` of ImGui's units big.
+/// Draws `image` as a widget of the given size, in ImGui's units.
 pub fn image(image: Image, size: imgui::Vec2) {
     unchecked {
         sys::ImGui_Image(image.reference(), sys::ImVec2 { x: size.x, y: size.y });
     }
 }
 
-/// A widget that is the part of `image` from `from` to `to`, both in parts of its width and
-/// height (0 to 1); swapped, they mirror it.
+/// Draws the part of `image` between the corners `from` and `to` as a widget. The corners are
+/// texture coordinates from 0 to 1. Swap the two values of an axis to mirror the image along it.
 pub fn image_part(image: Image, size: imgui::Vec2, from: imgui::Vec2, to: imgui::Vec2) {
     unchecked {
         sys::ImGui_ImageEx(image.reference(), sys::ImVec2 { x: size.x, y: size.y }, sys::ImVec2 { x: from.x, y: from.y }, sys::ImVec2 { x: to.x, y: to.y });
     }
 }
 
-/// ImGui's context, its input from the window, and what draws it.
+/// The ImGui context, its input from the window, and its renderer.
 ///
-/// One at a time: ImGui's context is one for the program. Dropping it ends ImGui; drop it
-/// before the `App`.
+/// Only one can exist at a time, because a program has a single ImGui context. Dropping it shuts
+/// down ImGui. Drop it before the `App`.
 pub struct Imgui {
     context: imgui::Context,
     /// The window's events come through ImGui's SDL3 backend.
@@ -178,8 +199,8 @@ impl Imgui {
         Imgui::with(app, app.format(), 1)
     }
 
-    /// ImGui for the frames of `app`, drawn into passes whose colour target has this format
-    /// and this many samples a texel: a target of the game's own, as big as the frame.
+    /// ImGui for the frames of `app`, drawn into passes whose color target has this format
+    /// and this many samples per texel: a target of the game's own, as big as the frame.
     pub fn with(app: &App, format: Format, samples: u32) -> Result<Imgui, gpu::Error> {
         let mut made = Imgui::without_window(app.gpu(), format, samples)?;
         match app.window() {
@@ -201,7 +222,7 @@ impl Imgui {
         Ok(made)
     }
 
-    /// ImGui with no window: the program says how big the target is each frame
+    /// ImGui with no window: the program sets the size of the target each frame
     /// ([Imgui::begin_sized]) and gives ImGui its input itself (`imgui::io().add_*_event`).
     /// It keeps no `imgui.ini`.
     pub fn without_window(gpu: &Gpu, format: Format, samples: u32) -> Result<Imgui, gpu::Error> {
@@ -274,7 +295,7 @@ impl Imgui {
     }
 
     /// Starts ImGui's frame for a target of `width` by `height` pixels, `dt` seconds after
-    /// the frame before: for an [Imgui] with no window.
+    /// the previous frame: for an [Imgui] with no window.
     pub fn begin_sized(&mut self, width: u32, height: u32, dt: f32) {
         let io = imgui::io();
         io.set_display_size(imgui::vec2(width as f32, height as f32));
@@ -293,7 +314,7 @@ impl Imgui {
         }
     }
 
-    /// Arranges the windows and dock spaces as `ini` says (text [Imgui::layout] gave) from
+    /// Arranges the windows and dock spaces as `ini` specifies (text [Imgui::layout] gave) from
     /// the next [Imgui::begin]: ImGui reads its settings only between frames. A dock space
     /// the text holds is not laid out again (`imgui::dock_node_exists` is true for it).
     pub fn load_layout(&mut self, ini: str) {
@@ -402,9 +423,11 @@ impl Imgui {
         }
     }
 
-    /// Ends ImGui's frame and draws it into `pass`, over what is there. The pass has one
-    /// colour target, of the format and samples the [Imgui] was made for and the size of
-    /// the frame, and no depth target; afterwards its scissor is the whole target.
+    /// Ends ImGui's frame and draws it into `pass`, over the pass's existing contents.
+    ///
+    /// The pass must have no depth target and one color target. The color target has the format and
+    /// sample count that the [Imgui] was created for, and the size of the frame. After the call,
+    /// the pass's scissor rectangle covers the whole target.
     pub fn draw(&mut self, gpu: &Gpu, pass: &RenderPass) {
         if !self.in_frame {
             return;

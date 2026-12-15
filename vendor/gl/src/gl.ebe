@@ -1,22 +1,57 @@
-//! OpenGL 3.3 core and OpenGL ES 3.0 (WebGL 2), the part both share: the functions under
-//! their C names in `ffi` (calls go in `unchecked`), their constants without the `GL_`, and
-//! safe values over them.
+//! Bindings to OpenGL 3.3 core and OpenGL ES 3.0 (WebGL 2), with safe wrappers for
+//! textures, buffers, shader programs and framebuffers.
 //!
-//! - [Texture]: a 2D texture, cube map, 2D array or 3D texture of a [Format], with
-//!   [Texture::set_filter] and [Texture::set_wrap]; [Texture::white] is a 1x1 white one.
-//! - [Buffer] and [VertexArray]: vertex, index and uniform buffers, and the attribute layout
-//!   that reads them.
-//! - [Program]: a vertex and a fragment shader linked, with the attribute locations of
-//!   [ATTRIB_POSITION] and the rest bound before linking, and uniforms set by location.
-//! - [Target]: a framebuffer with colour textures and a depth texture or renderbuffer.
-//! - [set_blend], [set_depth], [set_cull], [set_viewport] and [set_scissor], and
-//!   [reset_2d_state], which leaves the state a 2D batch (raylib's rlgl among them) expects.
+//! The package covers the functions and constants that the two APIs share. The raw functions
+//! keep their C names (`gl::glClear`) and are called inside `unchecked`. The constants drop
+//! the `GL_` prefix (`gl::COLOR_BUFFER_BIT`). A GL context must be current on the calling
+//! thread before any function here is called.
 //!
-//! [glsl] puts the `#version` line of the platform in front of a shader: GLSL 3.30 on the
-//! desktop, GLSL ES 3.00 with high precision in the browser. Shaders are written once in
-//! the dialect both share.
+//! Start with these:
 //!
-//! A GL context must be current on the calling thread before anything here is used.
+//! - [Program]: compiles and links a vertex and a fragment shader. Before linking, it binds
+//!   the attribute names of [ATTRIB_NAMES] to fixed locations, such as `vertexPosition` to
+//!   [ATTRIB_POSITION]. Uniforms are set by location.
+//! - [Buffer] and [VertexArray]: vertex, index and uniform buffers, and the vertex array
+//!   object (VAO) that records how the vertex attributes read them.
+//! - [Texture]: a 2D texture, cube map, 2D array texture or 3D texture in a [Format].
+//!   [Texture::set_filter] and [Texture::set_wrap] set how it is sampled, and
+//!   [Texture::white] returns a 1x1 white texture.
+//! - [Target]: a framebuffer object (an off-screen render target) with color textures and a
+//!   depth texture or renderbuffer.
+//! - [set_blend], [set_depth], [set_cull], [set_viewport] and [set_scissor] set the
+//!   fixed-function state. [reset_2d_state] restores the state that a 2D batch renderer,
+//!   such as raylib's rlgl, expects.
+//!
+//! This example draws a triangle. It needs a window with a GL context, so it is built but
+//! not run.
+//!
+//! ```ebe no_run
+//! const VERTEX: str = "in vec2 vertexPosition;\nvoid main() { gl_Position = vec4(vertexPosition, 0.0, 1.0); }";
+//! const FRAGMENT: str = "out vec4 color;\nvoid main() { color = vec4(1.0, 0.5, 0.0, 1.0); }";
+//!
+//! let program = gl::Program::new(gl::glsl(VERTEX).as_str(), gl::glsl(FRAGMENT).as_str())?;
+//! let corners: [f32; 6] = [-0.5, -0.5, 0.5, -0.5, 0.0, 0.5];
+//! let vertices = gl::Buffer::of_f32(gl::ARRAY_BUFFER, corners.as_slice(), false);
+//! let triangle = gl::VertexArray::new();
+//! triangle.bind();
+//! triangle.attribute(gl::ATTRIB_POSITION, vertices, 2, 8, 0, 0);
+//! gl::clear(0.1, 0.1, 0.1, 1.0);
+//! program.bind();
+//! gl::draw_arrays(gl::TRIANGLES, 3);
+//! ```
+//!
+//! ## Shaders on the desktop and in the browser
+//!
+//! [glsl] puts the platform's `#version` line in front of a shader's source: GLSL 3.30 on the
+//! desktop, and GLSL ES 3.00 with high precision in the browser. Write each shader once, in
+//! the subset of GLSL that both dialects accept.
+//!
+//! ## Loading the functions
+//!
+//! The package has no function loader. On macOS, Linux and in the browser, the system's
+//! OpenGL library exports every function the package declares. On Windows, `opengl32.dll`
+//! exports only OpenGL 1.1, so each newer function looks itself up with `wglGetProcAddress`
+//! on its first call.
 
 /// The attribute location of a vertex's position (`vec3 vertexPosition`). These are raylib's
 /// own locations, so meshes and shaders written for it keep working.
@@ -56,6 +91,12 @@ pub const ATTRIB_NAMES: [(str, u32); 10] = [
 ];
 
 /// GLSL source with the version line this platform's OpenGL wants in front.
+///
+/// ```
+/// let source = gl::glsl("void main() {}\n");
+/// assert(source.starts_with("#version 3"));
+/// assert(source.ends_with("void main() {}\n"));
+/// ```
 pub fn glsl(source: str) -> String {
     let mut out = String::from(GLSL_VERSION);
     out.push_str(source);
@@ -94,7 +135,7 @@ pub fn c_string(text: str) -> Vec<u8> {
     v
 }
 
-/// A NUL-terminated string GL handed back, copied; empty for null.
+/// A copy of a NUL-terminated string that GL returned. Empty for null.
 pub fn from_c(text: *u8) -> String {
     if unchecked { text.is_null() } {
         return String::new();
@@ -131,7 +172,8 @@ pub fn has_extension(name: str) -> bool {
     false
 }
 
-/// The errors GL has gathered since the last call, as text; empty when none.
+/// Returns the errors that OpenGL has recorded since the last call, as text. The result is empty
+/// when there are none.
 pub fn errors() -> String {
     let mut out = String::new();
     for _ in 0..16 {

@@ -7,7 +7,7 @@ Quests, dialogue conditions and mods are the usual uses.
 
 ```toml
 [dependencies]
-lua = { path = "../../vendor/lua" }
+lua = { vendor = true }
 ```
 
 ```rust

@@ -54,6 +54,9 @@ instead of guessing from Rust.
 - `ebe run`, `ebe build`: build and run the program, or only build it.
 - `ebe test`: run the `#[test]` functions.
 - `ebe fmt`: format the sources. Run it before you finish.
+- `ebe inspect layout <Type>`: the size of a type, the offset of every field and its padding;
+  `--format json` adds the field order that takes the fewest bytes. Read it before you
+  design or shrink a data structure.
 
 ## Documentation, offline and exact
 
@@ -333,7 +336,7 @@ fn select_git_dependency(
 /// `ebe update [names]`: resolve the branches and tags of git dependencies again.
 pub fn update(root: &Path, names: Vec<String>, offline: bool, prompt: bool) -> Result<(), String> {
     let _coordination = ebe_daemon::configuration::dependency_lock(root)?;
-    let report = deps::sync(root, &SyncOptions { offline, locked: false, update: Some(names), prompt })?;
+    let report = deps::sync(root, &SyncOptions { offline, locked: false, verify: false, update: Some(names), prompt })?;
     for fetched in &report.fetched {
         eprintln!("Fetched {fetched}");
     }
@@ -346,8 +349,8 @@ pub fn update(root: &Path, names: Vec<String>, offline: bool, prompt: bool) -> R
     Ok(())
 }
 
-/// `ebe tree`: the dependencies, as a tree.
-pub fn tree(root: &Path) -> Result<String, String> {
+/// `ebe tree`: the dependencies, as a tree, and what is wrong with them.
+pub fn tree(root: &Path) -> Result<(String, Vec<String>), String> {
     let _coordination = ebe_daemon::configuration::dependency_lock(root)?;
     Project::recover_pending(root)?;
     let ws = Workspace::load(root)?;
@@ -355,10 +358,8 @@ pub fn tree(root: &Path) -> Result<String, String> {
     let mut out = format!("{}\n", ws.manifest.package.name);
     let mut seen = Vec::new();
     branch(&ws, &lock, &ws.manifest, "", &mut seen, &mut out);
-    for (path, error) in &ws.errors {
-        out.push_str(&format!("error in {}: {error}\n", path.display()));
-    }
-    Ok(out)
+    let errors = ws.errors.iter().map(|(path, error)| format!("error in {}: {error}", path.display())).collect();
+    Ok((out, errors))
 }
 
 fn branch(ws: &Workspace, lock: &Lock, manifest: &ebe_engine::Manifest, indent: &str, seen: &mut Vec<String>, out: &mut String) {

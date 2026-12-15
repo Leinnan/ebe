@@ -1,6 +1,6 @@
-//! Asking servers: a [Client] that connects, sends requests, follows redirects and keeps
-//! connections for the next request, and [get] for a single request. What a connection is
-//! made of is up to a [Connector]: the client's own speaks plain TCP.
+//! The HTTP client. A [Client] connects to servers, sends requests, follows redirects and keeps
+//! connections open for later requests. [get] sends a single request. A [Connector] opens the
+//! connections, and the default one uses plain TCP.
 
 use core::io;
 use core::io::{BufReader, ErrorKind, Read, Write};
@@ -9,10 +9,9 @@ use core::sync::Mutex;
 use core::time::Duration;
 use core::url::Url;
 
-/// A connection that HTTP can go over: a `TcpStream`, or an encrypted stream that wraps
-/// one.
+/// A connection that carries HTTP: a `TcpStream`, or an encrypted stream that wraps one.
 pub trait Stream: Read + Write + Send {
-    /// Give up on a read or write that takes longer than `limit`.
+    /// Gives up on a read or write that takes longer than `limit`.
     fn set_io_timeout(&self, limit: Option<Duration>) -> Result<(), io::Error>;
 }
 
@@ -22,8 +21,8 @@ impl Stream for TcpStream {
     }
 }
 
-/// What opens the connection for a URL. The client's own connects over TCP and knows
-/// `http` and `ws`; `vendor/tls` gives one that knows `https` and `wss` too.
+/// Opens the connection for a URL. The client's own connector uses TCP and accepts `http`
+/// and `ws`. The connector in `vendor/tls` accepts `https` and `wss` too.
 pub trait Connector: Send + Sync {
     /// A connection to the host and port of `url`, made within `limit` when there is one.
     /// A scheme the connector cannot speak is `ErrorKind::Unsupported`.
@@ -36,9 +35,12 @@ pub struct TcpConnector {}
 impl Connector for TcpConnector {
     fn connect(&self, url: &Url, limit: Option<Duration>) -> Result<Box<dyn Stream>, io::Error> {
         let scheme = url.scheme();
-        if scheme != "http" && scheme != "ws" {
+        if scheme == "https" || scheme == "wss" {
             let detail = format("{} needs a connector that speaks TLS, such as `tls::https()` of vendor/tls", scheme);
             return Err(io::Error::new(ErrorKind::Unsupported, detail.as_str()));
+        }
+        if scheme != "http" && scheme != "ws" {
+            return Err(io::Error::new(ErrorKind::Unsupported, format("unsupported scheme `{}`", scheme).as_str()));
         }
         let stream: Box<dyn Stream> = Box::new(connect_tcp(url, limit)?);
         Ok(stream)
@@ -71,7 +73,7 @@ impl Connection {
         Connection { stream }
     }
 
-    /// Give up on a read or write that takes longer than `limit`.
+    /// Gives up on a read or write that takes longer than `limit`.
     pub fn set_io_timeout(&self, limit: Option<Duration>) -> Result<(), io::Error> {
         self.stream.set_io_timeout(limit)
     }
@@ -147,7 +149,7 @@ impl Streaming {
     }
 }
 
-/// What one exchange gives: the head of the response and the body still to read.
+/// The result of one exchange: the head of the response and the body still to read.
 struct Exchange {
     head: ResponseHead,
     body: BodyReader<BufReader<Connection>>,
@@ -155,7 +157,7 @@ struct Exchange {
     keep: bool,
 }
 
-/// Send one request with the default client and read its response.
+/// Sends one request with the default client and reads its response.
 ///
 /// ```no_run
 /// use core::http;
@@ -205,8 +207,8 @@ impl Client {
         client
     }
 
-    /// The client, following `count` redirects at most; zero gives redirects back as they
-    /// are.
+    /// Follows at most `count` redirects. With zero, a redirect is returned like any other
+    /// response.
     pub fn max_redirects(self, count: usize) -> Client {
         let mut client = self;
         client.max_redirects = count;
@@ -228,12 +230,12 @@ impl Client {
         client
     }
 
-    /// Send a `GET` request for `url`, follow redirects, and read the whole response.
+    /// Sends a `GET` request for `url`, follows redirects, and reads the whole response.
     pub fn get(&self, url: str) -> Result<Response, Error> {
         self.send(Request::get(url)?)
     }
 
-    /// Send `request`, follow redirects, and read the whole response.
+    /// Sends `request`, follows redirects, and reads the whole response.
     pub fn send(&self, request: Request) -> Result<Response, Error> {
         let (exchange, url) = self.follow(request)?;
         let Exchange { head, body, keep } = exchange;
@@ -246,7 +248,7 @@ impl Client {
         Ok(Response { status, reason, headers, body: bytes })
     }
 
-    /// Send `request`, follow redirects, and give the response with its body still to read.
+    /// Sends `request`, follows redirects, and gives the response with its body still to read.
     pub fn open(&self, request: Request) -> Result<Streaming, Error> {
         let (exchange, url) = self.follow(request)?;
         let Exchange { head, body, keep: _ } = exchange;
@@ -270,7 +272,7 @@ impl Client {
                 return Ok((exchange, url));
             }
             if count == self.max_redirects {
-                return Err(Error::TooManyRedirects(count + 1));
+                return Err(Error::TooManyRedirects(self.max_redirects));
             }
             count += 1;
             let next = match request.url.join(location.as_str()) {
@@ -299,7 +301,7 @@ impl Client {
 
     fn exchange(&self, request: &Request) -> Result<Exchange, Error> {
         let key = key_of(&request.url);
-        let head_bytes = request_bytes(request, self.user_agent.as_str());
+        let head_bytes = request_bytes(request, self.user_agent.as_str())?;
         // a kept connection may have been closed by the server meanwhile: one more try on
         // a new one, when the request may be sent twice
         let mut attempt = 0;
@@ -379,17 +381,37 @@ fn key_of(url: &Url) -> String {
     format("{}://{}:{}", url.scheme(), url.host(), url.port_or_default().unwrap_or(0))
 }
 
-/// The head and body of `request` as they go on the wire.
-fn request_bytes(request: &Request, user_agent: str) -> Vec<u8> {
+/// The head and body of `request` as sent to the server. Returns `Error::Malformed` when a
+/// part could be read as more than it is, and nothing is sent. Such a part is a method or a
+/// header name that is not a token, a target with a space or a control character, or a
+/// header value with a line break or a NUL byte.
+fn request_bytes(request: &Request, user_agent: str) -> Result<Vec<u8>, Error> {
+    if !is_token(request.method.as_str()) {
+        return Err(Error::Malformed(format("{:?} is not a method", request.method.as_str())));
+    }
+    let target = request.url.request_target();
+    if !is_one_word(target.as_str()) {
+        return Err(malformed("a request target with a space or a control character in it"));
+    }
+    if let Some(what) = request.headers.fault() {
+        return Err(Error::Malformed(what));
+    }
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(request.method.as_str().bytes());
     out.push(b' ');
-    out.extend_from_slice(request.url.request_target().as_str().bytes());
+    out.extend_from_slice(target.as_str().bytes());
     out.extend_from_slice(" HTTP/1.1\r\n".bytes());
     if !request.headers.contains("Host") {
-        out.extend_from_slice(format("Host: {}\r\n", request.url.host_header()).as_str().bytes());
+        let host = request.url.host_header();
+        if !is_one_word(host.as_str()) {
+            return Err(malformed("a host with a space or a control character in it"));
+        }
+        out.extend_from_slice(format("Host: {}\r\n", host).as_str().bytes());
     }
     if !request.headers.contains("User-Agent") {
+        if breaks_line(user_agent) {
+            return Err(malformed("the client's User-Agent has a line break or a NUL byte in it"));
+        }
         out.extend_from_slice(format("User-Agent: {}\r\n", user_agent).as_str().bytes());
     }
     if !request.headers.contains("Accept") {
@@ -405,7 +427,7 @@ fn request_bytes(request: &Request, user_agent: str) -> Vec<u8> {
     request.headers.write_to(&mut out);
     out.extend_from_slice("\r\n".bytes());
     out.extend_from_slice(request.body.as_slice());
-    out
+    Ok(out)
 }
 
 /// The head of the final response: informational ones (`100 Continue`) are passed over.

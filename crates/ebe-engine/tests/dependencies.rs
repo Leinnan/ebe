@@ -135,25 +135,27 @@ fn a_dependency_cannot_import_the_projects_packages() {
 
 #[test]
 fn manifest_problems_are_reported_on_the_manifest() {
+    // each at the entry that names the dependency (line 5 of the manifest written below),
+    // or at the top of the manifest when it is about no entry that can be pointed at
     let cases: &[(&str, &str)] = &[
         (
             "missing = { path = \"deps/missing\" }",
-            "ebe.toml:1: Error: dependency `missing`: directory `deps/missing` does not exist",
+            "ebe.toml:5: Error: dependency `missing`: directory `deps/missing` does not exist",
         ),
         (
             "other = { path = \"deps/geo\" }",
-            "ebe.toml:1: Error: dependency `other` points at package `geo`; the dependency name \
+            "ebe.toml:5: Error: dependency `other` points at package `geo`; the dependency name \
              must match the package name",
         ),
         ("core = { path = \"deps/geo\" }", "ebe.toml:1: Error: a dependency cannot be named `core`"),
-        ("app = { path = \".\" }", "ebe.toml:1: Error: dependency `app` points at the project itself"),
+        ("app = { path = \".\" }", "ebe.toml:5: Error: dependency `app` points at the project itself"),
         (
             "empty = { path = \"deps/empty\" }",
-            "ebe.toml:1: Error: dependency `empty` has no `src` directory",
+            "ebe.toml:5: Error: dependency `empty` has no `src` directory",
         ),
         (
             "bare = { path = \"deps/bare\" }",
-            "ebe.toml:1: Error: dependency `bare`: cannot read",
+            "ebe.toml:5: Error: dependency `bare`: cannot read",
         ),
     ];
     for (dependency, expected) in cases {
@@ -165,6 +167,64 @@ fn manifest_problems_are_reported_on_the_manifest() {
         let text = failure(&ws);
         assert!(text.contains(expected), "expected `{expected}` in:\n{text}");
     }
+}
+
+/// One cause is one error, at the line of the entry: a dependency whose directory is missing
+/// was reported at the top of the manifest, and a second time for the default features it
+/// was not there to have.
+#[test]
+fn a_missing_dependency_is_one_error_at_its_entry() {
+    let ws = workspace();
+    ws.write("src/main.ebe", "fn main() {}\n");
+    ws.write(
+        "ebe.toml",
+        "[package]\nname = \"app\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n\n# not there\ngone = { path = \"deps/gone\" }\n\n\
+         [dependencies.lost]\npath = \"deps/lost\"\n\n[dev-dependencies]\n\"away\".path = \"deps/away\"\n",
+    );
+    let text = failure(&ws);
+    let errors: Vec<&str> = text.lines().filter(|line| line.contains("Error:")).collect();
+    assert_eq!(
+        errors,
+        [
+            "ebe.toml:8: Error: dependency `gone`: directory `deps/gone` does not exist",
+            "ebe.toml:10: Error: dependency `lost`: directory `deps/lost` does not exist",
+            "ebe.toml:14: Error: dev-dependency `away`: directory `deps/away` does not exist",
+        ],
+        "{text}"
+    );
+}
+
+/// A table or a key of `[package]` that the manifest does not have is an error that names
+/// it, at its line, with the name it is likely meant to be. A misspelt `[dependecies]` was
+/// left out without a word.
+#[test]
+fn unknown_tables_and_package_keys_are_errors() {
+    let ws = workspace();
+    let open = |manifest: &str| {
+        ws.write("ebe.toml", manifest);
+        ebe_engine::Engine::open(&ws.root).err().expect("the manifest is invalid")
+    };
+    let error = open("[package]\nname = \"app\"\n\n[dependecies]\ngeo = { path = \"deps/geo\" }\n");
+    assert!(error.contains("line 4") && error.contains("unknown field `dependecies`") && error.contains("did you mean `dependencies`?"), "{error}");
+    let error = open("[package]\nname = \"app\"\n\n[feature]\nfast = []\n");
+    assert!(error.contains("unknown field `feature`") && error.contains("did you mean `features`?"), "{error}");
+    let error = open("[package]\nname = \"app\"\n\n[natve]\nsources = [\"a.c\"]\n");
+    assert!(error.contains("did you mean `native`?"), "{error}");
+    let error = open("[package]\nname = \"app\"\n\n[wibble]\nx = 1\n");
+    assert!(error.contains("unknown field `wibble`, expected one of `package`, `dependencies`") && !error.contains("did you mean"), "{error}");
+    let error = open("[package]\nname = \"app\"\nversoin = \"0.1.0\"\n");
+    assert!(error.contains("line 3") && error.contains("unknown field `versoin`") && error.contains("did you mean `version`?"), "{error}");
+    let error = open("[package]\nname = \"app\"\nedition = \"2024\"\n");
+    assert!(error.contains("unknown field `edition`, expected one of `name`, `version`, `description`"), "{error}");
+
+    // a running engine shows it at the line, once, without the parser's picture of it
+    ws.write("ebe.toml", APP);
+    let engine = ws.engine();
+    assert!(engine.build().output.is_some());
+    ws.write("ebe.toml", "[package]\nname = \"app\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n\n[dev-dependancies]\n");
+    let text = render(&ws.root, &engine.build());
+    assert!(text.contains("ebe.toml:7: Error: invalid") && text.contains("unknown field `dev-dependancies`"), "{text}");
+    assert!(text.contains("did you mean `dev-dependencies`?") && !text.contains("TOML parse error"), "{text}");
 }
 
 #[test]
@@ -259,11 +319,80 @@ fn manifest_and_dependency_edits_are_picked_up_by_a_running_engine() {
     // an unreadable manifest is an error, and the engine recovers once it is fixed
     ws.write("ebe.toml", "[package\n");
     let text = render(&ws.root, &engine.build());
-    assert!(text.contains("ebe.toml:1: Error: invalid"), "{text}");
+    assert!(text.contains("ebe.toml:1: Error: invalid") && !text.contains("TOML parse error at line"), "{text}");
     ws.write("ebe.toml", APP);
     ws.write("deps/geo/src/geo.ebe", GEO);
     let result = engine.build();
     assert!(result.output.is_some(), "{}", render(&ws.root, &result));
+}
+
+/// A dependency reached through a symbolic link is the package the link names now: naming
+/// another directory changes no manifest and no file, and the build used to stay as it was.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_to_a_dependency_that_names_another_directory_is_followed() {
+    let main = "use lib;\nfn main() {\n    let s = lib::make();\n    println(\"{} size {}\", lib::show(&s), size_of::<lib::S>());\n}\n";
+    let ws = Workspace::with_manifest(
+        "[package]\nname = \"app\"\n\n[dependencies]\nlib = { path = \"deps/current\" }\n",
+        &[
+            ("src/main.ebe", main),
+            ("deps/one/ebe.toml", "[package]\nname = \"lib\"\n"),
+            (
+                "deps/one/src/lib.ebe",
+                "pub struct S { pub a: i32 }\npub fn make() -> S { S { a: 1 } }\n\
+                 pub fn show(s: &S) -> String { format(\"one {}\", s.a) }\n",
+            ),
+            ("deps/two/ebe.toml", "[package]\nname = \"lib\"\n"),
+            (
+                "deps/two/src/lib.ebe",
+                "pub struct S { pub pad: i64, pub a: i32 }\npub fn make() -> S { S { pad: 0, a: 2 } }\n\
+                 pub fn show(s: &S) -> String { format(\"two {} {}\", s.pad, s.a) }\npub fn only_two() {}\n",
+            ),
+        ],
+    );
+    let link = ws.path("deps/current");
+    let point_at = |target: &str| {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+    };
+    let run = |engine: &ebe_engine::Engine| {
+        let result = engine.build();
+        let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
+        String::from_utf8(std::process::Command::new(exe).output().unwrap().stdout).unwrap()
+    };
+    point_at("one");
+    let engine = ws.engine();
+    assert_eq!(run(&engine), "one 1 size 4\n");
+
+    // the engine that built the first one
+    point_at("two");
+    assert_eq!(run(&engine), "two 0 2 size 16\n");
+    drop(engine);
+
+    // one that starts after the link changed, with what the last left in the cache
+    point_at("one");
+    assert_eq!(run(&ws.engine()), "one 1 size 4\n");
+
+    // and what a build from nothing makes of it
+    point_at("two");
+    let warm = run(&ws.engine());
+    std::fs::remove_dir_all(ws.path(".ebe")).unwrap();
+    assert_eq!(run(&ws.engine()), warm);
+    assert_eq!(warm, "two 0 2 size 16\n");
+
+    // a check sees the package the link names as well
+    ws.write("src/main.ebe", "use lib;\nfn main() { lib::only_two(); }\n");
+    let engine = ws.engine();
+    let check = || {
+        engine.sync_disk();
+        render(&ws.root, &ebe_engine::BuildResult { diagnostics: engine.diagnostics(ebe_engine::View::Disk), ..Default::default() })
+    };
+    assert_eq!(check(), "");
+    point_at("one");
+    let text = check();
+    assert!(text.contains("src/main.ebe:2: Error:") && text.contains("only_two"), "{text}");
+    point_at("two");
+    assert_eq!(check(), "");
 }
 
 #[test]

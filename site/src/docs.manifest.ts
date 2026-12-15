@@ -6,7 +6,7 @@
  * The order here is the reading order: previous/next links and llms-full.txt follow it.
  */
 
-export type DocSection = 'Start Here' | 'Language & Interop' | 'Internals & Tooling' | 'Project';
+export type DocSection = 'Start here' | 'Language and native code' | 'Tools and internals' | 'Project';
 
 export interface DocEntryMeta {
   /** The page's path under `/docs/`: `language/ownership` is `/docs/language/ownership/`. */
@@ -17,7 +17,7 @@ export interface DocEntryMeta {
   title: string;
   navTitle: string;
   description: string;
-  /** The page this one belongs under in the sidebar (the language reference's chapters). */
+  /** The page this one belongs under in the sidebar, such as a chapter of the language reference. */
   parent?: string;
   /** Where llms.txt lists it: `guide` pages are also concatenated into llms-full.txt. */
   llms: 'guide' | 'optional';
@@ -30,9 +30,9 @@ export interface RepoReferenceLink {
 }
 
 export const DOC_SECTIONS: DocSection[] = [
-  'Start Here',
-  'Language & Interop',
-  'Internals & Tooling',
+  'Start here',
+  'Language and native code',
+  'Tools and internals',
   'Project',
 ];
 
@@ -40,58 +40,72 @@ const LANGUAGE_CHAPTERS: Array<Pick<DocEntryMeta, 'slug' | 'title' | 'navTitle' 
   {
     slug: 'packages',
     title: 'Projects and packages',
-    navTitle: 'Projects & packages',
+    navTitle: 'Projects and packages',
     description:
-      'A package is a directory: imports with `use`, visibility, path dependencies and C sources in a package.',
+      'How a directory becomes a package, imports with `use`, visibility, path dependencies, and C sources in a package.',
   },
   {
     slug: 'basics',
     title: 'Types, variables and control flow',
-    navTitle: 'Types & control flow',
+    navTitle: 'Types and control flow',
     description:
-      'The built-in types, `let`, functions and `main`, constants, loops, statics, slices, and `include_str` / `include_bytes`.',
+      'The built-in types, `let`, functions and `main`, constants, loops, statics, slices, and `include_str` and `include_bytes`.',
   },
   {
     slug: 'structs-enums-closures',
     title: 'Structs, enums, tuples and closures',
-    navTitle: 'Structs, enums & closures',
+    navTitle: 'Structs, enums and closures',
     description:
-      'Structs, enums and exhaustive `match`, patterns, `let ... else`, tuples, and closures that capture by value.',
+      'Structs, enums and exhaustive `match`, patterns, `let ... else`, tuples, attributes, and closures that capture by value.',
   },
   {
     slug: 'ownership',
     title: 'Ownership, references and cleanup',
-    navTitle: 'Ownership & cleanup',
+    navTitle: 'Ownership and cleanup',
     description:
       'One owner per value, moves and `#[copy]`, references without lifetimes, raw pointers and `unchecked`, `Drop`, `defer` and temporaries.',
   },
   {
-    slug: 'errors',
-    title: 'Errors: Result, Option and ?',
-    navTitle: 'Errors & ?',
+    slug: 'debugging-memory',
+    title: 'Debugging memory',
+    navTitle: 'Debugging memory',
     description:
-      '`Result` and `Option`, `?` and the automatic wrapping of errors, and a `main` that returns a `Result`.',
+      'The debug allocator, guard pages and leak reports that find memory errors in unchecked code during development builds.',
+  },
+  {
+    slug: 'errors',
+    title: 'Errors, panics and assertions',
+    navTitle: 'Errors and panics',
+    description:
+      '`Option` and `Result`, the `?` operator and how it wraps errors, the return types of `main`, `#[must_use]`, panics, assertions and `#[track_caller]`.',
   },
   {
     slug: 'generics-and-traits',
     title: 'Generics and traits',
-    navTitle: 'Generics & traits',
+    navTitle: 'Generics and traits',
     description:
-      'Monomorphised generics and bounds, traits with bodies, supertraits and associated types, operators, iterators, trait objects, `Box` and `Deref`.',
+      'Monomorphized generics and bounds, traits with default methods, supertraits and associated types, operators, iterators, trait objects, `Box` and `Deref`.',
   },
   {
     slug: 'equality-and-formatting',
-    title: 'Equality, ordering, hashing, formatting',
-    navTitle: 'Equality & formatting',
+    title: 'Equality, ordering, hashing and formatting',
+    navTitle: 'Equality and formatting',
     description:
-      'What every type gets without an impl, format strings and placeholders, assertions, panics and `#[track_caller]`.',
+      'The comparison, hashing and formatting every type gets without an impl, format strings and placeholder options, and how floats print.',
   },
   {
     slug: 'reflection',
     title: 'Reflection',
-    navTitle: 'Reflection & JSON',
+    navTitle: 'Reflection',
     description:
-      '`#[reflect]` types, `type_info`, values read and built through `core::reflect`, and `core::json`.',
+      '`#[reflect]` types, `type_info`, custom attributes, and reading and building values through `core::reflect`.',
+  },
+  {
+    slug: 'data-formats',
+    title: 'Data formats',
+    navTitle: 'Data formats',
+    description:
+      'JSON, RON, TOML, CSV and MessagePack for any `#[reflect]` type, and the attributes the formats share.',
   },
   {
     slug: 'threads',
@@ -103,16 +117,16 @@ const LANGUAGE_CHAPTERS: Array<Pick<DocEntryMeta, 'slug' | 'title' | 'navTitle' 
   {
     slug: 'tests-and-docs',
     title: 'Tests, documentation and warnings',
-    navTitle: 'Tests & docs',
+    navTitle: 'Tests and docs',
     description:
-      "`#[test]` and `_test.ebe` files, `ebe test`, doc comments, `ebe doc` and examples run as tests, and the compiler's warnings.",
+      "`#[test]` functions and `_test.ebe` files, `ebe test`, doc comments, `ebe doc`, examples run as tests, and the compiler's warnings.",
   },
   {
     slug: 'core-library',
     title: 'The core library',
     navTitle: 'Core library',
     description:
-      'Collections, text, I/O, files, time, processes, command-line arguments, terminals, signals, paths, networking, HTTP, WebSocket and TLS.',
+      'An index of the core library by task: collections, text, numbers, files, processes, terminals, threads, networking, HTTP and WebSocket.',
   },
   {
     slug: 'calling-c',
@@ -122,10 +136,17 @@ const LANGUAGE_CHAPTERS: Array<Pick<DocEntryMeta, 'slug' | 'title' | 'navTitle' 
       '`extern "C"` blocks, structs by value, C calling Ebe, closures as callbacks, `#[cfg]` and variadic functions.',
   },
   {
+    slug: 'memory-layout',
+    title: 'Memory layout',
+    navTitle: 'Memory layout',
+    description:
+      'How many bytes a type takes and where its fields are, `ebe inspect layout`, the padding the compiler warns about, `#[keep_order]` and size budgets.',
+  },
+  {
     slug: 'formatting-and-limits',
     title: 'Formatting and current limits',
-    navTitle: 'Formatting & limits',
-    description: 'What `ebe fmt` does, and what the language does not do yet.',
+    navTitle: 'Formatting and limits',
+    description: 'The rules `ebe fmt` applies, and the features the language does not have yet.',
   },
 ];
 
@@ -133,21 +154,21 @@ export const USER_DOCS: DocEntryMeta[] = [
   {
     slug: 'getting-started',
     sourcePath: 'docs/getting-started.md',
-    section: 'Start Here',
-    title: 'Getting Started',
-    navTitle: 'Getting Started',
+    section: 'Start here',
+    title: 'Getting started',
+    navTitle: 'Getting started',
     description:
-      'Install the Ebe compiler from source, create your first project with `ebe new`, and explore the CLI commands.',
+      'Install Ebe, create a project with `ebe new`, run it with hot reload, and the commands of the `ebe` binary.',
     llms: 'guide',
   },
   {
     slug: 'language',
     sourcePath: 'docs/language/README.md',
-    section: 'Language & Interop',
-    title: 'Language Reference',
-    navTitle: 'Language Reference',
+    section: 'Language and native code',
+    title: 'Language reference',
+    navTitle: 'Language reference',
     description:
-      'Types, packages, ownership and moves, `drop` and `defer`, `Result` with `?`, monomorphised generics, traits, threads, `core/`, and calling C, in thirteen chapters.',
+      'Packages, types, ownership and cleanup, errors, generics and traits, reflection, threads, the core library, calling C and memory layout.',
     llms: 'guide',
   },
   ...LANGUAGE_CHAPTERS.map(
@@ -155,7 +176,7 @@ export const USER_DOCS: DocEntryMeta[] = [
       ...chapter,
       slug: `language/${chapter.slug}`,
       sourcePath: `docs/language/${chapter.slug}.md`,
-      section: 'Language & Interop',
+      section: 'Language and native code',
       parent: 'language',
       llms: 'guide',
     }),
@@ -163,91 +184,167 @@ export const USER_DOCS: DocEntryMeta[] = [
   {
     slug: 'packages-and-native',
     sourcePath: 'docs/packages-and-native.md',
-    section: 'Language & Interop',
-    title: 'Packages, Dependencies & Native C',
-    navTitle: 'Packages & Native C',
+    section: 'Language and native code',
+    title: 'Packages, dependencies and native C',
+    navTitle: 'Packages and native code',
     description:
-      'Directory-per-package scoping, `[dependencies]` path packages, `[native]` C/Objective-C static archive caching, C ABI structs, and `vendor/raylib`.',
+      'How a project is organized, uses other code, ships as an app, and builds C, C++, Objective-C and Rust libraries from `ebe.toml`.',
+    llms: 'guide',
+  },
+  {
+    slug: 'packages-and-native/layout',
+    sourcePath: 'docs/packages-and-native/layout.md',
+    section: 'Language and native code',
+    title: 'Project layout',
+    navTitle: 'Project layout',
+    description:
+      "How a project's files are arranged, and how one project builds several programs (`[bin]`), examples (`[example]`) and shared libraries (`[lib]`).",
+    parent: 'packages-and-native',
+    llms: 'guide',
+  },
+  {
+    slug: 'packages-and-native/dependencies',
+    sourcePath: 'docs/packages-and-native/dependencies.md',
+    section: 'Language and native code',
+    title: 'Dependencies, features and profiles',
+    navTitle: 'Dependencies',
+    description:
+      'Path, vendor and Git dependencies, `ebe.lock`, dev-dependencies, `[features]`, and per-package optimization and checks with `[profile]`.',
+    parent: 'packages-and-native',
+    llms: 'guide',
+  },
+  {
+    slug: 'packages-and-native/shipping',
+    sourcePath: 'docs/packages-and-native/shipping.md',
+    section: 'Language and native code',
+    title: 'Shipping a program',
+    navTitle: 'Shipping',
+    description:
+      '`[metadata]`, icons, `ebe bundle` for each system, iPhone signing, Android packages, Xcode and Gradle projects, and browser builds.',
+    parent: 'packages-and-native',
+    llms: 'guide',
+  },
+  {
+    slug: 'packages-and-native/native',
+    sourcePath: 'docs/packages-and-native/native.md',
+    section: 'Language and native code',
+    title: 'Native code',
+    navTitle: 'Native code',
+    description:
+      '`[native]` C, C++ and Objective-C, `pkg-config`, Rust through `[native.cargo]`, link arguments, cached libraries, structs by value, and examples from the vendored libraries.',
+    parent: 'packages-and-native',
     llms: 'guide',
   },
   {
     slug: 'mobile',
     sourcePath: 'docs/mobile.md',
-    section: 'Language & Interop',
+    section: 'Language and native code',
     title: 'Building for iPhone and Android',
-    navTitle: 'iPhone & Android',
+    navTitle: 'iPhone and Android',
     description:
-      '`--target ios`, `ios-sim` and `android`: what it takes, plain programs and apps, running in the simulator and on devices, signing for an iPhone, Xcode and Gradle projects, and `#[cfg]` for phones.',
+      'Building with `--target ios`, `ios-sim` and `android`: requirements, apps, running on simulators and devices, signing, Xcode and Gradle projects, and `#[cfg]` for phones.',
     llms: 'guide',
   },
   {
     slug: 'porting-from-rust-bevy',
     sourcePath: 'docs/porting-from-rust-bevy.md',
-    section: 'Language & Interop',
+    section: 'Language and native code',
     title: 'Porting a game from Rust and Bevy',
     navTitle: 'Porting from Bevy',
     description:
-      'Hand-porting a Bevy and Avian game onto raylib, engine3d and Box3D: what replaces what, crates as packages, the ECS as structs and ordered calls, math, physics, shaders, assets and input.',
+      'Porting a Bevy and Avian game by hand to raylib, engine3d or ebegine and Box3D: the Ebe replacements for each crate, the ECS, math, physics, shaders, assets and input.',
     llms: 'guide',
   },
   {
     slug: 'ebegine',
     sourcePath: 'docs/ebegine.md',
-    section: 'Language & Interop',
+    section: 'Language and native code',
     title: 'Moving a game to ebegine',
     navTitle: 'Moving to ebegine',
     description:
-      'What replaces raylib, gamekit, engine3d and canvas in a game that moves to ebegine, the engine on WebGPU and SDL3: passes, draw lists, WGSL kinds of material, light, post-processing and the browser.',
+      'Moving a game from raylib, gamekit, engine3d or canvas to ebegine, the engine on WebGPU and SDL3: render passes, draw lists, WGSL materials, lighting, post-processing and the browser.',
     llms: 'guide',
   },
   {
     slug: 'daemon-and-architecture',
     sourcePath: 'docs/daemon-and-architecture.md',
-    section: 'Internals & Tooling',
-    title: 'Daemon, Stage Cache & Architecture',
-    navTitle: 'Daemon & Architecture',
+    section: 'Tools and internals',
+    title: 'Daemon, stage cache and architecture',
+    navTitle: 'Daemon',
     description:
-      'The 8-stage incremental pipeline, per-workspace Unix-socket daemon, `blake3`-fingerprinted `redb` cache, Cranelift backend, and crate layout.',
+      'The compiler process (the daemon) and how to manage it, how the editor picks a target, build progress, and the environment variables that change a build.',
+    llms: 'guide',
+  },
+  {
+    slug: 'daemon-and-architecture/internals',
+    sourcePath: 'docs/daemon-and-architecture/internals.md',
+    section: 'Tools and internals',
+    title: 'Compiler internals',
+    navTitle: 'Compiler internals',
+    description:
+      'The pipeline stages, cache keys, the machine-wide cache, build speed, linking, hot reload, the crate layout and the test suite.',
+    parent: 'daemon-and-architecture',
+    llms: 'guide',
+  },
+  {
+    slug: 'daemon-and-architecture/inspect',
+    sourcePath: 'docs/daemon-and-architecture/inspect.md',
+    section: 'Tools and internals',
+    title: 'Audit a workspace with ebe inspect',
+    navTitle: 'ebe inspect',
+    description:
+      'Rules, semantic diffs, callers and data-flow slices, and recording, viewing and exporting traces.',
+    parent: 'daemon-and-architecture',
     llms: 'guide',
   },
   {
     slug: 'distribution',
     sourcePath: 'docs/distribution.md',
-    section: 'Internals & Tooling',
-    title: 'Distribution: Nightlies, Releases & Installs',
+    section: 'Tools and internals',
+    title: 'Distribution: nightlies, releases and installs',
     navTitle: 'Distribution',
     description:
-      'Nightly and stable channels, what an install holds, how vendor packages are found, making a nightly with `cargo xtask`, the static LLVM toolchain, and licences.',
+      'Installing and updating Ebe, the files of an install, how vendored packages are found, and the release process: nightlies, `cargo xtask`, the LLVM toolchain and licenses.',
     llms: 'guide',
   },
   {
     slug: 'editor-setup',
     sourcePath: 'docs/editor-setup.md',
-    section: 'Internals & Tooling',
-    title: 'Editor & LSP Setup',
-    navTitle: 'Editor & LSP Setup',
+    section: 'Tools and internals',
+    title: 'Editor setup',
+    navTitle: 'Editor setup',
     description:
-      'Install the Zed or VS Code extension, wire any LSP editor to `ebe lsp`, and format sources with `ebe fmt`.',
+      'The Zed and VS Code extensions, `ebe lsp` in other editors, and formatting with `ebe fmt`.',
     llms: 'guide',
   },
   {
     slug: 'agents',
     sourcePath: 'docs/agents.md',
-    section: 'Internals & Tooling',
+    section: 'Tools and internals',
     title: 'Use Ebe with your coding agent',
     navTitle: 'Coding agents',
     description:
-      'The Ebe Agent Skill and how to install it, `ebe doc show` and Markdown docs offline, `AGENTS.md` from `ebe new`, and llms.txt.',
+      'Installing the Ebe Agent Skill, offline docs with `ebe doc show`, the `AGENTS.md` that `ebe new` writes, and llms.txt.',
     llms: 'guide',
   },
   {
     slug: 'benchmarks',
     sourcePath: 'docs/benchmarks.md',
-    section: 'Internals & Tooling',
+    section: 'Tools and internals',
     title: 'Benchmarks',
     navTitle: 'Benchmarks',
     description:
       'How long `ebe build` and `ebe check` take next to `cargo` on the same projects written in Rust, where the time goes, and how fast the compiled programs run next to Rust.',
+    llms: 'optional',
+  },
+  {
+    slug: 'benchmarks/history',
+    sourcePath: 'docs/benchmarks/history.md',
+    section: 'Tools and internals',
+    title: 'Benchmark history',
+    navTitle: 'History',
+    description: 'Earlier build time measurements, each dated, newest first.',
+    parent: 'benchmarks',
     llms: 'optional',
   },
   {
@@ -257,7 +354,7 @@ export const USER_DOCS: DocEntryMeta[] = [
     title: 'Changelog',
     navTitle: 'Changelog',
     description:
-      'What changed in Ebe, newest first: the language, the core library, the tools and the vendored packages.',
+      'The changes to the language, the core library, the tools and the vendored packages, by month, newest first.',
     llms: 'optional',
   },
 ];
@@ -272,23 +369,23 @@ export const MOVED_SOURCES: Record<string, string> = {
 
 export const REPO_REFERENCES: RepoReferenceLink[] = [
   {
-    title: 'Core Standard Library',
-    description: 'Vec, String, Map, Option, Result, formatting, math, and I/O written in readable Ebe.',
+    title: 'The core library',
+    description: 'The source of Vec, String, Map, Option, Result, formatting, math and I/O, written in Ebe.',
     repoPath: 'core',
   },
   {
-    title: 'Inventory Example',
-    description: 'Multi-package program demonstrating structs, enums, `?` wrapping, `drop`, and `defer`.',
+    title: 'The inventory example',
+    description: 'A program of several packages that uses structs, enums, `?`, `Drop` and `defer`.',
     repoPath: 'examples/inventory',
   },
   {
-    title: 'Vendored Raylib 6.2',
-    description: 'Real-world `[native]` C/ObjC package compiling raylib from source with C ABI structs.',
+    title: 'The raylib package',
+    description: 'A package that compiles raylib 6.2 from its C and Objective-C sources through `[native]`.',
     repoPath: 'vendor/raylib/ebe.toml',
   },
   {
-    title: 'Brand & Mascot Kit',
-    description: 'Alpine Ibex mascot artwork, geometric SVG icons, pipeline diagrams, and color tokens.',
+    title: 'Brand and mascot kit',
+    description: 'The ibex mascot, SVG icons, pipeline diagrams and color tokens.',
     repoPath: 'assets/README.md',
   },
 ];
@@ -304,6 +401,11 @@ export function getDocBySourcePath(sourcePath: string): DocEntryMeta | undefined
 /** The pages listed under `slug` in the sidebar, in order. */
 export function getChildDocs(slug: string): DocEntryMeta[] {
   return USER_DOCS.filter((doc) => doc.parent === slug);
+}
+
+/** The pages that have other pages listed under them, such as the language reference. */
+export function getParentSlugs(): string[] {
+  return [...new Set(USER_DOCS.flatMap((doc) => (doc.parent ? [doc.parent] : [])))];
 }
 
 /** The pages of a section that are not listed under another page. */

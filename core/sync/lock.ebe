@@ -164,7 +164,7 @@ unchecked fn sched_yield() -> i32 {
     0
 }
 
-/// A point in time as the system's wall clock tells it, which is the clock a wait with a
+/// A point in time on the system's wall clock, which is the clock a wait with a
 /// limit is measured by.
 #[copy]
 struct Deadline {
@@ -178,7 +178,7 @@ const MUTEX_WORDS: usize = 8;
 const CONDVAR_WORDS: usize = 8;
 const RWLOCK_WORDS: usize = 32;
 
-/// What a `Mutex` owns on the heap.
+/// The heap allocation that a `Mutex` owns.
 struct Guarded<T> {
     lock: [u64; 8],
     value: T,
@@ -227,13 +227,13 @@ impl<T> Mutex<T> {
         MutexGuard { inner: self.inner }
     }
 
-    /// Take the lock if no thread holds it; `None` when one does.
+    /// Takes the lock if no thread holds it; `None` when one does.
     pub fn try_lock(&self) -> Option<MutexGuard<T>> {
         let taken = unchecked { pthread_mutex_trylock(self.inner as *u8) == 0 };
         if taken { Some(MutexGuard { inner: self.inner }) } else { None }
     }
 
-    /// Take the lock, call `f` with the value, and release the lock again.
+    /// Takes the lock, calls `f` with the value, and releases the lock again.
     pub fn with<R>(&self, f: |&mut T| -> R) -> R {
         let mut guard = self.lock();
         f(&mut *guard)
@@ -305,12 +305,11 @@ impl<T> Fmt for MutexGuard<T> {
     }
 }
 
-/// A way for threads to wait until another thread says that something has changed.
+/// A way for threads to wait until another thread signals that something has changed.
 ///
 /// A thread waits with the guard of the `Mutex` that guards what it waits for: `wait`
-/// releases that lock while the thread sleeps and holds it again when it returns. A wait
-/// can end without anyone having said anything, so it stands in a loop that looks at what
-/// is waited for:
+/// releases that lock while the thread sleeps and holds it again when it returns. A wait can end
+/// without a signal, so put it in a loop that checks the condition:
 ///
 /// ```
 /// use core::sync::{Condvar, Mutex};
@@ -343,7 +342,7 @@ impl Condvar {
         }
     }
 
-    /// Release the lock behind `guard`, sleep until another thread notifies, and take the
+    /// Releases the lock behind `guard`, sleeps until another thread notifies, and takes the
     /// lock again.
     pub fn wait<T>(&self, guard: &mut MutexGuard<T>) {
         unchecked {
@@ -365,14 +364,14 @@ impl Condvar {
         }
     }
 
-    /// Wake one thread that waits, if any does.
+    /// Wakes one thread that waits, if any does.
     pub fn notify_one(&self) {
         unchecked {
             pthread_cond_signal(self.inner);
         }
     }
 
-    /// Wake every thread that waits.
+    /// Wakes every thread that waits.
     pub fn notify_all(&self) {
         unchecked {
             pthread_cond_broadcast(self.inner);
@@ -393,7 +392,7 @@ unchecked impl Send for Condvar {}
 
 unchecked impl Sync for Condvar {}
 
-/// What an `RwLock` owns on the heap.
+/// The heap allocation that an `RwLock` owns.
 struct Shared<T> {
     lock: [u64; 32],
     value: T,
@@ -417,7 +416,7 @@ impl<T> RwLock<T> {
         }
     }
 
-    /// Wait until no thread writes, and read. Other threads can read at the same time.
+    /// Waits until no thread writes, and reads. Other threads can read at the same time.
     pub fn read(&self) -> ReadGuard<T> {
         unchecked {
             pthread_rwlock_rdlock(self.inner as *u8);
@@ -425,7 +424,7 @@ impl<T> RwLock<T> {
         ReadGuard { inner: self.inner }
     }
 
-    /// Wait until no other thread reads or writes, and take the value to change it.
+    /// Waits until no other thread reads or writes, and takes the value to change it.
     pub fn write(&self) -> WriteGuard<T> {
         unchecked {
             pthread_rwlock_wrlock(self.inner as *u8);
@@ -524,7 +523,7 @@ impl Once {
         Once { state: Atomic::new(ONCE_NEW) }
     }
 
-    /// Call `f` unless it was called through this `Once` before. When this returns, the
+    /// Calls `f` unless it was called through this `Once` before. When this returns, the
     /// call has finished, on this thread or on another.
     pub fn call(&self, f: ||) {
         if self.state.load() == ONCE_DONE {

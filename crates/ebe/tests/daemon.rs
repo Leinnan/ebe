@@ -282,6 +282,27 @@ fn two_compiler_builds_have_a_daemon_each() {
     assert!(daemon_lines(&project, "").is_empty());
 }
 
+/// A feature the project does not have is refused before a daemon is started for it: one
+/// would only wait out its idle time.
+#[test]
+fn a_feature_the_project_lacks_starts_no_daemon() {
+    let project = Project::new("nofeature");
+    std::fs::write(project.root.join("ebe.toml"), "[package]\nname = \"demo\"\n\n[features]\ndefault = [\"loud\"]\nloud = []\n").unwrap();
+    for command in ["build", "run", "test"] {
+        let out = project.ebe(&[command, "--features", "nope"]);
+        assert!(!out.status.success());
+        assert_eq!(text(&out.stderr), "error: the project has no feature `nope`\n", "{command}");
+    }
+    assert!(daemon_lines(&project, "").is_empty(), "{:?}", daemon_lines(&project, ""));
+    // one it has gets a daemon of its own, beside the default's
+    let out = project.ebe(&["build", "--features", "loud", "--no-default-features"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let lines = daemon_lines(&project, "");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("features=loud"), "{lines:?}");
+    assert!(project.ebe(&["daemon", "stop", "--all"]).status.success());
+}
+
 /// `ebe clean` stops the daemons of every build before it removes what they made.
 #[test]
 fn clean_stops_the_daemons_of_every_build() {
@@ -296,6 +317,77 @@ fn clean_stops_the_daemons_of_every_build() {
     assert!(text(&out.stdout).contains("Removed .ebe"), "{}{}", text(&out.stdout), text(&out.stderr));
     assert!(!project.root.join(".ebe").exists());
     assert!(daemon_lines(&project, "").is_empty());
+}
+
+/// A daemon keeps the `XDG_RUNTIME_DIR` of the terminal that started it. `ebe clean` in
+/// another environment computes another socket, and still stops that daemon.
+#[cfg(unix)]
+#[test]
+fn clean_stops_a_daemon_started_with_another_runtime_dir() {
+    let p = Project::new("clean-runtime");
+    // a terminal, an editor or a subshell sets a runtime directory of its own
+    let other = p.runtime.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let started = p.command(&["check"]).env("XDG_RUNTIME_DIR", &other).output().unwrap();
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    let sockets = std::fs::read_dir(other.join("ebe")).unwrap().filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sock"));
+    assert_eq!(sockets.count(), 1, "the daemon listens in the other runtime directory");
+
+    // this environment computes another socket, and stops the daemon anyway
+    let out = p.ebe(&["clean"]);
+    assert!(out.status.success(), "{} {}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Removed .ebe\n", "{}", text(&out.stderr));
+    assert!(!p.root.join(".ebe").exists());
+}
+
+/// The same with `TMPDIR`, which macOS reads for the temporary directory that holds the
+/// socket of a daemon when `XDG_RUNTIME_DIR` is unset.
+#[cfg(unix)]
+#[test]
+fn clean_stops_a_daemon_started_with_another_tmpdir() {
+    let p = Project::new("clean-tmpdir");
+    // the socket is short, so the directory of the endpoint stays near the root
+    let other = PathBuf::from(format!("/tmp/ebe-other-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&other);
+    std::fs::create_dir_all(&other).unwrap();
+    let started = p.command(&["check"]).env_remove("XDG_RUNTIME_DIR").env("TMPDIR", &other).output().unwrap();
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    let sockets: Vec<PathBuf> = std::fs::read_dir(&other).unwrap().filter_map(Result::ok)
+        .flat_map(|entry| std::fs::read_dir(entry.path()).into_iter().flatten().flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .collect();
+    assert_eq!(sockets.len(), 1, "the daemon listens under the other temporary directory");
+
+    let out = p.ebe(&["clean"]);
+    assert!(out.status.success(), "{} {}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Removed .ebe\n", "{}", text(&out.stderr));
+    assert!(!p.root.join(".ebe").exists());
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A daemon whose socket file is gone holds its workspace lock where nothing can reach it.
+/// `ebe clean` stops it by signal.
+#[cfg(unix)]
+#[test]
+fn clean_stops_a_daemon_whose_socket_is_gone() {
+    let p = Project::new("clean-no-socket");
+    let out = p.ebe(&["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let dir = p.runtime.join("ebe");
+    let sockets: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .collect();
+    assert_eq!(sockets.len(), 1);
+    // the daemon still holds its workspace lock, and nothing reaches it any more
+    std::fs::remove_file(&sockets[0]).unwrap();
+
+    let out = p.ebe(&["clean"]);
+    assert!(out.status.success(), "{} {}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Removed .ebe\n", "{}", text(&out.stderr));
+    assert!(!p.root.join(".ebe").exists());
 }
 
 /// A daemon that starts removes the directories of builds that no daemon serves and that

@@ -1,9 +1,32 @@
 use super::*;
 
+const OR_BINDS: &str = "the alternatives of a `|` pattern cannot bind variables";
+
 impl<'a> Checker<'a> {
     // --- patterns ---------------------------------------------------------------------------
 
     pub(super) fn pat(&mut self, p: Option<ast::Pat>, expected: &Ty, by_ref: Option<bool>) -> PatId {
+        let first = self.locals.len();
+        let said = self.diags.len();
+        self.pat_depth += 1;
+        let id = self.pat_inner(p, expected, by_ref);
+        self.pat_depth -= 1;
+        // `Circle(r) | Square(r)` is refused for binding at all, which says enough
+        let alternatives_bind = self.diags[said..].iter().any(|d| d.message == OR_BINDS);
+        if self.pat_depth == 0 && !alternatives_bind {
+            // one name twice in a pattern: `let (b, b) = pair;`
+            for at in first..self.locals.len() {
+                let local = &self.locals[at];
+                if local.span != (0, 0) && self.locals[first..at].iter().any(|l| l.name == local.name && l.span != (0, 0)) {
+                    let message = format!("`{}` is bound more than once in this pattern", local.name);
+                    self.error(local.span, message);
+                }
+            }
+        }
+        id
+    }
+
+    fn pat_inner(&mut self, p: Option<ast::Pat>, expected: &Ty, by_ref: Option<bool>) -> PatId {
         let Some(p) = p else {
             return self.alloc_pat(PatKind::Error, expected.clone(), (0, 0));
         };
@@ -15,7 +38,7 @@ impl<'a> Checker<'a> {
             let alternatives: Vec<PatId> =
                 or.pats().map(|alt| self.pat(Some(alt), expected, by_ref)).collect();
             if self.locals.len() > before {
-                self.error(span, "the alternatives of a `|` pattern cannot bind variables");
+                self.error(span, OR_BINDS);
             }
             return self.alloc_pat(PatKind::Or(alternatives), expected.clone(), span);
         }
@@ -24,6 +47,19 @@ impl<'a> Checker<'a> {
         let mut ident_res = None;
         if let ast::Pat::Ident(ip) = &p {
             let name = ip.name().map(|n| n.text()).unwrap_or_default();
+            if !ip.is_mut()
+                && let Some((ty, lit)) = self.lookup_local_const(&name).cloned()
+            {
+                if !self.infer.unify(expected, &ty) {
+                    let msg = format!(
+                        "mismatched pattern: expected `{}`, found constant of type `{}`",
+                        self.show(expected),
+                        self.show(&ty)
+                    );
+                    self.error(span, msg);
+                }
+                return self.alloc_pat(PatKind::Lit(lit), expected.clone(), span);
+            }
             let res = if ip.is_mut() { None } else { self.resolver.value_named(&name) };
             let res = match res {
                 Some(Res::Variant(adt, idx)) => Some(Res::Variant(adt, idx)),
@@ -144,7 +180,7 @@ impl<'a> Checker<'a> {
                         }
                         self.alloc_pat(PatKind::Lit(lit), expected.clone(), span)
                     }
-                    Some(PathRes::Const(id)) => {
+                    Some(PathRes::Const(id, _)) => {
                         let c = env.const_sig(id).expect("constant");
                         if !self.infer.unify(expected, &c.ty) {
                             self.error(span, "mismatched constant pattern");
@@ -200,22 +236,50 @@ impl<'a> Checker<'a> {
                 self.adt_pat(adt, variant, Vec::new(), Some(fields), rp.has_rest(), expected, by_ref, span)
             }
             ast::Pat::Range(rp) => {
-                let bound = |this: &mut Self, lit: Option<ast::LiteralPat>| -> Option<(Lit, Ty)> {
-                    let lit = lit?;
-                    match lit_value(lit.kind().ok()?) {
-                        Lit::Int(v) => {
-                            let v = if lit.is_negative() { -v } else { v };
-                            let ty = this.infer.fresh(VarKind::Int);
-                            this.obligations.push(Obligation::LitRange(v, ty.clone(), span));
-                            Some((Lit::Int(v), ty))
+                let bound = |this: &mut Self, end: Option<ast::Pat>| -> Option<(Lit, Ty)> {
+                    match end? {
+                        ast::Pat::Literal(lit) => match lit_value(lit.kind().ok()?) {
+                            Lit::Int(v) => {
+                                let v = if lit.is_negative() { -v } else { v };
+                                let ty = this.infer.fresh(VarKind::Int);
+                                this.obligations.push(Obligation::LitRange(v, ty.clone(), span));
+                                Some((Lit::Int(v), ty))
+                            }
+                            Lit::Char(c) => Some((Lit::Char(c), Ty::Char)),
+                            _ => None,
+                        },
+                        ast::Pat::Ident(ip) => {
+                            let name = ip.name()?.text();
+                            if let Some((ty, lit)) = this.lookup_local_const(&name).cloned() {
+                                return matches!(lit, Lit::Int(_) | Lit::Char(_)).then_some((lit, ty));
+                            }
+                            if let Some(Res::Value(id)) = this.resolver.value_named(&name)
+                                && let Some(c) = env.const_sig(id)
+                                && c.aggregate.is_none()
+                            {
+                                this.add_ref(sp(ip.syntax()), Symbol::Def(id));
+                                return matches!(c.value, Lit::Int(_) | Lit::Char(_))
+                                    .then(|| (c.value.clone(), c.ty.clone()));
+                            }
+                            None
                         }
-                        Lit::Char(c) => Some((Lit::Char(c), Ty::Char)),
+                        ast::Pat::Path(pp) => match pp.path().map(|p| this.resolve_path(&p)) {
+                            Some(PathRes::Lit(lit, ty)) => {
+                                matches!(lit, Lit::Int(_) | Lit::Char(_)).then_some((lit, ty))
+                            }
+                            Some(PathRes::Const(id, _)) => {
+                                let c = env.const_sig(id)?;
+                                (c.aggregate.is_none() && matches!(c.value, Lit::Int(_) | Lit::Char(_)))
+                                    .then(|| (c.value.clone(), c.ty.clone()))
+                            }
+                            _ => None,
+                        },
                         _ => None,
                     }
                 };
                 let (low, high) = (bound(self, rp.start()), bound(self, rp.end()));
                 let (Some((low, low_ty)), Some((high, high_ty))) = (low, high) else {
-                    self.error(span, "a range pattern needs integer or character literals at both ends");
+                    self.error(span, "a range pattern needs integer or character literals or constants at both ends");
                     return self.alloc_pat(PatKind::Error, expected.clone(), span);
                 };
                 if !self.infer.unify(expected, &low_ty) || !self.infer.unify(expected, &high_ty) {

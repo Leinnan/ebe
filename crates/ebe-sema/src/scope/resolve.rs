@@ -151,7 +151,8 @@ impl<'a> Resolver<'a> {
             || self.env.fn_sig(id).is_some_and(|f| f.is_pub)
             || self.env.const_sig(id).is_some_and(|c| c.is_pub)
             || self.env.trait_def(id).is_some_and(|t| t.is_pub)
-            || self.env.alias(id).is_some_and(|a| a.is_pub);
+            || self.env.alias(id).is_some_and(|a| a.is_pub)
+            || self.env.api(id).is_some_and(|a| a.is_pub);
         if !is_pub {
             return Err(format!("`{name}` is private to package `{}`", pkg.replace('/', "::")));
         }
@@ -523,8 +524,23 @@ impl<'a> Resolver<'a> {
             (Some(pkg), [name]) => self
                 .in_package(&pkg, name, true)?
                 .ok_or_else(|| format!("cannot find type `{name}` in `{}`", pkg.replace('/', "::"))),
+            (Some(pkg), [next, ..]) => Err(self
+                .not_imported(&pkg, next)
+                .unwrap_or_else(|| format!("cannot find type `{}`", segments.join("::")))),
             _ => Err(format!("cannot find type `{}`", segments.join("::"))),
         }
+    }
+
+    /// What to say of a path that goes on after the package `pkg` with `next`, which is
+    /// written as a package is and is not one this build knows: a full path such as
+    /// `core::sync::Arc` names what a `use` of its package brought in.
+    pub fn not_imported(&self, pkg: &str, next: &str) -> Option<String> {
+        let named_as_package = next.chars().next().is_some_and(|c| c.is_lowercase());
+        if pkg.is_empty() || !named_as_package || self.env.has_scope(&format!("{pkg}/{next}")) {
+            return None;
+        }
+        let shown = format!("{}::{next}", pkg.replace('/', "::"));
+        Some(format!("package `{shown}` is not imported; add `use {shown};`"))
     }
 
     pub fn resolve_type(&self, tr: &TypeRef, cx: &TyCx, diags: &mut Vec<Diagnostic>) -> Ty {

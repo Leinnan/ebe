@@ -1,0 +1,224 @@
+//! The collections of the core library and `Box`, as reflection describes them, and as
+//! every format built on it writes and reads them.
+
+use core::{csv, json, msgpack, reflect, ron, toml};
+use core::reflect::{Kind, Value};
+
+#[reflect]
+struct Tree {
+    value: i32,
+    left: Option<Box<Tree>>,
+    right: Option<Box<Tree>>,
+}
+
+#[reflect]
+enum List {
+    End,
+    Node(i32, Box<List>),
+}
+
+#[reflect]
+struct Shelf {
+    tags: Set<i32>,
+    names: Set<String>,
+    queue: Deque<i32>,
+    heap: Heap<i32>,
+    sorted: SortedSet<String>,
+    ages: SortedMap<String, u8>,
+    boxed: Box<i32>,
+}
+
+fn leaf(value: i32) -> Option<Box<Tree>> {
+    Some(Box::new(Tree { value, left: None, right: None }))
+}
+
+fn tree() -> Tree {
+    let left = Tree { value: 2, left: leaf(4), right: None };
+    Tree { value: 1, left: Some(Box::new(left)), right: leaf(3) }
+}
+
+fn shelf() -> Shelf {
+    let mut shelf = Shelf {
+        tags: Set::new(),
+        names: Set::new(),
+        queue: Deque::new(),
+        heap: Heap::new(),
+        sorted: SortedSet::new(),
+        ages: SortedMap::new(),
+        boxed: Box::new(7),
+    };
+    for n in [30, 3, 1, 12] {
+        shelf.tags.insert(n);
+        shelf.heap.push(n);
+    }
+    for name in ["b", "a"] {
+        shelf.names.insert(String::from(name));
+        shelf.sorted.insert(String::from(name));
+    }
+    // goes round the end of its buffer: the elements are not side by side
+    for n in 0..6 {
+        shelf.queue.push_back(n);
+    }
+    shelf.queue.pop_front();
+    shelf.queue.pop_front();
+    shelf.queue.push_back(6);
+    shelf.queue.push_front(1);
+    shelf.ages.insert(String::from("zoe"), 30);
+    shelf.ages.insert(String::from("adam"), 41);
+    shelf
+}
+
+/// A shelf as text, with what has no order of its own put in order.
+fn shown(shelf: &Shelf) -> String {
+    let mut tags = shelf.tags.iter().map(|n| *n).collect::<Vec<_>>();
+    tags.sort();
+    let mut names = shelf.names.iter().map(|n| n.clone()).collect::<Vec<_>>();
+    names.sort();
+    let queue = shelf.queue.iter().map(|n| *n).collect::<Vec<_>>();
+    let mut heap = shelf.heap.iter().map(|n| *n).collect::<Vec<_>>();
+    heap.sort();
+    format("{} {} {} {} {} {} {}", tags, names, queue, heap, shelf.sorted, shelf.ages, *shelf.boxed)
+}
+
+const SHELF: str = "[1, 3, 12, 30] [a, b] [1, 2, 3, 4, 5, 6] [1, 3, 12, 30] {a, b} {adam: 41, zoe: 30} 7";
+
+#[test]
+fn collections_are_described_as_lists_and_maps() {
+    let info = type_info::<Shelf>();
+    let mut kinds = String::new();
+    for field in info.fields {
+        format_into(&mut kinds, "{}: {} {}\n", field.name, field.ty.name, field.ty.kind);
+    }
+    assert_eq(kinds, "tags: Set<i32> List\nnames: Set<String> List\nqueue: Deque<i32> List\nheap: Heap<i32> List\nsorted: SortedSet<String> List\nages: SortedMap<String, u8> Map\nboxed: Box<i32> Box\n");
+
+    let shelf = shelf();
+    let view = reflect::of(&shelf);
+    let list = |name: str| -> String {
+        let field = view.field(name).unwrap();
+        let mut out = format("{}:", field.len());
+        for item in field.elements() {
+            format_into(&mut out, " {}", item);
+        }
+        // one at a time gives the same
+        let mut i = 0;
+        while i < field.len() {
+            assert_eq(format("{}", field.at(i)), format("{}", field.elements().nth(i).unwrap()));
+            i += 1;
+        }
+        out
+    };
+    assert_eq(list("tags"), "4: 1 3 12 30");
+    assert_eq(list("names"), "2: a b");
+    assert_eq(list("queue"), "6: 1 2 3 4 5 6");
+    assert_eq(list("heap"), "4: 30 12 3 1");
+    assert_eq(list("sorted"), "2: a b");
+    let ages = view.field("ages").unwrap();
+    let mut entries = String::new();
+    for entry in ages.entries() {
+        format_into(&mut entries, "{}={} ", entry.key, entry.value);
+    }
+    assert_eq(entries, "adam=41 zoe=30 ");
+    assert_eq(format("{}", ages.get(reflect::of(&String::from("zoe"))).unwrap()), "30");
+    let boxed = view.field("boxed").unwrap();
+    assert(boxed.kind() == Kind::Box);
+    assert_eq(boxed.deref().as_i64(), Some(7));
+
+    // and built: each element goes to its place
+    let tags = info.fields[info.field("tags").unwrap()].ty;
+    let mut built = Value::list(tags).unwrap();
+    for n in [5, 2, 5] {
+        built.as_mut().push(Value::from_i64(tags.args[0], n).unwrap()).unwrap();
+    }
+    let set = built.take::<Set<i32>>().unwrap();
+    assert(set.len() == 2 && set.contains(&2) && set.contains(&5));
+    let boxed = info.fields[info.field("boxed").unwrap()].ty;
+    let made = Value::boxed(boxed, Value::from_i64(boxed.args[0], 9).unwrap()).unwrap();
+    assert_eq(*made.take::<Box<i32>>().unwrap(), 9);
+    assert(Value::boxed(boxed, Value::of(String::from("no"))).is_err());
+}
+
+#[test]
+fn every_format_writes_collections_alike() {
+    let shelf = shelf();
+    let text = json::to_string(&shelf).unwrap();
+    assert_eq(text, "{\"tags\":[1,3,12,30],\"names\":[\"a\",\"b\"],\"queue\":[1,2,3,4,5,6],\"heap\":[30,12,3,1],\"sorted\":[\"a\",\"b\"],\"ages\":{\"adam\":41,\"zoe\":30},\"boxed\":7}");
+    assert_eq(shown(&json::from_str::<Shelf>(text.as_str()).unwrap()), SHELF);
+
+    let text = ron::to_string(&shelf).unwrap();
+    assert_eq(text, "(tags:[1,3,12,30],names:[\"a\",\"b\"],queue:[1,2,3,4,5,6],heap:[30,12,3,1],sorted:[\"a\",\"b\"],ages:{\"adam\":41,\"zoe\":30},boxed:7)");
+    assert_eq(shown(&ron::from_str::<Shelf>(text.as_str()).unwrap()), SHELF);
+
+    let text = toml::to_string(&shelf).unwrap();
+    assert_eq(text, "tags = [1, 3, 12, 30]\nnames = [\"a\", \"b\"]\nqueue = [1, 2, 3, 4, 5, 6]\nheap = [30, 12, 3, 1]\nsorted = [\"a\", \"b\"]\nboxed = 7\n\n[ages]\nadam = 41\nzoe = 30\n");
+    assert_eq(shown(&toml::from_str::<Shelf>(text.as_str()).unwrap()), SHELF);
+
+    let bytes = msgpack::to_vec(&shelf).unwrap();
+    assert_eq(shown(&msgpack::from_slice::<Shelf>(bytes.as_slice()).unwrap()), SHELF);
+    let named = msgpack::to_vec_named(&shelf).unwrap();
+    assert_eq(shown(&msgpack::from_slice::<Shelf>(named.as_slice()).unwrap()), SHELF);
+    // the same lists a `Vec` would give, so another program reads them as arrays
+    let plain = msgpack::to_vec(&([1, 3, 12, 30].to_vec(), 0)).unwrap();
+    assert_eq(bytes.as_slice()[1..6], plain.as_slice()[1..6]);
+
+    // what the text says twice is in a set once
+    assert_eq(json::from_str::<Shelf>(text_with_tags("[3,1,3]").as_str()).unwrap().tags.len(), 2);
+}
+
+fn text_with_tags(tags: str) -> String {
+    format("{{\"tags\":{},\"names\":[],\"queue\":[],\"heap\":[],\"sorted\":[],\"ages\":{{}},\"boxed\":0}}", tags)
+}
+
+fn tree_text(tree: &Tree) -> String {
+    let side = |branch: &Option<Box<Tree>>| -> String {
+        match branch {
+            Some(inner) => tree_text(&**inner),
+            None => String::from("-"),
+        }
+    };
+    format("({} {} {})", tree.value, side(&tree.left), side(&tree.right))
+}
+
+#[test]
+fn a_type_that_holds_its_own_kind_in_a_box_goes_through_every_format() {
+    let lone = Tree { value: 1, left: None, right: None };
+    assert_eq(json::to_string(&lone).unwrap(), "{\"value\":1,\"left\":null,\"right\":null}");
+
+    let tree = tree();
+    let shape = "(1 (2 (4 - -) -) (3 - -))";
+    let text = json::to_string(&tree).unwrap();
+    assert_eq(text, "{\"value\":1,\"left\":{\"value\":2,\"left\":{\"value\":4,\"left\":null,\"right\":null},\"right\":null},\"right\":{\"value\":3,\"left\":null,\"right\":null}}");
+    assert_eq(tree_text(&json::from_str::<Tree>(text.as_str()).unwrap()), shape);
+    let text = ron::to_string(&tree).unwrap();
+    assert_eq(tree_text(&ron::from_str::<Tree>(text.as_str()).unwrap()), shape);
+    let text = toml::to_string(&tree).unwrap();
+    assert_eq(tree_text(&toml::from_str::<Tree>(text.as_str()).unwrap()), shape);
+    let bytes = msgpack::to_vec(&tree).unwrap();
+    assert_eq(tree_text(&msgpack::from_slice::<Tree>(bytes.as_slice()).unwrap()), shape);
+
+    let list = List::Node(1, Box::new(List::Node(2, Box::new(List::End))));
+    let text = json::to_string(&list).unwrap();
+    assert_eq(text, "{\"Node\":[1,{\"Node\":[2,\"End\"]}]}");
+    let back = json::from_str::<List>(text.as_str()).unwrap();
+    assert_eq(json::to_string(&back).unwrap(), text);
+    assert_eq(json::to_string(&List::Node(1, Box::new(List::End))).unwrap(), "{\"Node\":[1,\"End\"]}");
+    let text = ron::to_string(&list).unwrap();
+    assert_eq(text, "Node(1,Node(2,End))");
+    assert_eq(ron::to_string(&ron::from_str::<List>(text.as_str()).unwrap()).unwrap(), text);
+    let bytes = msgpack::to_vec(&list).unwrap();
+    assert_eq(json::to_string(&msgpack::from_slice::<List>(bytes.as_slice()).unwrap()).unwrap(), "{\"Node\":[1,{\"Node\":[2,\"End\"]}]}");
+}
+
+#[reflect]
+struct Row {
+    name: String,
+    score: Box<i32>,
+}
+
+#[test]
+fn a_box_is_a_cell_of_what_it_holds() {
+    let rows = [Row { name: String::from("a"), score: Box::new(3) }];
+    let text = csv::to_string(rows.as_slice()).unwrap();
+    assert_eq(text, "name,score\na,3\n");
+    let back = csv::from_str::<Row>(text.as_str()).unwrap();
+    assert_eq(*back[0].score, 3);
+}

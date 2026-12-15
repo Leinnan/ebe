@@ -1,11 +1,56 @@
-//! Optional MonoGame-style [Game] lifecycle runner over [ebegine::app::App],
-//! [ebegine::input::Input], [ebegine::input::Pads], [ebegine::audio::Mixer] and
-//! [ebegine::kit::FixedStep].
+//! An optional game loop with lifecycle callbacks, for games that prefer not to write the
+//! frame loop themselves.
 //!
-//! `App::frame()` remains the primary explicit pull-loop; [run_game] is an optional harness
-//! that removes startup boilerplate for games that prefer MonoGame's `init` / `update` /
-//! `draw` lifecycle with built-in fixed timestep, `is_running_slowly`, `suppress_draw` and
-//! `inactive_sleep_ms`.
+//! The usual ebegine program runs its own loop with [ebegine::app::App::frame]. This
+//! package runs that loop instead. It opens the window, reads [ebegine::input::Input] and
+//! [ebegine::input::Pads], updates an [ebegine::audio::Mixer], and calls the game's update
+//! at a fixed rate with [ebegine::kit::FixedStep]. Start with these items:
+//!
+//! - [Game]: the trait a game implements: `init`, `update` and `draw`, plus optional
+//!   callbacks for resizing, focus, suspend and resume, low memory, dropped files and a
+//!   lost GPU device.
+//! - [run_game]: opens the window, calls [Game::init], runs the update and draw loop, and
+//!   shuts down audio on exit.
+//! - [GameConfig]: the update rate (fixed or variable), the most fixed updates per frame,
+//!   the sleep time while the window is not focused, and whether to open a mixer.
+//! - [GameCtx]: the services passed to each callback: the `App`, an asset cache, a settings
+//!   store, input, gamepads, the mixer and the frame clock.
+//! - [GameTime]: the step, the elapsed time, the interpolation fraction between fixed
+//!   updates ([GameTime::alpha]), and whether the game is running slowly.
+//!
+//! ```ebe no_run
+//! # use ebegine::app::{AppDesc, Frame};
+//! struct Demo {
+//!     ticks: u64,
+//! }
+//!
+//! impl Game for Demo {
+//!     fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String> {
+//!         Ok(())
+//!     }
+//!
+//!     fn update(&mut self, ctx: &mut GameCtx, time: GameTime) {
+//!         self.ticks += 1;
+//!     }
+//!
+//!     fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+//!         // .. record render passes into frame.encoder() ..
+//!     }
+//! }
+//!
+//! let mut demo = Demo { ticks: 0 };
+//! run_game(&AppDesc::new("Demo", 1280, 720), &GameConfig::fixed_60(), &mut demo)?;
+//! ```
+//!
+//! # Other types
+//!
+//! - [ScreenStack] and [Screen]: a stack of screens (a title, the game, a pause menu). A
+//!   screen on top can let the screens under it keep updating or drawing. [run_screens]
+//!   runs a game made of screens.
+//! - [ComponentList] and [GameComponent]: components updated and drawn in a set order.
+//! - [DisplaySettings]: window size, fullscreen mode, vertical sync and frame rate cap,
+//!   applied together with [GameCtx::apply_display].
+//! - [GameCtx::suppress_draw] skips drawing for the current frame.
 
 use ebegine::app;
 use ebegine::app::{App, AppDesc, Frame, FullscreenMode};
@@ -14,14 +59,14 @@ use ebegine::audio::{Mixer, MusicId, SoundId};
 use ebegine::input::{Input, PadSnapshot, Pads, TouchPad};
 use ebegine::kit::{FixedStep, Store, Time};
 
-/// Timing values passed to [Game::update] and [Game::draw] (MonoGame `GameTime` parity).
+/// The timing values passed to [Game::update] and [Game::draw], like MonoGame's `GameTime`.
 #[copy]
 pub struct GameTime {
+    /// Total elapsed game time in seconds.
+    pub elapsed: f64,
     /// Step duration in seconds (the fixed tick length in fixed-step mode, or the frame's
     /// delta in variable-step mode).
     pub dt: f32,
-    /// Total elapsed game time in seconds.
-    pub elapsed: f64,
     /// Actual wall-clock frame delta in seconds.
     pub real_dt: f32,
     /// Interpolation fraction (0..1) between the previous and next fixed tick, for smooth
@@ -40,7 +85,7 @@ pub struct GameConfig {
     pub fixed_hz: Option<f32>,
     /// Maximum fixed ticks run in a single frame before dropping excess time (default 8).
     pub max_steps: u32,
-    /// Milliseconds to sleep per frame while the window is unfocused (default 20ms).
+    /// Milliseconds to sleep per frame while the window is unfocused (default 20 ms).
     pub inactive_sleep_ms: u32,
     /// Open an audio [audio::Mixer] automatically (`Mixer::new_or_silent`) and update it each frame.
     pub audio: bool,
@@ -60,8 +105,9 @@ impl GameConfig {
     }
 }
 
-/// Batched runtime display settings for [GameCtx::apply_display] (MonoGame
-/// `GraphicsDeviceManager` parity). Any `None` field leaves the current setting unchanged.
+/// Display settings to change together at run time with [GameCtx::apply_display]. A field that is
+/// `None` leaves the current setting unchanged. It covers what `GraphicsDeviceManager` does in
+/// MonoGame.
 #[copy]
 pub struct DisplaySettings {
     /// Window width and height in system units.
@@ -127,7 +173,7 @@ pub struct GameCtx {
 }
 
 impl GameCtx {
-    /// Whether the app is running on a touch-capable target.
+    /// Returns whether the app is running on a touch-capable target.
     pub fn is_touch_device(&self) -> bool {
         self.app.is_touch_device()
     }
@@ -190,10 +236,10 @@ impl GameCtx {
     }
 }
 
-/// Lifecycle trait for [run_game] (MonoGame `Game` class parity).
+/// The callbacks of a game that [run_game] runs, like MonoGame's `Game` class.
 ///
-/// Only [Game::init], [Game::update], and [Game::draw] are required; all platform/window
-/// hooks have default no-op implementations.
+/// Only [Game::init], [Game::update], and [Game::draw] are required. The platform and window
+/// callbacks do nothing by default.
 pub trait Game {
     /// Called once after the window and GPU open.
     fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String>;
@@ -214,8 +260,8 @@ pub trait Game {
     fn on_low_memory(&mut self, _ctx: &mut GameCtx) {}
     /// Called once for each file dropped onto the game window.
     fn on_file_drop(&mut self, _ctx: &mut GameCtx, _path: str) {}
-    /// Called if the GPU device is lost; the game may call `ctx.app.recover_device()` and
-    /// rebuild GPU pipelines/targets.
+    /// Called when the GPU device is lost. The game may call `ctx.app.recover_device()` and then
+    /// rebuild its GPU pipelines and targets.
     fn on_device_lost(&mut self, _ctx: &mut GameCtx, _reason: str) {}
     /// Called once during clean shutdown before audio and window teardown.
     fn on_unload(&mut self, _ctx: &mut GameCtx) {}

@@ -1,18 +1,46 @@
-//! Random numbers: [Rng], a fast pseudo-random generator for games, simulations, sampling
-//! and tests; and [fill_entropy] and [entropy_u64], bytes and numbers from the operating
-//! system that nobody can guess, for keys, tokens and seeds.
+//! Random numbers: a fast pseudo-random generator, and unpredictable bytes from the
+//! operating system.
 //!
-//! `Rng` is SplitMix64. It repeats its sequence from a seed ([Rng::new]), or starts
-//! differently on every run ([Rng::from_time], [Rng::from_entropy]). It draws integers and
-//! floats in ranges, booleans and weighted choices, and shuffles and picks from slices. It
-//! is not for cryptography: one of its numbers is enough to work out all that follow.
+//! Start with these:
 //!
-//! [ChaCha] gives the numbers of Rust's `rand` 0.9 for the same seed (`StdRng`,
-//! `ChaCha8Rng`, `ChaCha20Rng`) and draws from them as `rand` does, so that a world made from
-//! a seed by a Rust program comes out the same in Ebe. Its tests are generated from `rand`
-//! itself by `tests/rand_vectors`.
+//! * [Rng] is a fast pseudo-random number generator for games, simulations, sampling and
+//!   tests. [Rng::new] seeds it, and [Rng::from_entropy] seeds it differently on every run.
+//! * [ChaCha] produces the same numbers as Rust's `rand` 0.9 for the same seed.
+//! * [fill_entropy] and [entropy_u64] return bytes and numbers from the operating system that
+//!   nobody can guess, for keys, tokens and seeds.
 //!
-//! The system's randomness is `getentropy` on Unix and `BCryptGenRandom` on Windows.
+//! ```
+//! use core::rand;
+//! use core::rand::Rng;
+//!
+//! let mut a = Rng::new(42);
+//! let mut b = Rng::new(42);
+//! a.next_u64() == b.next_u64()          // => true
+//! let roll = a.range_inclusive(1, 6);
+//! roll >= 1 && roll <= 6                // => true
+//! let mut cards = [1, 2, 3, 4, 5];
+//! a.shuffle(cards.as_mut_slice());
+//! let mut key = [0u8; 32];
+//! rand::fill_entropy(key.as_mut_slice())?;
+//! ```
+//!
+//! ## Rng
+//!
+//! `Rng` uses the SplitMix64 algorithm. With the same seed it repeats the same sequence.
+//! [Rng::from_time] and [Rng::from_entropy] start a different sequence on every run. It draws
+//! integers and floats in ranges, booleans and weighted choices, and it shuffles and picks
+//! from slices. It is not for cryptography, because one of its numbers is enough to compute
+//! all the numbers that follow.
+//!
+//! ## ChaCha
+//!
+//! [ChaCha] produces the numbers of `rand`'s `StdRng`, `ChaCha8Rng` and `ChaCha20Rng`, and
+//! draws ranges and choices from them as `rand` does. So a world generated from a seed by a
+//! Rust program comes out the same in Ebe. Its tests are generated from `rand` itself by
+//! `tests/rand_vectors`.
+//!
+//! The operating system's randomness comes from `getentropy` on Unix and `BCryptGenRandom`
+//! on Windows.
 
 use core::io;
 use core::swap;
@@ -36,7 +64,7 @@ unchecked fn getentropy(buffer: *u8, count: usize) -> i32 {
     if BCryptGenRandom(null(), buffer, count as u32, 2) == 0 { 0 } else { -1 }
 }
 
-/// Fill `buffer` with random bytes from the operating system, which are fit for keys and
+/// Fills `buffer` with random bytes from the operating system, which are fit for keys and
 /// tokens. `Err` when the system has none to give, which does not happen on a working
 /// system.
 pub fn fill_entropy(buffer: [mut u8]) -> Result<(), io::Error> {
@@ -79,7 +107,7 @@ impl Rng {
 
     /// A generator seeded by the operating system, different on every run, also for two
     /// generators made at the same moment. It panics when the system has no random bytes to
-    /// give; `Rng::new(entropy_u64()?)` says so instead.
+    /// give; `Rng::new(entropy_u64()?)` returns an error instead.
     #[track_caller]
     pub fn from_entropy() -> Rng {
         match entropy_u64() {
@@ -148,14 +176,29 @@ impl Rng {
         self.below(len as u64) as usize
     }
 
-    /// A number in `low..high`.
+    /// Returns a random number in `low..high`, or `low` when the two are equal. Panics when
+    /// `low > high` or when a bound is not finite.
     pub fn range_f64(&mut self, low: f64, high: f64) -> f64 {
-        low + (high - low) * self.float()
+        if !(low <= high) || !low.is_finite() || !high.is_finite() {
+            panic("`Rng::range_f64` needs finite bounds with `low <= high`, got {}..{}", low, high);
+        }
+        let t = self.float();
+        // the width of bounds far apart is more than an `f64` holds
+        let width = high - low;
+        let value = if width.is_finite() { low + width * t } else { low * (1.0 - t) + high * t };
+        // rounding can reach `high`
+        if value < high { value } else { low }
     }
 
-    /// A number in `low..high`.
+    /// Returns a random number in `low..high`, or `low` when the two are equal. Panics when
+    /// `low > high` or when a bound is not finite.
     pub fn range_f32(&mut self, low: f32, high: f32) -> f32 {
-        let value = low + (high - low) * self.float() as f32;
+        if !(low <= high) || !low.is_finite() || !high.is_finite() {
+            panic("`Rng::range_f32` needs finite bounds with `low <= high`, got {}..{}", low, high);
+        }
+        let t = self.float() as f32;
+        let width = high - low;
+        let value = if width.is_finite() { low + width * t } else { low * (1.0 - t) + high * t };
         // rounding to `f32` can reach `high`
         if value < high { value } else { low }
     }
@@ -165,7 +208,7 @@ impl Rng {
         self.float() < p
     }
 
-    /// Put the elements in a random order, each order as likely as any other.
+    /// Puts the elements in a random order, each order as likely as any other.
     pub fn shuffle<T>(&mut self, items: [mut T]) {
         let mut i = items.len();
         while i > 1 {
@@ -184,9 +227,9 @@ impl Rng {
         unchecked { Some(&*items.ptr().add(i)) }
     }
 
-    /// The position of a weight picked at random, each as likely as its share of the sum:
-    /// `[1.0, 3.0]` gives 1 three times out of four. `None` when no weight is above zero;
-    /// negative weights count as zero.
+    /// Returns a random index into `weights`, with a probability proportional to the weight at that
+    /// index. For `[1.0, 3.0]`, the result is 1 three times out of four. Negative weights count as
+    /// zero. Returns `None` when no weight is above zero.
     pub fn weighted_index(&mut self, weights: [f64]) -> Option<usize> {
         let mut total = 0.0;
         for w in weights {

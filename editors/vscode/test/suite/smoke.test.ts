@@ -8,6 +8,7 @@ import { State } from "vscode-languageclient/node";
 import type { EbeApi } from "../../src/extension";
 
 const inventory = path.resolve(__dirname, "..", "..", "..", "..", "..", "examples", "inventory");
+const shapes = path.resolve(__dirname, "..", "..", "..", "..", "..", "examples", "shapes");
 
 async function waitFor<T>(what: string, probe: () => Promise<T | undefined> | T | undefined, ms = 60_000): Promise<T> {
   const deadline = Date.now() + ms;
@@ -131,5 +132,34 @@ suite("Ebe extension", function () {
     });
     await vscode.tasks.executeTask(check);
     assert.strictEqual(await ended, 0);
+  });
+
+  // Last, as it leaves a second server running.
+  test("a second project gets a server of its own, with the first still running", async () => {
+    const extension = vscode.extensions.getExtension<EbeApi>("ebe-lang.ebe")!;
+    const clients = extension.exports.clients;
+    const other = await vscode.workspace.openTextDocument(path.join(shapes, "src", "main.ebe"));
+    await vscode.window.showTextDocument(other);
+    await waitFor("the second language server", () => {
+      const client = clients.get(shapes);
+      return client?.state === State.Running ? client : undefined;
+    });
+    assert.strictEqual(clients.get(inventory)?.state, State.Running);
+    // both answer, each for its own files
+    for (const doc of [other, document]) {
+      const symbols = await waitFor("symbols", async () => {
+        const result = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+          "vscode.executeDocumentSymbolProvider",
+          doc.uri,
+        );
+        return result && result.length > 0 ? result : undefined;
+      });
+      assert.ok(symbols.length > 0);
+    }
+    // the commands of the lenses and of the fetch quick fix are there once, for both
+    const commands = await vscode.commands.getCommands(true);
+    for (const command of ["ebe.runTest", "ebe.fetchDependencies"]) {
+      assert.strictEqual(commands.filter((c) => c === command).length, 1, command);
+    }
   });
 });

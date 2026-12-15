@@ -148,6 +148,8 @@ pub enum UnOp {
 /// Compiler-provided functions and methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Builtin {
+    /// `const_assert(cond)` or `const_assert(cond, "msg")`: fails compilation if `cond` is false.
+    ConstAssert,
     /// `size_of::<T>() -> usize`
     SizeOf,
     /// `debug_assertions() -> bool`: whether the code is built with debug assertions: in a
@@ -168,6 +170,16 @@ pub enum Builtin {
     TypeName,
     /// `type_info::<T>() -> &core::reflect::TypeInfo`: the description of a `#[reflect]` type.
     TypeInfo,
+    /// `schema_info::<T>() -> &core::schema::SchemaInfo`: OpenAPI 3.1 schema description of `T`.
+    SchemaInfo,
+    /// `openapi_json::<Api>() -> str`: compile-time OpenAPI 3.1.0 JSON for an `api` contract.
+    OpenApiJson,
+    /// `api_info::<Api>() -> &core::schema::ApiInfo`: static route & schema metadata for an `api`.
+    ApiInfo,
+    /// `Email::parse(raw: Base) -> Result<Email, core::schema::ValidationError>`: validate and construct a `schema` newtype.
+    SchemaParse,
+    /// `Email::from_str(s: str) -> Result<Email, core::schema::ValidationError>`: construct a `String`-backed `schema` newtype from `str`.
+    SchemaFromStr,
     /// `null::<T>() -> *T`
     Null,
     /// `slice_from_raw::<T>(ptr: *T, len: usize) -> [T]`, and `slice_from_raw_mut` for
@@ -749,6 +761,12 @@ pub enum ExprKind {
     /// first, then `base`.
     AdtUpdate { adt: DefId, targs: Vec<Ty>, fields: Vec<Option<ExprId>>, base: ExprId },
     Block { stmts: Vec<Stmt>, tail: Option<ExprId> },
+    /// `const { ... }`: before extraction into a standalone `Body`.
+    ConstBlock(ExprId),
+    /// Reference to an extracted `const { ... }` body, evaluated at compile time during MIR monomorphization.
+    ConstBlockRef(DefId),
+    /// Reference to a generic associated `const` (`B::<i64>::ALIGN`), evaluated at compile time during MIR monomorphization.
+    GenericConst(DefId, Vec<Ty>),
     If { cond: ExprId, then: ExprId, els: Option<ExprId> },
     Match { scrutinee: ExprId, arms: Vec<Arm> },
     While { cond: ExprId, body: ExprId },

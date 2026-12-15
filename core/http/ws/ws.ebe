@@ -1,19 +1,19 @@
 //! WebSocket (RFC 6455): messages in both directions over one connection, after an HTTP
 //! handshake.
 //!
-//! A client calls [connect] for a `ws:` URL, or [connect_with] and a connector from the
-//! `tls` package in `vendor/` for `wss:`. A server hands a connection it accepted to
-//! [accept], or, when it has read the request head itself to route it, to [accept_head];
-//! [is_upgrade] tells such a request apart. Either way the result is a [WebSocket]:
-//! [Message]s go out with [WebSocket::send_text] and [WebSocket::send_binary] and come in
-//! from [WebSocket::recv], which answers pings by itself, and [WebSocket::close] ends it
-//! with one of the close codes, such as [NORMAL].
+//! A client calls [connect] for a `ws:` URL. For `wss:` it calls [connect_with] with a connector
+//! from the `tls` package in `vendor/`. A server passes a connection it accepted to [accept]. When
+//! the server has already read the request head to route it, it checks the request with
+//! [is_upgrade] and calls [accept_head].
 //!
-//! The handshake and its failures are those of [core::http] (an [core::http::Error]); once
-//! the socket is open, reading and writing fail with a [core::io::Error]. A `WebSocket`
-//! works over any stream that is read through a buffer and written, not only over the
-//! connections [core::http] makes. Messages larger than 16 MiB are refused unless
-//! [WebSocket::set_max_message] allows them.
+//! Either way the result is a [WebSocket]. [WebSocket::send_text] and [WebSocket::send_binary] send
+//! messages. [WebSocket::recv] returns the next [Message] and answers pings automatically.
+//! [WebSocket::close] closes the connection with one of the close codes, such as [NORMAL].
+//!
+//! The handshake fails with the errors of [core::http] (an [core::http::Error]). Once the socket is
+//! open, reading and writing fail with a [core::io::Error]. A `WebSocket` works over any stream
+//! that supports buffered reading and writing, not only over the connections [core::http] makes.
+//! Messages larger than 16 MiB are refused unless [WebSocket::set_max_message] allows them.
 
 use core::digest;
 use core::encoding;
@@ -26,7 +26,7 @@ use core::rand::Rng;
 use core::time::Duration;
 use core::url::Url;
 
-/// What the handshake adds to a key to prove the server read it.
+/// The text that the handshake adds to a key to prove that the server read it.
 const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const CONTINUATION: u8 = 0;
@@ -38,22 +38,23 @@ const PONG: u8 = 10;
 
 /// A close code from RFC 6455: the work is done, and the socket closes as it should.
 pub const NORMAL: u16 = 1000;
-/// A close code: this side goes away, as a server that stops or a page that is left.
+/// A close code: this side is going away, such as a server that stops or a web page that the user
+/// leaves.
 pub const GOING_AWAY: u16 = 1001;
 /// A close code: the other side broke the protocol.
 pub const PROTOCOL_ERROR: u16 = 1002;
-/// A close code: a kind of message this side does not take, such as binary for text only.
+/// A close code: this side received a kind of message it does not support, such as binary data when
+/// it accepts only text.
 pub const UNSUPPORTED_DATA: u16 = 1003;
-/// What a close without a code reads as.
+/// The close code that `recv` reports when the other side sent a close without a code.
 pub const NO_STATUS: u16 = 1005;
-/// A close code: a message whose data is not what it should be, such as text that is not
-/// UTF-8.
+/// A close code: a message contained invalid data, such as text that is not UTF-8.
 pub const INVALID_DATA: u16 = 1007;
 /// A close code: a message that breaks a rule of this side, when no other code fits.
 pub const POLICY_VIOLATION: u16 = 1008;
-/// A close code: a message too large to take.
+/// A close code: a message was larger than this side accepts.
 pub const TOO_BIG: u16 = 1009;
-/// A close code: this side ran into something it cannot go on from.
+/// A close code: this side had an internal error that prevents it from continuing.
 pub const INTERNAL_ERROR: u16 = 1011;
 
 /// A message of a WebSocket.
@@ -66,7 +67,8 @@ pub enum Message {
     Close(u16, String),
 }
 
-/// What the server answers to a client's `Sec-WebSocket-Key` in `Sec-WebSocket-Accept`.
+/// Returns the value of the `Sec-WebSocket-Accept` header that a server sends in reply to the
+/// client's `Sec-WebSocket-Key`.
 pub fn accept_key(key: str) -> String {
     let mut text = String::from(key);
     text.push_str(GUID);
@@ -78,8 +80,8 @@ pub fn is_upgrade(headers: &http::Headers) -> bool {
     headers.has_token("Upgrade", "websocket") && headers.has_token("Connection", "upgrade")
 }
 
-/// A WebSocket over the connection `S`. `recv` gives the messages that arrive, and answers
-/// pings by itself; `send_text` and `send_binary` send.
+/// A WebSocket over the connection `S`. `recv` returns the messages that arrive and answers pings
+/// automatically. `send_text` and `send_binary` send messages.
 ///
 /// ```no_run
 /// use core::http::ws;
@@ -96,7 +98,7 @@ pub fn is_upgrade(headers: &http::Headers) -> bool {
 /// ```
 pub struct WebSocket<S> {
     stream: S,
-    /// A client masks what it sends; a server does not.
+    /// Whether this side is the client. A client masks the data it sends, and a server does not.
     client: bool,
     masks: Rng,
     max_message: usize,
@@ -132,7 +134,7 @@ pub fn connect_with<C: Connector>(text: str, connector: &C) -> Result<WebSocket<
     Ok(WebSocket::new(connection, true))
 }
 
-/// Send the client's half of the handshake on `connection` and check the server's answer.
+/// Sends the client's half of the handshake on `connection` and checks the server's answer.
 pub fn handshake<S: BufRead + Write>(connection: &mut S, url: &Url) -> Result<(), http::Error> {
     let mut nonce: [u8; 16] = [0; 16];
     rand::fill_entropy(nonce.as_mut_slice())?;
@@ -158,7 +160,7 @@ pub fn handshake<S: BufRead + Write>(connection: &mut S, url: &Url) -> Result<()
     Ok(())
 }
 
-/// Read a handshake from a client on a connection just accepted, and answer it: the
+/// Reads a handshake from a client on a connection just accepted, and answers it: the
 /// connection becomes a WebSocket. A request that is not a handshake is answered with 400.
 pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<BufReader<S>>, http::Error> {
     let mut connection = BufReader::new(stream);
@@ -169,7 +171,7 @@ pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<BufReader<S>>, htt
     accept_head(connection, &head)
 }
 
-/// Answer a handshake whose head was read already, as a server with its own routing does.
+/// Answers a handshake whose head was read already, as a server with its own routing does.
 pub fn accept_head<S: BufRead + Write>(connection: S, head: &RequestHead) -> Result<WebSocket<S>, http::Error> {
     let mut connection = connection;
     let key = match head.headers.get("Sec-WebSocket-Key") {
@@ -195,14 +197,14 @@ pub fn accept_head<S: BufRead + Write>(connection: S, head: &RequestHead) -> Res
 }
 
 impl<S> WebSocket<S> {
-    /// A WebSocket over a connection whose handshake is done; `client` says which side
-    /// this is.
+    /// A WebSocket over a connection whose handshake is done; `client` is `true` on the client's
+    /// side.
     pub fn new(stream: S, client: bool) -> WebSocket<S> {
         WebSocket { stream, client, masks: Rng::from_entropy(), max_message: 16777216, sent_close: false, received_close: false }
     }
 
-    /// The largest message `recv` takes; a larger one closes the socket with `TOO_BIG`.
-    /// 16 MiB at first.
+    /// The largest message `recv` takes. A larger one closes the socket with `TOO_BIG`. The
+    /// default is 16 MiB.
     pub fn set_max_message(&mut self, bytes: usize) {
         self.max_message = bytes;
     }
@@ -230,7 +232,7 @@ fn violation(what: str) -> io::Error {
 }
 
 impl<S: BufRead + Write> WebSocket<S> {
-    /// Send `message`, which it takes. A `Close` closes the socket as `close` does.
+    /// Sends `message`, which it takes. A `Close` closes the socket as `close` does.
     pub fn send(&mut self, message: Message) -> Result<(), io::Error> {
         match message {
             Message::Text(text) => self.send_frame(TEXT, text.as_str().bytes()),
@@ -239,17 +241,17 @@ impl<S: BufRead + Write> WebSocket<S> {
         }
     }
 
-    /// Send `text` as a text message.
+    /// Sends `text` as a text message.
     pub fn send_text(&mut self, text: str) -> Result<(), io::Error> {
         self.send_frame(TEXT, text.bytes())
     }
 
-    /// Send `bytes` as a binary message.
+    /// Sends `bytes` as a binary message.
     pub fn send_binary(&mut self, bytes: [u8]) -> Result<(), io::Error> {
         self.send_frame(BINARY, bytes)
     }
 
-    /// Ask the other side to answer; it answers with a pong, which `recv` passes over.
+    /// Asks the other side to answer. It answers with a pong, which `recv` skips.
     pub fn ping(&mut self, payload: [u8]) -> Result<(), io::Error> {
         if payload.len() > 125 {
             return Err(io::Error::new(ErrorKind::InvalidInput, "a ping of more than 125 bytes"));
@@ -257,8 +259,8 @@ impl<S: BufRead + Write> WebSocket<S> {
         self.send_frame(PING, payload)
     }
 
-    /// Start closing: say so with `code` and `reason`, then wait for the other side to say
-    /// so too. Messages that come meanwhile are dropped.
+    /// Starts closing: sends a close message with `code` and `reason`, then waits for the other
+    /// side's close message. Messages that come meanwhile are dropped.
     pub fn close(&mut self, code: u16, reason: str) -> Result<(), io::Error> {
         if !self.sent_close {
             self.send_close(code, reason)?;
@@ -428,7 +430,7 @@ impl<S: BufRead + Write> WebSocket<S> {
         Ok(Some(Message::Close(code, reason)))
     }
 
-    /// Close because the other side broke the protocol, and say what it did.
+    /// Closes because the other side broke the protocol, and reports the reason.
     fn fail(&mut self, code: u16, what: str) -> Result<Option<Message>, io::Error> {
         if !self.sent_close {
             let _ = self.send_close(code, what);

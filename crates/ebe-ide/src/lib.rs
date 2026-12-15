@@ -4,6 +4,8 @@
 
 mod fixes;
 mod ide;
+mod layout;
+mod reorder;
 
 use std::path::Path;
 

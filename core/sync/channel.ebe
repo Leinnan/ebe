@@ -1,6 +1,6 @@
-//! Channels: handing values from thread to thread. [channel] makes one that holds any
-//! number of values and [bounded] one that holds a few at most; either gives a [Sender],
-//! which can be cloned, and a [Receiver].
+//! Channels, which send values from one thread to another. [channel] creates a channel without a
+//! capacity limit, and [bounded] creates one that holds at most a given number of values. Both
+//! return a [Sender], which can be cloned, and a [Receiver].
 
 use core::{alloc, dealloc};
 use core::time;
@@ -65,8 +65,9 @@ impl<T> Drop for Ring<T> {
     }
 }
 
-/// Who is still there: how many senders, and whether the receiver is; and how many values
-/// went in and came out, which a sender on a rendezvous channel waits on.
+/// The state of both ends of a channel: the number of senders, and whether the receiver still
+/// exists. It also counts the values sent and received, because a sender on a rendezvous channel
+/// waits until its value has been received.
 struct Ends {
     senders: usize,
     receiver: bool,
@@ -84,12 +85,12 @@ struct Gate {
     taken: Condvar,
 }
 
-/// What the two ends of a channel share.
+/// The state that the two ends of a channel share.
 struct Channel<T> {
     gate: Arc<Gate>,
-    /// The values on their way. Used only while `gate.ends` is locked.
+    /// The values that have been sent but not received. Accessed only while `gate.ends` is locked.
     ring: Ring<T>,
-    /// How many values can be on their way at once; 0 for any number.
+    /// The maximum number of values in the channel at once, or 0 for no limit.
     capacity: usize,
     /// Whether `send` waits until its value is taken: a channel made by `bounded(0)`.
     rendezvous: bool,
@@ -138,11 +139,12 @@ pub struct Sender<T> {
 }
 
 impl<T> Sender<T> {
-    /// Hand a value to the receiver. On a channel made with `bounded`, this waits while
-    /// the channel is full, and on one made with `bounded(0)` until the receiver has taken
+    /// Sends a value to the receiver. On a channel created with `bounded`, this blocks while the
+    /// channel is full. On one created with `bounded(0)`, it blocks until the receiver has taken
     /// the value.
     ///
-    /// `Err` gives the value back when the receiver is gone: nobody would ever take it.
+    /// Returns `Err` with the value if the receiver has been dropped, because nothing could receive
+    /// the value.
     pub fn send(&self, value: T) -> Result<(), T> {
         let gate = self.channel.gate.as_ref();
         let mut ends = gate.ends.lock();
@@ -184,7 +186,7 @@ pub struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
-    /// Take the next value, waiting for one if there is none. `None` when there is none
+    /// Takes the next value, waiting for one if there is none. `None` when there is none
     /// and every sender is gone: no more will come.
     pub fn recv(&self) -> Option<T> {
         let gate = self.channel.gate.as_ref();
@@ -202,7 +204,7 @@ impl<T> Receiver<T> {
         }
     }
 
-    /// Take the next value if there is one right now.
+    /// Takes the next value if there is one right now.
     pub fn try_recv(&self) -> Option<T> {
         let gate = self.channel.gate.as_ref();
         let mut ends = gate.ends.lock();
@@ -213,7 +215,7 @@ impl<T> Receiver<T> {
         next
     }
 
-    /// Take the next value, waiting for one for `limit` at most. `None` when none came in
+    /// Takes the next value, waiting for one for `limit` at most. `None` when none came in
     /// that time, or none will come.
     pub fn recv_timeout(&self, limit: time::Duration) -> Option<T> {
         let gate = self.channel.gate.as_ref();
@@ -233,7 +235,7 @@ impl<T> Receiver<T> {
         }
     }
 
-    /// Count a value as taken, and wake the senders that wait for it: one waiting for room,
+    /// Counts a value as taken, and wakes the senders that wait for it: one waiting for room,
     /// or on a rendezvous channel all of them, as only the one that sent it may go on.
     fn took(&self, received: &mut u64) {
         *received += 1;

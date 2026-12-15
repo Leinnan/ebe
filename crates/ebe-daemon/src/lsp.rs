@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -37,6 +39,8 @@ pub(crate) async fn serve(
             utf8: AtomicBool::new(false),
             document_changes: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            client_commands: Mutex::new(Vec::new()),
+            codicons: AtomicBool::new(false),
             buffers: buffers.clone(),
             closed: closed.clone(),
             closed_signal: closed_signal.clone(),
@@ -45,6 +49,7 @@ pub(crate) async fn serve(
         }),
     })
     .custom_method("ebe/slice", Backend::ebe_slice)
+    .custom_method("ebe/typeLayout", Backend::ebe_type_layout)
     .finish();
     let service = ExitService { inner: service, exit: exit.clone() };
     tokio::select! {
@@ -57,16 +62,21 @@ pub(crate) async fn serve(
     *buffers.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(OpenBuffers::default());
 }
 
-/// The transport keeps reading after tower-lsp handles an exit notification.
+/// The transport keeps reading after tower-lsp handles an exit notification. The answer to
+/// `initialize` is completed here with what the protocol types of the library leave out.
 struct ExitService<S> {
     inner: S,
     exit: Arc<Notify>,
 }
 
-impl<S: Service<Request, Response = Option<Response>>> Service<Request> for ExitService<S> {
+impl<S> Service<Request> for ExitService<S>
+where
+    S: Service<Request, Response = Option<Response>>,
+    S::Future: Send + 'static,
+{
     type Response = S::Response;
     type Error = S::Error;
-    type Future = S::Future;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<S::Response, S::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -76,9 +86,42 @@ impl<S: Service<Request, Response = Option<Response>>> Service<Request> for Exit
         if request.method() == "exit" && request.id().is_none() && request.params().is_none() {
             self.exit.notify_one();
         }
-        self.inner.call(request)
+        let initialize = request.method() == "initialize";
+        let answer = self.inner.call(request);
+        Box::pin(async move {
+            let response = answer.await?;
+            Ok(if initialize { response.map(with_type_hierarchy) } else { response })
+        })
     }
 }
+
+/// The answer to `initialize` with `typeHierarchyProvider`, where clients look for it: the
+/// capabilities of `lsp-types` 0.94 have no field for it, though the requests are served.
+fn with_type_hierarchy(response: Response) -> Response {
+    let (id, result) = response.into_parts();
+    match result {
+        Ok(mut value) => {
+            if let Some(capabilities) = value.get_mut("capabilities").and_then(|c| c.as_object_mut()) {
+                capabilities.insert("typeHierarchyProvider".to_string(), serde_json::Value::Bool(true));
+            }
+            Response::from_ok(id, value)
+        }
+        Err(error) => Response::from_error(id, error),
+    }
+}
+
+/// The commands of code lenses, which the server cannot run: an editor says in the
+/// `clientCommands` of its `initializationOptions` which of them it runs itself.
+pub(crate) const RUN_TEST: &str = "ebe.runTest";
+pub(crate) const DEBUG_TEST: &str = "ebe.debugTest";
+pub(crate) const RUN_EXAMPLE: &str = "ebe.runExample";
+pub(crate) const RUN_DOC_TEST: &str = "ebe.runDocTest";
+const LENS_COMMANDS: &[&str] = &[RUN_TEST, DEBUG_TEST, RUN_EXAMPLE, RUN_DOC_TEST];
+/// What the server runs on `workspace/executeCommand`: `ebe fetch` in the project.
+pub(crate) const FETCH: &str = "ebe.fetch";
+/// The command an editor that has several servers running registers once, to send `FETCH`
+/// to the server of the project given as its argument.
+pub(crate) const CLIENT_FETCH: &str = "ebe.fetchDependencies";
 
 #[derive(Clone, Default)]
 struct OpenBuffers {
@@ -122,6 +165,10 @@ struct Inner {
     document_changes: AtomicBool,
     /// Bumped on every change; lets a newer request supersede a pending diagnostics run.
     generation: AtomicU64,
+    /// The commands the editor said it runs itself (`clientCommands`).
+    client_commands: Mutex<Vec<String>>,
+    /// Whether titles may have icons as `$(play)` (`codicons`).
+    codicons: AtomicBool,
     buffers: Arc<Mutex<Arc<OpenBuffers>>>,
     closed: Arc<AtomicBool>,
     closed_signal: Arc<Notify>,
@@ -136,6 +183,10 @@ struct Backend {
 impl Backend {
     async fn ebe_slice(&self, params: features::EbeSliceParams) -> Result<Option<features::EbeSliceResponse>> {
         Ok(features::ebe_slice(&self.inner, params).await)
+    }
+
+    async fn ebe_type_layout(&self, params: TextDocumentPositionParams) -> Result<Option<ebe_inspect_model::TypeLayout>> {
+        Ok(features::ebe_type_layout(&self.inner, params).await)
     }
 }
 
@@ -219,6 +270,16 @@ fn shown(uri: &Url) -> String {
 impl Inner {
     fn utf8(&self) -> bool {
         self.utf8.load(Ordering::SeqCst)
+    }
+
+    /// Whether the editor runs `command` itself.
+    fn client_runs(&self, command: &str) -> bool {
+        self.client_commands.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == command)
+    }
+
+    /// A title with its icon, for an editor that draws `$(name)` as one.
+    fn titled(&self, icon: &str, title: &str) -> String {
+        if self.codicons.load(Ordering::SeqCst) { format!("$({icon}) {title}") } else { title.to_string() }
     }
 
     /// Run a blocking engine call off the async runtime.
@@ -360,7 +421,9 @@ impl Inner {
                     .into_iter()
                     .filter(|(_, diags)| !diags.is_empty())
                     .map(|(path, diags)| {
-                        let text = session.source(&path).unwrap_or_default();
+                        // a manifest is no source of the program: its problems are placed
+                        // in the file as it is on disk
+                        let text = session.source(&path).or_else(|| std::fs::read_to_string(&path).ok().map(Into::into)).unwrap_or_default();
                         let index = LineIndex::new(&text, utf8);
                         let uri = Url::from_file_path(&path).ok();
                         let lsp: Vec<Diagnostic> = diags
@@ -477,6 +540,22 @@ impl LanguageServer for Backend {
             .and_then(|document| document.rename.as_ref())
             .and_then(|rename| rename.prepare_support)
             .unwrap_or(false);
+        let options = params.initialization_options.as_ref();
+        let client_commands: Vec<String> = options
+            .and_then(|o| o.get("clientCommands"))
+            .and_then(|c| c.as_array())
+            .map(|c| c.iter().filter_map(|name| name.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        self.inner.codicons.store(
+            options.and_then(|o| o.get("codicons")).and_then(|c| c.as_bool()).unwrap_or(false),
+            Ordering::SeqCst,
+        );
+        *self.inner.client_commands.lock().unwrap_or_else(|e| e.into_inner()) = client_commands;
+        // a lens is a command for the editor: only one that runs it is given any
+        let lenses = LENS_COMMANDS.iter().any(|command| self.inner.client_runs(command));
+        // an editor that routes the fetch itself must not be told of a command by every
+        // server it starts: some register each as a command of the whole editor
+        let routed_fetch = self.inner.client_runs(CLIENT_FETCH);
         log(
             "initialize",
             format!(
@@ -513,17 +592,21 @@ impl LanguageServer for Backend {
                 }),
                 inlay_hint_provider: Some(OneOf::Left(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
-                code_lens_provider: Some(CodeLensOptions { resolve_provider: Some(false) }),
+                code_lens_provider: lenses.then_some(CodeLensOptions { resolve_provider: Some(false) }),
                 implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
-                    code_action_kinds: Some(vec![CodeActionKind::QUICKFIX, CodeActionKind::SOURCE_ORGANIZE_IMPORTS]),
+                    code_action_kinds: Some(vec![
+                        CodeActionKind::QUICKFIX,
+                        CodeActionKind::REFACTOR_REWRITE,
+                        CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                    ]),
                     ..CodeActionOptions::default()
                 })),
-                execute_command_provider: Some(ExecuteCommandOptions {
-                    commands: vec!["ebe.fetch".to_string()],
+                execute_command_provider: (!routed_fetch).then(|| ExecuteCommandOptions {
+                    commands: vec![FETCH.to_string()],
                     ..ExecuteCommandOptions::default()
                 }),
                 completion_provider: Some(CompletionOptions {
@@ -543,7 +626,6 @@ impl LanguageServer for Backend {
                     }),
                 ),
                 call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
-                experimental: Some(serde_json::json!({ "typeHierarchyProvider": true })),
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
@@ -772,7 +854,7 @@ impl LanguageServer for Backend {
     }
 
     async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<serde_json::Value>> {
-        if params.command != "ebe.fetch" {
+        if params.command != FETCH {
             return Err(tower_lsp::jsonrpc::Error::method_not_found());
         }
         // what the command line does before a build; the daemon never fetches by itself

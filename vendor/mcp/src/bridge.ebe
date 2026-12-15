@@ -64,9 +64,9 @@ impl Bridge {
         Bridge { idle_exit: seconds, ..self }
     }
 
-    /// Answers messages from standard input on standard output, one a line, until the input
-    /// ends or the client has been quiet for too long; then stops what it started. Gives the
-    /// exit code.
+    /// Answers messages from standard input on standard output, one per line. It stops when the
+    /// input ends or when the client has been idle for too long, and then stops the program it
+    /// started. Returns the exit code.
     pub fn run(&mut self) -> i32 {
         if self.idle_exit > 0.0 {
             self.run_until_idle();
@@ -87,8 +87,9 @@ impl Bridge {
         0
     }
 
-    /// The loop of [Bridge::run] with a limit on the quiet: the lines are read by a thread
-    /// of their own, which the end of the program ends, as it may be waiting for one.
+    /// Runs the loop of [Bridge::run] with an idle time limit. A separate thread reads the lines.
+    /// That thread may still be waiting for input when the bridge ends, so it runs until the
+    /// program exits.
     fn run_until_idle(&mut self) {
         let (lines, incoming) = channel::<Option<String>>();
         let name = self.name.clone();
@@ -311,7 +312,8 @@ impl Bridge {
         }
     }
 
-    /// Whether the program the bridge started has quit; forgets it if so.
+    /// Returns whether the program that the bridge started has exited. If it has, the bridge clears
+    /// its record of the program.
     fn child_exited(&mut self) -> bool {
         let exited = match &mut self.child {
             Some(child) => match child.try_wait() {
@@ -364,7 +366,7 @@ impl Bridge {
     }
 }
 
-/// What a bridge's command line asks for ([parse_bridge_args]).
+/// The options from a bridge's command line, parsed by [parse_bridge_args].
 pub struct BridgeArgs {
     /// The endpoint (`--url URL`).
     pub url: String,
@@ -375,7 +377,7 @@ pub struct BridgeArgs {
     /// How long a started program may take to answer (`--ready-timeout SECS`): it may build
     /// first.
     pub ready_timeout: f64,
-    /// The quiet after which the bridge ends by itself (`--idle-exit SECS`); 0 is never.
+    /// The idle time in seconds after which the bridge exits (`--idle-exit SECS`). 0 means never.
     pub idle_exit: f64,
 }
 
@@ -437,11 +439,12 @@ pub fn parse_bridge_args(args: [String], default_url: str) -> Result<Option<Brid
     Ok(Some(parsed))
 }
 
-/// What a bridge program's `main` calls: `[--url URL] [--name NAME] [--ready-timeout SECS]
-/// [--idle-exit SECS] [--spawn -- COMMAND ARGS..]`, with `default_url` and `hint` for when
-/// they are not given. Gives the exit code.
+/// Runs a bridge program from its command-line arguments and returns the exit code. The arguments
+/// are `[--url URL] [--name NAME] [--ready-timeout SECS] [--idle-exit SECS] [--spawn -- COMMAND
+/// ARGS..]`. `default_url` is used when `--url` is not given, and `hint` tells the user how to
+/// start the program.
 ///
-/// A bridge program's `main(args: Vec<String>) -> ExitCode` hands it its command line:
+/// Call it from the program's `main(args: Vec<String>) -> ExitCode`:
 ///
 /// ```ebe no_run
 /// use core::process::ExitCode;

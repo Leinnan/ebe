@@ -6,8 +6,8 @@ the package, on top of [`vendor/sdl3`](../sdl3).
 
 ```toml
 [dependencies]
-sdl3 = { path = "../../vendor/sdl3" }
-sdl3_image = { path = "../../vendor/sdl3_image" }
+sdl3 = { vendor = true }
+sdl3_image = { vendor = true }
 ```
 
 ```rust
@@ -36,4 +36,4 @@ the image frameworks of macOS and Windows, so that every system reads images ali
 
 The declarations in `src/sys/ffi.ebe` and `src/enums.ebe` are generated from
 `native/api/sdl3_image_api.json`, as vendor/sdl3's are (see its `native/README.md`).
-SDL_image is under the zlib licence (`native/SDL_image/LICENSE.txt`).
+SDL_image is under the zlib license (`native/SDL_image/LICENSE.txt`).

@@ -28,7 +28,7 @@ pub fn to_string_styled<T>(value: &T, style: &Style) -> Result<String, Error> {
     Ok(out)
 }
 
-/// Append the value, a struct or a map, as a TOML document. An error leaves `out` as it was.
+/// Appends the value, a struct or a map, as a TOML document. On an error, `out` is unchanged.
 pub fn write(value: Ref, style: &Style, out: &mut String) -> Result<(), Error> {
     match to_value_of(value)? {
         Some(Value::Table(table)) => {
@@ -91,22 +91,23 @@ fn tree_of(value: Ref, depth: usize) -> Result<Option<Value>, Error> {
             Value::Table(table)
         }
         Kind::Tuple | Kind::Array | Kind::List | Kind::Slice => {
-            let count = match value.kind() {
-                Kind::Tuple => value.fields().len(),
-                _ => value.len(),
-            };
-            let mut items: Vec<Value> = Vec::with_capacity(count);
-            let mut i = 0;
-            while i < count {
-                let item = match value.kind() {
-                    Kind::Tuple => value.field_at(i),
-                    _ => value.at(i),
-                };
+            let mut parts: Vec<Ref> = Vec::new();
+            match value.kind() {
+                Kind::Tuple => {
+                    let mut i = 0;
+                    while i < value.fields().len() {
+                        parts.push(value.field_at(i));
+                        i += 1;
+                    }
+                }
+                _ => parts.extend(value.elements()),
+            }
+            let mut items: Vec<Value> = Vec::with_capacity(parts.len());
+            for item in parts {
                 match tree_of(item, next)? {
                     Some(v) => items.push(v),
                     None => return fail(String::from("an array cannot hold a missing value (`None`)")),
                 }
-                i += 1;
             }
             Value::Array(items)
         }
@@ -146,7 +147,7 @@ fn tree_of(value: Ref, depth: usize) -> Result<Option<Value>, Error> {
             Value::Table(table)
         }
         Kind::Enum => variant_tree(value, next)?,
-        Kind::Ref => return tree_of(value.deref(), next),
+        Kind::Ref | Kind::Box => return tree_of(value.deref(), next),
         Kind::Pointer | Kind::Opaque => return fail(format("a `{}` cannot be written as TOML", info.name)),
     };
     Ok(Some(out))
@@ -284,7 +285,7 @@ fn variant_tree(value: Ref, depth: usize) -> Result<Value, Error> {
 
 // --- reading -----------------------------------------------------------------------------------
 
-/// Read a `T` from TOML text.
+/// Reads a `T` from TOML text.
 ///
 /// ```
 /// use core::toml;
@@ -301,7 +302,7 @@ pub fn from_str<T>(text: str) -> Result<T, Error> {
     take_value::<T>(value)
 }
 
-/// Read a `T` from a TOML [Value] already parsed.
+/// Reads a `T` from a TOML [Value] already parsed.
 pub fn from_value<T>(value: &Value) -> Result<T, Error> {
     let made = read_value(value, type_info::<T>())?;
     take_value::<T>(made)
@@ -314,7 +315,7 @@ fn take_value<T>(value: reflect::Value) -> Result<T, Error> {
     }
 }
 
-/// Read a value of the described type from a TOML document.
+/// Reads a value of the described type from a TOML document.
 pub fn read(text: str, info: &TypeInfo) -> Result<reflect::Value, Error> {
     let table = parse(text)?;
     read_value(&Value::Table(table), info)
@@ -465,6 +466,10 @@ fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value
             Ok(map)
         }
         Kind::Enum => variant_value(value, info, path),
+        Kind::Box => {
+            let inner = reflected(value, info.args[0], path)?;
+            built(reflect::Value::boxed(info, inner), path)
+        }
         Kind::Unit | Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
             at_path(path, format("a `{}` cannot be read from TOML", info.name))
         }
@@ -600,7 +605,7 @@ fn field_default(field: Field, path: str) -> Result<Option<reflect::Value>, Erro
     }
 }
 
-/// Give the fields the table left out what their attributes or their type say.
+/// Gives the fields the table left out what their attributes or their type specify.
 fn fill_missing(builder: &mut Builder, owner: &TypeInfo, name: str, path: str) -> Result<(), Error> {
     let fields = builder.fields();
     let whole_default = match owner.kind {
@@ -805,13 +810,17 @@ fn tagged_variant(value: &Value, info: &TypeInfo, tag: str, path: str) -> Result
 
 // --- reading into a value ----------------------------------------------------------------------
 
-/// Read TOML text into a value that is already there, changing only what the text mentions.
+/// Reads TOML text into an existing value, and changes only what the text mentions.
 ///
-/// The keys of a table go into the fields of the same names, into a struct field by field, so
-/// a field the text leaves out keeps what it holds and a key the value has no field for is
-/// skipped. Anything else is read whole and replaces what was there. A key whose value does
-/// not fit its field leaves the field as it was; what is returned says which, as `key: why`.
-/// Text that is not TOML is an error.
+/// The keys of a table are stored in the fields of the same names, and a struct inside a
+/// struct is updated field by field. Fields that the text leaves out keep their values, and
+/// keys without a field are skipped. Any other value is read whole and replaces the old
+/// one.
+///
+/// A key whose value does not fit its field leaves the field unchanged. The returned list
+/// names each such field with the reason, as `key: why`. Text that is not TOML is an error
+/// and leaves the value unchanged, because the text is read to its end before anything
+/// changes.
 pub fn read_into(text: str, target: Mut) -> Result<Vec<String>, Error> {
     let table = parse(text)?;
     let mut skipped: Vec<String> = Vec::new();

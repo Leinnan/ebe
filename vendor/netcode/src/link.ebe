@@ -1,6 +1,6 @@
 //! One connection's side of the protocol: packets numbered and acknowledged, reliable
-//! messages sent again until a packet that carried them is acknowledged and handed over in
-//! order, and unreliable ones sent once. Large reliable messages travel in fragments.
+//! messages sent again until a packet that carried them is acknowledged and delivered in order,
+//! and unreliable ones sent once. Large reliable messages travel in fragments.
 //!
 //! A payload packet is:
 //!
@@ -16,10 +16,10 @@
 /// How a message travels.
 #[copy]
 pub enum Delivery {
-    /// Sent once; it may be lost, or arrive after messages sent later. For inputs and
-    /// snapshots, where a newer one replaces it anyway.
+    /// Sent once. The message may be lost or arrive after messages sent later. Use it for inputs
+    /// and snapshots, which a newer message replaces.
     Unreliable,
-    /// Sent again until it arrives, and handed over in the order it was sent. For lobby
+    /// Sent again until it arrives, and delivered in the order it was sent. For lobby
     /// changes, chat and events that must not be missed.
     Reliable,
 }
@@ -90,18 +90,18 @@ const WINDOW: usize = 256;
 const MAX_PACKETS_PER_FLUSH: usize = 64;
 
 struct SentRecord {
-    seq: u16,
     time: f64,
+    reliable: Vec<u16>,
+    seq: u16,
     used: bool,
     acked: bool,
-    reliable: Vec<u16>,
 }
 
 struct OutReliable {
-    id: u16,
     bytes: Vec<u8>,
-    remaining: u16,
     last_sent: f64,
+    id: u16,
+    remaining: u16,
     acked: bool,
 }
 
@@ -324,7 +324,7 @@ impl Link {
         self.packets_sent += 1;
     }
 
-    /// Count packets old enough that an acknowledgement would have come, as lost or not.
+    /// Counts packets old enough that an acknowledgment would have come, as lost or not.
     fn track_loss(&mut self, now: f64) {
         let wait = if self.have_rtt { (self.rtt * 3.0).max(0.5) } else { 1.0 };
         while self.loss_seq != self.next_seq {
@@ -409,7 +409,8 @@ impl Link {
         }
     }
 
-    /// Note a packet's sequence number; false for one seen before or too old to tell.
+    /// Records a packet's sequence number as received. Returns `false` when the packet was already
+    /// received or is too old to check.
     fn mark_received(&mut self, seq: u16) -> bool {
         if !self.recv_any {
             self.recv_any = true;

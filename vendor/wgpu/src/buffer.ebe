@@ -24,13 +24,13 @@ impl Clone for Buffer {
     }
 }
 
-/// What [Device::create_buffer] is to make.
+/// The parameters of [Device::create_buffer].
 pub struct BufferDescriptor {
     /// A name for the buffer in the library's messages.
     pub label: str,
     /// Its size in bytes. A buffer mapped at creation has a multiple of 4.
     pub size: u64,
-    /// What it will be used for: a sum of `wgpu::BUFFER_USAGE_..`.
+    /// The allowed uses of the buffer: a sum of `wgpu::BUFFER_USAGE_..`.
     pub usage: u64,
     /// Start mapped, so that [Buffer::mapped_range_mut] can fill it before [Buffer::unmap],
     /// whatever its usage.
@@ -80,7 +80,7 @@ fn on_mapped(status: i32, message: sys::WGPUStringView, at: *u8, _other: *u8) {
     answered(at, status, 0, null::<u8>(), message);
 }
 
-/// What became of a mapping: nothing or the error.
+/// Converts the result of a mapping request: `Ok`, or the error that the library reported.
 fn mapped(answer: Pending) -> Result<(), Error> {
     let Pending { done: _, status, kind: _, handle: _, message } = answer;
     if status == MapAsyncStatus::Success as i32 {
@@ -98,17 +98,18 @@ impl Buffer {
         unchecked { sys::wgpuBufferGetSize(self.raw) }
     }
 
-    /// What the buffer was made for: a sum of `wgpu::BUFFER_USAGE_..`.
+    /// Returns the allowed uses that the buffer was created with: a sum of `wgpu::BUFFER_USAGE_..`.
     pub fn usage(&self) -> u64 {
         unchecked { sys::wgpuBufferGetUsage(self.raw) }
     }
 
-    /// Maps a part of the buffer into the program's memory and waits until it is there:
-    /// `MAP_MODE_READ` for a buffer of `BUFFER_USAGE_MAP_READ`, `MAP_MODE_WRITE` for one of
-    /// `BUFFER_USAGE_MAP_WRITE`. The device first runs what was submitted, so this reads
-    /// what a copy before it wrote. `offset` is a multiple of 8 and `size` of 4. Then
-    /// [Buffer::mapped_range] gives the bytes, and [Buffer::unmap] returns them to the
-    /// device.
+    /// Maps a part of the buffer into the program's memory and waits until it is mapped. Use
+    /// `MAP_MODE_READ` for a buffer of `BUFFER_USAGE_MAP_READ` and `MAP_MODE_WRITE` for one of
+    /// `BUFFER_USAGE_MAP_WRITE`. `offset` must be a multiple of 8 and `size` a multiple of 4.
+    ///
+    /// The device first finishes the submitted work, so the mapped bytes include the result of any
+    /// earlier copy. [Buffer::mapped_range] then returns the bytes, and [Buffer::unmap] returns
+    /// them to the device.
     pub fn map(&self, device: &Device, mode: u64, offset: u64, size: u64) -> Result<(), Error> {
         let at = self.ask(mode, offset, size);
         match settle(at, device.raw) {
@@ -118,7 +119,7 @@ impl Buffer {
     }
 
     /// Asks for a part of the buffer to be mapped, as [Buffer::map] does, without waiting:
-    /// the [MapRequest] says when it is there. A program that must not stall (a screenshot,
+    /// the [MapRequest] reports when it is mapped. A program that must not stall (a screenshot,
     /// a timer read each frame) asks in one frame and looks in the next ones, after
     /// [Device::poll].
     pub fn map_async(&self, mode: u64, offset: u64, size: u64) -> MapRequest {
@@ -163,8 +164,8 @@ impl Buffer {
         }
     }
 
-    /// Gives the mapped bytes back to the device. What [Buffer::mapped_range] returned must
-    /// not be used after.
+    /// Returns the mapped bytes to the device. Do not use a slice from [Buffer::mapped_range] after
+    /// this call.
     pub fn unmap(&self) {
         unchecked {
             sys::wgpuBufferUnmap(self.raw);
@@ -184,7 +185,7 @@ impl Buffer {
     }
 }
 
-/// A mapping asked for with [Buffer::map_async]: says when the buffer is mapped.
+/// A mapping requested with [Buffer::map_async]. It reports when the buffer is mapped.
 pub struct MapRequest {
     at: *Pending,
 }
@@ -207,7 +208,7 @@ impl MapRequest {
         unchecked { (*self.at).done }
     }
 
-    /// `None` while the answer has not come; then whether the buffer is mapped.
+    /// Returns `None` while the mapping is in progress, then whether it succeeded.
     pub fn result(&self) -> Option<Result<(), Error>> {
         unchecked {
             if !(*self.at).done {

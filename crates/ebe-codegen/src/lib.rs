@@ -118,6 +118,10 @@ pub struct BuildOptions {
     pub instrument: Instrument,
     /// Target CPU tuning for LLVM code generation (`generic` or `native`).
     pub cpu: TargetCpu,
+    /// `cpu` is what the command line asked for (`--target-cpu`), `generic` too: the
+    /// profile's `cpu` is not taken in its place. Unset again once the profile was applied,
+    /// so that it tells no two builds of the same code apart.
+    pub cpu_given: bool,
     /// Link-time optimisation across compilation units (LLVM backend).
     pub lto: Lto,
 }

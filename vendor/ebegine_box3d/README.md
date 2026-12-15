@@ -6,9 +6,9 @@ browser.
 
 ```toml
 [dependencies]
-ebegine = { path = "../../vendor/ebegine" }
-ebegine_box3d = { path = "../../vendor/ebegine_box3d" }
-box3d = { path = "../../vendor/box3d" }
+ebegine = { vendor = true }
+ebegine_box3d = { vendor = true }
+box3d = { vendor = true }
 ```
 
 ```rust
@@ -32,8 +32,8 @@ for label in physics_draw.labels().iter() {
   `light`, with their edges a little toward `eye`. `fill_alpha`, `triangle_edges` and
   `axis_length` change how.
 * `labels()` is the text of the last drawing, each with its place in the world and its
-  colour.
-* `color(rgb, alpha)` is a Box3D colour as `gfx_core::Color`. Vectors, rotations,
+  color.
+* `color(rgb, alpha)` is a Box3D color as `gfx_core::Color`. Vectors, rotations,
   transforms and boxes turn into those of `core::math3d` with Box3D's own `to_math3d` and
   `from_math3d`.
 * `skeleton_of(&model)` is the skeleton of an `ebegine::render::Model` as `box3d_ragdoll`

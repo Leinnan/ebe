@@ -1,19 +1,18 @@
-//! Edges smoothed by their shapes ([Smaa]): the anti-aliasing for a picture whose frames
-//! are not joined.
+//! Subpixel morphological anti-aliasing (SMAA), which smooths edges by their shape in a single
+//! image ([Smaa]). Use it when temporal anti-aliasing is not an option.
 //!
-//! A picture drawn with one sample a texel has stairs along its edges. Where the frames
-//! are joined ([Taa]) they go; where they are not, the stairs can be read off the picture
-//! itself: an edge runs along a row of texels and steps up or down at its ends, and from
-//! how long the run is and which ways it steps, the line it stands for is known, and so
-//! how much of each texel on either side of it lies on the other side of the line. Each
-//! texel then takes that much of the colour across the edge.
+//! An image drawn with one sample per texel has jagged, stair-shaped edges. Temporal anti-aliasing
+//! ([Taa]) removes them with several frames. SMAA works on one image and reconstructs the edges
+//! from the stairs. An edge follows a row of texels and steps up or down at its ends. The length of
+//! the row and the direction of the steps show which line the edge represents, and how much of each
+//! texel lies on the other side of that line. Each texel is blended with the color across the edge
+//! by that share.
 //!
-//! [Smaa::apply] does it in three passes, after Jimenez, Echevarria, Sousa and Gutierrez
-//! (SMAA, 2012): where the edges are (`smaa edges`), how far each runs and how much of
-//! each texel beside it is across its line (`smaa weights`), and each texel mixed with the
-//! ones across its edges by that much (`smaa`). How much is worked out from the run in the
-//! shader, where SMAA reads it from tables made ahead of time. It works on the finished
-//! picture, on every tier.
+//! [Smaa::apply] has three passes, after Jimenez, Echevarria, Sousa and Gutierrez (2012).
+//! `smaa edges` finds the edges. `smaa weights` measures their length and computes the share of
+//! each texel that lies across the line. `smaa` blends the texels by these shares. The shader
+//! computes the shares directly, where the original SMAA reads them from precomputed tables. It
+//! works on the finished image, on every tier.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -59,8 +58,8 @@ struct SmaaGroups {
     blend: BindGroup,
 }
 
-/// Smooths the edges of a finished picture by their shapes. The pictures it works in are
-/// kept in the [FrameGraph] it is given (`smaa edges`, `smaa weights`).
+/// Smooths the edges of a finished image with SMAA. The [FrameGraph] stores its textures
+/// (`smaa edges`, `smaa weights`).
 pub struct Smaa {
     layout: BindLayout,
     edges: Pipeline,
@@ -85,7 +84,7 @@ fn smaa_pipeline(gpu: &Gpu, shader: &gpu::Shader, layout: &BindLayout, label: st
 }
 
 impl Smaa {
-    /// What smooths, whose shader is put together in `library`, which gets the module
+    /// Creates the effect. It composes its shader in `library`, to which it adds the module
     /// `post_smaa`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Smaa, Error> {
         let layout = gpu.bind_layout(
@@ -117,10 +116,13 @@ impl Smaa {
         Ok(Smaa { layout, edges, weights, shader, blends: Map::new(), values: gpu.buffer("smaa", BufferKind::Uniform, SMAA_NUMBERS as u64 * 4), groups: Vec::new(), errors: Vec::new() })
     }
 
-    /// Smooths the edges of `picture`, a finished picture of display colours (what
-    /// [Post::apply] made into a target of bytes that does not encode them), into `into`,
-    /// in three passes on `encoder` (`smaa edges`, `smaa weights`, `smaa`). `into` is
-    /// covered whole and may be the screen, of the same size. Once a frame.
+    /// Smooths the edges of `picture` and draws the result into `into`, in three passes on
+    /// `encoder` (`smaa edges`, `smaa weights`, `smaa`).
+    ///
+    /// `picture` is a finished image of display colors, such as one that [Post::apply] drew
+    /// into a [gpu::Format::Rgba8] target. Its format must not be an sRGB format. `into`
+    /// must have the same size and can be the screen. The call overwrites all of it. Call
+    /// it once per frame.
     pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, picture: &Texture, into: &TextureView) {
         let (width, height) = (picture.width(), picture.height());
         let edges = graph.color(gpu, "smaa edges", width, height, Format::Rgba8);
@@ -187,7 +189,8 @@ impl Smaa {
         pass.end();
     }
 
-    /// What went wrong since it was last asked: pipelines the GPU would not make.
+    /// Returns the errors since the last call and clears them. They come from pipelines that the
+    /// GPU rejected.
     pub fn take_errors(&mut self) -> Vec<String> {
         let errors = self.errors.clone();
         self.errors.clear();
@@ -195,7 +198,7 @@ impl Smaa {
     }
 }
 
-/// The module `post_smaa`: edges smoothed by their shapes.
+/// The module `post_smaa`, which contains the three passes of [Smaa].
 pub const SMAA_WGSL: str = "
 // What smoothing goes by.
 struct Smaa {

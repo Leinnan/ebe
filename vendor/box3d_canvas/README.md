@@ -17,5 +17,5 @@ draw.draw_labels(); // the text, in 2D, after the 3D
 
 ```toml
 [dependencies]
-box3d_canvas = { path = "../../vendor/box3d_canvas" }
+box3d_canvas = { vendor = true }
 ```

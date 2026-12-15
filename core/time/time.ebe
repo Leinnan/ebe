@@ -1,17 +1,42 @@
-//! Clocks, lengths of time and sleeping, and calendar dates and times of day.
+//! Clocks, durations, sleeping, calendar dates and times of day.
 //!
-//! There are two clocks. An [Instant] is read from a clock that only moves forward: use it
-//! to measure how long something takes and for deadlines and timeouts. A [SystemTime] is
-//! the wall clock, the moment files and logs record; it can be stored and compared across
-//! machines, but it jumps when the clock is set. A [Duration] is a length of time between
-//! two of either, to the nanosecond and never negative, and is what [sleep] and the
-//! timeouts of sockets, channels and locks take.
+//! Start with these:
 //!
-//! [Date] and [DateTime] are the calendar: a day in the Gregorian calendar, and a date and
-//! time of day at an offset from UTC, read and written as RFC 3339 says and formatted with
-//! [DateTime::format]. [now_utc], [now_local] and [today] read the wall clock as one.
-//! There are no time zones beyond the system's own: [local_offset] says how far it is from
-//! UTC at a given moment.
+//! * [Instant] reads a monotonic clock, which only moves forward. Use it to measure how long
+//!   something takes, and for deadlines and timeouts.
+//! * [SystemTime] reads the wall clock, the time that files and logs record.
+//! * [Duration] is a length of time, and [sleep] pauses the current thread for one.
+//! * [Date] and [DateTime] are calendar dates, and dates with a time of day.
+//! * [now_utc], [now_local] and [today] read the wall clock as a [DateTime] or a [Date].
+//!
+//! ```
+//! use core::time::{Date, DateTime, Duration, Instant};
+//!
+//! let start = Instant::now();
+//! let release = DateTime::parse_rfc3339("2026-12-01T09:05:03+01:00").unwrap();
+//! println("{}", release.format("%A %d %B, %H:%M"));
+//! println("{}", Date::new(2026, 11, 30).unwrap().add_days(2));
+//! println("{}", Duration::from_millis(1500));
+//! start.elapsed() < Duration::from_secs(60)    // => true
+//! // Output:
+//! // Tuesday 01 December, 09:05
+//! // 2026-12-02
+//! // 1.5s
+//! ```
+//!
+//! ## Clocks and durations
+//!
+//! A [SystemTime] can be stored and compared across machines, but it jumps when someone sets
+//! the clock. An [Instant] never jumps. A [Duration] is the time between two readings of
+//! either clock. It counts nanoseconds and is never negative. [sleep] and the timeouts of
+//! sockets, channels and locks take a [Duration].
+//!
+//! ## Calendar
+//!
+//! A [Date] is a day in the Gregorian calendar. A [DateTime] is a date and a time of day at
+//! an offset from UTC. Both are read and written in the RFC 3339 format, and
+//! [DateTime::format] formats a [DateTime] with a pattern. There are no time zones other than
+//! the system's own. [local_offset] returns the system's offset from UTC at a given moment.
 
 use core::fmt_uint;
 
@@ -104,7 +129,7 @@ pub fn unix_seconds() -> i64 {
     read_clock(REALTIME).seconds
 }
 
-/// Pause the thread for at least `duration`.
+/// Pauses the thread for at least `duration`.
 #[cfg(os = "windows")]
 pub fn sleep(duration: Duration) {
     if duration.is_zero() {
@@ -122,7 +147,7 @@ pub fn sleep(duration: Duration) {
     }
 }
 
-/// Pause the thread for at least `duration`.
+/// Pauses the thread for at least `duration`.
 #[cfg(family = "unix")]
 pub fn sleep(duration: Duration) {
     if duration.is_zero() {
@@ -141,8 +166,9 @@ pub fn sleep(duration: Duration) {
     }
 }
 
-/// A length of time, to the nanosecond, never negative. Arithmetic that would go below
-/// zero stops at zero.
+/// A length of time in nanoseconds, never negative. It is stored in a `u64`, so it holds at
+/// most 18,446,744,073 seconds, about 584 years. Arithmetic and constructors stop at zero
+/// and at [Duration::max] instead of overflowing.
 ///
 /// ```
 /// use core::time::Duration;
@@ -155,6 +181,11 @@ pub fn sleep(duration: Duration) {
 #[copy]
 pub struct Duration {
     nanos: u64,
+}
+
+/// `value * by`, or the most a `u64` holds when the product is more than that.
+fn scaled(value: u64, by: u64) -> u64 {
+    if by != 0 && value > u64::MAX / by { u64::MAX } else { value * by }
 }
 
 impl Duration {
@@ -170,17 +201,17 @@ impl Duration {
 
     /// A length of `seconds` whole seconds.
     pub fn from_secs(seconds: u64) -> Duration {
-        Duration { nanos: seconds * NANOS_PER_SECOND }
+        Duration { nanos: scaled(seconds, NANOS_PER_SECOND) }
     }
 
     /// A length of `millis` milliseconds.
     pub fn from_millis(millis: u64) -> Duration {
-        Duration { nanos: millis * 1000000 }
+        Duration { nanos: scaled(millis, 1000000) }
     }
 
     /// A length of `micros` microseconds.
     pub fn from_micros(micros: u64) -> Duration {
-        Duration { nanos: micros * 1000 }
+        Duration { nanos: scaled(micros, 1000) }
     }
 
     /// A length of `nanos` nanoseconds.
@@ -188,7 +219,8 @@ impl Duration {
         Duration { nanos }
     }
 
-    /// Seconds with a fraction; a negative number is zero.
+    /// Creates a duration from a number of seconds with a fraction. A negative number results in
+    /// zero.
     pub fn from_secs_f64(seconds: f64) -> Duration {
         if seconds <= 0.0 {
             return Duration::zero();
@@ -233,7 +265,7 @@ impl Duration {
 
     /// `self * times`.
     pub fn times(&self, times: u64) -> Duration {
-        Duration { nanos: self.nanos * times }
+        Duration { nanos: scaled(self.nanos, times) }
     }
 
     /// `self / parts`; `parts` must not be zero.
@@ -323,12 +355,13 @@ impl Instant {
         Instant::now() - *self
     }
 
-    /// The time from `earlier` to this instant; zero when `earlier` is later.
+    /// Returns the time from `earlier` to this instant. Zero when `earlier` is later than this
+    /// instant.
     pub fn since(&self, earlier: Instant) -> Duration {
         *self - earlier
     }
 
-    /// The time from now until this instant; zero once it has passed.
+    /// Returns the time from now until this instant. Zero once the instant has passed.
     pub fn remaining(&self) -> Duration {
         *self - Instant::now()
     }
@@ -362,7 +395,7 @@ impl Sub<Duration> for Instant {
 /// `Instant` it can be compared with other machines' clocks and stored, but it can jump
 /// when the clock is set: use an `Instant` to measure how long something takes.
 ///
-/// `{}` prints it in UTC as RFC 3339 says: `2026-11-30T10:11:00.5Z`.
+/// `{}` prints it in UTC as RFC 3339 specifies: `2026-11-30T10:11:00.5Z`.
 #[copy]
 pub struct SystemTime {
     seconds: i64,
@@ -412,7 +445,7 @@ impl SystemTime {
         Some(Duration::from_secs(seconds as u64) + Duration::from_nanos(nanos as u64))
     }
 
-    /// How long ago this was, or zero when the clock says it has not come yet.
+    /// How long ago this was, or zero when it is in the future.
     pub fn elapsed(&self) -> Duration {
         SystemTime::now().duration_since(*self).unwrap_or(Duration::zero())
     }

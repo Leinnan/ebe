@@ -3,7 +3,7 @@
 
 use core::math3d::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
 
-/// What extras ([Writer::extras]) are given to.
+/// The kind of object that [Writer::extras] attaches extra JSON data to.
 #[copy]
 pub enum Part {
     /// A scene.
@@ -26,15 +26,15 @@ pub enum Part {
     Asset,
 }
 
-/// Builds a glTF file part by part, every part numbered as it is added, as glTF numbers
-/// them: meshes, materials, textures, images and samplers, nodes, skins, animations and
-/// scenes, with their vertices and keys in one binary buffer. [Writer::to_glb] gives the
-/// `.glb` file, [Writer::to_gltf] its JSON and buffer apart.
+/// Builds a glTF file part by part: meshes, materials, textures, images, samplers, nodes, skins,
+/// animations and scenes. Each method that adds a part returns its index, which other parts use to
+/// refer to it. Vertices and animation keys go into one binary buffer. [Writer::to_glb] returns the
+/// `.glb` file, and [Writer::to_gltf] returns the JSON and the buffer separately.
 ///
-/// The parts take the types [Document] reads ([Mesh], [Material], [Node], ...), so a file
-/// read can be changed and written again. Anything else glTF holds is given as JSON text:
-/// [Writer::extras] on any part, [Writer::extension] on a material, the extensions used
-/// with [Writer::use_extension].
+/// The parts use the types that [Document] reads ([Mesh], [Material], [Node], ...), so a file can
+/// be read, changed and written again. Other glTF data is added as JSON text: [Writer::extras] on
+/// any part and [Writer::extension] on a material. List each extension the file uses with
+/// [Writer::use_extension].
 ///
 /// ```ebe no_run
 /// use core::fs;
@@ -59,7 +59,7 @@ pub enum Part {
 /// fs::write("house.glb", w.to_glb().as_slice()).unwrap();
 /// ```
 pub struct Writer {
-    /// What `asset.generator` says made the file.
+    /// The program that made the file, for `asset.generator`.
     pub generator: String,
     bin: Vec<u8>,
     views: Vec<String>,
@@ -257,8 +257,8 @@ impl Writer {
         self.extras.insert(extras_key(part, index), String::from(json));
     }
 
-    /// Adds extension `name` with the value `json` (JSON text) to material `material`, and
-    /// says the file uses it.
+    /// Adds extension `name` with the value `json` (JSON text) to material `material`, and lists it
+    /// among the extensions the file uses.
     pub fn extension(&mut self, material: usize, name: str, json: str) {
         let text = member(name, json);
         match self.material_extensions.get_mut(&material) {
@@ -350,8 +350,9 @@ impl Writer {
         self.accessor(view, FLOAT, count, kind, false, low.as_slice(), high.as_slice())
     }
 
-    /// Vertices' 3D values (positions, normals) as an accessor; with `bounds` the least
-    /// and most of each axis, which glTF asks of positions.
+    /// Adds 3D vectors, such as positions or normals, as an accessor and returns its index. With
+    /// `bounds`, the accessor stores the minimum and maximum of each axis, which glTF requires for
+    /// positions.
     pub fn vec3s(&mut self, values: [Vec3], bounds: bool) -> usize {
         let mut flat: Vec<f32> = Vec::with_capacity(values.len() * 3);
         for v in values.iter() {
@@ -372,7 +373,7 @@ impl Writer {
         self.float_accessor(flat.as_slice(), 2, "VEC2", ARRAY_BUFFER, false)
     }
 
-    /// Vertices' 4D values (tangents, colours, weights) as an accessor.
+    /// Vertices' 4D values (tangents, colors, weights) as an accessor.
     pub fn vec4s(&mut self, values: [Vec4]) -> usize {
         let mut flat: Vec<f32> = Vec::with_capacity(values.len() * 4);
         for v in values.iter() {
@@ -529,7 +530,7 @@ impl Writer {
     }
 
     /// Adds `material`, with the `KHR_materials_*` extensions its layers need: its number.
-    /// An emissive colour brighter than 1 is written as a colour and an
+    /// An emissive color brighter than 1 is written as a color and an
     /// `KHR_materials_emissive_strength`.
     pub fn material(&mut self, m: &Material) -> usize {
         let index = self.materials.len();
@@ -751,8 +752,8 @@ impl Writer {
         self.meshes.len() - 1
     }
 
-    /// Adds `node` (its children are nodes by their numbers here; its parent is not
-    /// written, glTF knows it from the children): its number.
+    /// Adds `node` and returns its index. Its children are indices of nodes in this writer. Its
+    /// parent is not written, because glTF derives it from the children.
     pub fn node(&mut self, node: &Node) -> usize {
         let mut members: Vec<String> = Vec::new();
         if !node.name.is_empty() {
@@ -970,10 +971,12 @@ pub fn glb_parts(bytes: [u8]) -> Result<(String, Vec<u8>), String> {
 }
 
 impl Document {
-    /// The document as a `.glb` file made by `generator`: its nodes, meshes, materials,
-    /// textures, samplers, embedded images, skins and animations, numbered as they are
-    /// here, and one scene of its roots. What [Document] does not read (extras, unknown
-    /// extensions, cameras, lights) is not written.
+    /// Returns the document as a `.glb` file. `generator` is the name of the program that made it.
+    ///
+    /// The file contains the document's nodes, meshes, materials, textures, samplers, embedded
+    /// images, skins and animations, with the same indices, and one scene of its root nodes. Data
+    /// that [Document] does not read, such as extras, unknown extensions, cameras and lights, is
+    /// not written.
     pub fn to_glb(&self, generator: str) -> Vec<u8> {
         let mut w = Writer::new(generator);
         for image in self.images.iter() {

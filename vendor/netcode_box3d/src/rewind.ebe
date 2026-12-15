@@ -3,7 +3,7 @@
 use box3d::{Body, BodyState};
 use netcode::Tick;
 
-/// How many ticks of states a [Rewinder] keeps: two seconds at 64 ticks a second.
+/// How many ticks of states a [Rewinder] keeps: two seconds at 64 ticks per second.
 const TICKS_KEPT: u32 = 128;
 
 /// The states of the bodies a client simulates, after each tick, so that when the server's
@@ -13,11 +13,11 @@ const TICKS_KEPT: u32 = 128;
 /// Track the client's predicted bodies, and any others it simulates that they push about.
 /// Bodies it does not track (interpolated ones) stay where they are while it steps again.
 pub struct Rewinder {
-    tolerance: Tolerance,
     bodies: Vec<Body>,
     // states after ticks first..first+history.len(), one per tracked body
-    first: Tick,
     history: Vec<Vec<BodyState>>,
+    tolerance: Tolerance,
+    first: Tick,
     rollbacks: u32,
     worst: f32,
 }
@@ -29,7 +29,7 @@ impl Rewinder {
         Rewinder { tolerance, bodies: Vec::new(), first: 0, history: Vec::new(), rollbacks: 0, worst: 0.0 }
     }
 
-    /// Keep the states of `body` from the next [Rewinder::record] on. The states kept so
+    /// Keeps the states of `body` from the next [Rewinder::record] on. The states kept so
     /// far are forgotten, as they do not have it.
     pub fn track(&mut self, body: Body) {
         if self.is_tracked(body) {
@@ -39,7 +39,8 @@ impl Rewinder {
         self.history.clear();
     }
 
-    /// Keep `body`'s states no more; the states kept so far are forgotten.
+    /// Stops recording the states of `body`. This discards all states recorded so far, also those
+    /// of the other bodies.
     pub fn untrack(&mut self, body: Body) {
         let mut i = 0;
         while i < self.bodies.len() {
@@ -67,7 +68,7 @@ impl Rewinder {
         self.bodies.as_slice()
     }
 
-    /// Keep the state of every tracked body after `tick`. Recording a tick again, when
+    /// Keeps the state of every tracked body after `tick`. Recording a tick again, when
     /// stepping again after a rollback, forgets the ticks after it.
     pub fn record(&mut self, tick: Tick) {
         let mut states = Vec::with_capacity(self.bodies.len());
@@ -106,14 +107,16 @@ impl Rewinder {
         None
     }
 
-    /// Check the server's states after `tick` (from [Snapshot::predicted]) against the ones
-    /// recorded, and forget the ticks before it.
+    /// Compares the server's states after `tick` (from [Snapshot::predicted]) with the recorded
+    /// ones, and discards the recorded ticks before it.
     ///
-    /// When one is outside the tolerance, every tracked body is put back as it was after
-    /// `tick`, the server's states are put over that, and the tick is returned: step the
-    /// world again for each tick after it up to the newest recorded, calling
-    /// [Rewinder::record] after each. `None` when they agree, or when `tick` was not
-    /// recorded (too old, or not simulated yet).
+    /// When every state is within the tolerance, returns `None`. Also returns `None` when `tick`
+    /// was not recorded, because it is too old or was not simulated yet.
+    ///
+    /// Otherwise it returns the tick and restores every tracked body to its state after that tick,
+    /// with the server's states where the server sent them. The caller must then step the world
+    /// again for each later tick, up to the newest one recorded, and call [Rewinder::record] after
+    /// each step.
     pub fn confirm(&mut self, tick: Tick, server: [(Body, BodyState)]) -> Option<Tick> {
         if tick < self.first || tick >= self.first + self.history.len() as u32 {
             return None;
@@ -161,8 +164,8 @@ impl Rewinder {
         self.rollbacks
     }
 
-    /// The largest distance between a position the client had and the server's, in
-    /// metres, since the last call; it starts again from 0.
+    /// Returns the largest distance in meters between a position on the client and the server's
+    /// position since the last call, and resets it to 0.
     pub fn take_worst_error(&mut self) -> f32 {
         let worst = self.worst;
         self.worst = 0.0;

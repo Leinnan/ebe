@@ -1,5 +1,15 @@
-//! Drawing in two dimensions: one batch of rectangles, gradients, lines, round shapes and
-//! textured quads, drawn into any pass.
+//! 2D drawing: one batch of rectangles, gradients, lines, round shapes, signed distance
+//! field shapes and textured quads, drawn into any render pass.
+//!
+//! Start with these items:
+//!
+//! - [Draw2d]: the batch. [Draw2d::new] creates it for the color format of the render
+//!   passes it draws into.
+//! - [Draw2d::begin]: starts a frame of the given size in pixels.
+//! - [Draw2d::rect], [Draw2d::rounded_rect], [Draw2d::circle], [Draw2d::line] and
+//!   [Draw2d::texture]: add shapes and images to the batch.
+//! - [Draw2d::flush]: draws everything added since the last flush into a render pass.
+//! - [Camera2d]: moves, rotates and zooms what is drawn while it is set.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec2;
@@ -21,25 +31,28 @@
 //! }
 //! ```
 //!
-//! Places are in pixels of the target, from its top left corner, `y` down; a [Camera2d]
-//! moves, turns and scales what is drawn while it is set. Colours are [gfx_core::Color]
-//! (sRGB bytes): for a target that encodes sRGB they are turned into linear light here, so
-//! a colour looks the same on either kind of target.
+//! # Coordinates, colors and draw calls
 //!
-//! Everything goes into one list of vertices. A draw call is made only where something
-//! changes: the texture, the blend mode, the scissor rectangle or the effect. Plain shapes
-//! and round ones share a texture (a white texel), so a whole interface of panels, borders
-//! and circles is one call, and text in one font is one more.
+//! Positions are in pixels of the render target, from its top-left corner, with `y`
+//! pointing down. Colors are [gfx_core::Color] values (sRGB bytes). For a target with an
+//! sRGB format they are converted to linear color space, so a color looks the same on
+//! either kind of target.
 //!
-//! [Draw2d::flush] draws what was added since the last flush into a pass, so 2D can go
-//! under and over other things in one frame. The pass's colour target has the format the
-//! batch was made for, one sample a texel and no depth target.
+//! All shapes go into one vertex list. The batch issues a new draw call only when the
+//! texture, the blend mode, the scissor rectangle or the effect changes. Plain shapes and
+//! round shapes sample the same white texel, so a whole interface of panels, borders and
+//! circles is one draw call. Text in one font adds one more.
+//!
+//! [Draw2d::flush] can be called several times per frame, so 2D drawing can go under and
+//! over other drawing. By default the render pass must have a color target in the batch's
+//! format, one sample per pixel and no depth target. [Draw2d::with_desc] and [Draw2dDesc]
+//! create a batch for multisampled passes or passes with a depth target.
 //!
 //! # Effects
 //!
-//! An effect is a piece of WGSL that decides the colour of what is drawn while it is set:
-//! what a 2D fragment shader is elsewhere. It is a module of a [shader::Library] with the
-//! function
+//! An effect is a WGSL function that computes the color of each pixel drawn while the
+//! effect is set, like a 2D fragment shader. It is a module of a [shader::Library] with
+//! this function:
 //!
 //! ```wgsl
 //! fn effect(in: Effect2d) -> vec4f {
@@ -47,21 +60,23 @@
 //! }
 //! ```
 //!
-//! `Effect2d` has `uv`, `pixel` (the place on the target), `color` (the tint), `texel`
-//! (the texture there), `time` and `size` (the target's). The module may declare
-//! `@group(2) @binding(0) var<uniform>` of a struct of its own, given by
-//! [Draw2d::set_effect_params], and after it textures with their samplers at bindings 1
-//! and 2, 3 and 4 and so on ([Draw2d::set_effect_texture]).
+//! `Effect2d` has the fields `uv`, `pixel` (the position on the target), `color` (the
+//! tint), `texel` (the texture's color at `uv`), `time` and `size` (the target's size). The
+//! module may declare a uniform struct as `@group(2) @binding(0) var<uniform>`, which
+//! [Draw2d::set_effect_params] fills. Textures and their samplers follow at bindings 1 and
+//! 2, 3 and 4, and so on ([Draw2d::set_effect_texture]).
 //!
 //! # Shapes
 //!
-//! [Draw2d::shape] fills a rectangle with a [Shape] (rounded boxes, ellipses, arcs, pills,
-//! chamfers, diamonds, triangles, chevrons, stars, polygons, crosses and ticks) drawn by its
-//! signed distance in a [ShapeStyle]: a flat or linear [Fill], a stroke inside the edge in a
-//! colour of its own, and an edge as soft as asked. They are in the same batch as the rest.
+//! [Draw2d::shape] fills a rectangle with a [Shape]: rounded boxes, ellipses, arcs,
+//! parallelograms, pills, chamfered boxes, diamonds, triangles, chevrons, stars, polygons,
+//! crosses and check marks. Each shape is drawn from its signed distance field (SDF) in a
+//! [ShapeStyle]: a flat or linear [Fill], an inner stroke in a separate color, and an edge
+//! with the given softness. Shapes go into the same batch as the rest.
 //!
-//! A game's own shapes are shape programs ([Draw2d::shape_program]): a module with two
-//! functions, set with [Draw2d::set_effect] and drawn as `Shape::Custom(params)`:
+//! A game defines its own shapes as shape programs ([Draw2d::shape_program]). A shape
+//! program is a module with two functions, set with [Draw2d::set_effect] and drawn as
+//! `Shape::Custom(params)`:
 //!
 //! ```wgsl
 //! fn shape_sdf(s: Shape2d) -> f32 {
@@ -73,12 +88,13 @@
 //! }
 //! ```
 //!
-//! `Shape2d` has `p` (the place from the rectangle's middle, in pixels), `half` (half its
-//! size), `params`, `color` (the fill there), `aux` (the stroke colour), `stroke`,
-//! `softness`, `uv` and `time`. The built-in distances (`sd_box`, `sd_round_box`,
-//! `sd_ellipse`, `sd_segment`, `sd_arc` and the rest) and `fill_flat`, which strokes like
-//! the built-in shapes do, are there to use. A shape program may have parameters and
-//! textures as an effect does.
+//! `Shape2d` has the fields `p` (the position relative to the rectangle's center, in
+//! pixels), `half` (half the rectangle's size), `params`, `color` (the fill color at `p`),
+//! `aux` (the stroke color), `stroke`, `softness`, `uv` and `time`. A shape program can
+//! call the built-in distance functions (`sd_box`, `sd_round_box`, `sd_ellipse`,
+//! `sd_segment`, `sd_arc` and others) and `fill_flat`, which draws the stroke the same way
+//! as the built-in shapes. A shape program can have parameters and textures, like an
+//! effect.
 
 use core::math3d::{Mat4, Vec2, Vec4};
 use ebegine::gpu;
@@ -395,16 +411,16 @@ fn tinted(in: Vertex2d, texel: vec4f) -> vec4f {
 }
 ";
 
-/// What the batch could not make.
+/// An error from creating a batch or an effect.
 pub enum Error {
-    /// The GPU refused a pipeline.
+    /// The GPU rejected a pipeline.
     Gpu(gpu::Error),
     /// An effect's module is missing or does not compile.
     Shader(shader::Error),
 }
 
 impl Error {
-    /// What went wrong.
+    /// Returns the error's message.
     pub fn message(&self) -> str {
         match self {
             Error::Gpu(error) => error.message(),
@@ -413,34 +429,36 @@ impl Error {
     }
 }
 
-/// A view of the plane for what is drawn while it is set: the point `target` of the plane
-/// is shown at `offset` on the screen, turned by `rotation` and magnified by `zoom`.
+/// A 2D camera, which transforms everything drawn while it is set. The world point `target`
+/// appears at the screen position `offset`, and the world is rotated by `rotation` and scaled by
+/// `zoom` around it.
 #[copy]
 pub struct Camera2d {
-    /// The point of the plane the camera looks at.
+    /// The world point that the camera looks at.
     pub target: Vec2,
-    /// Where on the screen that point is shown, in pixels.
+    /// The screen position at which `target` appears, in pixels.
     pub offset: Vec2,
-    /// The turn about that point, in radians, clockwise on the screen.
+    /// The rotation around `target` in radians, clockwise on the screen.
     pub rotation: f32,
-    /// How many pixels one unit of the plane is.
+    /// The number of pixels per world unit.
     pub zoom: f32,
 }
 
 impl Camera2d {
-    /// A camera that shows `target` at `offset`, not turned, one pixel a unit.
+    /// Creates a camera that shows `target` at `offset`, without rotation and at one pixel per
+    /// unit.
     pub fn new(target: Vec2, offset: Vec2) -> Camera2d {
         Camera2d { target, offset, rotation: 0.0, zoom: 1.0 }
     }
 
-    /// Where a point of the plane is on the screen.
+    /// Converts a world point to a screen position.
     pub fn to_screen(self, point: Vec2) -> Vec2 {
         let (sin, cos) = (self.rotation.sin(), self.rotation.cos());
         let p = (point - self.target) * self.zoom;
         Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos) + self.offset
     }
 
-    /// The point of the plane that is shown at a place on the screen.
+    /// Converts a screen position to a world point.
     pub fn to_world(self, screen: Vec2) -> Vec2 {
         let (sin, cos) = (self.rotation.sin(), self.rotation.cos());
         let p = screen - self.offset;
@@ -449,11 +467,12 @@ impl Camera2d {
     }
 }
 
-/// What [Draw2d::with_desc] makes: colour format, multisampling and optional depth/stencil
-/// state so a 2D batch can flush into a multisampled or depth-buffered pass.
+/// The options for creating a batch with [Draw2d::with_desc]: the color format, the sample count
+/// and an optional depth/stencil state. They must match the render passes that the batch is drawn
+/// into.
 #[copy]
 pub struct Draw2dDesc {
-    /// Format of the colour target.
+    /// Format of the color target.
     pub format: Format,
     /// Samples per texel (1, or 4 for MSAA).
     pub samples: u32,
@@ -462,60 +481,61 @@ pub struct Draw2dDesc {
 }
 
 impl Draw2dDesc {
-    /// One sample per texel, no depth target.
+    /// Creates options for passes with one sample per texel and no depth target.
     pub fn new(format: Format) -> Draw2dDesc {
         Draw2dDesc { format, samples: 1, depth: None }
     }
 
-    /// With `samples` samples per texel.
+    /// Returns the options with `samples` samples per texel.
     pub fn with_samples(self, samples: u32) -> Draw2dDesc {
         Draw2dDesc { samples, ..self }
     }
 
-    /// Compatible with a pass that has `depth`.
+    /// Returns the options with the depth/stencil state `depth`, for passes that have a depth
+    /// target.
     pub fn with_depth(self, depth: DepthState) -> Draw2dDesc {
         Draw2dDesc { depth: Some(depth), ..self }
     }
 }
 
-/// A 2D user vertex for [Draw2d::triangles] (MonoGame `DrawUserIndexedPrimitives` parity).
+/// A vertex for [Draw2d::triangles], which corresponds to MonoGame's `DrawUserIndexedPrimitives`.
 #[copy]
 pub struct Vertex2d {
     /// Position in pixels (or camera units).
     pub position: Vec2,
     /// Texture coordinates (0..1).
     pub uv: Vec2,
-    /// Per-vertex colour tint (sRGB bytes).
+    /// Per-vertex color tint (sRGB bytes).
     pub color: Color,
 }
 
 impl Vertex2d {
-    /// A vertex at `position`, texture coordinates `uv` and tint `color`.
+    /// Creates a vertex at `position` with the texture coordinates `uv` and the tint `color`.
     pub fn new(position: Vec2, uv: Vec2, color: Color) -> Vertex2d {
         Vertex2d { position, uv, color }
     }
 
-    /// A coloured vertex (for untextured geometry).
+    /// Creates a colored vertex for geometry without a texture.
     pub fn colored(position: Vec2, color: Color) -> Vertex2d {
         Vertex2d { position, uv: Vec2::new(0.5, 0.5), color }
     }
 }
 
-/// An effect of a batch ([Draw2d::effect]).
+/// The ID of an effect of a batch ([Draw2d::effect]).
 #[copy]
 pub struct EffectId {
     index: usize,
 }
 
-/// How many floats a vertex is: a place, texture coordinates, a colour, the place within
-/// its shape, the shape's measures, its kind, and a shape's parameters and second colour.
+/// The number of floats per vertex: a position, texture coordinates, a color, the position within
+/// its shape, the shape's measures and kind, and a shape's parameters and second color.
 const FLOATS: usize = 24;
 
-/// How many bytes a vertex is.
+/// The size of a vertex in bytes.
 const STRIDE: u32 = 96;
 
-/// How many blend modes there are, and so pipelines for each effect. [Blend::Custom] is not
-/// one of them: a batch has no pipeline for factors of its own.
+/// The number of built-in blend modes, and so of pipelines per effect. [Blend::Custom] is not
+/// counted, because its pipelines are created when they are first used.
 const BLENDS: usize = 9;
 
 fn blend_index(blend: Blend) -> usize {
@@ -539,17 +559,17 @@ const ALL_BLENDS: [Blend; 9] = [Blend::Replace, Blend::Alpha, Blend::Premultipli
 struct Batch {
     first: u32,
     count: u32,
-    /// Which of the frame's textures.
+    /// The index of the batch's texture among the textures of the frame.
     texture: usize,
     pipeline: usize,
-    /// When using [Blend::Custom], the blend key and blend state resolved lazily in flush.
+    /// The blend state of a batch that uses [Blend::Custom]. Its pipeline is created in `flush`.
     custom_blend: Option<Blend>,
-    /// Which effect, or -1.
+    /// The index of the effect, or -1 for none.
     effect: i32,
     scissor: Option<(u32, u32, u32, u32)>,
 }
 
-/// A texture used this frame with one sampler, and its bind group once it is made.
+/// A texture used this frame with one sampler, and its bind group once it is created.
 struct Used {
     id: u64,
     sampler: usize,
@@ -557,7 +577,7 @@ struct Used {
     group: Option<BindGroup>,
 }
 
-/// What an effect reads beside the batch's own inputs.
+/// An effect or shape program, with its pipelines, uniform buffer and textures.
 struct Effect {
     module: String,
     define: String,
@@ -575,24 +595,25 @@ struct CustomPipeline {
     pipeline: Pipeline,
 }
 
-/// The 2D batch. See the package's notes.
+/// A batch for 2D drawing. The package overview describes coordinates, effects and shapes.
 pub struct Draw2d {
     format: Format,
     samples: u32,
     depth: Option<DepthState>,
     base_shader: Shader,
-    /// The target encodes sRGB, so colours are given to it as linear light.
+    /// Whether the target encodes sRGB, so that colors are passed to it in linear color space.
     linear: bool,
-    /// The linear value of each sRGB byte.
+    /// A table that converts each sRGB byte to a linear value.
     decode: Vec<f32>,
     frame_layout: BindLayout,
     texture_layout: BindLayout,
     frame_buffer: Buffer,
     frame_group: BindGroup,
     white: Texture,
-    /// By filter and addressing: nearest, linear, nearest repeating, linear repeating.
+    /// The samplers by filter and addressing: nearest, linear, nearest repeating, linear
+    /// repeating.
     samplers: Vec<Sampler>,
-    /// The pipelines without an effect by blend mode, then those of each effect.
+    /// The pipelines by blend mode, first those without an effect, then those of each effect.
     pipelines: Vec<Pipeline>,
     custom_pipelines: Vec<CustomPipeline>,
     effects: Vec<Effect>,
@@ -603,7 +624,8 @@ pub struct Draw2d {
     textures: Vec<Used>,
     vertex_buffer: Option<Buffer>,
     index_buffer: Option<Buffer>,
-    /// How many floats and indices the buffers hold of this frame's, and batches drawn.
+    /// The numbers of vertex floats, indices and batches of this frame that are already in the
+    /// buffers or drawn.
     sent_vertices: usize,
     sent_indices: usize,
     drawn: usize,
@@ -614,19 +636,20 @@ pub struct Draw2d {
     sampler: usize,
     effect: i32,
     scissors: Vec<(u32, u32, u32, u32)>,
-    /// The camera as a matrix of two rows: x' = a x + b y + c, y' = d x + e y + f.
+    /// The current transform as a matrix of two rows: x' = a x + b y + c, y' = d x + e y + f.
     view: [f32; 6],
-    /// What the vertices of a shape carry beside the rest: which built-in shape, its
-    /// parameters and its second colour (zero for everything else).
+    /// The index of the built-in shape being drawn, its parameters and its second color, which are
+    /// copied into each vertex. They are zero for everything that is not a shape.
     shape_index: f32,
     shape_params: Vec4,
     shape_aux: Vec4,
-    /// What the next quad of a distance field puts in its vertices' `shape`: an outline's
-    /// width and softness while [Draw2d::field_rect_outlined] draws.
+    /// The outline width and softness copied into the vertices of a distance field while
+    /// [Draw2d::field_rect_outlined] draws it.
     field_shape: Vec4,
 }
 
-/// The attributes of a vertex; whoever makes a pipeline keeps them while it is made.
+/// Returns the attributes of a vertex. The caller must keep the array alive while it creates a
+/// pipeline.
 fn vertex_attrs() -> [VertexAttr; 8] {
     [
         VertexAttr::new(0, VertexFormat::F32x2, 0),
@@ -641,13 +664,14 @@ fn vertex_attrs() -> [VertexAttr; 8] {
 }
 
 impl Draw2d {
-    /// A batch for passes whose colour target has this format ([ebegine::app::App::format]
-    /// for the screen).
+    /// Creates a batch for render passes whose color target has the format `format`. For the
+    /// screen, use [ebegine::app::App::format].
     pub fn new(gpu: &Gpu, format: Format) -> Result<Draw2d, Error> {
         Draw2d::with_desc(gpu, &Draw2dDesc::new(format))
     }
 
-    /// A batch configured by [Draw2dDesc] (multisampling and optional depth/stencil target).
+    /// Creates a batch with the options `desc`, for multisampled passes or passes with a depth
+    /// target.
     pub fn with_desc(gpu: &Gpu, desc: &Draw2dDesc) -> Result<Draw2d, Error> {
         let format = desc.format;
         let samples = if desc.samples > 1 { desc.samples } else { 1 };
@@ -727,9 +751,11 @@ impl Draw2d {
         })
     }
 
-    /// Starts a frame for a target of this size in pixels: forgets what was drawn, and puts
-    /// the blend mode (alpha), the filter (linear), the camera, the scissor and the effect
-    /// back. `time` is what effects see as their time, in seconds.
+    /// Starts a frame for a target of `width` by `height` pixels and discards everything in the
+    /// batch.
+    ///
+    /// It resets the blend mode to alpha and the filter to linear, and removes the camera, the
+    /// scissor rectangle and the effect. `time` is the time in seconds that effects read.
     pub fn begin(&mut self, gpu: &Gpu, width: u32, height: u32, time: f32) {
         self.width = if width > 0 { width } else { 1 };
         self.height = if height > 0 { height } else { 1 };
@@ -753,39 +779,39 @@ impl Draw2d {
         self.view = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     }
 
-    /// The size of the target the frame was begun for, in pixels.
+    /// Returns the size in pixels passed to [Draw2d::begin].
     pub fn size(&self) -> Vec2 {
         Vec2::new(self.width as f32, self.height as f32)
     }
 
-    /// The format of the targets the batch draws to.
+    /// Returns the color format of the targets that the batch draws to.
     pub fn format(&self) -> Format {
         self.format
     }
 
-    /// How many draw calls the frame has come to so far.
+    /// Returns the number of draw calls in the frame so far.
     pub fn batch_count(&self) -> usize {
         self.batches.len()
     }
 
-    /// How many vertices the frame has come to so far.
+    /// Returns the number of vertices in the frame so far.
     pub fn vertex_count(&self) -> usize {
         self.vertices.len() / FLOATS
     }
 
-    /// How what is drawn from now on mixes with what is there, including [Blend::Custom]
-    /// (whose pipeline is cached on first flush).
+    /// Sets the blend mode for everything drawn from now on. The pipeline of a [Blend::Custom]
+    /// mode is created at the first flush that uses it, and then cached.
     pub fn set_blend(&mut self, blend: Blend) {
         self.blend = blend;
     }
 
-    /// How what is drawn mixes with what is there now, as [Draw2d::set_blend] takes it.
+    /// Returns the current blend mode.
     pub fn blend(&self) -> Blend {
         self.blend
     }
 
-    /// How textures drawn from now on are read between their texels, and whether texture
-    /// coordinates past the edge repeat the texture.
+    /// Sets the filter for textures drawn from now on, and whether texture coordinates outside 0
+    /// to 1 repeat the texture.
     pub fn set_filter(&mut self, filter: Filter, repeat: bool) {
         let by_filter = match filter {
             Filter::Nearest => 0,
@@ -794,12 +820,13 @@ impl Draw2d {
         self.sampler = by_filter + if repeat { 2 } else { 0 };
     }
 
-    /// How textures are read now, as [Draw2d::set_filter] takes it.
+    /// Returns the current texture filter and whether textures repeat.
     pub fn filter(&self) -> (Filter, bool) {
         (if self.sampler % 2 == 0 { Filter::Nearest } else { Filter::Linear }, self.sampler >= 2)
     }
 
-    /// Draws from now on as the camera sees the plane, or in pixels again with `None`.
+    /// Sets the camera for everything drawn from now on. With `None`, coordinates are pixels
+    /// again.
     pub fn set_camera(&mut self, camera: Option<Camera2d>) {
         match camera {
             Some(camera) => {
@@ -812,26 +839,28 @@ impl Draw2d {
         }
     }
 
-    /// The matrix that takes units to pixels now, as two rows `[a, b, c, d, e, f]`:
-    /// `x' = a x + b y + c`, `y' = d x + e y + f`. What a camera sets.
+    /// Returns the current transform from drawing units to pixels, which a camera sets. It is a
+    /// matrix of two rows, `[a, b, c, d, e, f]`, where `x' = a x + b y + c` and
+    /// `y' = d x + e y + f`.
     pub fn transform(&self) -> [f32; 6] {
         self.view
     }
 
-    /// Draws from now on through this matrix of two rows ([Draw2d::transform]): a camera
-    /// times a transform of its own, as a UI scales or turns a node and what is in it.
+    /// Sets the transform for everything drawn from now on, in the form that [Draw2d::transform]
+    /// returns. For example, a UI multiplies the camera's transform by a node's own scale and
+    /// rotation.
     pub fn set_transform(&mut self, view: [f32; 6]) {
         self.view = view;
     }
 
-    /// How many pixels one unit is now: the camera's zoom, or 1 without a camera. Text asks
-    /// it, to draw its glyphs at the size they are seen at.
+    /// Returns the number of pixels per drawing unit: the camera's zoom, or 1 without a camera.
+    /// Text uses it to draw its glyphs at their size on the screen.
     pub fn zoom(&self) -> f32 {
         (self.view[0] * self.view[0] + self.view[3] * self.view[3]).sqrt()
     }
 
-    /// Keeps what is drawn from now on to a rectangle of the target, in pixels, and to the
-    /// rectangles pushed before it, until [Draw2d::pop_scissor].
+    /// Clips everything drawn from now on to a rectangle of the target, in pixels, until
+    /// [Draw2d::pop_scissor]. Nested rectangles clip to their intersection.
     pub fn push_scissor(&mut self, rect: Rect) {
         let (mut x0, mut y0) = (rect.x.max(0.0), rect.y.max(0.0));
         let (mut x1, mut y1) = ((rect.x + rect.width).min(self.width as f32), (rect.y + rect.height).min(self.height as f32));
@@ -847,21 +876,22 @@ impl Draw2d {
         self.scissors.push((x0 as u32, y0 as u32, w as u32, h as u32));
     }
 
-    /// Ends the last [Draw2d::push_scissor].
+    /// Removes the rectangle of the last [Draw2d::push_scissor].
     pub fn pop_scissor(&mut self) {
         let _ = self.scissors.pop();
     }
 
-    /// Makes an effect of a module of `library` (see the package's notes). `params_size` is
-    /// the size in bytes of the module's uniform struct, 0 when it has none; `textures` how
-    /// many textures of its own it reads.
+    /// Creates an effect from the module `module` of `library`. The package overview describes the
+    /// function it must have. `params_size` is the size in bytes of the module's uniform struct,
+    /// or 0 for none. `textures` is the number of extra textures that the module declares.
     pub fn effect(&mut self, gpu: &Gpu, library: &mut Library, module: str, params_size: u64, textures: u32) -> Result<EffectId, Error> {
         self.program(gpu, library, module, params_size, textures, "EFFECT")
     }
 
-    /// Makes a shape program of a module of `library`: shapes of its own, drawn with
-    /// [Shape::Custom] while it is set with [Draw2d::set_effect] (see the package's notes).
-    /// `params_size` and `textures` are as an effect's.
+    /// Creates a shape program from the module `module` of `library`. The package overview
+    /// describes its functions. While the program is set with [Draw2d::set_effect],
+    /// [Shape::Custom] draws its shape. `params_size` and `textures` have the same meaning as in
+    /// [Draw2d::effect].
     pub fn shape_program(&mut self, gpu: &Gpu, library: &mut Library, module: str, params_size: u64, textures: u32) -> Result<EffectId, Error> {
         self.program(gpu, library, module, params_size, textures, "SHAPE")
     }
@@ -913,9 +943,9 @@ impl Draw2d {
         Ok(EffectId { index: self.effects.len() - 1 })
     }
 
-    /// Recompiles every effect and shape program whose module lives in `library` (for
-    /// hot-reloading after [Library::changed] returns true). Returns how many effects were
-    /// rebuilt; on any compile error every existing pipeline stays active.
+    /// Compiles every effect and shape program from `library` again and returns the number
+    /// rebuilt. For hot reload, call it after [Library::changed] returns `true`. If any module
+    /// fails to compile, all existing pipelines stay in use.
     pub fn reload(&mut self, gpu: &Gpu, library: &mut Library) -> Result<usize, Error> {
         if !library.has("draw2d") {
             library.add("draw2d", DRAW2D_WGSL);
@@ -965,8 +995,9 @@ impl Draw2d {
         Ok(count)
     }
 
-    /// Writes an effect's uniform struct: `bytes` as WGSL lays the struct out. The effect
-    /// has one copy of it, read by everything drawn with the effect in a frame.
+    /// Writes an effect's uniform struct. `bytes` must have the layout that WGSL gives the struct.
+    /// There is one copy per effect, so everything drawn with the effect in a frame reads the last
+    /// value written.
     pub fn set_effect_params(&mut self, gpu: &Gpu, effect: EffectId, bytes: [u8]) {
         match &self.effects[effect.index].params {
             Some(buffer) => gpu.write_buffer(buffer, 0, bytes),
@@ -974,8 +1005,8 @@ impl Draw2d {
         }
     }
 
-    /// Gives an effect one of its own textures, by its place among them from 0. One not
-    /// given is white.
+    /// Sets one of the effect's extra textures. `slot` is the texture's index, starting at 0. A
+    /// texture that is not set is white.
     pub fn set_effect_texture(&mut self, effect: EffectId, slot: usize, view: &TextureView, filter: Filter, repeat: bool) {
         let by_filter = match filter {
             Filter::Nearest => 0,
@@ -987,7 +1018,7 @@ impl Draw2d {
         }
     }
 
-    /// Draws with an effect from now on, or plainly again with `None`.
+    /// Sets the effect for everything drawn from now on, or removes it with `None`.
     pub fn set_effect(&mut self, effect: Option<EffectId>) {
         self.effect = match effect {
             Some(id) => id.index as i32,
@@ -995,7 +1026,7 @@ impl Draw2d {
         };
     }
 
-    /// A colour as the vertices hold it.
+    /// Converts a color to the form stored in the vertices.
     fn tint(&self, color: Color) -> Vec4 {
         if self.linear {
             Vec4::new(self.decode[color.r as usize], self.decode[color.g as usize], self.decode[color.b as usize], color.a as f32 / 255.0)
@@ -1004,8 +1035,8 @@ impl Draw2d {
         }
     }
 
-    /// The batch what comes next goes into: the last one when nothing changed, else a new
-    /// one. Gives the number the next vertex has.
+    /// Selects the batch for the next vertices: the last one if no state changed, otherwise a new
+    /// one. Returns the index of the next vertex.
     fn batch(&mut self, view: &TextureView) -> u32 {
         let (id, sampler) = (view.id(), self.sampler);
         let mut texture = self.textures.len();
@@ -1075,7 +1106,7 @@ impl Draw2d {
         self.batches[last].count += 3;
     }
 
-    /// Four corners, clockwise from the top left on the screen, as two triangles.
+    /// Adds a quad as two triangles. Its corners are clockwise on the screen from the top left.
     fn quad(&mut self, view: &TextureView, at: [Vec2; 4], uv: [Vec2; 4], colors: [Vec4; 4], local: [Vec2; 4], shape: Vec4, kind: f32) {
         let first = self.batch(view);
         let mut i = 0;
@@ -1087,7 +1118,7 @@ impl Draw2d {
         self.index(first, first + 2, first + 3);
     }
 
-    /// A plain quad of the white texel.
+    /// Adds an untextured quad, which samples the white texel.
     fn plain(&mut self, at: [Vec2; 4], colors: [Vec4; 4]) {
         let white = self.white.view().clone();
         let zero = Vec2::new(0.0, 0.0);
@@ -1095,8 +1126,9 @@ impl Draw2d {
         self.quad(&white, at, [half, half, half, half], colors, [zero, zero, zero, zero], Vec4::new(0.0, 0.0, 0.0, 0.0), 0.0);
     }
 
-    /// A round shape: a quad a pixel bigger than `rect` all round (its edge is soft),
-    /// turned by `angle` about its middle, with the place within the shape at each corner.
+    /// Adds a round shape rotated by `angle` around its center. The quad is one pixel larger than
+    /// `rect` on every side for the anti-aliased edge, and each corner has its position within the
+    /// shape.
     fn round(&mut self, rect: Rect, angle: f32, radius: f32, thickness: f32, kind: f32, color: Color) {
         let white = self.white.view().clone();
         let tint = self.tint(color);
@@ -1117,30 +1149,30 @@ impl Draw2d {
         self.quad(&white, at, [uv, uv, uv, uv], [tint, tint, tint, tint], corners, Vec4::new(half.x, half.y, radius, thickness), kind);
     }
 
-    /// A filled rectangle.
+    /// Draws a filled rectangle.
     pub fn rect(&mut self, rect: Rect, color: Color) {
         let tint = self.tint(color);
         self.plain(corners_of(rect), [tint, tint, tint, tint]);
     }
 
-    /// A rectangle with a colour at each corner, blended between them: top left, top right,
-    /// bottom right, bottom left.
+    /// Draws a rectangle with a color at each corner, interpolated between them: top left, top
+    /// right, bottom right, bottom left.
     pub fn rect_gradient(&mut self, rect: Rect, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color) {
         let colors = [self.tint(top_left), self.tint(top_right), self.tint(bottom_right), self.tint(bottom_left)];
         self.plain(corners_of(rect), colors);
     }
 
-    /// A rectangle that goes from one colour at its top to another at its bottom.
+    /// Draws a rectangle with a vertical gradient from `top` to `bottom`.
     pub fn rect_gradient_v(&mut self, rect: Rect, top: Color, bottom: Color) {
         self.rect_gradient(rect, top, top, bottom, bottom);
     }
 
-    /// A rectangle that goes from one colour at its left to another at its right.
+    /// Draws a rectangle with a horizontal gradient from `left` to `right`.
     pub fn rect_gradient_h(&mut self, rect: Rect, left: Color, right: Color) {
         self.rect_gradient(rect, left, right, right, left);
     }
 
-    /// The outline of a rectangle, `thickness` wide inside its edge.
+    /// Draws the outline of a rectangle, `thickness` wide inside its edge.
     pub fn rect_lines(&mut self, rect: Rect, thickness: f32, color: Color) {
         let t = thickness.min(rect.width * 0.5).min(rect.height * 0.5);
         self.rect(Rect::new(rect.x, rect.y, rect.width, t), color);
@@ -1149,32 +1181,33 @@ impl Draw2d {
         self.rect(Rect::new(rect.x + rect.width - t, rect.y + t, t, rect.height - 2.0 * t), color);
     }
 
-    /// A filled rectangle with round corners of `radius`, its edge smooth.
+    /// Draws a filled rectangle with corners rounded by `radius` and an anti-aliased edge.
     pub fn rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
         self.round(rect, 0.0, radius, 0.0, 1.0, color);
     }
 
-    /// The outline of a rectangle with round corners, `thickness` wide inside its edge.
+    /// Draws the outline of a rectangle with rounded corners, `thickness` wide inside its edge.
     pub fn rounded_rect_lines(&mut self, rect: Rect, radius: f32, thickness: f32, color: Color) {
         self.round(rect, 0.0, radius, thickness, 1.0, color);
     }
 
-    /// A filled circle.
+    /// Draws a filled circle.
     pub fn circle(&mut self, center: Vec2, radius: f32, color: Color) {
         self.round(Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), 0.0, 0.0, 0.0, 2.0, color);
     }
 
-    /// A ring: the outline of a circle, `thickness` wide inside its edge.
+    /// Draws the outline of a circle, `thickness` wide inside its edge.
     pub fn ring(&mut self, center: Vec2, radius: f32, thickness: f32, color: Color) {
         self.round(Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), 0.0, 0.0, thickness, 2.0, color);
     }
 
-    /// A filled ellipse of half-width `rx` and half-height `ry`.
+    /// Draws a filled ellipse with the half-width `rx` and the half-height `ry`.
     pub fn ellipse(&mut self, center: Vec2, rx: f32, ry: f32, color: Color) {
         self.round(Rect::new(center.x - rx, center.y - ry, rx * 2.0, ry * 2.0), 0.0, 0.0, 0.0, 2.0, color);
     }
 
-    /// A line from `a` to `b`, `thickness` wide, with round ends and a smooth edge.
+    /// Draws a straight line from `a` to `b`, `thickness` wide, with round ends and an
+    /// anti-aliased edge.
     pub fn line(&mut self, a: Vec2, b: Vec2, thickness: f32, color: Color) {
         let along = b - a;
         let length = along.length();
@@ -1185,20 +1218,20 @@ impl Draw2d {
         self.round(rect, angle, half, 0.0, 1.0, color);
     }
 
-    /// A filled triangle.
+    /// Draws a filled triangle.
     pub fn triangle(&mut self, a: Vec2, b: Vec2, c: Vec2, color: Color) {
         let tint = self.tint(color);
         self.triangle_gradient(a, b, c, tint, tint, tint);
     }
 
-    /// A triangle with a colour at each corner, as [Draw2d::rect_gradient] blends them.
+    /// Draws a triangle with a color at each corner, interpolated between them.
     pub fn triangle_colors(&mut self, a: Vec2, b: Vec2, c: Vec2, color_a: Color, color_b: Color, color_c: Color) {
         let (ta, tb, tc) = (self.tint(color_a), self.tint(color_b), self.tint(color_c));
         self.triangle_gradient(a, b, c, ta, tb, tc);
     }
 
-    /// Arbitrary indexed 2D triangles (MonoGame `DrawUserIndexedPrimitives` parity), textured
-    /// with `texture` (or plain colour when `None`).
+    /// Draws indexed triangles with any vertices, textured with `texture`, or in their vertex
+    /// colors when it is `None`. It corresponds to MonoGame's `DrawUserIndexedPrimitives`.
     pub fn triangles(&mut self, texture: Option<&TextureView>, vertices: [Vertex2d], indices: [u32]) {
         if vertices.is_empty() || indices.len() < 3 {
             return;
@@ -1222,7 +1255,8 @@ impl Draw2d {
         }
     }
 
-    /// A connected sequence of lines through `points` (optionally closing back to the first).
+    /// Draws connected lines through `points`. When `closed`, a last line connects back to the
+    /// first point.
     pub fn polyline(&mut self, points: [Vec2], thickness: f32, color: Color, closed: bool) {
         if points.len() < 2 {
             return;
@@ -1237,7 +1271,7 @@ impl Draw2d {
         }
     }
 
-    /// A filled convex polygon of `points` in order around its edge.
+    /// Draws a filled convex polygon. `points` are its corners in order around the edge.
     pub fn polygon(&mut self, points: [Vec2], color: Color) {
         if points.len() < 3 {
             return;
@@ -1266,45 +1300,50 @@ impl Draw2d {
         self.index(first, first + 1, first + 2);
     }
 
-    /// A whole texture with its top left corner at `at`, a pixel a texel, multiplied by
-    /// `tint`.
+    /// Draws a whole texture with its top-left corner at `at`, at one pixel per texel, multiplied
+    /// by `tint`.
     pub fn texture(&mut self, view: &TextureView, at: Vec2, tint: Color) {
         let (w, h) = (view.width() as f32, view.height() as f32);
         self.texture_rect(view, Rect::new(0.0, 0.0, w, h), Rect::new(at.x, at.y, w, h), tint);
     }
 
-    /// The part `source` of a texture, in texels, stretched over `dest`. A negative width
-    /// or height of `source` mirrors it.
+    /// Draws the part `source` of a texture, in texels, scaled to fill `dest`. A negative width or
+    /// height of `source` mirrors it.
     pub fn texture_rect(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color) {
         self.texture_pro(view, source, dest, Vec2::new(0.0, 0.0), 0.0, tint);
     }
 
-    /// The part `source` of a texture stretched over a rectangle the size of `dest`, turned
-    /// by `rotation` radians (clockwise on the screen) about the point `origin` of it, which
-    /// is put at `dest`'s corner: with the middle of the rectangle as `origin`, `dest.x`
-    /// and `dest.y` say where the middle goes.
+    /// Draws the part `source` of a texture, in texels, scaled to the size of `dest` and rotated
+    /// by `rotation` radians, clockwise on the screen.
+    ///
+    /// `origin` is the pivot, relative to the top-left corner of the drawn rectangle. The pivot is
+    /// placed at the position of `dest`. To place and rotate an image by its center, set `origin`
+    /// to half the size of `dest`.
     pub fn texture_pro(&mut self, view: &TextureView, source: Rect, dest: Rect, origin: Vec2, rotation: f32, tint: Color) {
         self.textured(view, source, dest, origin, rotation, tint, 0.0);
     }
 
-    /// The part `source` of a texture of one channel ([gpu::Format::R8]) stretched over
-    /// `dest`: each texel says how much of `tint` its pixels get. What glyphs and masks are.
+    /// Draws the part `source` of a single-channel texture ([gpu::Format::R8]) scaled to fill
+    /// `dest`. Each texel is the opacity of `tint` at that place. Use it for glyphs and masks.
     pub fn mask_rect(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color) {
         self.textured(view, source, dest, Vec2::new(0.0, 0.0), 0.0, tint, 3.0);
     }
 
-    /// The part `source` of a signed distance field of one channel ([gpu::Format::R8]: a
-    /// half on the outline, more inside) stretched over `dest`, filled with `tint` and sharp
-    /// however far it is magnified. What big text drawn from small glyphs is.
+    /// Draws the part `source` of a signed distance field scaled to fill `dest` and filled with
+    /// `tint`. The edge stays sharp at any magnification, so large text can be drawn from small
+    /// glyphs. The field has one channel ([gpu::Format::R8]), which is 0.5 on the outline and
+    /// higher inside.
     pub fn field_rect(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color) {
         self.textured(view, source, dest, Vec2::new(0.0, 0.0), 0.0, tint, 4.0);
     }
 
-    /// A distance field as [Draw2d::field_rect] draws it, with an outline in `outline`
-    /// reaching `width` pixels of the field out from its edge and the outer edge fading over
-    /// `softness` pixels of the field: a glyph of [ebegine::text::FIELD_SIZE] pixels has
-    /// [ebegine::text::FIELD_REACH] of them round it. What outlined text and soft shadows
-    /// are ([ebegine::text::Font::draw_decorated]).
+    /// Draws a signed distance field like [Draw2d::field_rect], with an outline in the color
+    /// `outline`. Outlined text and soft shadows use it ([ebegine::text::Font::draw_decorated]).
+    ///
+    /// The outline extends `width` pixels of the field beyond the shape's edge, and its outer edge
+    /// fades over `softness` pixels of the field. The glyph fields of a font are drawn at a size
+    /// of [ebegine::text::FIELD_SIZE] pixels and hold up to [ebegine::text::FIELD_REACH] pixels of
+    /// outline or softness.
     pub fn field_rect_outlined(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color, outline: Color, width: f32, softness: f32) {
         let aux = self.shape_aux;
         self.shape_aux = self.tint(outline);
@@ -1314,9 +1353,9 @@ impl Draw2d {
         self.shape_aux = aux;
     }
 
-    /// The part `source` of a texture stretched over `dest` with its corners cut round,
-    /// `radius` across (half the shorter side at most: a disc of a square): a portrait in a
-    /// round frame. Its edge is smoothed inside `dest`.
+    /// Draws the part `source` of a texture scaled to fill `dest`, with corners rounded by
+    /// `radius`. Use it for a portrait in a round frame. The radius is limited to half the shorter
+    /// side, which makes a circle of a square. The anti-aliased edge lies inside `dest`.
     pub fn texture_rounded(&mut self, view: &TextureView, source: Rect, dest: Rect, radius: f32, tint: Color) {
         let color = self.tint(tint);
         let (w, h) = (view.width() as f32, view.height() as f32);
@@ -1360,9 +1399,9 @@ impl Draw2d {
         self.quad(view, at, [Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)], [color, color, color, color], [zero, zero, zero, zero], shape, kind);
     }
 
-    /// The part `source` of a texture stretched over `dest` as a frame: its corners,
-    /// `border` texels wide and high, keep their size, its edges stretch one way and its
-    /// middle both. For panels and buttons of any size from one small picture.
+    /// Draws the part `source` of a texture as a nine-patch that fills `dest`, for panels and
+    /// buttons of any size from one small image. The corners, `border` texels wide and high, keep
+    /// their size. The edges stretch in one direction and the middle in both.
     pub fn nine_patch(&mut self, view: &TextureView, source: Rect, border: f32, dest: Rect, tint: Color) {
         let b = border.min(dest.width * 0.5).min(dest.height * 0.5);
         let sx = [source.x, source.x + border, source.x + source.width - border, source.x + source.width];
@@ -1384,7 +1423,7 @@ impl Draw2d {
         }
     }
 
-    /// Draws into a pass what was added since the last flush of the frame.
+    /// Draws everything added since the last flush of the frame into a render pass.
     pub fn flush(&mut self, gpu: &Gpu, pass: &RenderPass) {
         if self.drawn == self.batches.len() {
             return;
@@ -1540,7 +1579,7 @@ impl Draw2d {
     }
 }
 
-/// The corners of a rectangle, clockwise from the top left on the screen.
+/// Returns the corners of a rectangle, clockwise on the screen from the top left.
 fn corners_of(rect: Rect) -> [Vec2; 4] {
     [Vec2::new(rect.x, rect.y), Vec2::new(rect.x + rect.width, rect.y), Vec2::new(rect.x + rect.width, rect.y + rect.height), Vec2::new(rect.x, rect.y + rect.height)]
 }

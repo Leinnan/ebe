@@ -1,19 +1,21 @@
-//! Exposure that follows the light: what a camera does when it is carried from a dark
-//! room into the sun.
+//! Automatic exposure (eye adaptation): the exposure adapts to the brightness of the scene, like a
+//! camera that is carried from a dark room into the sun.
 //!
-//! [PostSettings::exposure] is one number, right for one kind of light. A [Meter] finds
-//! it for the light there is: each frame a small pass (`meter`) draws how bright the
-//! scene is into a picture of [METER_WIDTH] by [METER_HEIGHT] texels, each texel the
-//! brightness of the part of the scene it stands for, in stops (powers of two). The
-//! picture comes back from the GPU a few frames later without the frame waiting for it
-//! ([Gpu::read_texture_later]), and what is found in it, on the CPU, is how bright the
-//! scene is taken to be: the mean of its texels in stops, the darkest and the brightest
-//! of them left out ([AutoExposure::darkest], [AutoExposure::brightest]), so that neither
-//! a black corner nor a lamp in view decides, and the middle counting for more than the
-//! edges ([AutoExposure::center]). The exposure then follows what would bring that to
-//! middle grey, faster towards the light than towards the dark, as an eye does.
+//! [PostSettings::exposure] is a fixed number that suits one brightness. A [Meter] computes it for
+//! the current scene in these steps:
 //!
-//! It is the same on every tier, and nothing in it waits for the GPU.
+//! 1. Each frame, a small pass (`meter`) draws the brightness of the scene into an image of
+//!    [METER_WIDTH] by [METER_HEIGHT] texels. Each texel holds the brightness of its part of the
+//!    scene, in stops (powers of two).
+//! 2. The image is read back from the GPU a few frames later, without blocking the frame
+//!    ([Gpu::read_texture_later]).
+//! 3. The CPU averages the texels in stops. It leaves out the darkest and the brightest
+//!    ([AutoExposure::darkest], [AutoExposure::brightest]), so that a black corner or a lamp has no
+//!    effect. The middle of the image has more weight than the edges ([AutoExposure::center]).
+//! 4. The exposure moves toward the value that makes this average middle gray. Like an eye, it
+//!    adapts faster to light than to darkness.
+//!
+//! It works the same on every tier and never waits for the GPU.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -47,67 +49,67 @@ use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachm
 use ebegine::render::{Error, FrameGraph, ViewId};
 use ebegine::shader::Library;
 
-/// Texels across the picture a [Meter] measures the light in.
+/// The width of the image in which a [Meter] measures the brightness, in texels.
 pub const METER_WIDTH: u32 = 64;
-/// Texels down the picture a [Meter] measures the light in.
+/// The height of the image in which a [Meter] measures the brightness, in texels.
 pub const METER_HEIGHT: u32 = 36;
 
 // the stops a meter's picture holds: from this many under a light of 1 to as many over
 const METER_STOPS: f32 = 16.0;
 
-/// How a [Meter] finds the exposure.
+/// The settings with which a [Meter] computes the exposure.
 #[copy]
 pub struct AutoExposure {
-    /// What the measured light is brought to: 0.18, the grey in the middle between black
-    /// and white.
+    /// The brightness that the exposure aims for. The default 0.18 is middle gray, which looks
+    /// halfway between black and white.
     pub grey: f32,
-    /// The least the light is multiplied by, in stops: -3 is an eighth.
+    /// The lowest exposure, in stops. -3 multiplies the light by an eighth.
     pub least: f32,
-    /// The most the light is multiplied by, in stops: 3 is eight times.
+    /// The highest exposure, in stops. 3 multiplies the light by eight.
     pub most: f32,
-    /// Stops added to what is found: for a scene meant to look darker or brighter than a
-    /// camera would have it.
+    /// The exposure compensation: stops added to the computed exposure, for a scene that should
+    /// look darker or brighter than middle gray.
     pub compensation: f32,
-    /// How much darker a dark scene is left than middle grey, 0 to 1: at 0 night is as
-    /// bright as day, at 1 a scene a thousandth as bright as daylight is left about two
-    /// stops darker (the key of Krawczyk, Myszkowski and Seidel, 2005).
+    /// The strength with which dark scenes stay darker than middle gray, 0 to 1. At 0, night looks
+    /// as bright as day. At 1, a scene with a thousandth of the brightness of daylight ends up
+    /// about two stops darker. It uses the key value of Krawczyk, Myszkowski and Seidel (2005).
     pub night: f32,
-    /// The part of the picture, from its darkest texel up, that is left out of the
-    /// measure: 0 to 1.
+    /// The share of the image that is ignored at the dark end, 0 to 1. The darkest texels are
+    /// ignored first.
     pub darkest: f32,
-    /// The part of the picture, from its darkest texel up, past which the brightest are
-    /// left out: `darkest` to 1.
+    /// The share of the image, counted from the darkest texel, above which texels are ignored:
+    /// `darkest` to 1. With 0.95, the brightest 5% are ignored.
     pub brightest: f32,
-    /// How much more the middle of the picture counts than its edges: 0 not at all, 1
-    /// the corners not at all.
+    /// The extra weight of the middle of the image, 0 to 1. At 0 all texels have the same weight,
+    /// and at 1 the corners have none.
     pub center: f32,
-    /// How fast the exposure comes down when the light grows, in stops a second.
+    /// The speed at which the exposure falls when the scene gets brighter, in stops per second.
     pub to_light: f32,
-    /// How fast the exposure comes up when the light goes, in stops a second.
+    /// The speed at which the exposure rises when the scene gets darker, in stops per second.
     pub to_dark: f32,
 }
 
 impl AutoExposure {
-    /// Middle grey, three stops either way, the darker half and the brightest twentieth
-    /// left out, the middle counting for more, three stops a second towards the light and
-    /// one towards the dark.
+    /// Returns the default settings. The exposure aims for middle gray and stays within three stops
+    /// of 0. The darker half and the brightest twentieth of the image are ignored, and the middle
+    /// has more weight. The exposure falls by three stops per second and rises by one.
     pub fn new() -> AutoExposure {
         AutoExposure { grey: 0.18, least: -3.0, most: 3.0, compensation: 0.0, night: 0.0, darkest: 0.5, brightest: 0.95, center: 0.5, to_light: 3.0, to_dark: 1.0 }
     }
 
-    /// The exposure kept between `least` and `most` stops.
+    /// Returns the settings with the exposure limited to `least` to `most` stops.
     pub fn within(self, least: f32, most: f32) -> AutoExposure {
         AutoExposure { least, most, ..self }
     }
 
-    /// The exposure `stops` over what is found.
+    /// Returns the settings with an exposure compensation of `stops`.
     pub fn with_compensation(self, stops: f32) -> AutoExposure {
         AutoExposure { compensation: stops, ..self }
     }
 }
 
-/// How bright each texel of a meter's picture is, in stops: 0 is a light of 1, -1 half of
-/// it. `texels` are the picture's bytes, four a texel.
+/// Returns the brightness of each texel of a meter's image, in stops. 0 is a luminance of 1, and -1
+/// is half of that. `texels` holds the bytes of the image, four per texel.
 pub fn metered_stops(texels: [u8]) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::with_capacity(texels.len() / 4);
     for texel in 0..texels.len() / 4 {
@@ -118,9 +120,9 @@ pub fn metered_stops(texels: [u8]) -> Vec<f32> {
     out
 }
 
-/// How bright a scene is taken to be, in stops: the mean of `stops`, the brightness of
-/// each texel of a picture `width` across, without the darkest and the brightest of them
-/// and with the middle counting for more, as `settings` say.
+/// Returns the average brightness of a scene, in stops. `stops` is the brightness of each texel of
+/// an image that is `width` texels wide. `settings` selects the ignored texels and the weight of
+/// the middle.
 pub fn measured_stops(stops: [f32], width: usize, settings: &AutoExposure) -> f32 {
     if stops.len() == 0 || width == 0 {
         return 0.0;
@@ -167,8 +169,8 @@ fn darker_first(a: &(f32, f32), b: &(f32, f32)) -> Ordering {
     }
 }
 
-/// The exposure, in stops, that brings a scene as bright as `measured` stops to the grey
-/// of `settings`, within what they allow.
+/// Returns the exposure, in stops, that brings a scene with the brightness `measured` to the target
+/// [AutoExposure::grey], within the limits of `settings`. `measured` is in stops.
 pub fn wanted_stops(measured: f32, settings: &AutoExposure) -> f32 {
     let mut grey = settings.grey.max(0.0001);
     if settings.night > 0.0 {
@@ -181,9 +183,9 @@ pub fn wanted_stops(measured: f32, settings: &AutoExposure) -> f32 {
     (grey.max(0.0001).ln() / (2.0f32).ln() - measured + settings.compensation).clamp(settings.least.min(settings.most), settings.most)
 }
 
-/// The exposure, in stops, `dt` seconds after it was `now` on its way to `wanted`: down
-/// by no more than [AutoExposure::to_light] a second, up by no more than
-/// [AutoExposure::to_dark].
+/// Returns the exposure `dt` seconds later, as it moves from `now` toward `wanted`, in stops. It
+/// falls by at most [AutoExposure::to_light] and rises by at most [AutoExposure::to_dark] per
+/// second.
 pub fn followed_stops(now: f32, wanted: f32, dt: f32, settings: &AutoExposure) -> f32 {
     let dt = dt.max(0.0);
     if wanted < now {
@@ -217,9 +219,9 @@ struct MeterView {
     found: bool,
 }
 
-/// Finds the exposure for the light a view has ([AutoExposure]). The picture it measures
-/// each view in is kept in the [FrameGraph] it is given (`meter`, and `meter 1` and so on
-/// for the other views).
+/// Computes the exposure for the brightness of a view ([AutoExposure]). The [FrameGraph] stores the
+/// image in which each view is measured (`meter` for the main view, `meter 1` and so on for the
+/// others).
 pub struct Meter {
     layout: BindLayout,
     pipeline: Pipeline,
@@ -228,8 +230,8 @@ pub struct Meter {
 }
 
 impl Meter {
-    /// What measures the light, whose shader is put together in `library`, which gets the
-    /// module `post_meter`.
+    /// Creates a meter. It composes its shader in `library`, to which it adds the module
+    /// `post_meter`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Meter, Error> {
         let layout = gpu.bind_layout("meter", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::texture(1, 2)].as_slice());
         if !library.has("post_meter") {
@@ -255,13 +257,15 @@ impl Meter {
         Ok(Meter { layout, pipeline, linear: gpu.sampler(&SamplerDesc::linear()), views: Vec::new() })
     }
 
-    /// Measures the light of the view `id` in `scene`, what was drawn of it this frame
-    /// (light, before any exposure), in a pass named `meter` on `encoder`, and gives what
-    /// to multiply that light by now: [PostSettings::exposure] for this frame. `dt` is the
-    /// seconds since the frame before. Once a frame for each view.
+    /// Measures the brightness of the view `id` and returns the exposure for this frame, the factor
+    /// to use as [PostSettings::exposure].
     ///
-    /// It is 1 until the first picture has come back, a few frames in, and then at once
-    /// what that picture asks for; from there on it follows.
+    /// `scene` is the linear color of the view in this frame, before any exposure. The pass on
+    /// `encoder` is named `meter`. `dt` is the time since the previous frame, in seconds. Call it
+    /// once per frame and view.
+    ///
+    /// The result is 1 until the first image has been read back, after a few frames. It then jumps
+    /// to the exposure for that image and adapts gradually from there.
     pub fn measure(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, scene: &Texture, settings: &AutoExposure, dt: f32) -> f32 {
         let mut at = self.views.len();
         for index in 0..self.views.len() {
@@ -336,7 +340,7 @@ impl Meter {
         (2.0f32).powf(kept.stops)
     }
 
-    /// The exposure of the view `id` now, in stops: 0 before anything was measured.
+    /// Returns the current exposure of the view `id`, in stops, or 0 before the first measurement.
     pub fn stops(&self, id: ViewId) -> f32 {
         for view in self.views.iter() {
             if view.index == id.index() {
@@ -346,7 +350,8 @@ impl Meter {
         0.0
     }
 
-    /// Whether a picture of the view `id` has come back yet.
+    /// Returns whether an image of the view `id` has been read back, so that its exposure is
+    /// measured.
     pub fn has_measured(&self, id: ViewId) -> bool {
         for view in self.views.iter() {
             if view.index == id.index() {
@@ -357,8 +362,8 @@ impl Meter {
     }
 }
 
-/// The module `post_meter`: how bright each part of a scene is, in stops, as sixteen bits
-/// over the red and the green of a small picture.
+/// The module `post_meter`, which writes the brightness of each part of a scene into a small image.
+/// The brightness is in stops, as a 16-bit number split between the red and the green channel.
 pub const METER_WGSL: str = "
 struct Meter {
     // one texel of the scene (xy), and how many of them a texel of the picture stands for

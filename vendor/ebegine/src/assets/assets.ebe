@@ -1,4 +1,20 @@
-//! A game's files as bytes, wherever they are kept, and what the engine makes of them.
+//! Loading a game's files as bytes, wherever they are stored, and turning them into images,
+//! textures, glTF documents and shaders.
+//!
+//! Start with these items:
+//!
+//! - [Source]: a list of places to read files from: directories, zip archives (a "pak") and
+//!   files held in memory.
+//! - [Source::resources]: the source for the files that `resources` of `[metadata]` in
+//!   `ebe.toml` lists.
+//! - [Source::texture]: loads an image file, or a KTX2 file with Basis Universal data, as a
+//!   GPU texture.
+//! - [AssetCache]: a cache that loads each file once, decodes in the background, unloads a
+//!   whole level at once, and reloads changed files on the desktop.
+//! - [TypedCache]: the same kind of cache for any type, such as fonts, models or the game's
+//!   own data.
+//! - [BakeManifest] and [bake_manifest]: a build step that processes the files listed in an
+//!   `assets.toml` manifest and can pack them into a pak.
 //!
 //! ```ebe no_run
 //! # use ebegine::app::{App, AppDesc};
@@ -12,42 +28,56 @@
 //! files.shaders(&mut library, "assets/shaders")?;
 //! ```
 //!
-//! A [Source] is a list of places: directories, zip archives (a "pak") and files held in
-//! memory. A file is asked for by its name, a relative path with `/` between the parts, and
-//! comes from the place added last that has it, so a pak added after the game's directory
-//! replaces single files of it. Everything is read as bytes first, so the same calls work
+//! # File names and places
+//!
+//! A file is named by a relative path with `/` between the parts. It is read from the place
+//! added last that has it, so a pak added after the game's directory replaces single files
+//! of that directory. Every file is read as bytes first, so the same calls work on systems
 //! where there are no directories to look in.
 //!
-//! [Source::resources] is where the files `resources` of `[metadata]` in `ebe.toml` names
-//! are: beside the program or in its bundle on the desktop, the project's directory while
-//! developing. In a browser it is the files the build packed with `--preload-file`
-//! (`[native.emscripten] link_args`), which appear under the names they have in the
-//! project; in an iOS app they are in its bundle, and in an Android app inside the app's
-//! package, from where [files] reads them: directories and paks are read through it.
+//! [Source::resources] reads from these places:
+//!
+//! - On the desktop: beside the program or in its bundle, and in the project's directory
+//!   during development.
+//! - In a browser: the files that the build packed with `--preload-file`
+//!   (`[native.emscripten] link_args`), under the names they have in the project.
+//! - In an iOS app: the app's bundle.
+//! - In an Android app: the app's package, read through [files]. Directories and paks are
+//!   read through [files] too.
+//!
+//! # Baking
+//!
+//! [bake_manifest] processes a file only when its SHA-256 digest or its rule's options
+//! changed. It premultiplies alpha in sprites, packs sprite atlases ([pack_atlas]) and
+//! checks shaders. The `ebegine_bake` library adds texture compression to KTX2 (BC7, BC5
+//! and ASTC).
 
 use core::app;
+use core::json;
+use core::ron;
+use core::toml;
 use core::zip;
 use ebegine::files;
-use ebegine::gpu::{Format, Gpu, Texture, TextureDesc, TextureKind};
+use ebegine::gpu::{Caps, Format, Gpu, Texture, TextureDesc, TextureKind};
 use ebegine::gpu;
 use ebegine::shader;
 use ebegine::shader::Library;
 use gfx_core::Image;
 use gltf::Document;
 
-/// Why a file could not be had.
+/// The reason a file could not be loaded.
 pub enum Error {
-    /// No place has a file of this name. The text names the file.
+    /// No place in the source has a file with this name. The text names the file.
     Missing(String),
-    /// The file is there and could not be read.
+    /// The file exists but could not be read.
     Read(String),
-    /// The file was read and is not what it should be: not an image, not a glTF file, not
+    /// The file was read, but its content is not of the expected kind: an image, a glTF file or
     /// UTF-8 text.
     Decode(String),
 }
 
 impl Error {
-    /// What went wrong, with the file's name.
+    /// Returns the error's message, which includes the file's name.
     pub fn message(&self) -> str {
         match self {
             Error::Missing(text) => text.as_str(),
@@ -60,30 +90,31 @@ impl Error {
 /// Options for loading an image into a GPU [gpu::Texture] ([Source::texture_with]).
 #[copy]
 pub struct TextureOptions {
-    /// Image bytes hold sRGB colour values (true for pictures/sprites, false for data/normals).
+    /// The maximum length of the texture's longer side in pixels, or 0 for no limit. A larger
+    /// image is scaled down before upload and keeps its aspect ratio ([fit_size],
+    /// [Image::resized]). KTX2 files keep the mip levels they have.
+    pub max_size: u32,
+    /// Image bytes hold sRGB color values (true for images and sprites, false for data/normals).
     pub srgb: bool,
     /// Generate mipmaps down to 1x1.
     pub mips: bool,
     /// Multiply RGB by alpha before upload for artifact-free filtering with
     /// [ebegine::gpu::Blend::Premultiplied].
     pub premultiply: bool,
-    /// The longest side, in pixels, the texture may have: a larger image is scaled down to
-    /// fit before upload, keeping its shape ([fit_size], [Image::resized]). 0 scales nothing.
-    /// KTX2 files keep the levels they have.
-    pub max_size: u32,
-    /// When the image has transparent pixels, give them the colour of the visible ones near
-    /// them in this many steps of a pixel ([Image::fill_transparent]), so that mipmaps of an
-    /// alpha-tested texture do not fade toward whatever colour those pixels had. 0 is off.
+    /// The number of pixels by which the color of visible pixels is spread into transparent ones
+    /// ([Image::fill_transparent]), or 0 for none. It applies to images with transparent pixels.
+    /// Without it, the mipmaps of an alpha-tested texture blend toward the color stored in the
+    /// transparent pixels.
     pub bleed: u8,
 }
 
 impl TextureOptions {
-    /// Colour texture (sRGB), with mipmaps, straight alpha.
+    /// Color texture (sRGB), with mipmaps, straight alpha.
     pub fn color() -> TextureOptions {
         TextureOptions { srgb: true, mips: true, premultiply: false, max_size: 0, bleed: 0 }
     }
 
-    /// Colour texture (sRGB) with premultiplied alpha, ready for `Blend::Premultiplied`
+    /// Color texture (sRGB) with premultiplied alpha, ready for `Blend::Premultiplied`
     /// sprites without dark filtering fringes.
     pub fn sprite() -> TextureOptions {
         TextureOptions { srgb: true, mips: false, premultiply: true, max_size: 0, bleed: 0 }
@@ -95,23 +126,24 @@ impl TextureOptions {
     }
 }
 
-/// A place files are looked for in.
+/// A place that a source reads files from.
 enum Place {
     /// A directory, by its path.
     Dir(String),
-    /// A zip archive, and whether it is trusted: its entries are read without checking
-    /// their CRC-32 ([zip::Archive::read_unverified]).
+    /// A zip archive, and whether it is trusted. The entries of a trusted archive are read without
+    /// checking their CRC-32 ([zip::Archive::read_unverified]).
     Pak(zip::Archive, bool),
     /// Files given as bytes, by name.
     Memory(Vec<(String, Vec<u8>)>),
 }
 
-/// Where a game's files are read from: directories, paks and memory, the last added first.
+/// A list of places to read a game's files from: directories, zip archives (paks) and memory. The
+/// place added last is searched first.
 pub struct Source {
     places: Vec<Place>,
 }
 
-/// Whether a name can be looked for: relative, and never climbing out of its place.
+/// Returns whether a name is valid: a relative path that does not leave its place through `..`.
 fn sound(name: str) -> bool {
     // a name that ends with `/` is a directory's, which a pak lists among its entries
     if name.is_empty() || name.starts_with("/") || name.ends_with("/") || name.contains("\\") {
@@ -125,7 +157,7 @@ fn sound(name: str) -> bool {
     true
 }
 
-/// A path in a directory.
+/// Returns the path of the file `name` in the directory `dir`.
 fn within(dir: str, name: str) -> String {
     if dir.is_empty() || dir == "." {
         String::from(name)
@@ -136,8 +168,8 @@ fn within(dir: str, name: str) -> String {
     }
 }
 
-/// The name of a file directly in `dir` (itself a name, or empty for the top), or `None`
-/// when `name` is elsewhere or deeper.
+/// Returns the file name of `name` relative to `dir` when the file is directly in `dir`, otherwise
+/// `None`. `dir` is itself a name, or empty for the top directory.
 fn child(dir: str, name: str) -> Option<str> {
     let rest = if dir.is_empty() {
         name
@@ -176,38 +208,40 @@ fn resource_dir() -> String {
 }
 
 impl Source {
-    /// A source with no places yet.
+    /// Creates a source without places.
     pub fn new() -> Source {
         Source { places: Vec::new() }
     }
 
-    /// The files that come with the program: see the package's notes.
+    /// Creates a source of the files that ship with the program. The package overview lists where
+    /// they are read from on each system.
     pub fn resources() -> Source {
         Source::dir(resource_dir().as_str())
     }
 
-    /// The files of one directory.
+    /// Creates a source that reads from one directory.
     pub fn dir(path: str) -> Source {
         let mut source = Source::new();
         source.add_dir(path);
         source
     }
 
-    /// Adds a directory, looked in before the places added earlier.
+    /// Adds a directory, which is searched before the places added earlier.
     pub fn add_dir(&mut self, path: str) {
         self.places.push(Place::Dir(String::from(path)));
     }
 
-    /// Adds the files of a zip archive on disk. The archive is read whole now and its files
-    /// are unpacked as they are asked for.
+    /// Adds the files of a zip archive on disk. The whole archive is read now, and each file is
+    /// decompressed when it is requested.
     pub fn add_pak(&mut self, path: str) -> Result<(), Error> {
         self.add_pak_file(path, false)
     }
 
-    /// [Source::add_pak] for an archive the program made itself, such as the one its build
-    /// packs: its files are read without checking their CRC-32, which costs more than
-    /// unpacking them ([zip::Archive::read_unverified]). Sizes and headers are still
-    /// checked.
+    /// Adds the files of a trusted zip archive, such as one that the game's own build packed.
+    ///
+    /// It works like [Source::add_pak], but files are read without checking their CRC-32
+    /// ([zip::Archive::read_unverified]), because the check takes longer than decompression. Sizes
+    /// and headers are still checked.
     pub fn add_pak_trusted(&mut self, path: str) -> Result<(), Error> {
         self.add_pak_file(path, true)
     }
@@ -226,17 +260,19 @@ impl Source {
         }
     }
 
-    /// Adds a zip archive opened some other way ([zip::Archive::open],
-    /// [zip::Archive::from_ranges], ..). With `trusted` its files are read without checking
-    /// their CRC-32, as [Source::add_pak_trusted] does.
+    /// Adds a zip archive that was opened another way, such as with [zip::Archive::open] or
+    /// [zip::Archive::from_ranges]. When `trusted` is true, files are read without checking their
+    /// CRC-32, as with [Source::add_pak_trusted].
     pub fn add_archive(&mut self, archive: zip::Archive, trusted: bool) {
         self.places.push(Place::Pak(archive, trusted));
     }
 
-    /// Adds the files of a zip archive on disk whose every byte was XOR-ed with `key`
-    /// ([core::zip::xor]), as games hide their paks so they do not open as archives at a
-    /// glance. Seekable APK assets are indexed on Android and read when an entry is
-    /// requested. Paks of Bevy's `bevy_archive_reader` with `obfuscate` on use key `0x55`.
+    /// Adds the files of a zip archive on disk whose bytes were all XORed with `key`
+    /// ([core::zip::xor]). Games use this to keep ordinary tools from opening their paks.
+    ///
+    /// On Android, a seekable APK asset is indexed and its entries are read when they are
+    /// requested. Paks written by Bevy's `bevy_archive_reader` with `obfuscate` enabled use the
+    /// key `0x55`.
     pub fn add_pak_xor(&mut self, path: str, key: u8) -> Result<(), Error> {
         match files::packed_archive(path, key) {
             Some(Ok(archive)) => {
@@ -273,8 +309,8 @@ impl Source {
         }
     }
 
-    /// Adds one file from memory under a name, replacing what the places added earlier have
-    /// under it.
+    /// Adds one file from memory under the name `name`. It replaces a file with the same name in
+    /// the places added earlier.
     pub fn add_memory(&mut self, name: str, bytes: Vec<u8>) {
         let last = self.places.len();
         if last > 0 {
@@ -291,7 +327,7 @@ impl Source {
         self.places.push(Place::Memory(files));
     }
 
-    /// Whether any place has the file.
+    /// Returns whether any place has the file.
     pub fn has(&self, name: str) -> bool {
         if !sound(name) {
             return false;
@@ -309,8 +345,9 @@ impl Source {
         false
     }
 
-    /// The file's path on disk, when a directory is the place that has it: for a library
-    /// that only reads files, and for watching a file change.
+    /// Returns the file's path on disk, or `None` when the place that has the file is not a
+    /// directory. Use it for a library that reads only files on disk, or to watch a file for
+    /// changes.
     pub fn path_of(&self, name: str) -> Option<String> {
         if !sound(name) {
             return None;
@@ -392,8 +429,74 @@ impl Source {
         }
     }
 
-    /// The names of the files directly in a directory (`""` for the top), from every place,
-    /// each once and in order. The names are whole, ready to ask for.
+    /// Reads and deserializes a JSON file into `T`.
+    pub fn json<T>(&self, name: str) -> Result<T, Error> {
+        let text = self.text(name)?;
+        match json::from_str::<T>(text.as_str()) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(Error::Decode(format("{}: {}", name, e))),
+        }
+    }
+
+    /// Reads and deserializes a TOML file into `T`.
+    pub fn toml<T>(&self, name: str) -> Result<T, Error> {
+        let text = self.text(name)?;
+        match toml::from_str::<T>(text.as_str()) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(Error::Decode(format("{}: {}", name, e))),
+        }
+    }
+
+    /// Reads and deserializes a RON file into `T`.
+    pub fn ron<T>(&self, name: str) -> Result<T, Error> {
+        let text = self.text(name)?;
+        match ron::from_str::<T>(text.as_str()) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(Error::Decode(format("{}: {}", name, e))),
+        }
+    }
+
+    /// Returns the names of every file under `dir` at any depth (`""` for the top directory),
+    /// from every place, sorted and without duplicates.
+    pub fn list_recursive(&self, dir: str) -> Vec<String> {
+        let dir = match dir.strip_suffix("/") {
+            Some(without) => without,
+            None => dir,
+        };
+        let mut names: Vec<String> = Vec::new();
+        if !dir.is_empty() && !sound(dir) {
+            return names;
+        }
+        let prefix = if dir.is_empty() { String::new() } else { format("{}/", dir) };
+        for place in self.places.iter() {
+            match place {
+                Place::Dir(root) => {
+                    list_dir_recursive(root.as_str(), dir, &mut names);
+                }
+                Place::Pak(archive, _) => {
+                    for entry in archive.entries().iter() {
+                        if !entry.is_dir() && (prefix.is_empty() || entry.name.as_str().starts_with(prefix.as_str())) {
+                            names.push(entry.name.clone());
+                        }
+                    }
+                }
+                Place::Memory(files) => {
+                    for file in files.iter() {
+                        if prefix.is_empty() || file.0.as_str().starts_with(prefix.as_str()) {
+                            names.push(file.0.clone());
+                        }
+                    }
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Returns the names of the files directly in a directory (`""` for the top directory), from
+    /// every place, sorted and without duplicates. Each name includes the directory, so it can be
+    /// passed to the other methods.
     pub fn list(&self, dir: str) -> Vec<String> {
         let dir = match dir.strip_suffix("/") {
             Some(without) => without,
@@ -440,7 +543,8 @@ impl Source {
         names
     }
 
-    /// The file as an image: PNG, JPEG, BMP, GIF, QOI, TGA and what else SDL_image reads.
+    /// Reads the file as an image: PNG, JPEG, BMP, GIF, QOI, TGA and the other formats that
+    /// SDL_image reads.
     pub fn image(&self, name: str) -> Result<Image, Error> {
         let bytes = self.bytes(name)?;
         match decode_image(bytes.as_slice()) {
@@ -449,16 +553,18 @@ impl Source {
         }
     }
 
-    /// The file as a texture. `srgb` says the image holds colours (pictures do; normal maps
-    /// and masks do not); with `mips` the smaller levels are made too. A KTX2 file keeps
-    /// the levels it has, its Basis data transcoded to what the GPU reads best
+    /// Loads the file as a GPU texture.
+    ///
+    /// Set `srgb` to true when the image holds colors, and to false for normal maps and masks. Set
+    /// `mips` to true to generate mipmaps. A KTX2 file keeps the mip levels it has, and its Basis
+    /// Universal data is transcoded to the best format that the GPU supports
     /// ([texture_from_ktx2]).
     pub fn texture(&self, gpu: &Gpu, name: str, srgb: bool, mips: bool) -> Result<Texture, Error> {
         self.texture_with(gpu, name, &TextureOptions { srgb, mips, ..TextureOptions::color() })
     }
 
-    /// The file as a texture using [TextureOptions]: sRGB, mipmaps, and on the way the
-    /// image scaled down to `max_size`, transparent pixels bled into and alpha premultiplied.
+    /// Loads the file as a GPU texture with the given [TextureOptions], which select sRGB,
+    /// mipmaps, a maximum size, filling of transparent pixels and premultiplied alpha.
     pub fn texture_with(&self, gpu: &Gpu, name: str, options: &TextureOptions) -> Result<Texture, Error> {
         let bytes = self.bytes(name)?;
         if is_ktx2(bytes.as_slice()) {
@@ -476,8 +582,8 @@ impl Source {
         }
     }
 
-    /// The file as a cube texture: an image of the six faces side by side, +X, -X, +Y, -Y,
-    /// +Z and -Z from the left, each a square.
+    /// Loads the file as a cube texture. The image must hold six square faces side by side, in the
+    /// order +X, -X, +Y, -Y, +Z, -Z from the left.
     pub fn cube(&self, gpu: &Gpu, name: str, srgb: bool, mips: bool) -> Result<Texture, Error> {
         let image = self.image(name)?;
         match cube_from_strip(gpu, name, &image, srgb, mips) {
@@ -525,10 +631,11 @@ impl Source {
         document.map_err(|why| Error::Decode(format("{}: {}", name, why)))
     }
 
-    /// Adds every `.wgsl` file directly in a directory to a shader library, each as the
-    /// module of its name without the ending, and says how many. A file a directory on disk
-    /// has is watched by the library ([shader::Library::changed]), so shaders can be edited
-    /// while the game runs.
+    /// Adds every `.wgsl` file directly in a directory to a shader library and returns the number
+    /// of files. Each file becomes a module named after the file without its extension.
+    ///
+    /// The library watches files that are in a directory on disk ([shader::Library::changed]), so
+    /// shaders can be edited while the game runs.
     pub fn shaders(&self, library: &mut Library, dir: str) -> Result<usize, Error> {
         let mut count = 0;
         for name in self.list(dir).iter() {
@@ -553,15 +660,15 @@ impl Source {
     }
 }
 
-/// An image file's bytes decoded: the first level of a KTX2 file, or what [Image::decode]
-/// reads.
+/// Decodes the bytes of an image file: the first level of a KTX2 file, or any format that
+/// [Image::decode] reads.
 fn decode_image(bytes: [u8]) -> Result<Image, String> {
     if is_ktx2(bytes) { image_from_ktx2(bytes) } else { Image::decode(bytes) }
 }
 
-/// The size an image of `width` by `height` is scaled to so that neither side is over
-/// `max_size`, keeping its shape and at least a pixel a side; the same size when it fits or
-/// `max_size` is 0.
+/// Returns the size to scale an image of `width` by `height` to, so that neither side exceeds
+/// `max_size`. The aspect ratio is kept and each side is at least one pixel. Returns the original
+/// size when it fits or when `max_size` is 0.
 ///
 /// ```
 /// use ebegine::assets::fit_size;
@@ -579,9 +686,9 @@ pub fn fit_size(width: i32, height: i32, max_size: u32) -> (i32, i32) {
     (((width as f64 * scale).round() as i32).max(1), ((height as f64 * scale).round() as i32).max(1))
 }
 
-/// A decoded image made ready for upload as `options` say: scaled down to `max_size`,
-/// transparent pixels bled into, alpha premultiplied, in that order. `opaque` says the file
-/// had no alpha channel, so that neither of the last two looks at its pixels.
+/// Prepares a decoded image for upload as `options` specifies. It scales the image down to
+/// `max_size`, fills transparent pixels and premultiplies alpha, in that order. Set `opaque` to
+/// true when the file had no alpha channel, which skips the last two steps.
 pub fn prepare_image(image: Image, opaque: bool, options: &TextureOptions) -> Image {
     let (w, h) = fit_size(image.width, image.height, options.max_size);
     let mut image = if w == image.width && h == image.height { image } else { image.resized(w, h) };
@@ -597,14 +704,14 @@ pub fn prepare_image(image: Image, opaque: bool, options: &TextureOptions) -> Im
     image
 }
 
-/// A texture of an image in memory. `srgb` says the image holds colours; with `mips` the
-/// smaller levels are made too.
+/// Creates a texture from an image in memory. Set `srgb` to true when the image holds colors, and
+/// `mips` to true to generate mipmaps.
 pub fn texture_from_image(gpu: &Gpu, label: str, image: &Image, srgb: bool, mips: bool) -> Texture {
     gpu.texture_from_rgba(label, image.width as u32, image.height as u32, image.pixels.as_slice(), srgb, mips)
 }
 
-/// A cube texture of six images of one square size, in the order +X, -X, +Y, -Y, +Z, -Z.
-/// `None` when they are not that.
+/// Creates a cube texture from six square images of one size, in the order +X, -X, +Y, -Y, +Z, -Z.
+/// Returns `None` when the number, shape or size of the images is wrong.
 pub fn cube_from_faces(gpu: &Gpu, label: str, faces: [Image], srgb: bool, mips: bool) -> Option<Texture> {
     if faces.len() != 6 || faces[0].width < 1 {
         return None;
@@ -635,8 +742,8 @@ pub fn cube_from_faces(gpu: &Gpu, label: str, faces: [Image], srgb: bool, mips: 
     Some(texture)
 }
 
-/// A cube texture of one image that holds the six faces side by side, +X first. `None` when
-/// the image is not six squares wide.
+/// Creates a cube texture from one image that holds the six faces side by side, +X first. Returns
+/// `None` when the image's width is not six times its height.
 pub fn cube_from_strip(gpu: &Gpu, label: str, strip: &Image, srgb: bool, mips: bool) -> Option<Texture> {
     let size = strip.height;
     if size < 1 || strip.width != size * 6 {
@@ -652,4 +759,32 @@ pub fn cube_from_strip(gpu: &Gpu, label: str, strip: &Image, srgb: bool, mips: b
         faces.push(Image::from_rgba(size, size, pixels));
     }
     cube_from_faces(gpu, label, faces.as_slice(), srgb, mips)
+}
+
+fn list_dir_recursive(root: str, dir: str, out: &mut Vec<String>) {
+    let path = if dir.is_empty() { String::from(root) } else { within(root, dir) };
+    let Ok(entries) = files::list_dir(path.as_str()) else {
+        return;
+    };
+    for entry in entries.iter() {
+        let rel = if dir.is_empty() { entry.clone() } else { format("{}/{}", dir, entry) };
+        let full = within(root, rel.as_str());
+        if files::is_file(full.as_str()) {
+            out.push(rel);
+        } else {
+            list_dir_recursive(root, rel.as_str(), out);
+        }
+    }
+}
+
+/// Checks whether a GPU's capabilities (`caps`) support the compressed texture formats required
+/// by an asset archive (`need_astc` for ASTC, `need_bc` for BC7/BC5).
+pub fn check_texture_formats(caps: Caps, need_astc: bool, need_bc: bool) -> Result<(), String> {
+    if need_astc && !caps.astc {
+        return Err(format("GPU lacks required ASTC texture compression (has{}{}{})", if caps.astc { " ASTC" } else { "" }, if caps.bc { " BC" } else { "" }, if caps.astc || caps.bc { "" } else { " none" }));
+    }
+    if need_bc && !caps.bc {
+        return Err(format("GPU lacks required BC texture compression (has{}{}{})", if caps.astc { " ASTC" } else { "" }, if caps.bc { " BC" } else { "" }, if caps.astc || caps.bc { "" } else { " none" }));
+    }
+    Ok(())
 }

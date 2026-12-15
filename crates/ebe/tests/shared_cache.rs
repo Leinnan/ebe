@@ -185,3 +185,84 @@ fn the_cache_is_kept_under_its_size_and_cleaned() {
     assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
     assert!(stderr(&out).contains("compiled native library `fast` (1 file)"), "{}", stderr(&out));
 }
+
+/// Where the compiler that built `root` wrote out the core library, in the scratch cache.
+fn core_copy(s: &Scratch) -> PathBuf {
+    let layout = s.cache().join("v1");
+    let mut copies: Vec<PathBuf> = std::fs::read_dir(&layout)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("compiler-"))
+        .map(|e| e.path().join("core"))
+        .filter(|core| core.is_dir())
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    copies.remove(0)
+}
+
+/// Write over a file of the core library's copy, as an editor that went to a definition
+/// there and was told to save does.
+fn edit(path: &Path, change: impl FnOnce(String) -> String) {
+    let text = change(std::fs::read_to_string(path).unwrap());
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// The core library every project of a compiler reads is the one that compiler has built
+/// in: an edit of the copy in the machine-wide cache was compiled into every program from
+/// then on, and neither `ebe clean` nor `ebe cache clean` undid it.
+#[test]
+fn an_edited_copy_of_the_core_library_is_written_anew() {
+    let s = Scratch::new("core-edit");
+    let one = s.project("one");
+    let out = s.ebe(&one, true, &["run"]);
+    assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
+    s.finish_writing(&one);
+    let core = core_copy(&s);
+    let vec = core.join("vec.ebe");
+    let original = std::fs::read_to_string(&vec).unwrap();
+    assert!(std::fs::metadata(&vec).unwrap().permissions().readonly(), "the core library's files are read-only");
+    assert!(std::fs::metadata(core.join("fs").join("fs.ebe")).unwrap().permissions().readonly());
+
+    // an edit that still compiles and changes what programs do
+    let longer = |text: String| {
+        assert!(text.contains("pub fn len(&self) -> usize {\n        self.len\n"), "vec.ebe changed: adapt this test");
+        text.replace("pub fn len(&self) -> usize {\n        self.len\n", "pub fn len(&self) -> usize {\n        self.len + 40\n")
+    };
+    edit(&vec, longer);
+    let out = s.ebe(&one, true, &["run"]);
+    assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&vec).unwrap(), original);
+    assert!(std::fs::metadata(&vec).unwrap().permissions().readonly());
+    s.finish_writing(&one);
+
+    // one that does not, with a file cut short, one removed and one put beside them
+    edit(&vec, |text| text.replace("pub fn push(&mut self, value: T)", "pub fn push_renamed(&mut self, value: T)"));
+    edit(&core.join("option.ebe"), |_| String::new());
+    std::fs::remove_file(core.join("string.ebe")).unwrap();
+    std::fs::write(core.join("stray.ebe"), "fn broken( {\n").unwrap();
+    let out = s.ebe(&one, true, &["check"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(std::fs::read_to_string(&vec).unwrap(), original);
+    assert!(core.join("string.ebe").is_file() && !core.join("stray.ebe").exists());
+    // another project of the same compiler is as well off
+    let two = s.project("two");
+    let out = s.ebe(&two, true, &["run"]);
+    assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
+    s.finish_writing(&one);
+    s.finish_writing(&two);
+
+    // `ebe cache clean` keeps the copy, which running daemons read, and drops the record
+    // of its files being as they were written: the next start compares every one of them
+    edit(&vec, longer);
+    let out = Command::new(EBE).args(["cache", "clean"]).env("EBE_CACHE_DIR", s.cache()).current_dir(&s.base).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!core.join(".ready").exists(), "`ebe cache clean` leaves no record of the copy being whole");
+    let out = s.ebe(&one, true, &["run"]);
+    assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&vec).unwrap(), original);
+    assert!(core.join(".ready").is_file());
+}

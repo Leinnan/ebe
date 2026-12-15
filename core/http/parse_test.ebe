@@ -32,10 +32,18 @@ fn what_is_not_a_request_head_is_an_error() {
         ("GET / HTTP/1.1\r\nBad Name: x\r\n\r\n", "malformed HTTP: `Bad Name` is not a header name"),
         ("GET / HTTP/1.1\r\nNoColon\r\n\r\n", "malformed HTTP: a header line without `:`: NoColon"),
         ("GET / HTTP/1.1\r\nA: b\r\n folded\r\n\r\n", "malformed HTTP: a header folded over two lines"),
+        // what one reader takes for the end of a line or of the text, and another does not
+        ("GET / HTTP/1.1\r\nA: b\rX-Injected: yes\r\n\r\n", "malformed HTTP: a carriage return without a line feed, or a NUL byte, in a head"),
+        ("GET / HTTP/1.1\r\nA: b\0c\r\n\r\n", "malformed HTTP: a carriage return without a line feed, or a NUL byte, in a head"),
+        ("GET /a\rb HTTP/1.1\r\nA: b\r\n\r\n", "malformed HTTP: a carriage return without a line feed, or a NUL byte, in a head"),
     ];
     for (text, message) in cases {
         assert_eq(head_summary(parse_request_head(text.bytes(), limits)), message);
     }
+    let answer = parse_response_head("HTTP/1.1 302 Found\r\nLocation: /seen\rX-Injected: yes\r\n\r\n".bytes(), limits);
+    assert_eq(format("{}", answer.err().unwrap()), "malformed HTTP: a carriage return without a line feed, or a NUL byte, in a head");
+    // a tab and bytes above ASCII are fine in a value, and lines may end in a bare line feed
+    assert(parse_request_head("GET / HTTP/1.1\nA: b\tc ąę\n\n".bytes(), limits).unwrap().is_some());
     let small = Limits { head_bytes: 16, headers: 1, body_bytes: 4 };
     assert_eq(head_summary(parse_request_head("GET /a-long-path HTTP/1.1\r\n".bytes(), small)), "too large: the head of a request");
     let few = Limits { head_bytes: 100, headers: 1, body_bytes: 4 };

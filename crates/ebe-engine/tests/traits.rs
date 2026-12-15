@@ -864,6 +864,50 @@ fn trait_objects_inside_other_things() {
 }
 
 #[test]
+fn a_dyn_pointer_is_only_made_where_one_is_expected() {
+    let out = errors(
+        r#"
+trait Shape { fn area(&self) -> f64; }
+struct Circle { r: f64 }
+struct Square { side: f64 }
+struct Plain {}
+impl Shape for Circle { fn area(&self) -> f64 { self.r } }
+impl Shape for Square { fn area(&self) -> f64 { self.side } }
+
+fn pick(round: bool) -> Box<dyn Shape> {
+    if round { Box::new(Circle { r: 1.0 }) } else { Box::new(Plain {}) }
+}
+
+fn main() {
+    let circle = Circle { r: 1.0 };
+    let square = Square { side: 2.0 };
+    let alone = if circle.r > 0.5 { &circle } else { &square };
+    let both = match 1 { 0 => Some(&circle), _ => Some(&square) };
+    let array = [&circle, &square];
+    let bad: Option<Box<dyn Shape>> = Some(Box::new(Plain {}));
+    let worse: [&dyn Shape; 2] = [&circle, &Plain {}];
+    let written: Option<Box<dyn Shape>> = Some::<Box<Circle>>(Box::new(Circle { r: 1.0 }));
+    let number: (i32, &dyn Shape) = (1, 2);
+    let fine: (Option<&dyn Shape>, [Box<dyn Shape>; 1]) = (Some(&circle), [Box::new(Square { side: 1.0 })]);
+}
+"#,
+    );
+    assert_contains(&out, ":10: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`");
+    assert_contains(&out, ":16: Error: `if` and `else` have incompatible types: `&Circle` and `&Square`");
+    assert_contains(&out, ":17: Error: match arms have incompatible types: `Option<&Circle>` and `Option<&Square>`");
+    assert_contains(&out, ":18: Error: mismatched types: expected `&Circle`, found `&Square`");
+    assert_contains(&out, ":19: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`");
+    assert_contains(&out, ":20: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`");
+    assert_contains(
+        &out,
+        ":21: Error: mismatched types: expected `Option<Box<dyn Shape>>`, found `Option<Box<Circle>>`",
+    );
+    assert_contains(&out, ":22: Error: mismatched types: expected `&dyn Shape`, found `i32`");
+    assert!(!out.contains(":23:"), "{out}");
+    assert_eq!(out.matches(" Error: ").count(), 8, "{out}");
+}
+
+#[test]
 fn pointers_to_dyn_values_are_not_plain_pointers() {
     let out = errors(
         r#"
@@ -994,4 +1038,75 @@ fn main() {
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert_eq!(out.stdout, "dog\ntrue true true\ntrue\n8 h\n");
+}
+
+/// A bound is followed through as many impls as the type nests, well past the 32 it gave up
+/// at; where it does give up, it says so and does not claim the type lacks the impl.
+#[test]
+fn a_bound_is_followed_through_deeply_nested_impls() {
+    let nested = |levels: usize, inner: &str| format!("{}{inner}{}", "W<".repeat(levels), ">".repeat(levels));
+    let program = |main: &str| {
+        format!(
+            "struct W<T> {{ t: T }}\n\
+             trait Depth {{ fn depth() -> i32; }}\n\
+             impl Depth for i32 {{ fn depth() -> i32 {{ 0 }} }}\n\
+             impl<T: Depth> Depth for W<T> {{ fn depth() -> i32 {{ 1 + T::depth() }} }}\n\
+             type A = {};\ntype B = {};\ntype P = {};\ntype Q = {};\ntype C = {};\n\
+             fn main() {{\n{main}\n}}\n",
+            nested(30, "i32"),
+            nested(30, "A"),
+            nested(100, "i32"),
+            nested(100, "P"),
+            nested(100, "Q"),
+        )
+    };
+    // 60 levels: a type nested more than 64 deep is not instantiated at all
+    let out = common::run(&program("    println(\"{} {}\", A::depth(), B::depth());"));
+    assert_eq!(out.stdout, "30 60\n");
+    let out = common::diagnostics(&program("    println(\"{}\", C::depth());"));
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(out.starts_with("src/main.ebe:11: Error: cannot tell whether `W<W<"), "{out}");
+    assert!(out.ends_with("implements `Depth`: the impls that say so are nested more than 256 levels deep\n"), "{out}");
+    // 34 adapters, each an impl that asks its inner iterator to be one
+    let chain = format!(
+        "fn main() {{\n    let v: Vec<i32> = (0..3){}.collect();\n    println(\"{{}}\", v);\n}}\n",
+        ".map(|x| x + 1)".repeat(34)
+    );
+    assert_eq!(common::run(&chain).stdout, "[34, 35, 36]\n");
+}
+
+/// A full path through a package that is not imported says which `use` is missing, the
+/// same in a signature and in a body.
+#[test]
+fn a_full_path_through_a_package_that_is_not_imported_names_the_use() {
+    let out = common::diagnostics(
+        r#"
+struct S { a: core::sync::Arc<i32> }
+fn pass(a: core::sync::Arc<i32>) -> i32 { 1 }
+fn main() {
+    let a: core::sync::Arc<i32> = core::sync::Arc::new(1);
+    let text = core::json::to_string(&1);
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "src/main.ebe:2: Error: package `core::sync` is not imported; add `use core::sync;`\n\
+         src/main.ebe:3: Error: package `core::sync` is not imported; add `use core::sync;`\n\
+         src/main.ebe:5: Error: package `core::sync` is not imported; add `use core::sync;`\n\
+         src/main.ebe:5: Error: package `core::sync` is not imported; add `use core::sync;`\n\
+         src/main.ebe:6: Error: package `core::json` is not imported; add `use core::json;`\n"
+    );
+    let out = common::run(
+        r#"
+use core::sync;
+struct S { a: core::sync::Arc<i32> }
+fn pass(a: core::sync::Arc<i32>) -> core::sync::Arc<i32> { a }
+fn main() {
+    let s = S { a: core::sync::Arc::new(1) };
+    println("{}", pass(s.a.clone()));
+}
+"#,
+    );
+    assert_eq!(out.stdout, "1\n");
 }

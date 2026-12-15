@@ -8,9 +8,20 @@ pub struct Token {
     pub len: u32,
 }
 
+/// The byte order mark, which a UTF-8 file may start with.
+pub const BYTE_ORDER_MARK: char = '\u{feff}';
+
 pub fn lex(text: &str) -> Vec<Token> {
     let mut lexer = Lexer { bytes: text.as_bytes(), text, pos: 0, after_dot: false };
     let mut tokens = Vec::with_capacity(text.len() / 4 + 8);
+    // The byte order mark (U+FEFF) that some editors, on Windows mostly, start a UTF-8 file
+    // with is white space before the first token: it stays in the tree, where every offset
+    // is one of the file, and is no part of the program. Read as a token of its own it was
+    // "expected an item" at a first line that looked right, the mark being invisible.
+    if text.starts_with(BYTE_ORDER_MARK) {
+        lexer.pos = BYTE_ORDER_MARK.len_utf8();
+        tokens.push(Token { kind: WHITESPACE, len: lexer.pos as u32 });
+    }
     while lexer.pos < lexer.bytes.len() {
         let start = lexer.pos;
         let kind = lexer.next_kind();

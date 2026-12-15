@@ -27,7 +27,7 @@ use ebe_sema::ty::{FloatTy, IntTy, Ty};
 use crate::{BuildProfile, FnConfig, Lanes, OptLevel, UnitFn, body_sig, step_ty};
 use crate::cabi::{self, ArgAbi, CSig, CTarget, CTy, Piece, RetAbi};
 use crate::data::{self, Blob, Target};
-use crate::layout::{Layouts, ptr_size};
+use crate::layout::{Flatten, Layouts, ptr_size};
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     format!("code generation failed: {e}")
@@ -1169,6 +1169,18 @@ impl FnCx<'_, '_, '_> {
                     let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
+                Const::SchemaInfo(ty) => {
+                    let symbol = Instance::SchemaInfo(ty.clone()).symbol(self.unit.env);
+                    let id = self.unit.static_for(&symbol)?;
+                    let gv = self.data_gv(id);
+                    Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
+                }
+                Const::ApiInfo(api_id) => {
+                    let symbol = Instance::ApiInfo(*api_id).symbol(self.unit.env);
+                    let id = self.unit.static_for(&symbol)?;
+                    let gv = self.data_gv(id);
+                    Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
+                }
                 Const::AppInfo(field) => {
                     let symbol = Instance::AppInfo(*field).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
@@ -1177,6 +1189,18 @@ impl FnCx<'_, '_, '_> {
                 }
                 Const::ConstData(def) => {
                     let symbol = Instance::ConstData(*def).symbol(self.unit.env);
+                    let id = self.unit.static_for(&symbol)?;
+                    let gv = self.data_gv(id);
+                    Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
+                }
+                Const::ConstBlock(def, targs) => {
+                    let symbol = Instance::ConstBlock(*def, targs.clone()).symbol(self.unit.env);
+                    let id = self.unit.static_for(&symbol)?;
+                    let gv = self.data_gv(id);
+                    Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
+                }
+                Const::StaticData(def) => {
+                    let symbol = Instance::StaticData(*def).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
                     let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
@@ -1317,6 +1341,31 @@ impl FnCx<'_, '_, '_> {
         })
     }
 
+    /// `a % b` for floats: a call of the C library's `fmod` or `fmodf`, which the core
+    /// library links for `rem_euclid` on every target.
+    fn float_rem(&mut self, a: Value, b: Value) -> Value {
+        let ty = self.b.func.dfg.value_type(a);
+        let symbol = if ty == types::F32 { "fmodf" } else { "fmod" };
+        let id = match self.unit.funcs.get(symbol) {
+            Some(&id) => id,
+            None => {
+                let mut sig = self.unit.module.make_signature();
+                sig.params.extend([AbiParam::new(ty), AbiParam::new(ty)]);
+                sig.returns.push(AbiParam::new(ty));
+                let id = self
+                    .unit
+                    .module
+                    .declare_function(symbol, Linkage::Import, &sig)
+                    .expect("`fmod` is declared with the signature C gives it");
+                self.unit.funcs.insert(symbol.to_string(), id);
+                id
+            }
+        };
+        let callee = self.func_ref(id);
+        let call = self.b.ins().call(callee, &[a, b]);
+        self.b.inst_results(call)[0]
+    }
+
     fn binop(&mut self, op: BinOp, ty: &Ty, a: Value, b: Value) -> Value {
         if let Ty::Float(_) = ty {
             let cmp = |cc| cc;
@@ -1331,14 +1380,10 @@ impl FnCx<'_, '_, '_> {
                 BinOp::Le => self.b.ins().fcmp(cmp(FloatCC::LessThanOrEqual), a, b),
                 BinOp::Gt => self.b.ins().fcmp(cmp(FloatCC::GreaterThan), a, b),
                 BinOp::Ge => self.b.ins().fcmp(cmp(FloatCC::GreaterThanOrEqual), a, b),
-                // `%` and bit operations are rejected for floats by the type checker,
-                // except remainder, which we lower as a - trunc(a / b) * b.
-                BinOp::Rem => {
-                    let q = self.b.ins().fdiv(a, b);
-                    let t = self.b.ins().trunc(q);
-                    let m = self.b.ins().fmul(t, b);
-                    self.b.ins().fsub(a, m)
-                }
+                // Bit operations are rejected for floats by the type checker. The remainder
+                // is C's `fmod`: exact, with the sign of `a`. `a - trunc(a / b) * b` is not,
+                // since the quotient is rounded before it is truncated.
+                BinOp::Rem => self.float_rem(a, b),
                 _ => a,
             };
         }
@@ -2115,6 +2160,14 @@ impl FnCx<'_, '_, '_> {
                     }
                     Callee::TraitFn(..) => {
                         return Err("internal error: a call of a trait method was left undecided".into());
+                    }
+                    Callee::ConstAssert => {
+                        if let Some(t) = target {
+                            self.b.ins().jump(self.blocks[*t as usize], &[]);
+                        } else {
+                            self.b.ins().trap(TrapCode::unwrap_user(1));
+                        }
+                        return Ok(());
                     }
                     Callee::Value(f) | Callee::Ptr(f) => {
                         let Ty::FnPtr(params, fret) = self.op_ty(f) else {

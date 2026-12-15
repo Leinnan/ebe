@@ -1,24 +1,50 @@
-//! CSV, as spreadsheets and Rust's `csv` crate read and write it: records of fields separated
-//! by commas, one record to a line, with fields in `"quotes"` when they hold a comma, a quote
-//! (written twice) or a line break.
+//! CSV reading and writing, for text with one record per line and fields separated by commas.
 //!
-//! A [Reader] goes through the records of a text, the first of which is the headers unless
-//! [Options] say there are none; [records] reads them all at once. A [Writer] puts records
-//! together, quoting only the fields that need it. For a type marked `#[reflect]`,
-//! [from_str] reads every record into a struct, a field for each column of the same name,
-//! and [to_string] writes a slice of structs with the field names as headers.
+//! A field is in double quotes when it contains a comma, a quote or a line break. A quote
+//! inside a quoted field is written twice.
 //!
-//! Reading is as lenient as the `csv` crate: blank lines are skipped, a field may be quoted
-//! in part (`"a"b` is `ab`), a quote that is never closed runs to the end of the text, and a
-//! byte order mark at the start is dropped. Records must have as many fields as the first
-//! one unless the options are `flexible()`. Line breaks may be `\n`, `\r\n` or `\r`.
+//! - [Reader] reads the records of a text one at a time. The first record is the headers,
+//!   unless the [Options] set `no_headers()`.
+//! - [records] reads every record after the headers at once.
+//! - [Writer] builds CSV text from records and quotes only the fields that need it.
+//! - [from_str] reads every record into a struct marked `#[reflect]`, one field per column of
+//!   the same name. [to_string] writes a slice of such structs, with the field names as
+//!   headers.
+//!
+//! ```
+//! use core::csv;
+//!
+//! let mut reader = csv::Reader::new("name,size\nlogo.png,2048\nfont.ttf,51200\n");
+//! let headers = reader.headers()?.clone();
+//! headers.position("size")              // => Some(1)
+//! let first = reader.next_record().unwrap()?;
+//! first.get(0)                          // => Some("logo.png")
+//!
+//! let mut writer = csv::Writer::new();
+//! writer.write_record(["name", "note"].as_slice());
+//! writer.write_record(["logo.png", "red, green"].as_slice());
+//! writer.finish()                       // => "name,note\nlogo.png,\"red, green\"\n"
+//! ```
+//!
+//! ## Lenient reading
+//!
+//! Reading accepts the same loose input as Rust's `csv` crate:
+//!
+//! - Blank lines are skipped.
+//! - A field may be quoted in part: `"a"b` reads as `ab`.
+//! - A quote that is never closed runs to the end of the text.
+//! - A byte order mark at the start is dropped.
+//! - Line breaks may be `\n`, `\r\n` or `\r`.
+//!
+//! Every record must have as many fields as the first one, unless the options are
+//! `flexible()`.
 
 /// Why a text could not be read, or values could not be written.
 pub struct Error {
-    /// What went wrong, in words.
+    /// A description of the failure, for a person to read.
     pub message: String,
-    /// The line of the text where the record that failed starts, from 1; zero when the
-    /// failure is not about a place in the text.
+    /// The line of the text where the record that failed starts, counted from 1. Zero when the
+    /// failure has no position in the text.
     pub line: usize,
 }
 
@@ -95,7 +121,7 @@ impl Options {
         self
     }
 
-    /// The same, trimming the fields `trim` says.
+    /// The same, trimming the fields `trim` specifies.
     pub fn trim(mut self, trim: Trim) -> Options {
         self.trim = trim;
         self
@@ -112,7 +138,8 @@ impl Options {
 pub struct Record {
     /// The fields, in order.
     pub fields: Vec<String>,
-    /// The line where the record starts, from 1; zero for a record not read from a text.
+    /// The line of the text where the record starts, counted from 1. Zero for a record that was not
+    /// read from a text.
     pub line: usize,
 }
 
@@ -186,7 +213,7 @@ impl Reader {
         Reader::with_options(text, Options::new())
     }
 
-    /// A reader of `text` that reads as `options` say.
+    /// A reader of `text` that reads as `options` specifies.
     pub fn with_options(text: str, options: Options) -> Reader {
         let bytes = text.bytes();
         // a byte order mark is not part of the first field
@@ -194,7 +221,7 @@ impl Reader {
         Reader { text, bytes, pos: start, line: 1, options, headers: None, width: None }
     }
 
-    /// The headers: the first record when the options say there are headers, an empty
+    /// The headers: the first record when the options specify headers, an empty
     /// record otherwise or when the text is empty.
     pub fn headers(&mut self) -> Result<&Record, Error> {
         if self.headers.is_none() {
@@ -239,7 +266,7 @@ impl Reader {
         if self.pos < self.bytes.len() { self.bytes[self.pos] } else { 0 }
     }
 
-    /// Step over the line break at the position.
+    /// Steps over the line break at the position.
     fn line_break(&mut self) {
         if self.peek() == b'\r' {
             self.pos += 1;
@@ -283,7 +310,7 @@ impl Reader {
         };
         let mut fields: Vec<String> = Vec::new();
         loop {
-            let field = self.read_field();
+            let field = self.read_field(trim);
             if trim {
                 fields.push(String::from(field.as_str().trim()));
             } else {
@@ -315,34 +342,36 @@ impl Reader {
         Some(Ok(Record { fields, line: start_line }))
     }
 
-    /// One field, up to the delimiter or the end of the line, which are left for the caller.
-    fn read_field(&mut self) -> String {
+    /// A quote starts a quoted part only as the first byte of the field, after blanks when
+    /// the field is trimmed. Anywhere else it is an ordinary byte, so `5" nail` is read
+    /// unchanged. The same holds for a quote after the closing quote.
+    fn read_field(&mut self, trim: bool) -> String {
         let mut out = String::new();
         let delimiter = self.options.delimiter;
         let quote = self.options.quote;
-        loop {
-            if self.at_end() {
-                return out;
-            }
-            let b = self.peek();
-            if b == delimiter || b == b'\n' || b == b'\r' {
-                return out;
-            }
-            if b == quote {
-                self.pos += 1;
-                self.read_quoted(&mut out);
-                continue;
-            }
-            let start = self.pos;
-            while !self.at_end() {
-                let next = self.peek();
-                if next == delimiter || next == quote || next == b'\n' || next == b'\r' {
-                    break;
-                }
+        let start = self.pos;
+        if trim {
+            while !self.at_end() && self.peek() != delimiter && (self.peek() == b' ' || self.peek() == b'\t') {
                 self.pos += 1;
             }
-            out.push_str(self.text.slice(start, self.pos));
         }
+        if !self.at_end() && self.peek() == quote {
+            self.pos += 1;
+            self.read_quoted(&mut out);
+        } else {
+            // the blanks belong to the field: trimming it takes them away
+            self.pos = start;
+        }
+        let rest = self.pos;
+        while !self.at_end() {
+            let next = self.peek();
+            if next == delimiter || next == b'\n' || next == b'\r' {
+                break;
+            }
+            self.pos += 1;
+        }
+        out.push_str(self.text.slice(rest, self.pos));
+        out
     }
 
     /// The rest of a quoted part of a field, after its opening quote, up to and over the
@@ -397,7 +426,7 @@ pub fn records(text: str) -> Result<Vec<Record>, Error> {
     records_with(text, Options::new())
 }
 
-/// Every record of `text` after its headers, read as `options` say.
+/// Every record of `text` after its headers, read as `options` specifies.
 pub fn records_with(text: str, options: Options) -> Result<Vec<Record>, Error> {
     let mut reader = Reader::with_options(text, options);
     let mut out: Vec<Record> = Vec::new();
@@ -410,16 +439,16 @@ pub fn records_with(text: str, options: Options) -> Result<Vec<Record>, Error> {
     }
 }
 
-/// Which fields a [Writer] puts in quotes.
+/// The fields that a [Writer] puts in quotes.
 pub enum QuoteStyle {
-    /// Those that would not read back otherwise: fields with the delimiter, the quote or a
-    /// line break in them, and the empty field of a record of one field.
+    /// Only the fields that need quotes: fields that contain the delimiter, the quote or a line
+    /// break, and the empty field of a record with one field.
     Necessary,
-    /// All of them.
+    /// Every field.
     Always,
-    /// Those that are not numbers, and those that need it.
+    /// The fields that are not numbers, and those that need quotes.
     NonNumeric,
-    /// None, even when the text will not read back as it was.
+    /// No field, even when reading the text again would then produce different fields.
     Never,
 }
 
@@ -435,12 +464,12 @@ pub enum QuoteStyle {
 /// ```
 pub struct Writer {
     out: String,
-    delimiter: u8,
-    quote: u8,
-    style: QuoteStyle,
-    crlf: bool,
     /// How many fields the record being written has so far.
     fields: usize,
+    style: QuoteStyle,
+    delimiter: u8,
+    quote: u8,
+    crlf: bool,
     /// Whether the record so far is one empty field.
     blank: bool,
 }
@@ -464,7 +493,7 @@ impl Writer {
         self
     }
 
-    /// The same, quoting the fields `style` says.
+    /// The same, quoting the fields `style` specifies.
     pub fn quote_style(mut self, style: QuoteStyle) -> Writer {
         self.style = style;
         self
@@ -476,7 +505,7 @@ impl Writer {
         self
     }
 
-    /// Write a whole record.
+    /// Writes a whole record.
     pub fn write_record(&mut self, fields: [str]) {
         for field in fields {
             self.write_field(field);
@@ -484,7 +513,7 @@ impl Writer {
         self.end_record();
     }
 
-    /// Write a whole record of owned text.
+    /// Writes a whole record of owned text.
     pub fn write_strings(&mut self, fields: [String]) {
         for field in fields.iter() {
             self.write_field(field.as_str());
@@ -492,7 +521,7 @@ impl Writer {
         self.end_record();
     }
 
-    /// Write the next field of the record being written.
+    /// Writes the next field of the record being written.
     pub fn write_field(&mut self, field: str) {
         if self.fields > 0 {
             self.out.push_byte(self.delimiter);
@@ -526,7 +555,7 @@ impl Writer {
         self.out.push_byte(self.quote);
     }
 
-    /// End the record being written. A record of one empty field, or of none, is written
+    /// Ends the record being written. A record of one empty field, or of none, is written
     /// `""`, since a blank line would be skipped by reading.
     pub fn end_record(&mut self) {
         if self.fields == 0 || (self.fields == 1 && self.blank) {
@@ -557,7 +586,7 @@ impl Writer {
     }
 }
 
-/// What has been written so far.
+/// The text written so far, as a string slice.
 impl AsStr for Writer {
     fn as_str(&self) -> str {
         self.out.as_str()

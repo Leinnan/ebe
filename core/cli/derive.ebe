@@ -1,5 +1,6 @@
-//! Arguments described by a `#[reflect]` struct, rather than built with [Command] and
-//! [Arg]: [parse] fills in the struct, and [command_of] gives the [Command] it parses with.
+//! Command-line parsing into a `#[reflect]` struct, as an alternative to building a [Command] from
+//! [Arg]s by hand. [parse] parses the arguments and fills in the struct. [command_of] returns the
+//! [Command] that [parse] uses.
 
 use core::path::{Path, PathBuf};
 use core::reflect;
@@ -41,20 +42,25 @@ use core::reflect::{Builder, Field, Kind, TypeInfo, Value, Variant};
 ///
 /// Each field is an argument named after it (`max_count` is `--max-count`), with its `///`
 /// comment as its help:
-/// * a `bool` is a flag, and an integer marked `#[count]` counts how often it is given;
-/// * a field marked `#[positional]` is given by its place, and a `Vec` takes every value
-///   left;
-/// * an `Option` may be left out, a `Vec` may be given many times, and any other field must
-///   be given unless it has a `#[default("..")]` or an `#[env("NAME")]`;
-/// * an enum of unit variants takes one of their names, in kebab-case;
-/// * a field marked `#[subcommand]` whose type is an enum (or an `Option` of one) makes each
-///   variant a subcommand: its record fields, or the fields of the one struct it holds,
-///   are the subcommand's arguments.
+/// * A `bool` is a flag. An integer marked `#[count]` counts how often its flag is given.
+/// * A field marked `#[positional]` takes its value by position. A `Vec` takes all the
+///   remaining values.
+/// * An `Option` can be left out, and a `Vec` can be given several times. Any other field
+///   is required unless it has a `#[default("..")]` or an `#[env("NAME")]`.
+/// * An enum of unit variants takes one of their names, in kebab-case.
+/// * A field marked `#[subcommand]`, whose type is an enum or an `Option` of one, makes
+///   each variant a subcommand. The variant's record fields, or the fields of the one
+///   struct it holds, are the subcommand's arguments. A subcommand replaces the
+///   `#[positional]` fields beside it. So those fields must be optional (an `Option`, a
+///   `Vec`, or a field with a `#[default]`), and the `#[subcommand]` field must be an
+///   `Option`.
 ///
-/// `#[short("x")]`, `#[long("name")]`, `#[help("..")]` and `#[value_name("N")]` adjust an
-/// argument; on the struct, `#[name("..")]`, `#[about("..")]` (or its `///` comment) and
-/// `#[version("..")]` describe the program. Numbers, `char`s, `String`s and `PathBuf`s can be
-/// arguments; a field of another type is a mistake in the program, reported with a panic.
+/// The attributes `#[short("x")]`, `#[long("name")]`, `#[help("..")]` and `#[value_name("N")]`
+/// adjust an argument. On the struct, `#[name("..")]`, `#[about("..")]` (or its `///` comment) and
+/// `#[version("..")]` describe the program.
+///
+/// An argument can be a number, a `char`, a `String` or a `PathBuf`. Panics if a field has another
+/// type.
 pub fn parse<T>(args: [String]) -> Result<T, Error> {
     let info = type_info::<T>();
     let command = command_of::<T>(program_name(info, args).as_str());
@@ -73,7 +79,7 @@ pub fn parse<T>(args: [String]) -> Result<T, Error> {
     }
 }
 
-/// `parse`, and on a mistake, `--help` or `--version`, print what should be printed and
+/// `parse`, and on an error, `--help` or `--version`, print what should be printed and
 /// end the program.
 pub fn parse_or_exit<T>(args: [String]) -> T {
     match parse::<T>(args) {
@@ -93,6 +99,7 @@ pub fn command_of<T>(program: str) -> Command {
     if info.kind == Kind::Enum {
         command = add_variants(command, info, false);
     } else if info.kind == Kind::Struct {
+        check_positionals(info.fields, info);
         for field in info.fields {
             command = add_field(command, field, info);
         }
@@ -158,7 +165,8 @@ fn attr_text(field: Field, name: str) -> Option<str> {
     }
 }
 
-/// What a field holds: the type of one value, and whether it is an `Option` or a `Vec`.
+/// Returns the type of one value of a field, whether the field is an `Option`, and whether it is a
+/// `Vec`.
 fn shape(field: Field) -> (&TypeInfo, bool, bool) {
     let ty = field.ty;
     if ty.kind == Kind::Option {
@@ -236,6 +244,39 @@ fn add_field(command: Command, field: Field, owner: &TypeInfo) -> Command {
     command.arg(arg)
 }
 
+/// Panics for `#[positional]` fields beside a `#[subcommand]` field that could never get a
+/// value. A subcommand replaces the positional arguments, so each positional field must be
+/// optional. A required subcommand allows no positional fields.
+fn check_positionals(fields: [Field], owner: &TypeInfo) {
+    let mut subcommand: Option<Field> = None;
+    for field in fields {
+        if field.attr("subcommand").is_some() {
+            subcommand = Some(field);
+        }
+    }
+    let sub = match subcommand {
+        Some(field) => field,
+        None => return,
+    };
+    let always = sub.ty.kind != Kind::Option;
+    for field in fields {
+        if field.attr("positional").is_none() {
+            continue;
+        }
+        if always {
+            panic("cli::parse: the #[positional] field `{}` of `{}` could never be given, as the #[subcommand] field `{}` is not an `Option`", field.name, owner.name, sub.name);
+        }
+        let (_, optional, many) = shape(field);
+        if !optional && !many && attr_text(field, "default").is_none() {
+            panic(
+                "cli::parse: the #[positional] field `{}` of `{}` has no value when a subcommand is given: make it an `Option` or give it a #[default]",
+                field.name,
+                owner.name,
+            );
+        }
+    }
+}
+
 fn check_supported(inner: &TypeInfo, field: Field, owner: &TypeInfo) {
     let fine = match inner.kind {
         Kind::Bool => true,
@@ -289,10 +330,12 @@ fn variant_command(variant: Variant, owner: &TypeInfo) -> Command {
     let mut command = Command::new(variant_name(variant).as_str());
     command = describe(command, variant.doc, variant.attr("help"));
     if let Some(inner) = holds_struct(variant) {
+        check_positionals(inner.fields, inner);
         for field in inner.fields {
             command = add_field(command, field, inner);
         }
     } else {
+        check_positionals(variant.fields, owner);
         for field in variant.fields {
             command = add_field(command, field, owner);
         }
@@ -312,7 +355,7 @@ fn failed(e: reflect::Error) -> Error {
     Error::new(e.message().as_str())
 }
 
-/// The value of the struct `info` from what the arguments said.
+/// The value of the struct `info` from the parsed arguments.
 fn build(info: &TypeInfo, found: &Matches) -> Result<Value, Error> {
     if info.kind == Kind::Enum {
         return build_subcommand(info, found);
@@ -432,7 +475,7 @@ fn bad(text: str, name: str, why: str) -> Error {
     Error::new(format("invalid value '{}' for '{}': {}", text, name, why).as_str())
 }
 
-/// The value of the type `info` that `text` stands for.
+/// The value of the type `info` that `text` represents.
 fn convert(info: &TypeInfo, name: str, text: str) -> Result<Value, Error> {
     match info.kind {
         Kind::String => lift(Value::from_str(info, text)),

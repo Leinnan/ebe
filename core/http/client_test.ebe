@@ -1,6 +1,6 @@
 // Tests of a `Client` talking to a `Server` on this machine.
 
-use core::io::Read;
+use core::io::{BufReader, Read, Write};
 use core::net::TcpListener;
 use core::thread;
 use core::time::Duration;
@@ -82,7 +82,7 @@ fn redirects_are_followed_up_to_a_limit() -> Result<(), Error> {
     let r = client.send(Request::post(format("{}/go", base).as_str())?.body_str("dropped"))?;
     assert_eq(r.status, 200);
     assert_eq(r.text_body()?, "hello redirected");
-    assert_eq(format("{}", client.get(format("{}/loop", base).as_str()).err().unwrap()), "more than 6 redirects");
+    assert_eq(format("{}", client.get(format("{}/loop", base).as_str()).err().unwrap()), "more than 5 redirects");
     let r = Client::new().max_redirects(0).get(format("{}/go", base).as_str())?;
     assert_eq(r.status, 302);
     assert_eq(r.headers.get("Location"), Some("/hello?name=redirected"));
@@ -139,9 +139,80 @@ fn free_port() -> u16 {
 #[test]
 fn what_a_client_cannot_reach_is_an_error() {
     assert_eq(format("{}", get("https://example.com/").err().unwrap()), "not supported: https needs a connector that speaks TLS, such as `tls::https()` of vendor/tls");
+    assert_eq(format("{}", get("ftp://example.com/file").err().unwrap()), "not supported: unsupported scheme `ftp`");
     assert_eq(format("{}", get("not a url").err().unwrap()), "invalid URL: `not a url` has no scheme such as `https:`");
     match get(format("http://127.0.0.1:{}/", free_port()).as_str()) {
         Err(Error::Io(e)) => assert_eq(e.kind.describe(), "connection refused"),
         _ => panic("connected"),
     }
+}
+
+/// A server of our own that answers every request with the headers it received, unless the
+/// path asks for a redirect whose `Location` has a bare CR or a NUL byte in it.
+fn start_listing_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1", 0).unwrap();
+    let port = listener.port();
+    thread::spawn_with(listener, |listener| {
+        loop {
+            let stream = match listener.accept() {
+                Ok(stream) => stream,
+                Err(_) => return,
+            };
+            let mut connection = BufReader::new(stream);
+            let head = match read_request_head(&mut connection, Limits::standard()) {
+                Ok(Some(head)) => head,
+                _ => continue,
+            };
+            let answer = if head.target.as_str() == "/cr" {
+                String::from("HTTP/1.1 302 Found\r\nLocation: /seen\rX-Injected: yes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else if head.target.as_str() == "/nul" {
+                String::from("HTTP/1.1 302 Found\r\nLocation: /seen\0X-Injected: yes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                let mut seen = format("{}\n", head.target);
+                for header in head.headers.iter() {
+                    seen.push_str(format("{}: {}\n", header.name, header.value).as_str());
+                }
+                format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", seen.len(), seen)
+            };
+            let _ = connection.write_str(answer.as_str());
+        }
+    }).detach();
+    format("http://127.0.0.1:{}", port)
+}
+
+#[test]
+fn a_request_whose_headers_would_split_it_is_not_sent() -> Result<(), Error> {
+    let base = start_listing_server();
+    let client = waiting_client();
+    let listing = format("{}/list", base);
+    let fine = client.send(Request::get(listing.as_str())?.header("X-Note", "a\tb; ąę"))?;
+    assert(fine.text_body()?.as_str().starts_with("/list\n"));
+    assert(fine.text_body()?.as_str().contains("X-Note: a\tb; ąę\n"));
+
+    let values = ["a\r\nX-Injected: yes", "a\nX-Injected: yes", "a\rX-Injected: yes", "a\0b"];
+    for value in values {
+        let e = client.send(Request::get(listing.as_str())?.header("X-Note", value)).err().unwrap();
+        assert_eq(format("{}", e), "malformed HTTP: the value of the header `X-Note` has a line break or a NUL byte in it");
+        let mut added = Request::post(listing.as_str())?.body_str("body");
+        added.headers.add("X-Note", value);
+        assert(request_bytes(&added, "ebe").is_err());
+        // the name the client gives itself is a header too
+        let named = Client::new().user_agent(value).get(listing.as_str());
+        assert_eq(format("{}", named.err().unwrap()), "malformed HTTP: the client's User-Agent has a line break or a NUL byte in it");
+    }
+    let names = ["X-A\r\nX-Injected", "X-A\nX-Injected", "X-A\rX-Injected", "X-A\0", "X A", "X-A:", ""];
+    for name in names {
+        let e = client.send(Request::get(listing.as_str())?.header(name, "v")).err().unwrap();
+        assert(format("{}", e).ends_with("is not a header name"));
+    }
+    let method = Request::to(Method::Other(String::from("GET /other HTTP/1.1\r\nX-Injected: yes\r\n\r\nGET")), listing.as_str())?;
+    assert(format("{}", client.send(method).err().unwrap()).ends_with("is not a method"));
+
+    // a redirect cannot smuggle a header in either: a response whose head has a bare
+    // carriage return or a NUL byte in a value is not taken at all
+    for path in ["/cr", "/nul"] {
+        let e = client.get(format("{}{}", base, path).as_str()).err().unwrap();
+        assert_eq(format("{}", e), "malformed HTTP: a carriage return without a line feed, or a NUL byte, in a head");
+    }
+    Ok(())
 }

@@ -1,23 +1,32 @@
-//! Four numbers worked on at once: [F32x4], [I32x4] and [U32x4] hold four lanes of one
-//! 32-bit type, and arithmetic on them is one instruction of the processor's 128-bit vector
-//! unit (NEON on ARM, SSE on x86-64, simd128 in the browser) for all four lanes.
+//! SIMD (single instruction, multiple data) vectors of four 32-bit lanes, worked on with one
+//! processor instruction for all four lanes.
 //!
-//! Comparisons give a [Mask32x4], a lane of all ones where the lanes compare so and of zeros
-//! where they do not, which `select` uses to pick lanes from two values without branching:
+//! The instructions are those of the processor's 128-bit vector unit: NEON on ARM, SSE on
+//! x86-64, and simd128 in the browser.
+//!
+//! Start with these:
+//!
+//! * [F32x4] holds four `f32` lanes.
+//! * [I32x4] and [U32x4] hold four `i32` or `u32` lanes.
+//! * [Mask32x4] is the result of a comparison. Each lane is all ones where the comparison
+//!   holds and all zeros where it does not.
+//! * [F32x4::select] uses a mask to pick lanes from two values without branching.
 //!
 //! ```
 //! use core::simd::F32x4;
 //!
 //! let v = F32x4::new(-1.0, 2.0, -3.0, 4.0);
+//! (v * F32x4::splat(2.0)).to_array()    // => [-2.0, 4.0, -6.0, 8.0]
 //! let positive = F32x4::select(v.cmp_gt(F32x4::ZERO), v, F32x4::ZERO);
-//! positive.to_array()     // => [0.0, 2.0, 0.0, 4.0]
+//! positive.to_array()                   // => [0.0, 2.0, 0.0, 4.0]
+//! v.reduce_sum()                        // => 2.0
 //! ```
 //!
-//! The lanes are fields named `x`, `y`, `z` and `w`, so a value reads and writes one lane as
-//! any struct does, and reflection, `core::json` and `core::ron` see four plain fields. In
+//! The lanes are fields named `x`, `y`, `z` and `w`, so code reads and writes one lane as it
+//! does any struct field. Reflection, `core::json` and `core::ron` see four plain fields. In
 //! memory a value is four lanes side by side, aligned to 16 bytes.
 //!
-//! Lane arithmetic on integers wraps around, as the vector unit does it, rather than
+//! Lane arithmetic on integers wraps around, as the vector unit computes it, rather than
 //! stopping the program.
 
 /// Four `f32` lanes.
@@ -65,8 +74,9 @@ pub struct U32x4 {
     pub w: u32,
 }
 
-/// What a comparison of four lanes gives: a lane of all ones where it holds, of zeros where
-/// it does not. Other lane values are not made by this package; `select` picks bit by bit.
+/// The result of comparing four lanes. A lane is all ones where the comparison is true and all
+/// zeros where it is false. This package creates no other lane values, but `select` works bit by
+/// bit.
 #[copy]
 #[reflect]
 #[simd]
@@ -161,12 +171,14 @@ impl F32x4 {
         F32x4 { x: self.lane(a), y: self.lane(b), z: self.lane(c), w: self.lane(d) }
     }
 
-    /// The smaller of each pair of lanes; a lane that is NaN gives NaN.
+    /// Returns the smaller value of each pair of lanes. The result is NaN in a lane where either
+    /// input is NaN.
     pub fn min(self, other: F32x4) -> F32x4 {
         simd_min::<F32x4>(self, other)
     }
 
-    /// The larger of each pair of lanes; a lane that is NaN gives NaN.
+    /// Returns the larger value of each pair of lanes. The result is NaN in a lane where either
+    /// input is NaN.
     pub fn max(self, other: F32x4) -> F32x4 {
         simd_max::<F32x4>(self, other)
     }
@@ -212,8 +224,8 @@ impl F32x4 {
         simd_round_even::<F32x4>(self)
     }
 
-    /// The fraction of each lane, with the lane's sign, as `f32::fract` gives it:
-    /// `self - self.trunc()`.
+    /// Returns the fractional part of each lane, with the lane's sign: `self - self.trunc()`.
+    /// `f32::fract` returns the same.
     pub fn fract(self) -> F32x4 {
         self - self.trunc()
     }
@@ -255,7 +267,7 @@ impl F32x4 {
         simd_eq::<F32x4, Mask32x4>(self, other)
     }
 
-    /// Where the lanes differ; a NaN differs from everything.
+    /// Compares each pair of lanes for inequality. NaN is not equal to any value, including NaN.
     pub fn cmp_ne(self, other: F32x4) -> Mask32x4 {
         simd_ne::<F32x4, Mask32x4>(self, other)
     }
@@ -290,14 +302,14 @@ impl F32x4 {
         simd_select::<F32x4, Mask32x4>(mask, a, b)
     }
 
-    /// Each lane converted to an `i32`, its fraction dropped; numbers out of range give the
-    /// largest or smallest `i32`, NaN gives 0.
+    /// Converts each lane to an `i32` and drops the fraction. Numbers out of range become the
+    /// largest or smallest `i32`, and NaN becomes 0.
     pub fn to_i32x4(self) -> I32x4 {
         simd_cast::<F32x4, I32x4>(self)
     }
 
-    /// Each lane converted to a `u32`, its fraction dropped; numbers out of range give 0 or
-    /// the largest `u32`, NaN gives 0.
+    /// Converts each lane to a `u32` and drops the fraction. Numbers out of range become 0 or the
+    /// largest `u32`, and NaN becomes 0.
     pub fn to_u32x4(self) -> U32x4 {
         simd_cast::<F32x4, U32x4>(self)
     }
@@ -436,7 +448,8 @@ impl I32x4 {
         self.max(lo).min(hi)
     }
 
-    /// The size of each lane, without its sign; the smallest `i32` stays as it is.
+    /// Returns the absolute value of each lane. The smallest `i32` has no positive counterpart and
+    /// is returned unchanged.
     pub fn abs(self) -> I32x4 {
         simd_abs::<I32x4>(self)
     }

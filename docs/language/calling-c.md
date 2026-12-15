@@ -1,5 +1,16 @@
 # Calling C
 
+This chapter covers calling C functions from Ebe and Ebe functions from C: `extern "C"`
+blocks, structs passed by value, callbacks, exported functions, closures as callbacks,
+conditional compilation with `#[cfg]`, and variadic functions.
+
+## Declaring C functions
+
+An `extern "C"` block declares functions that C code defines. `#[link(name = "m")]` links
+the C library `libm`. `#[link_name("cos")]` sets the C name of a function whose Ebe name
+differs. Extern functions are unchecked, so they can be called only inside an
+`unchecked` block:
+
 ```ebe
 #[link(name = "m")]
 extern "C" {
@@ -15,10 +26,12 @@ fn main() {
 
 Extern functions may take and return numbers, `bool`, pointers and references.
 
-Structs can cross by value too, exactly as the platform's C compiler passes them, when the
-struct is `#[copy]`, not generic and made only of such scalars, fixed-size arrays of them, or
-other structs of that kind. Its fields are laid out like the C struct with the same fields in
-the same order:
+### Structs by value
+
+A struct can be passed by value too, exactly as the platform's C compiler passes it. The
+struct must be `#[copy]` and not generic. Its fields must be scalars of the kinds above,
+fixed-size arrays of them, or other structs of this kind. The fields are laid out like
+those of a C struct with the same fields in the same order:
 
 ```ebe
 #[copy]
@@ -36,7 +49,7 @@ fn main() {
 
 ## C calling Ebe
 
-A named Ebe function can be handed to C wherever C expects a function pointer. Its type is
+A named Ebe function can be passed to C wherever C expects a function pointer. Its type is
 written `fn(A, B) -> R` in the `extern` declaration:
 
 ```ebe
@@ -56,11 +69,11 @@ fn main() {
 }
 ```
 
-A function C calls can take and return numbers, `bool`, pointers, references and the
-`#[copy]` structs an extern function can pass, and the compiler checks this for every `fn`
-type in an extern signature and for the `fn` fields of a struct whose address is passed.
-Callbacks that pass structs by value are common in C libraries (a ray-cast callback that is
-handed the hit point and normal, a debug-draw table):
+A function that C calls can take and return numbers, `bool`, pointers, references and the
+`#[copy]` structs that an extern function can pass. The compiler checks this for every `fn`
+type in an extern signature, and for the `fn` fields of a struct whose address is passed to
+C. Callbacks that pass structs by value are common in C libraries, such as a ray-cast
+callback that receives the hit point and normal, or a table of debug-draw functions:
 
 ```ebe
 #[copy]
@@ -77,16 +90,17 @@ fn on_hit(point: Vec3, normal: Vec3, _context: *u8) -> f32 {
 }
 ```
 
-A function pointer whose type takes or returns such a struct is called the C way wherever it
-is called, from C or from Ebe: taking the address of an Ebe function of that type gives a
-small entry that receives the arguments as C passes them, and an Ebe call through the pointer
-passes them as C does. So the same pointer can refer to an Ebe function or to a C function
-(the address of an extern function, or one C hands back). Closures and the methods of `dyn`
-values are not affected.
+A function pointer whose type takes or returns such a struct always uses the C calling
+convention, whether C or Ebe calls it. Taking the address of an Ebe function of that type
+produces a small entry function that receives the arguments as C passes them, and an Ebe
+call through the pointer passes the arguments as C does. So the same pointer can refer to
+an Ebe function or to a C function, such as the address of an extern function or a pointer
+that C returned. Closures and the methods of `dyn` values are not affected.
 
 ### Exporting a function by name
 
-`#[export]` gives a function a name C can find it by, the function's own or the one given:
+`#[export]` makes a function visible to C under a symbol name. The name is the function's
+own, or the one given as the argument:
 
 ```ebe
 /// Adds two numbers, for C: `int math_add(int a, int b);`
@@ -101,17 +115,23 @@ pub fn scale(x: f64, by: f64) -> f64 {
 }
 ```
 
-An exported function is free-standing (not a method), not generic, and takes and returns
-numbers, `bool`, pointers and references (not structs by value: C calls it by its name, the
-Ebe way). Its name is its symbol, so it is the program's or library's
-for C code linked in, for the system's loader (`dlsym`, `core::dylib`), and for plugins:
-two exports of one name do not link. A project with a `[lib]` table makes a shared library
-of them (see [*Shared libraries*](../packages-and-native.md#shared-libraries-lib)).
+An exported function must be free-standing (not a method) and not generic. It takes and
+returns numbers, `bool`, pointers and references. It cannot take or return structs by value,
+because C calls it by its name with Ebe's calling convention for structs.
 
-A closure is not a function pointer: it carries its captured variables with it. C libraries
-make room for that with a `void *data` argument they pass back to the callback. Move the
-closure to the heap, pass its address as the data, and register a named function that calls
-it:
+The name becomes the function's symbol in the program or library. C code linked into the
+program, the system's loader (`dlsym`, `core::dylib`) and plugins all find the function by
+that name. Two exports with the same name in one program are an error, and `ebe check`
+reports it at both. A project with a `[lib]` table
+builds a shared library that exports them (see
+[Shared libraries](../packages-and-native/layout.md#shared-libraries-lib)).
+
+## Closures as callbacks
+
+A closure is not a function pointer, because it carries its captured variables with it. C
+libraries make room for such data with a `void *data` argument that they pass back to the
+callback. Move the closure to the heap, pass its address as the data, and register a named
+function that calls it:
 
 ```ebe
 use core::{alloc, dealloc};
@@ -133,41 +153,109 @@ fn listen(f: ||) {
 }
 ```
 
-The closure lives until it is read back out and its room released: `boxed.read();
-dealloc(boxed);`. Do that only once C can no longer call it.
+The closure stays alive until the program reads it back out and frees its memory, with
+`boxed.read(); dealloc(boxed);`. Do that only after C can no longer call it.
 
-C differs between systems. An item marked `#[cfg(os = "macos")]`, `#[cfg(os = "linux")]`,
-`#[cfg(os = "windows")]`, `#[cfg(os = "ios")]` or `#[cfg(os = "android")]` exists only when
-the program is built for that system; `#[cfg(family = "unix")]` (or `#[cfg(unix)]`) covers
-all of them but Windows, and `#[cfg(family = "windows")]` (or `#[cfg(windows)]`) Windows.
-Two more words name what systems share underneath: `#[cfg(apple)]` is macOS and iOS (one
-kernel, one C library, Foundation), and `#[cfg(linux_like)]` is Linux, Android and the
-browser (the Linux kernel's interfaces); `os = "macos"` and `os = "linux"` are false on a
-phone (see [*Building for iPhone and Android*](../mobile.md)). `arch = "aarch64"` or
-`arch = "x86_64"` narrows an item to a processor, so two declarations of the same name can
-stand side by side. Questions side by side must all hold; `not(..)`, `any(..)` and `all(..)`
-combine them otherwise, as in `#[cfg(any(os = "linux", os = "windows"))]`, and
-`feature = ".."` asks about a feature of the package's `ebe.toml` (see
-[*Features*](../packages-and-native.md#features-features)). `#[cfg]` goes on items, the items
-of an `impl` or a trait, `use` declarations, struct fields and enum variants. A program built for the browser
-(`ebe build --target wasm32-emscripten`) is `os = "linux"`, `family = "unix"`, since
-Emscripten's C library is musl's, and `arch = "wasm32"`, which is how code tells it apart:
+## Conditional compilation with `#[cfg]`
+
+C libraries differ between systems. An item marked `#[cfg(..)]` exists only when the
+program is built for a target that matches the predicate. `#[cfg]` can go on items, on the
+items of an `impl` or a trait, on `use` declarations, on struct fields and on enum
+variants. Inside a function body it can go on a statement, a match arm and a field of a
+struct literal (see [below](#cfg-inside-a-function-body)).
+
+| Predicate | True when the program is built for |
+|---|---|
+| `os = "macos"` | macOS |
+| `os = "linux"` | Linux, and the browser |
+| `os = "windows"` | Windows |
+| `os = "ios"` | iOS |
+| `os = "android"` | Android |
+| `family = "unix"`, or `unix` | every system except Windows |
+| `family = "windows"`, or `windows` | Windows |
+| `apple` | macOS and iOS, which share one kernel, one C library and Foundation |
+| `linux_like` | Linux, Android and the browser, which share the Linux kernel's interfaces |
+| `arch = "aarch64"` | arm64 processors |
+| `arch = "x86_64"` | x86-64 processors |
+| `arch = "wasm32"` | WebAssembly, in the browser |
+| `feature = "name"` | a build with that feature of the package's `ebe.toml` turned on (see [Features](../packages-and-native/dependencies.md#features-features)) |
+
+* `os = "macos"` and `os = "linux"` are false on a phone (see
+  [Building for iPhone and Android](../mobile.md)).
+* Several predicates in one `#[cfg]` must all hold. `not(..)`, `any(..)` and `all(..)`
+  combine predicates in other ways, as in `#[cfg(any(os = "linux", os = "windows"))]`.
+* A value that the compiler does not know, such as `os = "freebsd"`, is an error, and so is
+  a feature that the package's `ebe.toml` does not declare. So a misspelling does not
+  silently leave code out.
+* Two declarations of the same name can stand side by side when their predicates select
+  different targets:
+
+  ```ebe
+  #[cfg(os = "macos")]
+  const CLOCK_MONOTONIC: i32 = 6;
+
+  #[cfg(os = "linux")]
+  const CLOCK_MONOTONIC: i32 = 1;
+  ```
+
+A program built for the browser (`ebe build --target wasm32-emscripten`) is
+`os = "linux"` and `family = "unix"`, because Emscripten's C library is based on musl, a
+Linux C library. Code tells the browser apart with `arch = "wasm32"`.
+
+In WebAssembly, a pointer and a `usize` take four bytes, as `size_t` does, and so does C's
+`long`. Where the browser matters, declare a C `long` as `isize`, not `i64`.
+
+### `#[cfg]` inside a function body
+
+Code that uses a conditional field or variant can be conditional too:
 
 ```ebe
-#[cfg(os = "macos")]
-const CLOCK_MONOTONIC: i32 = 6;
+struct Game {
+    score: i32,
+    #[cfg(os = "windows")]
+    window: usize,
+}
 
-#[cfg(os = "linux")]
-const CLOCK_MONOTONIC: i32 = 1;
+enum Event {
+    Tick,
+    #[cfg(os = "windows")]
+    Resized(usize),
+}
+
+fn handle(event: Event) -> Game {
+    let mut game = Game {
+        score: 0,
+        #[cfg(os = "windows")]
+        window: 0,
+    };
+    match event {
+        Event::Tick => game.score += 1,
+        #[cfg(os = "windows")]
+        Event::Resized(size) => game.window = size,
+    }
+    #[cfg(os = "windows")]
+    println("window {}", game.window);
+    game
+}
+
+fn main() {
+    println("{}", handle(Event::Tick).score);
+}
 ```
 
-In WebAssembly a pointer and a `usize` take four bytes, as `size_t` does, and C's `long` too:
-declare a C `long` as `isize`, not `i64`, where the browser matters.
+* The compiler does not check code that is left out, as with items.
+* A statement that is left out declares nothing. A variable from a `let` under `#[cfg]`
+  exists only for the statements under the same `#[cfg]`.
+* The expression that is the value of a block cannot be conditional.
+* `#[cfg]` is the only attribute allowed in these places.
 
-A C function that takes more arguments than it names, such as `printf` or `fcntl`, is
-declared with `...` after its named parameters. The extra arguments are integers of 32 bits
-or more and pointers, passed as C passes them; a smaller integer is converted with `as i32`
-first, as C would do it:
+## Variadic functions
+
+A variadic C function, such as `printf` or `fcntl`, takes more arguments than it names.
+Declare it with `...` after its named parameters. The extra arguments can be integers of
+32 bits or more, floats and pointers, and they are passed as C passes them. An `f32` is
+passed as a `double`, as in C. Convert a smaller integer with `as i32` first, which C does
+on its own:
 
 ```ebe
 extern "C" {
@@ -181,7 +269,10 @@ fn main() {
 }
 ```
 
-Not supported: floating-point extra arguments, enums, `str`, slices and bare arrays in extern
-signatures, and `#[export]` functions that take or return structs (pass a pointer instead).
-Struct passing is implemented for arm64 (macOS, Linux), x86-64 (macOS, Linux, Windows) and,
-with the LLVM backend, WebAssembly.
+## What is not supported
+
+* Enums, `str`, slices and bare arrays in extern signatures.
+* `#[export]` functions that take or return structs. Pass a pointer instead.
+
+Passing structs by value is implemented for arm64 (macOS, Linux), for x86-64 (macOS, Linux,
+Windows) and, with the LLVM backend, for WebAssembly.

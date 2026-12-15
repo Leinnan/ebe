@@ -8,7 +8,7 @@ Rust source with the package, under an API shaped like the Rust crate's.
 
 ```toml
 [dependencies]
-iroh = { path = "../../vendor/iroh" }
+iroh = { vendor = true }
 ```
 
 ```rust
@@ -59,7 +59,7 @@ ticket, `ebe run -- connect <ticket>` dials it.
 
 The package is built from the Rust sources in `native/iroh-c-ffi` the first time a project
 that uses it is built, through `[native.desktop.cargo]` (see *Rust libraries through
-`cargo`* in `docs/packages-and-native.md`). That needs Rust (https://rustup.rs) and, the
+`cargo`* in `docs/packages-and-native/native.md`). That needs Rust (https://rustup.rs) and, the
 first time, the crates iroh depends on from crates.io; it takes a minute or more, and the
 static library is about 75 MB (what a program keeps of it is much less). The system
 libraries it needs are those `rustc` reports, so there is nothing else to install.

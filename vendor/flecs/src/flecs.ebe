@@ -1,6 +1,64 @@
-//! Flecs for Ebe. Store typed data and tags on entities, iterate archetype batches, and run
-//! systems in the update pipeline. A [World] owns its Flecs objects and stays on its
-//! creating thread. Parallel systems access the rows Flecs assigns to their callback.
+//! Bindings to Flecs, an entity component system (ECS) written in C, with typed components,
+//! batch queries, update systems, relationships and observers.
+//!
+//! The package wraps Flecs 4.2.0 and compiles its C source with the program, so no installed
+//! Flecs library is needed. Flecs stores entities in archetype tables, where each table holds
+//! the entities that have exactly the same set of components.
+//!
+//! Start with these:
+//!
+//! - [World]: owns the Flecs world and everything registered in it. [World::component]
+//!   registers a component type, [World::tag] registers a marker type without data, and
+//!   [World::spawn] creates an [Entity].
+//! - [World::set], [World::get] and [World::add_tag]: write and read one entity's data.
+//! - [World::query] and [World::for_each_batch]: visit the matching entities one archetype
+//!   table at a time, as a [Batch] of columns.
+//! - [World::add_system] and [World::progress]: register a function in the update pipeline
+//!   and run one update.
+//! - [World::observe]: call a function when a component is added, set or removed.
+//!
+//! ```ebe
+//! use flecs::{Cache, World};
+//!
+//! #[copy]
+//! struct Position { x: f32 }
+//! struct Moving {}
+//!
+//! let mut world = World::new()?;
+//! let position = unchecked { world.component::<Position>()? };
+//! let moving = world.tag::<Moving>()?;
+//! let entity = world.spawn()?;
+//! world.set(entity, position, Position { x: 1.0 })?;
+//! world.add_tag(entity, moving)?;
+//!
+//! let movers = world.query([position.write(), moving.with()].as_slice(), Cache::Cached)?;
+//! world.for_each_batch(movers, |batch| {
+//!     let positions = unchecked { batch.write::<Position>(0) };
+//!     for i in 0..positions.len() {
+//!         positions[i].x += 2.0;
+//!     }
+//! })?;
+//! world.get(entity, position).unwrap().x      // => 3.0
+//! ```
+//!
+//! A [World] stays on the thread that created it. Component types must be copyable,
+//! nonempty and valid when all their bytes are zero, without references or pointers, because
+//! Flecs moves their bytes without running Ebe code. That is why `World::component` is an
+//! `unchecked` function.
+//!
+//! ## Systems and threads
+//!
+//! [World::set_threads] sets the number of threads that run the pipeline. A system added with
+//! `parallel` set to `true` receives separate batches on several threads and may write only
+//! the columns it declared. Make structural changes, such as spawning entities or adding
+//! components, between updates on the owning thread. In the browser the pipeline runs on one
+//! thread.
+//!
+//! ## Relationships
+//!
+//! [World::set_parent] uses Flecs's `ChildOf` relationship, so deleting a parent deletes its
+//! descendants. [World::relate] links two entities through a relationship named by a [Tag],
+//! and an entity can have several targets for one relationship.
 
 use core::sync::Atomic;
 
@@ -72,7 +130,7 @@ impl !Send for World {}
 impl !Sync for World {}
 
 impl World {
-    /// Start an empty world with the default update pipeline and one execution thread.
+    /// Starts an empty world with the default update pipeline and one execution thread.
     pub fn new() -> Result<World, Error> {
         let native = unchecked { ebe_flecs_open() };
         if unchecked { native.is_null() } {
@@ -109,7 +167,7 @@ impl World {
         if self.is_alive(entity) { Ok(entity.id) } else { Err(Error::DeadOrForeignEntity) }
     }
 
-    /// Register a data type and return its handle. Repeated registration returns the
+    /// Registers a data type and returns its handle. Repeated registration returns the
     /// existing component. T must be copyable, nonempty, free of references and pointers,
     /// valid with all bytes zero, and aligned no more strictly than C allocations. Flecs copies and relocates its bytes without Ebe hooks.
     pub unchecked fn component<T>(&mut self) -> Result<Component<T>, Error> {
@@ -131,7 +189,7 @@ impl World {
         Ok(Component { owner: self.owner, id })
     }
 
-    /// Register a marker keyed by its Ebe type. Only the marker's identity is used.
+    /// Registers a marker keyed by its Ebe type. Only the marker's identity is used.
     pub fn tag<T>(&mut self) -> Result<Tag, Error> {
         self.idle()?;
         let key = type_id::<T>();
@@ -146,7 +204,7 @@ impl World {
         Ok(Tag { owner: self.owner, id })
     }
 
-    /// Spawn an entity with no components.
+    /// Spawns an entity with no components.
     pub fn spawn(&mut self) -> Result<Entity, Error> {
         self.idle()?;
         let id = unchecked { ecs_new(self.native) };
@@ -158,7 +216,7 @@ impl World {
         !self.busy && entity.owner == self.owner && unchecked { ecs_is_alive(self.native, entity.id) }
     }
 
-    /// Despawn an entity, including its descendants.
+    /// Despawns an entity, including its descendants.
     pub fn despawn(&mut self, entity: Entity) -> Result<(), Error> {
         self.idle()?;
         let id = self.live_id(entity)?;
@@ -170,7 +228,7 @@ impl World {
         Ok(())
     }
 
-    /// Copy out a component value, if present and both handles belong to this world.
+    /// Copies out a component value, if present and both handles belong to this world.
     pub fn get<T>(&self, entity: Entity, component: Component<T>) -> Option<T> {
         if component.owner != self.owner || !self.is_alive(entity) {
             return None;
@@ -197,7 +255,7 @@ impl World {
         self.has_id(entity, component.owner, component.id)
     }
 
-    /// Remove a component. Removing an absent component succeeds.
+    /// Removes a component. Removing an absent component succeeds.
     pub fn remove<T>(&mut self, entity: Entity, component: Component<T>) -> Result<(), Error> {
         self.remove_id(entity, component.owner, component.id)
     }
@@ -207,7 +265,7 @@ impl World {
         self.has_id(entity, tag.owner, tag.id)
     }
 
-    /// Add a marker to an entity.
+    /// Adds a marker to an entity.
     pub fn add_tag(&mut self, entity: Entity, tag: Tag) -> Result<(), Error> {
         self.idle()?;
         self.owns(tag.owner)?;
@@ -220,7 +278,7 @@ impl World {
         Ok(())
     }
 
-    /// Remove a marker. Removing an absent marker succeeds.
+    /// Removes a marker. Removing an absent marker succeeds.
     pub fn remove_tag(&mut self, entity: Entity, tag: Tag) -> Result<(), Error> {
         self.remove_id(entity, tag.owner, tag.id)
     }
@@ -241,7 +299,7 @@ impl World {
         Ok(())
     }
 
-    /// Read the parent of a live entity.
+    /// Reads the parent of a live entity.
     pub fn parent(&self, child: Entity) -> Option<Entity> {
         let id = self.live_id(child).ok()?;
         let parent = unchecked { ecs_get_parent(self.native, id) };
@@ -271,7 +329,7 @@ impl World {
         Ok(())
     }
 
-    /// Collect the direct children of an entity in Flecs iteration order.
+    /// Collects the direct children of an entity in Flecs iteration order.
     pub fn children(&self, parent: Entity) -> Result<Vec<Entity>, Error> {
         self.idle()?;
         let id = self.live_id(parent)?;
@@ -283,12 +341,12 @@ impl World {
         Ok(entities)
     }
 
-    /// Add a custom relationship from source to target. A source may have multiple targets.
+    /// Adds a custom relationship from source to target. A source may have multiple targets.
     pub fn relate(&mut self, source: Entity, relationship: Tag, target: Entity) -> Result<(), Error> {
         self.set_pair(source, relationship, target, true)
     }
 
-    /// Remove one custom relationship pair.
+    /// Removes one custom relationship pair.
     pub fn unrelate(&mut self, source: Entity, relationship: Tag, target: Entity) -> Result<(), Error> {
         self.set_pair(source, relationship, target, false)
     }
@@ -306,7 +364,7 @@ impl World {
         Ok(())
     }
 
-    /// Collect the live targets of the source's custom relationship.
+    /// Collects the live targets of the source's custom relationship.
     pub fn targets(&self, source: Entity, relationship: Tag) -> Result<Vec<Entity>, Error> {
         self.idle()?;
         self.owns(relationship.owner)?;

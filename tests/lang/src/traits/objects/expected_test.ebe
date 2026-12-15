@@ -1,0 +1,185 @@
+//! A pointer to a value becomes a pointer to a `dyn` value where one is expected inside
+//! something else: in a constructor, in an array or a tuple, as the result of a function
+//! through its `if`s and `match`es.
+
+trait Area {
+    fn area(&self) -> f64;
+}
+
+struct Disc { r: f64 }
+struct Tile { side: f64 }
+
+impl Area for Disc {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+}
+impl Area for Tile {
+    fn area(&self) -> f64 { self.side * self.side }
+}
+impl Area for i32 {
+    fn area(&self) -> f64 { *self as f64 }
+}
+
+fn pick_box(round: bool) -> Box<dyn Area> {
+    if round { Box::new(Disc { r: 1.0 }) } else { Box::new(Tile { side: 2.0 }) }
+}
+
+fn pick_match(n: i32) -> Box<dyn Area> {
+    match n {
+        0 => Box::new(Disc { r: 1.0 }),
+        1 => {
+            let side = 3.0;
+            Box::new(Tile { side })
+        }
+        _ => Box::new(Tile { side: 2.0 }),
+    }
+}
+
+fn pick_ref(disc: &Disc, tile: &Tile, n: i32) -> &dyn Area {
+    if n == 0 {
+        disc
+    } else if n == 1 {
+        tile
+    } else {
+        match n { 2 => disc, _ => tile }
+    }
+}
+
+fn maybe(n: i32) -> Option<Box<dyn Area>> {
+    if n > 5 {
+        return Some(Box::new(Tile { side: 3.0 }));
+    }
+    match n {
+        0 => Some(Box::new(Disc { r: 1.0 })),
+        1 => None,
+        _ => Some(Box::new(Tile { side: 2.0 })),
+    }
+}
+
+fn checked(n: i32) -> Result<Box<dyn Area>, String> {
+    if n < 0 { Err(String::from("negative")) } else { Ok(Box::new(Tile { side: n as f64 })) }
+}
+
+enum Slot {
+    Empty,
+    Held(Box<dyn Area>),
+    Seen { what: &dyn Area, times: i32 },
+}
+
+struct Stage {
+    extra: Option<Box<dyn Area>>,
+    refs: [&dyn Area; 2],
+    pair: (i32, Box<dyn Area>),
+}
+
+struct Holder<T> {
+    inner: T,
+}
+
+fn slot_area(slot: &Slot) -> f64 {
+    match slot {
+        Slot::Empty => 0.0,
+        Slot::Held(held) => held.area(),
+        Slot::Seen { what, times } => what.area() * (*times as f64),
+    }
+}
+
+#[test]
+fn a_dyn_pointer_is_expected_through_the_result_of_a_function() {
+    assert_eq(pick_box(true).area(), 3.0);
+    assert_eq(pick_box(false).area(), 4.0);
+    assert_eq(pick_match(0).area(), 3.0);
+    assert_eq(pick_match(1).area(), 9.0);
+    assert_eq(pick_match(7).area(), 4.0);
+    let disc = Disc { r: 2.0 };
+    let tile = Tile { side: 1.0 };
+    assert_eq(pick_ref(&disc, &tile, 0).area(), 12.0);
+    assert_eq(pick_ref(&disc, &tile, 1).area(), 1.0);
+    assert_eq(pick_ref(&disc, &tile, 2).area(), 12.0);
+    assert_eq(pick_ref(&disc, &tile, 3).area(), 1.0);
+    assert_eq(maybe(0).unwrap().area(), 3.0);
+    assert(maybe(1).is_none());
+    assert_eq(maybe(2).unwrap().area(), 4.0);
+    assert_eq(maybe(9).unwrap().area(), 9.0);
+    assert_eq(checked(3).ok().unwrap().area(), 9.0);
+    assert(checked(-1).is_err());
+    // a closure that says what it returns
+    let choose = |round: bool| -> Box<dyn Area> {
+        if round { Box::new(Disc { r: 1.0 }) } else { Box::new(Tile { side: 1.0 }) }
+    };
+    assert_eq(choose(true).area() + choose(false).area(), 4.0);
+}
+
+#[test]
+fn a_dyn_pointer_is_expected_inside_constructors_and_literals() {
+    let disc = Disc { r: 1.0 };
+    let tile = Tile { side: 2.0 };
+    let some: Option<Box<dyn Area>> = Some(Box::new(Disc { r: 1.0 }));
+    assert_eq(some.unwrap().area(), 3.0);
+    let ok: Result<Box<dyn Area>, String> = Ok(Box::new(Tile { side: 3.0 }));
+    assert_eq(ok.ok().unwrap().area(), 9.0);
+    let err: Result<i32, Box<dyn Area>> = Err(Box::new(Tile { side: 1.0 }));
+    assert_eq(err.err().unwrap().area(), 1.0);
+    let borrowed: Option<&dyn Area> = Some(&disc);
+    assert_eq(borrowed.unwrap().area(), 3.0);
+    let nested: Option<Option<&dyn Area>> = Some(Some(&tile));
+    assert_eq(nested.unwrap().unwrap().area(), 4.0);
+    let array: [&dyn Area; 3] = [&disc, &tile, &disc];
+    assert_eq(array[0].area() + array[1].area() + array[2].area(), 10.0);
+    let boxes: [Option<Box<dyn Area>>; 2] = [Some(Box::new(Tile { side: 1.0 })), None];
+    assert(boxes[1].is_none());
+    assert_eq(boxes[0].as_ref().unwrap().area(), 1.0);
+    let tuple: (&dyn Area, Box<dyn Area>, i32) = (&disc, Box::new(Tile { side: 1.0 }), 5);
+    assert_eq(tuple._0.area() + tuple._1.area(), 4.0);
+    assert_eq(tuple._2, 5);
+    let scene = Stage {
+        extra: Some(Box::new(Disc { r: 1.0 })),
+        refs: [&disc, &tile],
+        pair: (2, Box::new(Tile { side: 3.0 })),
+    };
+    assert_eq(scene.extra.as_ref().unwrap().area(), 3.0);
+    assert_eq(scene.refs[0].area() + scene.refs[1].area(), 7.0);
+    assert_eq(scene.pair._1.area() * (scene.pair._0 as f64), 18.0);
+    assert_eq(slot_area(&Slot::Held(Box::new(Tile { side: 2.0 }))), 4.0);
+    assert_eq(slot_area(&Slot::Seen { what: &disc, times: 2 }), 6.0);
+    assert_eq(slot_area(&Slot::Empty), 0.0);
+    let wrapped: Holder<Option<&dyn Area>> = Holder { inner: Some(&tile) };
+    assert_eq(wrapped.inner.unwrap().area(), 4.0);
+    // through a branch, an argument, an element pushed
+    let through: Option<&dyn Area> = if disc.r > 0.5 { Some(&disc) } else { Some(&tile) };
+    assert_eq(through.unwrap().area(), 3.0);
+    let mut list: Vec<Option<Box<dyn Area>>> = Vec::new();
+    list.push(Some(Box::new(Disc { r: 1.0 })));
+    list.push(None);
+    assert_eq(list[0].as_ref().unwrap().area(), 3.0);
+    // assigned to a place of that type
+    let mut stage = Stage { extra: None, refs: [&disc, &disc], pair: (1, Box::new(Disc { r: 1.0 })) };
+    stage.extra = Some(Box::new(Tile { side: 4.0 }));
+    stage.refs = [&tile, &disc];
+    stage.pair = (3, Box::new(Tile { side: 1.0 }));
+    assert_eq(stage.extra.as_ref().unwrap().area() + stage.refs[0].area() + stage.pair._1.area(), 21.0);
+    let mut later: &dyn Area = &disc;
+    assert_eq(later.area(), 3.0);
+    later = if stage.pair._0 == 3 { &tile } else { &disc };
+    assert_eq(later.area(), 4.0);
+    // what is of the expected type already stays as it is
+    let ready: Box<dyn Area> = Box::new(Tile { side: 5.0 });
+    let kept: Option<Box<dyn Area>> = Some(ready);
+    assert_eq(kept.unwrap().area(), 25.0);
+}
+
+#[test]
+fn a_branch_that_borrows_a_number_from_a_literal_meets_the_other() {
+    let disc = Disc { r: 1.0 };
+    let typed: i32 = 8;
+    let plain = 8;
+    let a: &dyn Area = if disc.r > 0.5 { &typed } else { &disc };
+    let b: &dyn Area = if disc.r > 0.5 { &disc } else { &plain };
+    let c: &dyn Area = if disc.r > 0.5 { &plain } else { &disc };
+    let d: &dyn Area = match plain { 8 => &plain, _ => &disc };
+    assert_eq(a.area() + b.area() + c.area() + d.area(), 27.0);
+    // two branches that are one type are that type, as before
+    let wide: i64 = 5;
+    let small = 2;
+    let e = if disc.r > 0.5 { &wide } else { &small };
+    assert_eq(*e + small, 7);
+}

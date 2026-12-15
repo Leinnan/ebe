@@ -1,22 +1,18 @@
-//! A retained layout for game UIs: a tree of nodes, each with a [Style], laid out by flexbox
-//! and CSS grid as Bevy's UI lays its nodes out (through taffy), into rectangles that a UI
-//! draws and picks with. No GPU and no window: a server or a tool lays out the same.
+//! A retained layout tree for game UIs, laid out by the CSS flexbox and grid algorithms
+//! into rectangles that a UI draws and uses for hit testing.
 //!
-//! - **Nodes.** [Layout::add] makes a node with a style, [Layout::add_child] hangs it under
-//!   another; [Layout::set_measure] gives a leaf content of its own size (text, a picture)
-//!   through a [Measure] closure.
-//! - **Styles.** A [Style] has CSS's properties with CSS's defaults: [Display] flex or grid
-//!   (or none), sizes in [Val]s (pixels, percentages, viewport units, `Auto`), [Edges] for
-//!   margins, padding, borders and insets, the flexbox properties, grid [Track]s with
-//!   [GridPlacement]s, [Overflow] and z-order. [Style::css] reads one from CSS-like text.
-//! - **Laying out.** [Layout::compute] lays a root out in a viewport: as Bevy does, a root is
-//!   placed at the viewport's top-left corner, its percentages and viewport units are of
-//!   the viewport, and an `Auto` side fits its content.
-//! - **Results.** [Layout::rect] is where a node is on the screen; [Layout::content_rect] is
-//!   inside its padding; [Layout::clip] is the part of the screen its clipping ancestors leave
-//!   it. [Layout::set_scroll] scrolls a node's children without laying out again.
-//!   [Layout::paint_order] lists the nodes back to front by z-order, and [Layout::pick] finds
-//!   the frontmost node under a point.
+//! The package needs no GPU and no window, so a server or a tool computes the same layout
+//! as the game. It follows the rules of taffy, the layout library that Bevy's UI uses.
+//!
+//! Start with these items:
+//!
+//! - [Layout]: the tree. [Layout::add] creates a node with a [Style], and
+//!   [Layout::add_child] attaches it under another node.
+//! - [Style]: CSS properties with CSS defaults. [Style::css] parses a style from CSS-like
+//!   text.
+//! - [Layout::compute]: lays out a root node in a viewport of the given size.
+//! - [Layout::rect]: returns where a node is on the screen.
+//! - [Layout::pick]: returns the frontmost node under a point.
 //!
 //! ```ebe
 //! let mut layout = Layout::new();
@@ -31,22 +27,48 @@
 //! let r = layout.rect(panel); // => Rect { x: 480.0, y: 280.0, width: 320.0, height: 160.0 }
 //! ```
 //!
-//! # What it does not do
+//! # Nodes and styles
 //!
-//! Text is not laid out here: a leaf's [Measure] says how big its text is for a width. There
-//! is no `display: block` and no right-to-left; `Baseline` alignment sits as `Start`. Grid
-//! has no named lines or areas and no `auto-fill`, and an item spanning several intrinsic
-//! tracks shares its size among them evenly. Every layout starts from nothing: there is no
-//! dirty tracking, which a UI of a few thousand nodes does not need.
+//! [Layout::set_measure] sets a [Measure] closure that returns the intrinsic size of a leaf
+//! node's content, such as text or an image.
+//!
+//! A [Style] has these properties: [Display] (flex, grid or none), sizes as [Val]s (pixels,
+//! percentages, viewport units, `Auto`), [Edges] for margins, padding, borders and insets,
+//! the flexbox properties, grid [Track]s with [GridPlacement]s, [Overflow] and z-order.
+//!
+//! [Layout::compute] places a root at the viewport's top-left corner. The root's
+//! percentages and viewport units are relative to the viewport, and an `Auto` side fits its
+//! content.
+//!
+//! # Results
+//!
+//! - [Layout::rect] is the node's border box on the screen, moved by its ancestors' scroll
+//!   offsets. [Layout::content_rect] is the area inside its border and padding.
+//! - [Layout::clip] is the part of the screen that the node's clipping ancestors leave
+//!   visible.
+//! - [Layout::set_scroll] scrolls a node's children without a new layout pass.
+//! - [Layout::paint_order] lists the nodes back to front by z-order.
+//!
+//! # Limitations
+//!
+//! - Text is not laid out here. A leaf's [Measure] returns the size of its text for a given
+//!   width.
+//! - There is no `display: block` and no right-to-left layout. `Baseline` alignment behaves
+//!   as `Start`.
+//! - Grid has no named lines or areas and no `auto-fill`. An item that spans several tracks
+//!   with intrinsic sizes divides its size evenly among them.
+//! - Every call to [Layout::compute] lays out the whole tree. There is no dirty tracking,
+//!   which a UI of a few thousand nodes does not need.
 
 use gfx_core::Rect;
 
-/// What a leaf's content needs: given the width and height already settled (if any) and the
-/// room on each axis, its size. Text answers with its size wrapped to the width.
+/// The measure function of a leaf node, which returns the size of its content. Its arguments are
+/// the width and the height if they are already known, and the available space on each axis. For
+/// text it returns the size of the text wrapped to the width.
 pub type Measure = |Option<f32>, Option<f32>, Space, Space| -> Size;
 
-/// A node of a [Layout]: an index and a generation, so that a removed node's id is not taken
-/// for the node that later reuses its place.
+/// The ID of a node in a [Layout]. It holds an index and a generation, so the ID of a removed node
+/// does not match a later node that reuses the index.
 #[copy]
 #[reflect]
 pub struct NodeId {
@@ -55,8 +77,9 @@ pub struct NodeId {
 }
 
 impl NodeId {
-    /// Where the node sits among the layout's nodes, from 0: a game keeps data of its own for
-    /// each node in a table by it. A removed node's place is taken by the next node added.
+    /// Returns the node's index in the layout, starting at 0. A game can use it to store its own
+    /// data for each node in an array. The index of a removed node is reused by a node added
+    /// later.
     pub fn index(self) -> usize {
         self.index as usize
     }
@@ -121,7 +144,7 @@ struct Node {
     cache: Vec<(Input, Size)>,
 }
 
-/// A tree of nodes and their layout. See the package's documentation.
+/// A tree of nodes and their computed layout. The package overview describes how to use it.
 pub struct Layout {
     nodes: Vec<Node>,
     free: Vec<u32>,
@@ -141,7 +164,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// An empty layout that rounds edges to whole units, as Bevy does.
+    /// Creates an empty layout that rounds the edges of nodes to whole units.
     pub fn new() -> Layout {
         Layout {
             nodes: Vec::new(),
@@ -168,8 +191,9 @@ impl Layout {
         self.paint_cache_valid = false;
     }
 
-    /// Whether [Layout::compute] rounds each node's edges to whole units (on by default).
-    /// Edges are rounded where they fall on the screen, so that neighbours still meet.
+    /// Sets whether [Layout::compute] rounds each node's edges to whole units, which is on by
+    /// default. It rounds the edges' positions on the screen, so neighboring nodes still meet
+    /// without gaps.
     pub fn set_rounding(&mut self, on: bool) {
         if self.rounding != on {
             self.rounding = on;
@@ -177,7 +201,7 @@ impl Layout {
         }
     }
 
-    /// A node with `style` and no parent.
+    /// Adds a node with `style` and no parent.
     pub fn add(&mut self, style: Style) -> NodeId {
         self.mark_dirty();
         let node = Node {
@@ -220,14 +244,14 @@ impl Layout {
         }
     }
 
-    /// A node with `style` whose content is measured by `measure`.
+    /// Adds a node with `style` whose content is measured by `measure`.
     pub fn add_leaf(&mut self, style: Style, measure: Measure) -> NodeId {
         let id = self.add(style);
         self.nodes[id.index as usize].measure = Some(measure);
         id
     }
 
-    /// A node with `style` and `children`, in order.
+    /// Adds a node with `style` and `children`, in order.
     pub fn add_with(&mut self, style: Style, children: [NodeId]) -> NodeId {
         let id = self.add(style);
         for child in children.iter() {
@@ -236,7 +260,7 @@ impl Layout {
         id
     }
 
-    /// Whether `id` names a node that has not been removed.
+    /// Returns whether `id` refers to a node that has not been removed.
     pub fn contains(&self, id: NodeId) -> bool {
         (id.index as usize) < self.nodes.len() && self.nodes[id.index as usize].alive && self.nodes[id.index as usize].generation == id.generation
     }
@@ -248,34 +272,35 @@ impl Layout {
         id.index as usize
     }
 
-    /// The style of `id`.
+    /// Returns the style of `id`.
     pub fn style(&self, id: NodeId) -> &Style {
         &self.nodes[self.check(id)].style
     }
 
-    /// The style of `id`, to change.
+    /// Returns a mutable reference to the style of `id`.
     pub fn style_mut(&mut self, id: NodeId) -> &mut Style {
         let i = self.check(id);
         self.mark_dirty();
         &mut self.nodes[i].style
     }
 
-    /// Give `id` `style` in place of its own, for the next [Layout::compute].
+    /// Replaces the style of `id` with `style`. It takes effect at the next [Layout::compute].
     pub fn set_style(&mut self, id: NodeId, style: Style) {
         let i = self.check(id);
         self.nodes[i].style = style;
         self.mark_dirty();
     }
 
-    /// Give `id` content measured by `measure`, or none. A node with children lays them out
-    /// and does not measure.
+    /// Sets or removes the function that measures the content of `id`. It is not used for a node
+    /// with children, whose size depends on the children.
     pub fn set_measure(&mut self, id: NodeId, measure: Option<Measure>) {
         let i = self.check(id);
         self.nodes[i].measure = measure;
         self.mark_dirty();
     }
 
-    /// Hang `child` last under `parent`, taking it from its old parent if it has one.
+    /// Adds `child` as the last child of `parent` and removes it from its old parent, if it has
+    /// one.
     pub fn add_child(&mut self, parent: NodeId, child: NodeId) {
         let p = self.check(parent);
         self.detach(child);
@@ -284,7 +309,7 @@ impl Layout {
         self.mark_dirty();
     }
 
-    /// Hang `child` under `parent` at place `at` among its children.
+    /// Inserts `child` at the index `at` of the children of `parent`.
     pub fn insert_child(&mut self, parent: NodeId, at: usize, child: NodeId) {
         let p = self.check(parent);
         self.detach(child);
@@ -294,7 +319,7 @@ impl Layout {
         self.mark_dirty();
     }
 
-    /// Take `child` from its parent; it stays in the layout, with no parent.
+    /// Removes `child` from its parent. The node stays in the layout without a parent.
     pub fn detach(&mut self, child: NodeId) {
         let c = self.check(child);
         match self.nodes[c].parent {
@@ -321,12 +346,12 @@ impl Layout {
         &self.nodes[self.check(id)].children
     }
 
-    /// The node `id` is a child of, or `None` for a root or a detached node.
+    /// Returns the parent of `id`, or `None` for a root or a detached node.
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.nodes[self.check(id)].parent
     }
 
-    /// Remove `id` and everything under it.
+    /// Removes `id` and all its descendants.
     pub fn remove(&mut self, id: NodeId) {
         self.detach(id);
         self.remove_tree(id);
@@ -345,12 +370,12 @@ impl Layout {
         self.free.push(id.index);
     }
 
-    /// How many nodes there are.
+    /// Returns the number of nodes.
     pub fn len(&self) -> usize {
         self.nodes.len() - self.free.len()
     }
 
-    /// Lay out `root` and everything under it in a `width` by `height` viewport.
+    /// Computes the layout of `root` and all its descendants in a viewport of `width` by `height`.
     pub fn compute(&mut self, root: NodeId, width: f32, height: f32) {
         let r = self.check(root);
         if !self.dirty && self.last_root == Some(root) && self.last_vw == width && self.last_vh == height {
@@ -647,49 +672,50 @@ impl Layout {
         }
     }
 
-    /// Where `id` is on the screen (its border box), scrolled with its ancestors.
+    /// Returns the border box of `id` on the screen, including the scroll offsets of its
+    /// ancestors.
     pub fn rect(&self, id: NodeId) -> Rect {
         self.nodes[self.check(id)].screen
     }
 
-    /// Where `id` is relative to its parent's border box, before scrolling.
+    /// Returns the border box of `id` relative to its parent's border box, before scrolling.
     pub fn local_rect(&self, id: NodeId) -> Rect {
         let n = &self.nodes[self.check(id)];
         Rect::new(n.final_x, n.final_y, n.final_size.width, n.final_size.height)
     }
 
-    /// The box inside `id`'s border and padding, where its content goes.
+    /// Returns the content box of `id`: the area inside its border and padding.
     pub fn content_rect(&self, id: NodeId) -> Rect {
         let n = &self.nodes[self.check(id)];
         let inset = n.final_padding.add(n.final_border);
         Rect::new(n.screen.x + inset.left, n.screen.y + inset.top, (n.screen.width - inset.horizontal()).max(0.0), (n.screen.height - inset.vertical()).max(0.0))
     }
 
-    /// The box inside `id`'s border.
+    /// Returns the padding box of `id`: the area inside its border.
     pub fn padding_rect(&self, id: NodeId) -> Rect {
         let n = &self.nodes[self.check(id)];
         let b = n.final_border;
         Rect::new(n.screen.x + b.left, n.screen.y + b.top, (n.screen.width - b.horizontal()).max(0.0), (n.screen.height - b.vertical()).max(0.0))
     }
 
-    /// The widths of `id`'s borders, as laid out.
+    /// Returns the computed border widths of `id`.
     pub fn border(&self, id: NodeId) -> Sides {
         self.nodes[self.check(id)].final_border
     }
 
-    /// The widths of `id`'s padding, as laid out.
+    /// Returns the computed padding of `id`.
     pub fn padding(&self, id: NodeId) -> Sides {
         self.nodes[self.check(id)].final_padding
     }
 
-    /// The part of the screen `id`'s clipping ancestors leave it; `None` when nothing clips
-    /// it. Draw it with this as the scissor.
+    /// Returns the part of the screen that the clipping ancestors of `id` leave visible, or `None`
+    /// when no ancestor clips it. Use it as the scissor rectangle when drawing the node.
     pub fn clip(&self, id: NodeId) -> Option<Rect> {
         self.nodes[self.check(id)].clip
     }
 
-    /// The part of `id` that can be seen: its rectangle cut by its clip. `None` when it is
-    /// not shown or clipped away.
+    /// Returns the visible part of `id`: its rectangle intersected with its clip. Returns `None`
+    /// when the node is hidden or completely clipped.
     pub fn visible_rect(&self, id: NodeId) -> Option<Rect> {
         let n = &self.nodes[self.check(id)];
         if n.hidden {
@@ -701,24 +727,24 @@ impl Layout {
         }
     }
 
-    /// Whether `id` or an ancestor has `display: none`.
+    /// Returns whether `id` or one of its ancestors has `display: none`.
     pub fn is_hidden(&self, id: NodeId) -> bool {
         self.nodes[self.check(id)].hidden
     }
 
-    /// How far `id`'s children reach inside its border, padding included: more than its
-    /// padding box when they overflow.
+    /// Returns the size of the children's area inside the border of `id`, including its padding.
+    /// It is larger than the padding box when the children overflow.
     pub fn content_size(&self, id: NodeId) -> Size {
         self.nodes[self.check(id)].content
     }
 
-    /// How far `id`'s children are scrolled.
+    /// Returns the scroll offset of `id`'s children.
     pub fn scroll(&self, id: NodeId) -> (f32, f32) {
         let n = &self.nodes[self.check(id)];
         (n.scroll_x, n.scroll_y)
     }
 
-    /// The furthest `id` scrolls on each axis.
+    /// Returns the maximum scroll offset of `id` on each axis.
     pub fn max_scroll(&self, id: NodeId) -> (f32, f32) {
         let n = &self.nodes[self.check(id)];
         let b = n.final_border;
@@ -727,8 +753,9 @@ impl Layout {
         ((n.content.width - inner_w).max(0.0), (n.content.height - inner_h).max(0.0))
     }
 
-    /// Scroll `id`'s children to `x`, `y` (kept between 0 and [Layout::max_scroll]); the
-    /// rectangles under it move at once.
+    /// Sets the scroll offset of `id`'s children to `x`, `y`, limited to the range from 0 to
+    /// [Layout::max_scroll]. The rectangles of the descendants change at once, without a new
+    /// [Layout::compute].
     pub fn set_scroll(&mut self, id: NodeId, x: f32, y: f32) {
         let i = self.check(id);
         self.nodes[i].scroll_x = x;
@@ -749,7 +776,7 @@ impl Layout {
         self.place(id, parent_origin.0, parent_origin.1, clip, hidden);
     }
 
-    /// Scroll `id`'s children by `dx`, `dy`.
+    /// Scrolls `id`'s children by `dx`, `dy`.
     pub fn scroll_by(&mut self, id: NodeId, dx: f32, dy: f32) {
         let s = self.scroll(id);
         self.set_scroll(id, s.0 + dx, s.1 + dy);
@@ -776,7 +803,8 @@ impl Layout {
         self.paint_cache_valid = true;
     }
 
-    /// The cached paint order of `root` from the last [Layout::compute], without copying.
+    /// Returns the cached paint order of `root` from the last [Layout::compute] without copying
+    /// it, or `None` when there is no valid cache for `root`.
     pub fn paint_order_slice(&self, root: NodeId) -> Option<[NodeId]> {
         if self.paint_cache_valid && self.paint_cache_root == Some(root) {
             Some(self.paint_cache.as_slice())
@@ -785,9 +813,12 @@ impl Layout {
         }
     }
 
-    /// The nodes under `root` that are shown, back to front: a node before its children,
-    /// siblings by `z_index` (then in order), and nodes with a `global_z_index` lifted out of
-    /// their parents and ordered among the roots by it (a root's is 0).
+    /// Returns the visible nodes under `root`, including `root`, from back to front.
+    ///
+    /// A node comes before its children. Siblings are ordered by `z_index`, and those with equal
+    /// values by their order in the parent. A node with a `global_z_index` is taken out of its
+    /// parent's order and sorted by that value together with the root, whose value is 0 unless it
+    /// sets one.
     pub fn paint_order(&self, root: NodeId) -> Vec<NodeId> {
         let r = self.check(root);
         if self.paint_cache_valid && self.paint_cache_root == Some(root) {
@@ -880,14 +911,14 @@ impl Layout {
         }
     }
 
-    /// The frontmost node under `root` whose visible part holds the point `x`, `y`.
+    /// Returns the frontmost node under `root` whose visible part contains the point `x`, `y`.
     pub fn pick(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
         let all = |_id: NodeId| -> bool { true };
         self.pick_where(root, x, y, all)
     }
 
-    /// The frontmost node under `root` whose visible part holds the point and that `accept`
-    /// takes: a UI passes over nodes that do not take the pointer.
+    /// Returns the frontmost node under `root` whose visible part contains the point and for which
+    /// `accept` returns `true`. A UI uses `accept` to skip nodes that do not react to the pointer.
     pub fn pick_where(&self, root: NodeId, x: f32, y: f32, accept: |NodeId| -> bool) -> Option<NodeId> {
         let order = self.paint_order(root);
         let mut k = order.len();

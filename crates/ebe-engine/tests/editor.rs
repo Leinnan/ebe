@@ -89,11 +89,12 @@ fn outline() {
             ("LIMIT".to_string(), SymbolKind::Constant, 0),
             ("Account".to_string(), SymbolKind::Struct, 2),
             ("Shape".to_string(), SymbolKind::Enum, 2),
-            ("deposit".to_string(), SymbolKind::Method, 0),
+            ("impl Account".to_string(), SymbolKind::Impl, 1),
             ("total".to_string(), SymbolKind::Function, 0),
             ("main".to_string(), SymbolKind::Function, 0),
         ]
     );
+    assert_eq!((symbols[3].children[0].name.as_str(), symbols[3].children[0].kind), ("deposit", SymbolKind::Method));
     assert_eq!(symbols[2].children[0].name, "Circle(..)");
     assert_eq!(symbols[1].children[1].name, "balance");
     assert_eq!(line_of(MAIN, symbols[4].name_span.0), 16);
@@ -188,6 +189,170 @@ fn renaming() {
         "this name is defined or used outside the project and cannot be renamed here"
     );
     assert_eq!(err(at(&text, "fn main", 0, 0), "x"), "there is nothing here that can be renamed");
+}
+
+const FAMILY_MAIN: &str = r#"use shapes::{Circle, Rect, Shape, total};
+
+struct Tag { text: String }
+
+impl Fmt for Tag {
+    fn fmt(&self, out: &mut String) { out.push_str(self.text.as_str()); }
+}
+
+fn main() {
+    let big = Circle { r: 2.0 };
+    let wide = Rect { w: 1.0, h: 2.0 };
+    println("{} {}", big.area(), wide.area());
+    println("{} {}", big.scale(2.0).r, wide.scale(2.0).w);
+    let mut items: Vec<Box<dyn Shape>> = Vec::new();
+    items.push(Box::new(big));
+    println("{} {} {}", total(&items), wide.name(), Tag { text: String::from("t") });
+}
+"#;
+
+const FAMILY_SHAPES: &str = r#"pub trait Shape {
+    fn area(&self) -> f64;
+    fn name(&self) -> str;
+    fn describe(&self) -> String {
+        format("{} of {}", self.name(), self.area())
+    }
+}
+
+pub struct Circle { pub r: f64 }
+
+pub struct Rect { pub w: f64, pub h: f64 }
+
+impl Circle {
+    pub fn scale(&self, by: f64) -> Circle { Circle { r: self.r * by } }
+}
+
+impl Rect {
+    pub fn scale(&self, by: f64) -> Rect { Rect { w: self.w * by, h: self.h * by } }
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+    fn name(&self) -> str { "circle" }
+}
+
+impl Shape for Rect {
+    fn area(&self) -> f64 { self.w * self.h }
+    fn name(&self) -> str { "rect" }
+}
+
+pub fn total(items: &Vec<Box<dyn Shape>>) -> f64 {
+    let mut sum = 0.0;
+    for item in &items {
+        sum += item.area();
+    }
+    sum
+}
+"#;
+
+fn family() -> Workspace {
+    Workspace::new(&[("src/main.ebe", FAMILY_MAIN), ("src/shapes/shapes.ebe", FAMILY_SHAPES)])
+}
+
+#[test]
+fn a_trait_method_and_the_methods_implementing_it_are_found_together() {
+    let ws = family();
+    let engine = ws.engine();
+    let main = ws.path("src/main.ebe");
+    let shapes = ws.path("src/shapes/shapes.ebe");
+    let everything = [
+        "src/main.ebe:12", "src/main.ebe:12", // `big.area()` and `wide.area()`
+        "src/shapes/shapes.ebe:2",            // the trait's declaration
+        "src/shapes/shapes.ebe:22",           // the method of the impl for `Circle`
+        "src/shapes/shapes.ebe:27",           // and for `Rect`
+        "src/shapes/shapes.ebe:34",           // the call on a `dyn Shape`
+        "src/shapes/shapes.ebe:5",            // the call on `self` in the trait
+    ];
+    // from the trait's declaration, and from a call that goes through the trait
+    let found = engine.references(&shapes, at(FAMILY_SHAPES, "fn area", 0, 4), true);
+    assert_eq!(lines(&ws, FAMILY_MAIN, found), everything);
+    let found = engine.references(&shapes, at(FAMILY_SHAPES, "item.area", 0, 6), true);
+    assert_eq!(lines(&ws, FAMILY_MAIN, found), everything);
+    // without the declarations: the four calls
+    let found = engine.references(&shapes, at(FAMILY_SHAPES, "fn area", 0, 4), false);
+    assert_eq!(
+        lines(&ws, FAMILY_MAIN, found),
+        ["src/main.ebe:12", "src/main.ebe:12", "src/shapes/shapes.ebe:34", "src/shapes/shapes.ebe:5"]
+    );
+
+    // from the method of one impl: its own uses, and the trait's, which may be calls of it;
+    // not the other impl nor the calls that are known to be the other's
+    let circle = [
+        "src/main.ebe:12",
+        "src/shapes/shapes.ebe:2",
+        "src/shapes/shapes.ebe:22",
+        "src/shapes/shapes.ebe:34",
+        "src/shapes/shapes.ebe:5",
+    ];
+    let found = engine.references(&shapes, at(FAMILY_SHAPES, "fn area", 1, 4), true);
+    assert_eq!(lines(&ws, FAMILY_MAIN, found), circle);
+    let found = engine.references(&main, at(FAMILY_MAIN, "big.area", 0, 5), true);
+    assert_eq!(lines(&ws, FAMILY_MAIN, found), circle);
+
+    // methods of the same name that belong to no trait stay apart
+    let found = engine.references(&shapes, at(FAMILY_SHAPES, "pub fn scale", 0, 8), true);
+    assert_eq!(lines(&ws, FAMILY_MAIN, found), ["src/main.ebe:13", "src/shapes/shapes.ebe:14"]);
+
+    // an impl of a trait of the core library: its method, without the uses of the
+    // trait's method inside the library
+    let found = engine.references(&main, at(FAMILY_MAIN, "fn fmt", 0, 4), true);
+    assert_eq!(lines(&ws, FAMILY_MAIN, found), ["src/main.ebe:6"]);
+}
+
+#[test]
+fn renaming_a_trait_method_renames_its_impls_and_calls() {
+    for (file, needle, nth, into) in [
+        ("src/shapes/shapes.ebe", "fn area", 0, 4),   // the trait's declaration
+        ("src/shapes/shapes.ebe", "fn area", 2, 4),   // the method of the impl for `Rect`
+        ("src/main.ebe", "big.area", 0, 5),           // a call on a `Circle`
+        ("src/shapes/shapes.ebe", "item.area", 0, 6), // a call on a `dyn Shape`
+    ] {
+        let ws = family();
+        let engine = ws.engine();
+        let path = ws.path(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let offset = at(&text, needle, nth, into);
+        assert!(ebe_ide::IdeSession::prepare_rename(&mut engine.session(ebe_engine::View::Editor), &path, offset).is_some());
+        let edits = engine.rename(&path, offset, "surface").unwrap();
+        let count: usize = edits.iter().map(|(_, e)| e.len()).sum();
+        assert_eq!(count, 7, "from {needle} #{nth}: {edits:?}");
+        for (path, edits) in edits {
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, apply(&text, edits)).unwrap();
+        }
+        let main = std::fs::read_to_string(ws.path("src/main.ebe")).unwrap();
+        let shapes = std::fs::read_to_string(ws.path("src/shapes/shapes.ebe")).unwrap();
+        assert!(main.contains("big.surface(), wide.surface()"), "{main}");
+        assert_eq!(shapes.matches("fn surface(&self) -> f64").count(), 3, "{shapes}");
+        assert!(shapes.contains("self.name(), self.surface()") && shapes.contains("item.surface()"), "{shapes}");
+        // the other method of the trait, which is implemented twice as well, is as it was
+        assert_eq!(shapes.matches("fn name(&self) -> str").count(), 3, "{shapes}");
+        assert!(!main.contains("area") && !shapes.contains("area"));
+        engine.sync_disk();
+        let result = engine.build();
+        assert!(result.output.is_some(), "{}", common::render(&ws.root, &result));
+    }
+
+    // a name that one of the types has already is refused, with nothing changed
+    let ws = family();
+    let engine = ws.engine();
+    let shapes = ws.path("src/shapes/shapes.ebe");
+    assert_eq!(
+        engine.rename(&shapes, at(FAMILY_SHAPES, "fn area", 0, 4), "scale").unwrap_err(),
+        "renaming to `scale` would change name resolution or introduce errors"
+    );
+    // a method of an impl of a trait that is declared elsewhere says so, and is not offered
+    let main = ws.path("src/main.ebe");
+    let fmt = at(FAMILY_MAIN, "fn fmt", 0, 4);
+    assert_eq!(
+        engine.rename(&main, fmt, "show").unwrap_err(),
+        "this method implements a trait that is declared or implemented outside the project, where it cannot be renamed"
+    );
+    assert!(ebe_ide::IdeSession::prepare_rename(&mut engine.session(ebe_engine::View::Editor), &main, fmt).is_none());
 }
 
 #[test]
@@ -307,7 +472,12 @@ fn completion() {
     assert_eq!(kind("total"), Some(CompletionKind::Function));
     assert_eq!(kind("LIMIT"), Some(CompletionKind::Constant));
     assert_eq!(kind("Account"), Some(CompletionKind::Struct));
-    assert_eq!(kind("area"), Some(CompletionKind::Package));
+    // an imported item is what it is where it is declared, with its signature
+    assert_eq!(kind("area"), Some(CompletionKind::Function));
+    assert_eq!(kind("Point"), Some(CompletionKind::Struct));
+    assert_eq!(kind("shapes"), Some(CompletionKind::Package));
+    let detail = found.iter().find(|c| c.label == "area").and_then(|c| c.detail.clone());
+    assert_eq!(detail.as_deref(), Some("fn area(p: Point) -> i32"));
     assert_eq!(kind("Some"), Some(CompletionKind::EnumMember));
     assert_eq!(kind("println"), Some(CompletionKind::Function));
     assert_eq!(kind("while"), Some(CompletionKind::Keyword));
@@ -316,6 +486,286 @@ fn completion() {
     assert_eq!(kind("q"), None);
     let detail = found.iter().find(|c| c.label == "accounts").and_then(|c| c.detail.clone());
     assert_eq!(detail.as_deref(), Some("&Vec<Account>"));
+}
+
+const MEMBERS: &str = r#"trait Shape {
+    fn area(&self) -> f64;
+    fn name(&self) -> str { "shape" }
+    fn unit() -> Self;
+}
+
+trait Named: Shape {
+    fn label(&self) -> String;
+}
+
+struct Circle { r: f64 }
+
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+    fn unit() -> Circle { Circle { r: 1.0 } }
+}
+
+impl Circle {
+    fn grow(&mut self, by: f64) { self.r += by; }
+}
+
+fn generic<T: Shape>(v: T) -> f64 {
+    v.area()
+}
+
+fn named<T>(v: &T) -> f64 where T: Named {
+    v.area()
+}
+
+fn main() {
+    let boxed: Box<Circle> = Box::new(Circle { r: 1.0 });
+    let object: Box<dyn Shape> = Box::new(Circle { r: 2.0 });
+    let circle = Circle { r: 3.0 };
+    let borrowed: &dyn Shape = &circle;
+    println("{} {}", boxed.area(), boxed.r);
+    println("{} {}", object.area(), borrowed.area());
+    println("{} {}", generic(Circle { r: 4.0 }), circle.r);
+}
+"#;
+
+#[test]
+fn members_come_through_a_box_a_dyn_value_and_the_bounds_of_a_type_parameter() {
+    let ws = Workspace::new(&[("src/main.ebe", MEMBERS)]);
+    let engine = ws.engine();
+    let after = |anchor: &str, line: &str| -> Vec<String> {
+        let typing = MEMBERS.replacen(anchor, &format!("{line}\n{anchor}"), 1);
+        let offset = at(MEMBERS, anchor, 0, line.len());
+        labels(&engine, &ws, &typing, offset)
+    };
+    let print = "    println(\"{} {}\", boxed.area(), boxed.r);";
+    let has = |found: &[String], names: &[&str]| names.iter().all(|n| found.contains(&n.to_string()));
+
+    // a `Box<T>`: its own methods, then the fields and methods of what it holds
+    let boxed = after(print, "    boxed.");
+    assert!(has(&boxed, &["r", "area", "name", "grow", "into_inner"]), "{boxed:?}");
+    // not the methods of a trait whose impl for `Box` asks of `T` what a `Circle` is not:
+    // `impl<I: Iterator> Iterator for Box<I>`
+    for wrong in ["all", "any", "chain", "map", "next", "unit"] {
+        assert!(!boxed.contains(&wrong.to_string()), "`{wrong}` in {boxed:?}");
+    }
+
+    // a `Box<dyn Trait>`: the methods of the trait that can be called on a `dyn` value
+    let object = after(print, "    object.");
+    assert!(has(&object, &["area", "name", "into_inner"]), "{object:?}");
+    for wrong in ["r", "grow", "unit", "all", "any", "chain", "map"] {
+        assert!(!object.contains(&wrong.to_string()), "`{wrong}` in {object:?}");
+    }
+
+    // a `&dyn Trait`
+    assert_eq!(after(print, "    borrowed."), ["area", "name"]);
+
+    // a type parameter: the methods of its bounds, and of the traits those ask for
+    assert_eq!(after("    v.area()\n}\n\nfn named", "    v."), ["area", "name"]);
+    assert_eq!(after("    v.area()\n}\n\nfn main", "    v."), ["area", "label", "name"]);
+
+    // the plain value is as it was
+    assert_eq!(after(print, "    circle."), ["area", "clone", "grow", "name", "r"]);
+}
+
+const PLACES: &str = r#"use shapes::{Point, area};
+
+struct Counter { count: i32, label: String }
+
+enum Shade { Plain, Named { label: String, depth: u8 } }
+
+trait Sized2 {
+    fn width(&self) -> i32;
+    fn height(&self) -> i32;
+}
+
+impl Sized2 for Counter {
+    fn width(&self) -> i32 { self.count }
+}
+
+fn main() {
+    let limit = 3;
+    let counter = Counter { count: limit, label: String::from("c") };
+    let shade = Shade::Plain;
+    println("{} {}", counter.count, area(Point { x: 1, y: 2 }));
+}
+"#;
+
+#[test]
+fn completion_follows_the_place_the_cursor_is_at() {
+    let ws = Workspace::new(&[
+        ("src/main.ebe", PLACES),
+        ("src/shapes/shapes.ebe", SHAPES),
+        ("src/shapes/round/round.ebe", "pub fn circle() -> i32 { 1 }\n"),
+        ("src/tools/tools.ebe", "pub fn hammer() {}\n"),
+    ]);
+    let engine = ws.engine();
+    // the text with `line` put in front of `anchor`, and the completions at the `|` in it
+    let typed = |anchor: &str, line: &str| -> Vec<String> {
+        let cursor = line.find('|').unwrap();
+        let line = line.replace('|', "");
+        let typing = PLACES.replacen(anchor, &format!("{line}{anchor}"), 1);
+        let offset = at(&typing, &line, 0, cursor);
+        labels(&engine, &ws, &typing, offset)
+    };
+    let print = "    println(";
+
+    // the fields of a struct literal: all of them, then the ones not written yet
+    assert_eq!(typed(print, "    let other = Counter { | };\n"), ["count", "label"]);
+    assert_eq!(typed(print, "    let other = Counter { count: 1, la| };\n"), ["label"]);
+    // of a struct of another package, of a variant, and in patterns
+    assert_eq!(typed(print, "    let p = Point { x: 1, | };\n"), ["y"]);
+    assert_eq!(typed(print, "    let Counter { | } = counter;\n"), ["count", "label"]);
+    assert_eq!(typed(print, "    if let Shade::Named { depth, | } = shade {}\n"), ["label"]);
+    assert_eq!(typed(print, "    let named = Shade::Named { | };\n"), ["depth", "label"]);
+    // a literal that is not closed yet, which leaves the braces of the rest of the file
+    // unbalanced: nothing after `{`, a first field, a path of two names
+    assert_eq!(typed(print, "    let other = Counter { |\n"), ["count", "label"]);
+    assert_eq!(typed(print, "    let other = Counter {|\n"), ["count", "label"]);
+    assert_eq!(typed(print, "    let other = Counter { la|\n"), ["count", "label"]);
+    assert_eq!(typed(print, "    let other = Counter { count: 1, |\n"), ["label"]);
+    assert_eq!(typed(print, "    let named = Shade::Named { |\n"), ["depth", "label"]);
+    assert_eq!(typed(print, "    let p = Point { |\n"), ["x", "y"]);
+    // a block is not a literal: after a condition, a loop, a value that is not a type
+    for block in ["    if limit > 1 { |\n", "    loop { |\n", "    { |\n", "    match limit { |\n", "    limit { |\n"] {
+        let names = typed(print, block);
+        assert!(names.contains(&"limit".to_string()) && names.contains(&"counter".to_string()), "{block}: {names:?}");
+    }
+    // the value of a field is an expression like any other
+    let value = typed(print, "    let other = Counter { count: | };\n");
+    assert!(value.contains(&"limit".to_string()) && value.contains(&"while".to_string()), "{value:?}");
+
+    // a `use`: the packages a path can start with, then what a package has
+    assert_eq!(typed("struct Counter", "use |\n"), ["core", "shapes", "tools"]);
+    assert_eq!(typed("struct Counter", "use shapes::|\n"), ["Point", "area", "round"]);
+    assert_eq!(typed("struct Counter", "use shapes::{Point, |};\n"), ["Point", "area", "round"]);
+    assert_eq!(typed("struct Counter", "use shapes::round::|\n"), ["circle"]);
+    let core = typed("struct Counter", "use core::|\n");
+    for expected in ["io", "fs", "math", "Vec", "Option"] {
+        assert!(core.contains(&expected.to_string()), "missing {expected} in {core:?}");
+    }
+    // a package of the core library that nothing has used yet
+    let json = typed("struct Counter", "use core::json::|\n");
+    assert!(json.contains(&"from_str".to_string()), "{json:?}");
+
+    // the methods an impl of a trait does not have yet
+    assert_eq!(typed("    fn width(&self) -> i32 {", "    fn |\n"), ["height"]);
+
+    // nothing of the program is written in a string or a comment
+    assert_eq!(typed(print, "    println(\"cou|\");\n"), [""; 0]);
+    assert_eq!(typed(print, "    // cou|\n"), [""; 0]);
+    assert_eq!(typed(print, "    /* cou| */\n"), [""; 0]);
+    // but after them it is
+    let after = typed(print, "    println(\"cou\"); cou|\n");
+    assert!(after.contains(&"counter".to_string()), "{after:?}");
+}
+
+#[test]
+fn bare_names_are_ranked_by_how_near_they_are() {
+    let ws = Workspace::new(&[("src/main.ebe", PLACES), ("src/shapes/shapes.ebe", SHAPES)]);
+    let engine = ws.engine();
+    let main = ws.path("src/main.ebe");
+    let at_word = |word: &str| {
+        let typing = PLACES.replacen("    println(", &format!("    {word}\n    println("), 1);
+        engine.set_overlay(&main, typing.clone());
+        engine.completions(&main, at(&typing, &format!("    {word}\n    println("), 0, 4 + word.len()))
+    };
+    let found = at_word("");
+    let rank = |label: &str| found.iter().find(|c| c.label == label).map(|c| c.rank).unwrap_or_else(|| panic!("no {label}"));
+    // variables, then items and imports, the prelude, keywords, built-in functions
+    assert_eq!([rank("counter"), rank("limit"), rank("shade")], [0, 0, 0]);
+    assert_eq!([rank("Counter"), rank("main"), rank("area"), rank("Point")], [1, 1, 1, 1]);
+    assert_eq!([rank("Some"), rank("Vec"), rank("i32")], [2, 2, 2]);
+    assert_eq!([rank("while"), rank("let")], [3, 3]);
+    assert_eq!([rank("println"), rank("size_of")], [4, 4]);
+    let locals = found.iter().filter(|c| c.kind == CompletionKind::Variable).map(|c| c.rank).max().unwrap();
+    let rest = found.iter().filter(|c| c.kind != CompletionKind::Variable).map(|c| c.rank).min().unwrap();
+    assert!(locals < rest);
+    // the compiler's intrinsics are left out until what is typed starts one
+    let intrinsic = |c: &ebe_ide::Completion| ["atomic_", "simd_", "int_"].iter().any(|p| c.label.starts_with(p));
+    assert!(!found.iter().any(intrinsic), "{:?}", found.iter().filter(|c| intrinsic(c)).collect::<Vec<_>>());
+    let found = at_word("at");
+    assert!(found.iter().any(|c| c.label == "atomic_load" && c.rank == 5));
+    assert!(!found.iter().any(|c| c.label.starts_with("simd_")));
+}
+
+#[test]
+fn a_buffer_of_a_core_file_does_not_change_the_core_library() {
+    let ws = workspace();
+    let engine = ws.engine();
+    let main = ws.path("src/main.ebe");
+    assert!(engine.diagnostics(ebe_engine::View::Editor).values().all(Vec::is_empty));
+    // where "go to definition" on `Vec::new` leads
+    let vec = engine.definition(&main, at(MAIN, "Vec::new", 0, 5)).expect("the definition of `new`").path;
+    assert!(vec.ends_with("core/vec.ebe"), "{}", vec.display());
+    // a keystroke in the buffer the editor opened there: `push` is gone from it
+    let text = std::fs::read_to_string(&vec).unwrap();
+    engine.set_overlay(&vec, text.replace("pub fn push(", "pub fn push_renamed("));
+    let found = engine.diagnostics(ebe_engine::View::Editor);
+    assert!(found.values().all(Vec::is_empty), "{found:?}");
+    // the project's own buffers are taken as before
+    engine.set_overlay(&main, MAIN.replace("fn main()", "fn main() -> Nothing"));
+    assert!(!engine.diagnostics(ebe_engine::View::Editor)[&main].is_empty());
+}
+
+const VARIANTS: &str = r#"struct Pair<A, B> { first: A, second: B }
+
+impl<A, B> Pair<A, B> {
+    fn swap(self) -> Pair<B, A> {
+        Pair { first: self.second, second: self.first }
+    }
+
+    fn reset(&mut self, first: A) {
+        self.first = first;
+    }
+}
+
+enum Shade {
+    Plain,
+    Mixed(u8, u8),
+    Named { label: String, depth: u8 },
+}
+
+fn main() {
+    let mut pair = Pair { first: 1, second: true };
+    pair.reset(2);
+    let shade = Shade::Named { label: String::from("x"), depth: 1 };
+    if let Shade::Mixed(a, b) = shade {
+        println("{} {} {}", a, b, pair.swap().first);
+    }
+}
+"#;
+
+#[test]
+fn variants_and_self_are_shown_as_they_are_written() {
+    let ws = Workspace::new(&[("src/main.ebe", VARIANTS)]);
+    let engine = ws.engine();
+    let main = ws.path("src/main.ebe");
+    let hover = |needle: &str, nth: usize, into: usize| engine.hover(&main, at(VARIANTS, needle, nth, into)).unwrap().contents;
+
+    // a variant with named fields, where it is used and in the enum
+    let named = hover("Shade::Named", 0, 8);
+    assert!(named.contains("Shade::Named { label: String, depth: u8 }"), "{named}");
+    let mixed = hover("Shade::Mixed", 0, 8);
+    assert!(mixed.contains("Shade::Mixed(u8, u8)"), "{mixed}");
+    let whole = hover("enum Shade", 0, 6);
+    assert!(whole.contains("    Plain,") && whole.contains("    Mixed(u8, u8),"), "{whole}");
+    assert!(whole.contains("    Named { label: String, depth: u8 },"), "{whole}");
+
+    // `self` taken by value is not written `mut`; a variable that is, is shown so
+    assert!(hover("swap(self)", 0, 6).contains("\nself: Pair<A, B>\n"), "{}", hover("swap(self)", 0, 6));
+    assert!(hover("let mut pair", 0, 9).contains("let mut pair: Pair<i32, bool>"));
+
+    // the outline tells the two kinds of variants apart, and names the impl without
+    // repeating its type parameters where it is the container of its methods
+    let symbols = engine.document_symbols(&main);
+    let shade = symbols.iter().find(|s| s.name == "Shade").unwrap();
+    let variants: Vec<&str> = shade.children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(variants, ["Plain", "Mixed(..)", "Named { .. }"]);
+    assert!(symbols.iter().any(|s| s.name == "impl<A, B> Pair<A, B>" && s.children.len() == 2));
+    let found: Vec<(String, String)> = engine.workspace_symbols("swap").into_iter().map(|s| (s.name, s.container)).collect();
+    assert_eq!(found, [("swap".to_string(), "Pair<A, B>".to_string())]);
+    // an impl is found by its methods, not as a thing of its own
+    assert!(engine.workspace_symbols("impl").is_empty());
 }
 
 #[test]
@@ -415,15 +865,30 @@ fn traits_in_the_editor() {
     let main = ws.path("src/main.ebe");
 
     let symbols = engine.document_symbols(&main);
-    let shown: Vec<(String, SymbolKind)> = symbols.iter().map(|s| (s.name.clone(), s.kind)).collect();
+    // the methods are under the trait that declares them and under the impl they are in,
+    // which is named as it is written
+    let shown: Vec<(&str, SymbolKind, Vec<&str>)> = symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.kind, s.children.iter().map(|c| c.name.as_str()).collect()))
+        .collect();
     assert_eq!(
-        shown[..3],
+        shown,
         [
-            ("Shape".to_string(), SymbolKind::Trait),
-            ("area".to_string(), SymbolKind::Method),
-            ("unit".to_string(), SymbolKind::Method),
+            ("Shape", SymbolKind::Trait, vec!["area", "unit"]),
+            ("Circle", SymbolKind::Struct, vec!["r"]),
+            ("impl Shape for Circle", SymbolKind::Impl, vec!["area", "unit"]),
+            ("main", SymbolKind::Function, vec![]),
         ]
     );
+    assert!(symbols.iter().flat_map(|s| &s.children).all(|c| c.kind != SymbolKind::Function));
+    // the name of an impl is its header, inside the impl
+    let header = at(TRAITS, "impl Shape for Circle", 0, 0);
+    assert_eq!(symbols[2].name_span, (header, header + "impl Shape for Circle".len() as u32));
+    assert!(symbols[2].span.0 <= header && symbols[2].name_span.1 <= symbols[2].span.1);
+    // and the search across the project says which `area` is whose
+    let mut found: Vec<(String, String)> = engine.workspace_symbols("area").into_iter().map(|s| (s.name, s.container)).collect();
+    found.sort();
+    assert_eq!(found, [("area".to_string(), "Shape".to_string()), ("area".to_string(), "Shape for Circle".to_string())]);
 
     // the trait, where an impl names it
     let hover = engine.hover(&main, at(TRAITS, "Shape for", 0, 1)).unwrap().contents;

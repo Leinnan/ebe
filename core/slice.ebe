@@ -1,20 +1,20 @@
-//! Methods of views. A `[mut T]` has those of a `[T]` as well, and a type that views
-//! itself as a `[T]` ([AsSlice]: a `Vec`) or a `[mut T]` ([AsMutSlice]), or an array,
-//! borrows them: `v.contains(&x)`, `v.sort()`, `array.reverse()`. Sorting is stable, and a
-//! view borrows the elements it shows: it owns none of them.
+//! Methods of slices. A `[mut T]` also has the methods of a `[T]`. Arrays borrow these methods, and
+//! so do types that convert to a `[T]` ([AsSlice], such as `Vec`) or to a `[mut T]` ([AsMutSlice]):
+//! `v.contains(&x)`, `v.sort()`, `array.reverse()`. `sort` is stable. A slice borrows its elements
+//! and does not own them.
 
 impl<T> [T] {
-    /// Whether the view has no elements.
+    /// Whether the slice has no elements.
     pub fn is_empty(self) -> bool {
         self.len() == 0
     }
 
-    /// The elements of the view, by reference.
+    /// The elements of the slice, by reference.
     pub fn iter(self) -> SliceIter<T> {
         SliceIter { at: self.ptr(), left: self.len() }
     }
 
-    /// The element at `index`, or `None` when the view is not that long.
+    /// The element at `index`, or `None` when the slice is not that long.
     pub fn get(self, index: usize) -> Option<&T> {
         if index < self.len() {
             unchecked { Some(&*self.ptr().add(index)) }
@@ -23,9 +23,9 @@ impl<T> [T] {
         }
     }
 
-    /// The element at `index`, without checking that the view is that long: for a loop that
-    /// has checked already, where the check shows in a profile. An index past the end reads
-    /// memory the view does not own.
+    /// Returns the element at `index` without checking that the index is in range. Use it in a loop
+    /// that has already checked the index, when a profile shows that the check costs time. An index
+    /// past the end reads memory that the slice does not refer to.
     pub unchecked fn get_unchecked(self, index: usize) -> &T {
         &*self.ptr().add(index)
     }
@@ -61,17 +61,18 @@ impl<T> [T] {
         None
     }
 
-    /// Whether the view begins with the elements of `prefix`.
+    /// Whether the slice begins with the elements of `prefix`.
     pub fn starts_with(self, prefix: [T]) -> bool {
         prefix.len() <= self.len() && same_elements(self.ptr(), prefix)
     }
 
-    /// Whether the view ends with the elements of `suffix`.
+    /// Whether the slice ends with the elements of `suffix`.
     pub fn ends_with(self, suffix: [T]) -> bool {
         suffix.len() <= self.len() && same_elements(unchecked { self.ptr().add(self.len() - suffix.len()) }, suffix)
     }
 
-    /// The view cut in two at `mid`: the elements before it, and those from it on.
+    /// Splits the slice in two at `mid`: the elements before `mid`, and those from `mid` on. Panics
+    /// when `mid` is greater than the length.
     #[track_caller]
     pub fn split_at(self, mid: usize) -> ([T], [T]) {
         if mid > self.len() {
@@ -80,7 +81,7 @@ impl<T> [T] {
         (self[..mid], self[mid..])
     }
 
-    /// The first element and the rest, or `None` when the view is empty.
+    /// The first element and the rest, or `None` when the slice is empty.
     pub fn split_first(self) -> Option<(&T, [T])> {
         if self.len() == 0 {
             return None;
@@ -88,7 +89,7 @@ impl<T> [T] {
         Some((unchecked { &*self.ptr() }, self[1..]))
     }
 
-    /// The last element and the rest, or `None` when the view is empty.
+    /// The last element and the rest, or `None` when the slice is empty.
     pub fn split_last(self) -> Option<(&T, [T])> {
         let n = self.len();
         if n == 0 {
@@ -97,7 +98,7 @@ impl<T> [T] {
         Some((unchecked { &*self.ptr().add(n - 1) }, self[..n - 1]))
     }
 
-    /// Copies of the elements, in a `Vec` of their own.
+    /// Returns a new `Vec` with copies of the elements.
     pub fn to_vec(self) -> Vec<T> {
         let mut out = Vec::with_capacity(self.len());
         out.extend_from_slice(self);
@@ -117,20 +118,21 @@ impl<T> [T] {
         true
     }
 
-    /// Where `value` is in a view sorted in ascending order: `Ok` with the index of an element
-    /// equal to it, or `Err` with the index where it would go to keep the order.
+    /// Searches for `value` in a slice sorted in ascending order. Returns `Ok` with the index of an
+    /// element equal to it, or `Err` with the index where inserting it keeps the order.
     pub fn binary_search(self, value: &T) -> Result<usize, usize> {
         self.binary_search_by(|x: &T| order_of(x, value))
     }
 
-    /// `binary_search` for a view sorted by what `key` gives: `key(element)` is compared with
-    /// `wanted`.
+    /// Searches for the key `wanted` in a slice sorted by the key that `key` returns for each
+    /// element. Returns the same result as `binary_search`.
     pub fn binary_search_by_key<K>(self, wanted: &K, key: |&T| -> K) -> Result<usize, usize> {
         self.binary_search_by(|x: &T| order_of(&key(x), wanted))
     }
 
-    /// `binary_search` with `compare` saying how an element is ordered against the one
-    /// looked for: `Less` when the element comes before it.
+    /// Searches a sorted slice with `compare`, which compares an element with the value that you
+    /// search for. It returns `Less` when the element comes before that value. Returns the same
+    /// result as `binary_search`.
     pub fn binary_search_by(self, compare: |&T| -> Ordering) -> Result<usize, usize> {
         let mut low = 0;
         let mut high = self.len();
@@ -151,8 +153,8 @@ impl<T> [T] {
         Err(low)
     }
 
-    /// The view in pieces of `size` elements, one after another; the last is shorter when
-    /// `size` does not divide the length.
+    /// Returns an iterator over consecutive pieces of `size` elements. The last piece is shorter
+    /// when `size` does not divide the length. Panics when `size` is 0.
     #[track_caller]
     pub fn chunks(self, size: usize) -> Chunks<T> {
         if size == 0 {
@@ -161,7 +163,8 @@ impl<T> [T] {
         Chunks { rest: self, size }
     }
 
-    /// Every run of `size` elements in a row: `[1, 2, 3]` gives `[1, 2]` and `[2, 3]`.
+    /// Returns an iterator over every run of `size` consecutive elements. For `[1, 2, 3]` and a
+    /// size of 2, it yields `[1, 2]` and `[2, 3]`. Panics when `size` is 0.
     #[track_caller]
     pub fn windows(self, size: usize) -> Windows<T> {
         if size == 0 {
@@ -172,12 +175,13 @@ impl<T> [T] {
 }
 
 impl<T> [mut T] {
-    /// The elements of the view, by mutable reference, to change them in place.
+    /// The elements of the slice, by mutable reference, to change them in place.
     pub fn iter_mut(self) -> SliceIterMut<T> {
         SliceIterMut { at: self.ptr(), left: self.len() }
     }
 
-    /// The element at `index` for changing, or `None` when the view is not that long.
+    /// Returns a mutable reference to the element at `index`, or `None` when the index is out of
+    /// range.
     pub fn get_mut(self, index: usize) -> Option<&mut T> {
         if index < self.len() {
             unchecked { Some(&mut *self.ptr().add(index)) }
@@ -186,18 +190,18 @@ impl<T> [mut T] {
         }
     }
 
-    /// The element at `index` for changing, without checking that the view is that long;
-    /// see [get_unchecked].
+    /// Returns a mutable reference to the element at `index` without checking that the index is in
+    /// range. [get_unchecked] describes when to use it.
     pub unchecked fn get_unchecked_mut(self, index: usize) -> &mut T {
         &mut *self.ptr().add(index)
     }
 
-    /// The first element for changing, or `None` when there is none.
+    /// Returns a mutable reference to the first element, or `None` when there is none.
     pub fn first_mut(self) -> Option<&mut T> {
         self.get_mut(0)
     }
 
-    /// The last element for changing, or `None` when there is none.
+    /// Returns a mutable reference to the last element, or `None` when there is none.
     pub fn last_mut(self) -> Option<&mut T> {
         if self.len() == 0 {
             return None;
@@ -205,7 +209,8 @@ impl<T> [mut T] {
         self.get_mut(self.len() - 1)
     }
 
-    /// Exchange the elements at two indices.
+    /// Exchanges the elements at two indices.
+    /// Panics when either index is not less than the length.
     #[track_caller]
     pub fn swap(self, a: usize, b: usize) {
         if a >= self.len() || b >= self.len() {
@@ -223,7 +228,7 @@ impl<T> [mut T] {
         }
     }
 
-    /// Put the elements in the opposite order.
+    /// Reverses the order of the elements.
     pub fn reverse(self) {
         let mut low = 0;
         let mut high = self.len();
@@ -234,7 +239,7 @@ impl<T> [mut T] {
         }
     }
 
-    /// Set every element to a copy of `value`.
+    /// Sets every element to a copy of `value`.
     pub fn fill(self, value: T) {
         let mut i = 0;
         while i < self.len() {
@@ -243,19 +248,21 @@ impl<T> [mut T] {
         }
     }
 
-    /// Put the elements in ascending order by `<`. Elements that are equal keep their order.
+    /// Sorts the elements in ascending order by `<`. The sort is stable: equal elements keep their
+    /// order.
     pub fn sort(self) {
         self.sort_by(order_of);
     }
 
-    /// Put the elements in ascending order of what `key` gives for each. Elements with
-    /// equal keys keep their order.
+    /// Sorts the elements in ascending order of the key that `key` returns for each. The sort is
+    /// stable: elements with equal keys keep their order.
     pub fn sort_by_key<K>(self, key: |&T| -> K) {
         self.sort_by(|a: &T, b: &T| order_of(&key(a), &key(b)));
     }
 
-    /// Put the elements in the order `compare` gives: `Less` when its first argument comes
-    /// before its second. Elements that compare `Equal` keep their order.
+    /// Sorts the elements in the order that `compare` defines. `compare` returns `Less` when its
+    /// first argument comes before its second. The sort is stable: elements that compare `Equal`
+    /// keep their order.
     pub fn sort_by(self, compare: |&T, &T| -> Ordering) {
         let n = self.len();
         if n < 2 {
@@ -316,8 +323,8 @@ impl<T> [mut T] {
         }
     }
 
-    /// Put the elements in ascending order by `<`, without allocating. Elements that are
-    /// equal may change their order; use `sort` when they must keep it.
+    /// Sorts the elements in ascending order by `<`, without allocating. The sort is not stable:
+    /// equal elements may change their order. Use `sort` when they must keep it.
     ///
     /// ```
     /// let mut v = [5, 3, 9, 1, 3];
@@ -328,8 +335,8 @@ impl<T> [mut T] {
         self.sort_unstable_by(order_of);
     }
 
-    /// Put the elements in ascending order of what `key` gives for each, without
-    /// allocating. Elements with equal keys may change their order.
+    /// Sorts the elements in ascending order of the key that `key` returns for each, without
+    /// allocating. The sort is not stable: elements with equal keys may change their order.
     ///
     /// ```
     /// let mut words = ["kiwi", "fig", "banana"];
@@ -340,10 +347,12 @@ impl<T> [mut T] {
         self.sort_unstable_by(|a: &T, b: &T| order_of(&key(a), &key(b)));
     }
 
-    /// Put the elements in the order `compare` gives (`Less` when its first argument comes
-    /// before its second), without allocating. Elements that compare `Equal` may change
-    /// their order. Short views are sorted by insertion; longer ones by quicksort on a
-    /// median of three, which turns to heapsort where it would take more than
+    /// Sorts the elements in the order that `compare` defines, without allocating. `compare`
+    /// returns `Less` when its first argument comes before its second. The sort is not stable:
+    /// elements that compare `Equal` may change their order.
+    ///
+    /// Short slices are sorted by insertion sort. Longer ones are sorted by quicksort with a
+    /// median-of-three pivot, which switches to heapsort where it would take more than
     /// `O(n log n)`.
     ///
     /// ```
@@ -477,10 +486,10 @@ impl<T> [mut T] {
     }
 }
 
-/// Views up to this long are sorted by insertion in `sort_unstable_by`.
+/// Slices up to this long are sorted by insertion in `sort_unstable_by`.
 const SORT_BY_INSERTION: usize = 16;
 
-/// Exchange the values at two addresses.
+/// Exchanges the values at two addresses.
 unchecked fn swap_raw<T>(a: *T, b: *T) {
     let first = a.read();
     a.write(b.read());
@@ -500,7 +509,7 @@ fn same_elements<T>(at: *T, items: [T]) -> bool {
     true
 }
 
-/// The order of two values by `<`, as `cmp` gives it for any type.
+/// Compares two values of any type by `<`.
 fn order_of<T>(a: &T, b: &T) -> Ordering {
     if *a < *b {
         Ordering::Less
@@ -511,7 +520,8 @@ fn order_of<T>(a: &T, b: &T) -> Ordering {
     }
 }
 
-/// What `chunks` gives: the view in pieces of `size` elements.
+/// The iterator that `chunks` returns. It yields consecutive pieces of `size` elements, and the
+/// last piece may be shorter.
 pub struct Chunks<T> {
     rest: [T],
     size: usize,
@@ -531,7 +541,7 @@ impl<T> Iterator for Chunks<T> {
     }
 }
 
-/// What `windows` gives: every run of `size` elements in a row.
+/// The iterator that `windows` returns. It yields every run of `size` consecutive elements.
 pub struct Windows<T> {
     view: [T],
     at: usize,

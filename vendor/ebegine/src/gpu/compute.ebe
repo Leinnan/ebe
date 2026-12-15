@@ -1,5 +1,5 @@
-//! Compute shaders: work the GPU does on buffers and textures without drawing. Only where
-//! [Caps::compute] says so ([Tier::High]).
+//! Compute shaders: GPU programs that process buffers and textures without drawing. They require
+//! that [Caps::compute] is `true` ([Tier::High]).
 //!
 //! ```ebe no_run
 //! # use ebegine::gpu;
@@ -24,41 +24,42 @@
 use wgpu;
 use ebegine::kit::LoadTimer;
 
-/// What [Gpu::compute_pipeline] makes.
+/// The options for creating a compute pipeline with [Gpu::compute_pipeline].
 pub struct ComputePipelineDesc {
     /// A name for error messages and GPU debuggers.
     pub label: str,
-    /// The shader with the function.
+    /// The shader that contains the entry point.
     pub shader: &Shader,
     /// The name of the `@compute` function.
     pub entry: str,
-    /// The layout of each `@group` the shader has, in order. At most 4.
+    /// The layout of each `@group` of the shader, in order. At most 4.
     pub layouts: [&BindLayout],
 }
 
 impl ComputePipelineDesc {
-    /// A pipeline whose function is called `cs`.
+    /// Creates options with the entry point `cs`.
     pub fn new(shader: &Shader, layouts: [&BindLayout]) -> ComputePipelineDesc {
         ComputePipelineDesc { label: "", shader, entry: "cs", layouts }
     }
 }
 
-/// How dispatches run: a compute shader and the layouts it reads and writes.
+/// A compiled compute shader with the layouts of its bind groups, which dispatches run.
 pub struct ComputePipeline {
     raw: wgpu::ComputePipeline,
 }
 
 impl ComputePipeline {
-    /// The wgpu pipeline itself. Not portable.
+    /// Returns the underlying wgpu pipeline. Code that uses it is not portable.
     pub fn raw(&self) -> &wgpu::ComputePipeline {
         &self.raw
     }
 }
 
 impl Gpu {
-    /// Makes a compute pipeline. One that does not fit its shader is the error. In a
-    /// browser this waits as [Gpu::pipeline] does: make it before the loop, or with
-    /// [compute_pipeline_now](Gpu::compute_pipeline_now) inside it.
+    /// Creates a compute pipeline. Returns an error when the options do not match the shader.
+    ///
+    /// In a browser this call waits for the result, like [Gpu::pipeline]. Call it before the frame
+    /// loop, or use [compute_pipeline_now](Gpu::compute_pipeline_now) inside the loop.
     pub fn compute_pipeline(&self, desc: &ComputePipelineDesc) -> Result<ComputePipeline, Error> {
         let timer = LoadTimer::start();
         let made = self.make_compute_pipeline(desc, true);
@@ -66,8 +67,8 @@ impl Gpu {
         made
     }
 
-    /// Makes a compute pipeline without waiting to hear whether it fits its shader, as
-    /// [Gpu::pipeline_now] does for a render pipeline.
+    /// Creates a compute pipeline without waiting for validation, like [Gpu::pipeline_now] for
+    /// render pipelines.
     pub fn compute_pipeline_now(&self, desc: &ComputePipelineDesc) -> Result<ComputePipeline, Error> {
         let timer = LoadTimer::start();
         let made = self.make_compute_pipeline(desc, false);
@@ -99,9 +100,9 @@ impl Gpu {
 }
 
 impl Encoder {
-    /// Begins a pass of compute work. Its dispatches are recorded until the pass is dropped
-    /// (or [ComputePass::end]), and one pass is open at a time. `timing` is where the times
-    /// of its start and end go, from [GpuTimer::time].
+    /// Begins a compute pass. The pass records dispatches until it is dropped or
+    /// [ComputePass::end] is called. Only one pass can be open at a time. `timing`, from
+    /// [GpuTimer::time], records the start and end times of the pass.
     pub fn compute_pass(&self, label: str, timing: Option<PassTiming>) -> ComputePass {
         let timestamp_writes = match timing {
             Some(timing) => Some(wgpu::PassTimestampWrites { query_set: timing.set, beginning_of_pass_write_index: Some(timing.first), end_of_pass_write_index: Some(timing.first + 1) }),
@@ -111,45 +112,45 @@ impl Encoder {
     }
 }
 
-/// An open pass of compute work.
+/// An open compute pass.
 pub struct ComputePass {
     raw: wgpu::ComputePass,
 }
 
 impl ComputePass {
-    /// The pipeline of the dispatches that follow.
+    /// Sets the pipeline for the following dispatches.
     pub fn pipeline(&self, pipeline: &ComputePipeline) {
         self.raw.set_pipeline(&pipeline.raw);
     }
 
-    /// The bind group of `@group(index)` for the dispatches that follow.
+    /// Sets the bind group of `@group(index)` for the following dispatches.
     pub fn bind(&self, index: u32, group: &BindGroup) {
         self.raw.set_bind_group(index, &group.raw, [].as_slice());
     }
 
-    /// A bind group with dynamic uniforms, as [RenderPass::bind_at].
+    /// Sets a bind group with dynamic uniform offsets, like [RenderPass::bind_at].
     pub fn bind_at(&self, index: u32, group: &BindGroup, offsets: [u32]) {
         self.raw.set_bind_group(index, &group.raw, offsets);
     }
 
-    /// Runs the shader `x` times `y` times `z` times, each run a group of the size its
-    /// `@workgroup_size` says.
+    /// Runs `x` times `y` times `z` workgroups. The shader's `@workgroup_size` sets the number of
+    /// invocations per workgroup.
     pub fn dispatch(&self, x: u32, y: u32, z: u32) {
         self.raw.dispatch_workgroups(x, y, z);
     }
 
-    /// Runs the shader as many times as the three numbers at `offset` in a
-    /// [BufferKind::Indirect] buffer say.
+    /// Runs the number of workgroups stored in a [BufferKind::Indirect] buffer: three integers at
+    /// `offset`.
     pub fn dispatch_indirect(&self, buffer: &Buffer, offset: u64) {
         self.raw.dispatch_workgroups_indirect(&buffer.raw, offset);
     }
 
-    /// Ends the pass now, which dropping it does too.
+    /// Ends the pass. Dropping the pass also ends it.
     pub fn end(&mut self) {
         self.raw.end();
     }
 
-    /// The wgpu pass itself. Not portable.
+    /// Returns the underlying wgpu pass. Code that uses it is not portable.
     pub fn raw(&self) -> &wgpu::ComputePass {
         &self.raw
     }

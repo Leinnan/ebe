@@ -1,21 +1,40 @@
-//! URLs: `https://user@example.com:8080/a/b?q=1#top`, read and written as RFC 3986 says.
+//! URLs such as `https://user@example.com:8080/a/b?q=1#top`, read and written as RFC 3986
+//! specifies.
 //!
-//! [Url::parse] takes an absolute URL apart into its scheme, user, host, port, path, query
-//! and fragment, and `{}` writes it back. [Url::join] resolves a link relative to a page,
-//! [Url::query_pairs] and [Url::add_query_pair] read and write the query as forms do, and
-//! [default_port] knows the ports of `http`, `https`, `ws`, `wss` and `ftp`.
+//! Start with these:
 //!
-//! The parts keep their `%XX` escapes, and characters a URL cannot hold are escaped as
-//! they are set; [core::encoding] decodes and encodes the escapes themselves. A host is
-//! kept as text, and an IPv6 address without its brackets. [core::http] keeps a `Url` in
-//! each request, and [core::http::ws] connects to one.
+//! * [Url::parse] takes an absolute URL apart into its scheme, user, host, port, path, query
+//!   and fragment. Formatting with `{}` writes it back.
+//! * [Url::join] resolves a link relative to a page.
+//! * [Url::query_pairs] and [Url::add_query_pair] read and write the query as HTML forms
+//!   encode it.
+//! * [default_port] returns the port of `http`, `https`, `ws`, `wss` and `ftp`.
+//!
+//! ```
+//! use core::url::Url;
+//!
+//! let page = Url::parse("https://example.com:8080/docs/intro?lang=en#setup")?;
+//! page.host()                       // => "example.com"
+//! page.port()                       // => Some(8080)
+//! page.query_value("lang")          // => Some("en")
+//! let next = page.join("../api/index.html")?;
+//! println("{}", next);
+//! // Output:
+//! // https://example.com:8080/api/index.html
+//! ```
+//!
+//! The parts keep their `%XX` escapes, and characters that a URL cannot hold are escaped when
+//! a part is set. [core::encoding] decodes and encodes the escapes themselves. A host is kept
+//! as text, and an IPv6 address is kept without its brackets.
+//!
+//! [core::http] keeps a `Url` in each request, and [core::http::ws] connects to one.
 
 use core::encoding;
 use core::net::Ipv6Addr;
 
 /// Why text is not a URL.
 pub struct ParseError {
-    /// What is wrong with the text, in a few words.
+    /// A short description of the problem with the text.
     pub message: String,
 }
 
@@ -31,7 +50,7 @@ fn error(message: str) -> ParseError {
 }
 
 /// An absolute URL, taken apart. Its parts keep their `%XX` escapes; `query_pairs` and
-/// `encoding::percent_decode` give what they stand for.
+/// `encoding::percent_decode` give what they represent.
 ///
 /// ```
 /// use core::url::Url;
@@ -138,8 +157,9 @@ fn is_special(scheme: str) -> bool {
     default_port(scheme).is_some() || scheme == "file"
 }
 
-/// `text` with the bytes a URL cannot hold written as `%XX`: spaces, controls, bytes above
-/// ASCII and the few characters that mean nothing in a URL. What is escaped already stays.
+/// Percent-encodes the bytes of `text` that a URL cannot contain, as `%XX`: spaces, control
+/// characters, bytes above ASCII, and the ASCII characters that are not allowed in a URL. Existing
+/// escapes are kept.
 fn escape_invalid(text: str) -> String {
     let digits = "0123456789ABCDEF".bytes();
     let mut out = String::with_capacity(text.len());
@@ -156,7 +176,7 @@ fn escape_invalid(text: str) -> String {
     out
 }
 
-/// A path without its `.` and `..` segments, as RFC 3986 section 5.2.4 says.
+/// A path without its `.` and `..` segments, as RFC 3986 section 5.2.4 specifies.
 fn remove_dot_segments(path: str) -> String {
     let mut output: Vec<str> = Vec::new();
     let absolute = path.starts_with("/");
@@ -194,7 +214,7 @@ fn remove_dot_segments(path: str) -> String {
 }
 
 impl Url {
-    /// Read an absolute URL: it has a scheme, such as `https:`.
+    /// Reads an absolute URL: it has a scheme, such as `https:`.
     pub fn parse(text: str) -> Result<Url, ParseError> {
         let trimmed = text.trim();
         let parts = split(trimmed);
@@ -288,7 +308,7 @@ impl Url {
             }
         }
         if !port_text.is_empty() {
-            match port_text.parse_uint() {
+            match port_text.parse_uint_radix(10) {
                 Ok(port) => {
                     if port > 65535 {
                         return Err(error(format("port {} is above 65535", port).as_str()));
@@ -304,8 +324,8 @@ impl Url {
         Ok(())
     }
 
-    /// The URL that `reference` stands for when it is read relative to this one, as a link
-    /// on this page would be: `"/x"`, `"../y"`, `"?page=2"` or a URL of its own.
+    /// Resolves `reference` relative to this URL, as a browser resolves a link on a page.
+    /// `reference` can be `"/x"`, `"../y"`, `"?page=2"` or a complete URL.
     pub fn join(&self, reference: str) -> Result<Url, ParseError> {
         let parts = split(reference.trim());
         if let Some(scheme) = parts.scheme {
@@ -349,7 +369,7 @@ impl Url {
         self.scheme.as_str()
     }
 
-    /// The user before `@`, still escaped; empty when there is none.
+    /// Returns the user name before `@`, still percent-encoded. Empty when there is none.
     pub fn username(&self) -> str {
         self.username.as_str()
     }
@@ -362,7 +382,8 @@ impl Url {
         }
     }
 
-    /// The host, a name or an address; an IPv6 address comes without its brackets.
+    /// Returns the host, which is a name or an IP address. An IPv6 address is returned without its
+    /// brackets.
     pub fn host(&self) -> str {
         self.host.as_str()
     }
@@ -385,7 +406,7 @@ impl Url {
         self.path.as_str()
     }
 
-    /// What follows `?`, without it.
+    /// Returns the query: the part after `?`, without the `?`. `None` when the URL has no query.
     pub fn query(&self) -> Option<str> {
         match &self.query {
             Some(q) => Some(q.as_str()),
@@ -393,7 +414,8 @@ impl Url {
         }
     }
 
-    /// What follows `#`, without it.
+    /// Returns the fragment: the part after `#`, without the `#`. `None` when the URL has no
+    /// fragment.
     pub fn fragment(&self) -> Option<str> {
         match &self.fragment {
             Some(f) => Some(f.as_str()),
@@ -437,7 +459,7 @@ impl Url {
         None
     }
 
-    /// Add `name=value` to the query, encoded as forms write it.
+    /// Adds `name=value` to the query, encoded as forms write it.
     pub fn add_query_pair(&mut self, name: str, value: str) {
         let pair = format("{}={}", encoding::form_encode(name), encoding::form_encode(value));
         self.query = Some(match &self.query {
@@ -446,19 +468,19 @@ impl Url {
         });
     }
 
-    /// Change the query, without its `?`; `None` takes it away. Characters a URL cannot
+    /// Changes the query, without its `?`; `None` takes it away. Characters a URL cannot
     /// hold are escaped.
     pub fn set_query(&mut self, query: Option<str>) {
         self.query = query.map(|q| escape_invalid(q));
     }
 
-    /// Change the fragment, without its `#`; `None` takes it away. Characters a URL cannot
+    /// Changes the fragment, without its `#`; `None` takes it away. Characters a URL cannot
     /// hold are escaped.
     pub fn set_fragment(&mut self, fragment: Option<str>) {
         self.fragment = fragment.map(|f| escape_invalid(f));
     }
 
-    /// Change the path; it is made to start with `/` when the URL has a host.
+    /// Sets the path. Adds a leading `/` if it is missing and the URL has a host.
     pub fn set_path(&mut self, path: str) {
         let escaped = escape_invalid(path);
         self.path = if self.has_authority && !escaped.starts_with("/") { format("/{}", escaped) } else { escaped };
@@ -473,8 +495,7 @@ impl Url {
         }
     }
 
-    /// The host, with the port when it is not the scheme's own: what HTTP's `Host` header
-    /// says.
+    /// The host, with the port when it is not the scheme's own: the value of HTTP's `Host` header.
     pub fn host_header(&self) -> String {
         let mut out = String::new();
         self.push_host(&mut out);

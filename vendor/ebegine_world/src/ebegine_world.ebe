@@ -1,0 +1,57 @@
+//! Scene components and systems that connect the `world` entity component system (ECS) to
+//! ebegine's renderers and audio, and save scenes as RON files or MessagePack prefabs.
+//!
+//! The components are plain structs marked `#[reflect]`, so `world_imgui` can inspect them
+//! and `world::save` can serialize them. The systems are functions that a game calls each
+//! frame. Start with these items:
+//!
+//! - [register_all]: registers every component of this library with a `world::World`. Call
+//!   it before saving, loading or inspecting.
+//! - [Transform3d] and [Transform2d]: an entity's position, rotation and scale relative to
+//!   its parent. [propagate_transforms_3d] and [propagate_transforms_2d] compute the world
+//!   transforms ([GlobalTransform3d], [GlobalTransform2d]).
+//! - [extract_3d] and [extract_2d]: add the visible meshes, sprites and lights to an
+//!   `ebegine::render::DrawList` or an `ebegine::sprite::Scene2d`.
+//! - [active_camera_3d], [active_view_2d] and [sync_audio_listener]: read the active camera
+//!   and audio listener entities.
+//! - [SceneFile] and [Prefab]: save entity trees as RON text or as MessagePack bytes, and
+//!   spawn them again.
+//!
+//! ```ebe
+//! use world::{Name, World};
+//!
+//! let mut world = World::new();
+//! register_all(&mut world);
+//! let cart = world.spawn();
+//! world.insert(cart, Name::new("cart"));
+//! world.insert(cart, Transform3d::from_xyz(4.0, 0.0, 0.0));
+//! let lamp = world.spawn();
+//! world.set_parent(lamp, cart);
+//! world.insert(lamp, Transform3d::from_xyz(0.0, 2.0, 0.0));
+//! propagate_transforms_3d(&mut world);
+//! world.component::<GlobalTransform3d>(lamp).unwrap().position()   // => Vec3 { x: 4.0, y: 2.0, z: 0.0 }
+//!
+//! let ron = SceneFile::to_ron(&world, [cart].as_slice())?;
+//! let mut copy = World::new();
+//! register_all(&mut copy);
+//! SceneFile::spawn_ron(&mut copy, ron.as_str())?.len()             // => 2
+//! ```
+//!
+//! # Components
+//!
+//! | Component | Meaning |
+//! | --- | --- |
+//! | [Transform3d], [GlobalTransform3d] | 3D transform relative to the parent, and in the world |
+//! | [Transform2d], [GlobalTransform2d] | 2D position, rotation, scale and draw order (`z`) |
+//! | [Visible] | whether the entity is drawn. An entity without it is drawn. |
+//! | [Camera3d], [Camera2dComp] | a perspective camera, and a 2D view of a fixed height |
+//! | [MeshRef], [SpriteComp] | an index into the game's mesh and material lists, or a sprite |
+//! | [PointLightComp], [DirectionalLightComp], [PointLight2dComp] | lights |
+//! | [AudioListenerComp] | the entity whose transform places the mixer's listener |
+//!
+//! # Scenes and prefabs
+//!
+//! [SceneFile::to_ron] writes names, the parent-child hierarchy and this library's
+//! components as RON (Rusty Object Notation), a readable text format that suits version
+//! control. [Prefab::capture] stores every registered component of an entity tree as
+//! MessagePack bytes, which [Prefab::instantiate] spawns again.

@@ -12,8 +12,8 @@ export interface PlaygroundPreset {
 export const PLAYGROUND_PRESETS: PlaygroundPreset[] = [
   {
     id: 'result',
-    label: 'Result & ?',
-    summary: 'Automatic single-variant error wrapping into AppError with defer cleanup.',
+    label: 'Result and ?',
+    summary: 'The ? operator puts each error into the AppError variant that holds its type. defer runs on the way out.',
     code: `use core::{fs, io};
 
 enum ParseError { Empty, BadDigit(u8) }
@@ -45,8 +45,8 @@ fn main() -> Result<(), AppError> {
   },
   {
     id: 'move-error',
-    label: 'Move Checker (error)',
-    summary: 'Intentional use-after-move caught by Ebe’s MIR move checker without a borrow checker.',
+    label: 'Use after move (error)',
+    summary: 'This code uses a value after moving it, and the move checker reports it.',
     code: `fn consume(items: Vec<i32>) {
     println("took {} items", items.len());
 }
@@ -58,15 +58,15 @@ fn main() {
 
     consume(items);
 
-    // Try fixing this by passing &items or calling items.clone()!
+    // To fix it, pass &items or call items.clone().
     println("still here? {}", items.len());
 }
 `,
   },
   {
     id: 'reflect',
-    label: '#[reflect] & JSON',
-    summary: 'Zero-runtime compiler reflection tables driving core::json with no derive macros.',
+    label: '#[reflect] and JSON',
+    summary: 'core::json reads and writes a #[reflect] struct through the field table the compiler wrote for it.',
     code: `use core::json;
 
 #[reflect]
@@ -79,7 +79,7 @@ struct ServerConfig {
 fn main() -> Result<(), json::Error> {
     let raw = "{\\"host\\": \\"127.0.0.1\\", \\"port\\": 8080, \\"workers\\": 4}";
     let cfg: ServerConfig = json::from_str(raw)?;
-    let encoded = json::to_string(&cfg);
+    let encoded = json::to_string(&cfg)?;
     println("{}", encoded);
     Ok(())
 }
@@ -87,8 +87,8 @@ fn main() -> Result<(), json::Error> {
   },
   {
     id: 'traits',
-    label: 'Generics & Traits',
-    summary: 'Monomorphised generic functions, #[copy] value structs, and trait bounds.',
+    label: 'Generics and traits',
+    summary: 'Generic functions with trait bounds, and #[copy] structs that are copied instead of moved.',
     code: `trait Area {
     fn area(&self) -> f64;
 }
@@ -120,8 +120,8 @@ fn main() {
   },
   {
     id: 'exhaustive',
-    label: 'Exhaustive Match (error)',
-    summary: 'Intentional missing enum variant caught by Ebe’s exhaustiveness checker.',
+    label: 'Missing match arm (error)',
+    summary: 'This match leaves out an enum variant, and the exhaustiveness check reports it.',
     code: `enum Signal {
     Start,
     Pause(i32),
@@ -129,7 +129,7 @@ fn main() {
 }
 
 fn describe(sig: Signal) -> str {
-    // Try adding the missing Signal::Stop arm!
+    // To fix it, add an arm for Signal::Stop.
     match sig {
         Signal::Start => "running",
         Signal::Pause(secs) => {
@@ -146,8 +146,8 @@ fn main() {
   },
   {
     id: 'threads',
-    label: 'Threads & Channels',
-    summary: 'Type-checked threads, channels, and shared Arc<Mutex<T>> from core::thread and core::sync.',
+    label: 'Threads and channels',
+    summary: 'Threads, channels and a shared Arc<Mutex<T>> from core::thread and core::sync.',
     code: `use core::sync::{Arc, Mutex, channel};
 use core::thread;
 

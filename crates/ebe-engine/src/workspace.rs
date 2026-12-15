@@ -17,7 +17,11 @@ static CORE: Dir = include_dir!("$CARGO_MANIFEST_DIR/../../core");
 
 pub const MANIFEST: &str = "ebe.toml";
 
+/// `ebe.toml`. A table it does not know is an error, as a key is in each of its tables: a
+/// misspelt `[dependecies]` used to be left out without a word, and the build then failed
+/// far from it with "unknown package".
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub package: PackageSection,
     /// Packages this one imports, by import name.
@@ -54,6 +58,16 @@ pub struct Manifest {
     /// `[inspect.rules]`: architectural boundary and complexity rules checked by `ebe inspect check`.
     #[serde(default)]
     pub inspect: Option<crate::inspect::InspectConfig>,
+    /// `[openapi]`: OpenAPI 3.1 specifications imported as compile-time virtual packages.
+    #[serde(default)]
+    pub openapi: BTreeMap<String, OpenApiSpecConfig>,
+}
+
+/// `[openapi.<alias>]`: a specification imported directly into the compiler as a package.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenApiSpecConfig {
+    pub path: PathBuf,
 }
 
 /// `[lib]`: what kind of library the project makes, and its name.
@@ -170,6 +184,7 @@ impl Manifest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackageSection {
     pub name: String,
     #[serde(default)]
@@ -352,6 +367,10 @@ pub struct Workspace {
     /// Problems found while resolving, each with the manifest it belongs to.
     pub errors: Vec<(PathBuf, String)>,
     stamps: Vec<(PathBuf, Stamp)>,
+    /// Each dependency's directory as its manifest names it, with the directory that was
+    /// found there: one that is reached through a symbolic link is another package once the
+    /// link names another directory, with no manifest touched.
+    links: Vec<(PathBuf, PathBuf)>,
     /// Where the core library's sources are written out: one copy for each compiler build,
     /// in its directory under `.ebe/builds`.
     pub core: PathBuf,
@@ -431,6 +450,33 @@ impl Workspace {
         Workspace::load_with(root, None)
     }
 
+    /// [`Workspace::load`] for an editor, which is there to help put right a manifest that
+    /// cannot be read: a project of the directory's name with nothing declared, and what is
+    /// wrong with the manifest in `errors`. It is the state [`Workspace::reload`] leaves
+    /// when a manifest breaks while it is watched, and the manifest brings it out of it.
+    pub fn load_tolerant(root: &Path) -> Result<Workspace, String> {
+        let error = match Workspace::load(root) {
+            Ok(ws) => return Ok(ws),
+            Err(error) => error,
+        };
+        let manifest_path = root.join(MANIFEST);
+        let name = root.file_name().and_then(|name| name.to_str()).filter(|name| is_identifier(name)).unwrap_or("project");
+        let manifest = parse_manifest(&manifest_path, &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\n"))?;
+        Ok(Workspace {
+            manifest,
+            deps: BTreeMap::new(),
+            dev_deps: BTreeMap::new(),
+            names_project: BTreeSet::new(),
+            copy_of: None,
+            errors: vec![(manifest_path.clone(), error)],
+            stamps: vec![(manifest_path.clone(), stamp(&manifest_path))],
+            links: Vec::new(),
+            core: root.join(".ebe").join("core"),
+            features: BTreeMap::new(),
+            vendor: None,
+        })
+    }
+
     /// [`Workspace::load`], with where the vendor packages are given when `vendor` is set.
     fn load_with(root: &Path, vendor: Option<Result<crate::vendor::VendorRoot, String>>) -> Result<Workspace, String> {
         let manifest_path = root.join(MANIFEST);
@@ -445,6 +491,7 @@ impl Workspace {
             copy_of: None,
             errors: Vec::new(),
             stamps,
+            links: Vec::new(),
             core,
             features: BTreeMap::new(),
             vendor,
@@ -587,7 +634,12 @@ impl Workspace {
             }
             let Some((owner, name, asked_by)) = work.pop() else { break };
             let Some((manifest, path)) = manifest_of(self, &owner) else {
-                errors.push((asked_by, format!("`{owner}/{name}`: `{owner}` is not a dependency")));
+                // one that a manifest names and that could not be found or read has its
+                // error already: that it has no features is no second one
+                let declared = |manifest: &Manifest| manifest.dependencies.contains_key(&owner) || manifest.dev_dependencies.contains_key(&owner);
+                if !(declared(&self.manifest) || self.deps.values().any(|dep| declared(&dep.manifest))) {
+                    errors.push((asked_by, format!("`{owner}/{name}`: `{owner}` is not a dependency")));
+                }
                 continue;
             };
             if !manifest.features.contains_key(&name) {
@@ -659,6 +711,8 @@ impl Workspace {
         let manifest_path = root.join(MANIFEST);
         let mut ws = self.clone();
         ws.errors = vec![(manifest_path.clone(), error)];
+        // the manifest is what brings the workspace back
+        ws.links.clear();
         ws.stamps.retain(|(p, _)| *p != manifest_path);
         ws.stamps.push((manifest_path.clone(), stamp(&manifest_path)));
         ws
@@ -681,6 +735,7 @@ impl Workspace {
     /// Whether a manifest that was consulted has changed on disk.
     pub fn is_stale(&self) -> bool {
         self.stamps.iter().any(|(path, seen)| stamp(path) != *seen)
+            || self.links.iter().any(|(written, found)| dunce::canonicalize(written).ok().as_ref() != Some(found))
     }
 
     /// The canonical directory of the package that `dependency` names in the manifest in
@@ -763,6 +818,9 @@ impl Workspace {
         };
         let target_manifest = target.join(MANIFEST);
         self.stamps.push((target_manifest.clone(), stamp(&target_manifest)));
+        if !self.links.iter().any(|(written, _)| *written == wanted) {
+            self.links.push((wanted, target.clone()));
+        }
         Some(target)
     }
 
@@ -1043,7 +1101,10 @@ pub fn read_manifest(root: &Path) -> Result<Manifest, String> {
 }
 
 pub fn parse_manifest(path: &Path, text: &str) -> Result<Manifest, String> {
-    let manifest: Manifest = toml::from_str(text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let manifest: Manifest = toml::from_str(text).map_err(|e| {
+        let hint = misspelt(e.message()).map(|known| format!("did you mean `{known}`?\n")).unwrap_or_default();
+        format!("invalid {}: {e}{hint}", path.display())
+    })?;
     let name = manifest.package.name.as_str();
     if !is_file_name(name) {
         return Err(format!("invalid {}: package name must be a single file name", path.display()));
@@ -1074,15 +1135,86 @@ pub fn parse_manifest(path: &Path, text: &str) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-/// Write the embedded core library to `target` so editors can open it. `target` is scoped to
-/// one compiler build id, so once a sentinel marks it complete, subsequent restarts skip
-/// reading every file back.
-pub fn materialise_core(target: &Path) -> Result<(), String> {
-    let sentinel = target.join(".ready");
-    if sentinel.is_file() {
-        return Ok(());
+/// Where in the manifest at `path` the problem `message` is, as a range of its bytes, with
+/// the message to show there; `None` for one that is about the manifest as a whole, or
+/// whose place cannot be told. A problem the TOML parser found is where it says (and its
+/// message loses the parser's own picture of the line, which the place replaces); one with
+/// a dependency is at the entry that names the dependency.
+pub(crate) fn place_in_manifest(path: &Path, message: &str) -> Option<((u32, u32), String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed = format!("invalid {}: TOML parse error at line ", path.display());
+    if let Some(rest) = message.strip_prefix(&parsed) {
+        // "7, column 2", an empty gutter, the line, the carets under it, and the message
+        let mut lines = rest.splitn(5, '\n');
+        let (line, column) = lines.next()?.split_once(", column ")?;
+        let (line, column): (usize, usize) = (line.trim().parse().ok()?, column.trim().parse().ok()?);
+        let carets = lines.nth(2)?.matches('^').count().max(1);
+        let said = lines.next()?.trim_end();
+        let start: usize = text.split_inclusive('\n').take(line.checked_sub(1)?).map(str::len).sum();
+        let in_line = text.get(start..)?.split('\n').next()?;
+        let from = in_line.char_indices().nth(column.checked_sub(1)?).map_or(in_line.len(), |(at, _)| at);
+        let to = in_line.char_indices().nth(column - 1 + carets).map_or(in_line.len(), |(at, _)| at);
+        return Some((((start + from) as u32, (start + to) as u32), format!("invalid {}: {said}", path.display())));
     }
-    let fresh = !target.exists();
+    let (table, rest) = match message.strip_prefix("dev-dependency `") {
+        Some(rest) => ("dev-dependencies", rest),
+        None => ("dependencies", message.strip_prefix("dependency `")?),
+    };
+    let name = rest.split_once('`')?.0;
+    let mut header = "";
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let written = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if let Some(inner) = written.strip_prefix('[') {
+            header = inner.split(']').next().unwrap_or("").trim();
+            // `[dependencies.name]`
+            if header.strip_prefix(table).and_then(|rest| rest.strip_prefix('.')).map(unquoted) == Some(name) {
+                return Some((((start + indent) as u32, (start + indent + written.len()) as u32), message.to_string()));
+            }
+            continue;
+        }
+        if header != table {
+            continue;
+        }
+        // `name = { .. }` and `name.path = ".."`
+        let key = written.split(['=', '.']).next().unwrap_or("").trim_end();
+        if unquoted(key) == name && key.len() < written.len() {
+            return Some((((start + indent) as u32, (start + indent + key.len()) as u32), message.to_string()));
+        }
+    }
+    None
+}
+
+/// A key of a TOML table without the quotes it may be written in.
+fn unquoted(key: &str) -> &str {
+    let key = key.trim();
+    key.strip_prefix('"').and_then(|k| k.strip_suffix('"')).or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\''))).unwrap_or(key)
+}
+
+/// The known name that an unknown table or key of a manifest is most likely meant to be,
+/// from the parser's "unknown field `dependecies`, expected one of `package`, ..".
+fn misspelt(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix("unknown field `")?;
+    let (unknown, rest) = rest.split_once('`')?;
+    let known = rest.split('`').skip(1).step_by(2);
+    ebe_sema::ty::closest(unknown, known)
+}
+
+/// Write the embedded core library to `target`, where the compiler reads it and editors
+/// open it, and make sure that what is there is what the compiler has built in.
+///
+/// The files are written read-only, each beside its place and renamed into it, so that no
+/// reader sees half of one. The marker file lists them with the size and the time of
+/// change each had when it was last compared with the embedded bytes: a start that finds
+/// every file as listed, and no other source beside them, reads none of them. Otherwise
+/// every file is compared, and one that was edited, cut short or removed is written anew;
+/// a source that is not the library's is removed. An edit made through an editor that went
+/// to a definition in `core` is thus undone by the next compiler that starts, and reaches
+/// no build.
+pub fn materialise_core(target: &Path) -> Result<(), String> {
     let mut files: Vec<(PathBuf, &'static [u8])> = Vec::new();
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     fn gather(dir: &Dir<'static>, target: &Path, dirs: &mut BTreeSet<PathBuf>, files: &mut Vec<(PathBuf, &'static [u8])>) {
@@ -1101,36 +1233,122 @@ pub fn materialise_core(target: &Path) -> Result<(), String> {
         }
     }
     gather(&CORE, target, &mut dirs, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let sentinel = target.join(ebe_cache::shared::CORE_VERIFIED);
+    if core_is_as_listed(target, &sentinel, &files) {
+        return Ok(());
+    }
+    // from here on the marker says nothing: a start that is cut short compares again
+    let _ = ebe_cache::shared::remove_file(&sentinel);
     for dir in &dirs {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let results = crate::par::map(&files, |(dest, contents)| {
-        if !fresh && std::fs::read(dest).ok().as_deref() == Some(*contents) {
-            return Ok(());
+        // how the file is before it is read: one that changes after that is not as listed
+        let before = core_file_state(dest);
+        if before.is_none() || std::fs::read(dest).ok().as_deref() != Some(*contents) {
+            ebe_cache::shared::write_read_only(dest, contents)
+                .map_err(|e| format!("cannot write the core library's {}: {e}", dest.display()))?;
+            return Ok(core_file_state(dest));
         }
-        std::fs::write(dest, contents)
-            .map_err(|e| format!("cannot write {}: {e}", dest.display()))
+        if before.is_some_and(|state| !state.read_only) {
+            let _ = ebe_cache::shared::set_read_only(dest);
+            return Ok(core_file_state(dest));
+        }
+        Ok(before)
     });
-    for result in results {
-        result?;
-    }
-    if !fresh {
-        // remove files left over from an older compiler
-        let expected: BTreeSet<PathBuf> = files.into_iter().map(|(dest, _)| dest).collect();
-        let mut existing = Vec::new();
-        let mut errors = BTreeMap::new();
-        collect(target, &mut existing, &mut errors);
-        if let Some((path, error)) = errors.into_iter().next() {
-            return Err(format!("{}: {error}", path.display()));
-        }
-        for path in existing {
-            if !expected.contains(&path) {
-                let _ = std::fs::remove_file(path);
-            }
+    let mut listed = String::from(CORE_LISTING);
+    listed.push('\n');
+    let mut complete = true;
+    for ((dest, _), result) in files.iter().zip(results) {
+        let result: Result<Option<CoreFileState>, String> = result;
+        match result? {
+            Some(state) => listed.push_str(&format!("{} {}\n", state.listed(), relative(target, dest))),
+            None => complete = false,
         }
     }
-    let _ = std::fs::write(&sentinel, b"1");
+    // sources that are not the library's: left by an older compiler, or put there
+    let expected: BTreeSet<&PathBuf> = files.iter().map(|(dest, _)| dest).collect();
+    let mut existing = Vec::new();
+    let mut errors = BTreeMap::new();
+    collect(target, &mut existing, &mut errors);
+    if let Some((path, error)) = errors.into_iter().next() {
+        return Err(format!("{}: {error}", path.display()));
+    }
+    for path in existing {
+        if !expected.contains(&path) {
+            ebe_cache::shared::remove_file(&path)
+                .map_err(|e| format!("cannot remove {}, which is not a file of the core library: {e}", path.display()))?;
+        }
+    }
+    if complete {
+        // whole or not at all: another compiler may be reading it
+        let _ = ebe_cache::shared::write_read_only(&sentinel, listed.as_bytes());
+    }
     Ok(())
+}
+
+/// The first line of the marker file of a copy of the core library.
+const CORE_LISTING: &str = "ebe core sources v2";
+
+/// What tells a file of the core library's copy that was not touched from one that was,
+/// without reading it.
+#[derive(Clone, Copy)]
+struct CoreFileState {
+    size: u64,
+    /// When its bytes were last written, and when anything about it last changed (which no
+    /// program sets back, as it can the first): see [`FileStamp`].
+    modified: (i64, i64),
+    changed: (i64, i64),
+    read_only: bool,
+}
+
+impl CoreFileState {
+    /// As the marker file has it, before the file's name.
+    fn listed(&self) -> String {
+        format!("{} {}.{} {}.{}", self.size, self.modified.0, self.modified.1, self.changed.0, self.changed.1)
+    }
+}
+
+/// How the file at `path` is; `None` for what is not a regular file, a link to one
+/// included, or cannot be asked.
+fn core_file_state(path: &Path) -> Option<CoreFileState> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let stamp = ebe_cache::stamp_metadata(path, &meta);
+    Some(CoreFileState { size: stamp.size, modified: stamp.modified, changed: stamp.changed, read_only: meta.permissions().readonly() })
+}
+
+/// Whether the copy of the core library at `target` holds the embedded `files` and no other
+/// source, each as the marker file lists it: of the size of the embedded one, read-only, and
+/// not changed since it was compared.
+fn core_is_as_listed(target: &Path, sentinel: &Path, files: &[(PathBuf, &'static [u8])]) -> bool {
+    let Ok(listed) = std::fs::read_to_string(sentinel) else { return false };
+    let mut lines = listed.lines();
+    if lines.next() != Some(CORE_LISTING) {
+        return false;
+    }
+    // a line for each file: what `CoreFileState::listed` gave when it was compared, and its name
+    let entries: BTreeSet<&str> = lines.collect();
+    if entries.len() != files.len() {
+        return false;
+    }
+    let untouched = files.iter().all(|(dest, contents)| {
+        let Some(state) = core_file_state(dest) else { return false };
+        state.read_only
+            && state.size == contents.len() as u64
+            && entries.contains(format!("{} {}", state.listed(), relative(target, dest)).as_str())
+    });
+    if !untouched {
+        return false;
+    }
+    // a source put beside them would be compiled as a part of the library
+    let mut existing = Vec::new();
+    let mut errors = BTreeMap::new();
+    collect(target, &mut existing, &mut errors);
+    errors.is_empty() && existing.len() == files.len()
 }
 
 /// Whether a source file holds tests only: `shapes_test.ebe`. Such a file belongs to its
@@ -1580,6 +1798,129 @@ mod tests {
 
     fn errors(ws: &Workspace) -> Vec<String> {
         ws.errors.iter().map(|(_, e)| e.clone()).collect()
+    }
+
+    /// Every file of the copy of the core library at `dir`, with its text.
+    fn core_copy(dir: &Path) -> BTreeMap<String, String> {
+        let (mut files, mut errors) = (Vec::new(), BTreeMap::new());
+        collect(dir, &mut files, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        files.into_iter().map(|p| (relative(dir, &p), std::fs::read_to_string(&p).unwrap())).collect()
+    }
+
+    fn write_over(path: &Path, text: &str) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn the_core_library_is_written_read_only_and_kept_as_it_is_built_in() {
+        let dir = scratch("core-copy").join("core");
+        materialise_core(&dir).unwrap();
+        let original = core_copy(&dir);
+        assert!(original.len() > 50 && original.contains_key("vec.ebe") && original.contains_key("fs/fs.ebe"));
+        for name in original.keys() {
+            assert!(std::fs::metadata(dir.join(name)).unwrap().permissions().readonly(), "{name} is writable");
+        }
+        let marker = dir.join(ebe_cache::shared::CORE_VERIFIED);
+        let listed = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(listed.lines().count(), original.len() + 1, "{listed}");
+
+        // a start that finds everything as listed writes nothing
+        let written = |name: &str| std::fs::metadata(dir.join(name)).unwrap().modified().unwrap();
+        let before = (written("vec.ebe"), written(ebe_cache::shared::CORE_VERIFIED));
+        materialise_core(&dir).unwrap();
+        assert_eq!((written("vec.ebe"), written(ebe_cache::shared::CORE_VERIFIED)), before);
+
+        // an edit, a file cut short, a file that is gone, a file made writable, a source
+        // that is not the library's, and a file with a link in its place
+        write_over(&dir.join("vec.ebe"), &original["vec.ebe"].replace("pub fn len", "pub fn length"));
+        write_over(&dir.join("option.ebe"), "");
+        std::fs::remove_file(dir.join("string.ebe")).unwrap();
+        write_over(&dir.join("box.ebe"), &original["box.ebe"]);
+        std::fs::write(dir.join("fs").join("stray.ebe"), "fn broken( {\n").unwrap();
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.parent().unwrap().join("elsewhere.ebe");
+            std::fs::write(&elsewhere, &original["result.ebe"]).unwrap();
+            std::fs::remove_file(dir.join("result.ebe")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join("result.ebe")).unwrap();
+        }
+        materialise_core(&dir).unwrap();
+        assert!(core_copy(&dir) == original, "the copy is not what the compiler has built in");
+        for name in ["vec.ebe", "option.ebe", "string.ebe", "box.ebe", "result.ebe"] {
+            let meta = std::fs::symlink_metadata(dir.join(name)).unwrap();
+            assert!(meta.file_type().is_file() && meta.permissions().readonly(), "{name}");
+        }
+        assert_ne!(std::fs::read_to_string(&marker).unwrap(), listed);
+
+        // without the marker every file is compared, whatever its size and times say
+        let name = dir.join("vec.ebe");
+        let modified = std::fs::metadata(&name).unwrap().modified().unwrap();
+        write_over(&name, &original["vec.ebe"].replace("pub fn len", "pub fn nel"));
+        std::fs::File::options().write(true).open(&name).unwrap().set_modified(modified).unwrap();
+        ebe_cache::shared::set_read_only(&name).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        materialise_core(&dir).unwrap();
+        assert!(core_copy(&dir) == original);
+        let _ = ebe_cache::shared::remove_tree(dir.parent().unwrap());
+    }
+
+    /// Compilers that start together write the same copy: each file is whole whenever it is
+    /// read, and what is left is the library.
+    #[test]
+    fn the_core_library_is_written_by_several_at_once() {
+        let dir = scratch("core-together").join("core");
+        let reference = scratch("core-reference").join("core");
+        materialise_core(&reference).unwrap();
+        let original = core_copy(&reference);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                // no reader sees half a file: one that is there is whole
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    for name in ["vec.ebe", "string.ebe", "map.ebe"] {
+                        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+                            assert!(text == original[name], "{name} was read half written");
+                        }
+                    }
+                }
+            });
+            let writers: Vec<_> = (0..6)
+                .map(|n| {
+                    let dir = &dir;
+                    scope.spawn(move || {
+                        for round in 0..4 {
+                            // some of them find a file changed under them
+                            if (n + round) % 3 == 0 && dir.join("vec.ebe").is_file() {
+                                let _ = ebe_cache::shared::write_read_only(&dir.join("vec.ebe"), original_bytes());
+                                let _ = ebe_cache::shared::remove_file(&dir.join(ebe_cache::shared::CORE_VERIFIED));
+                            }
+                            materialise_core(dir).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            reader.join().unwrap();
+        });
+        materialise_core(&dir).unwrap();
+        assert!(core_copy(&dir) == original);
+        let partial = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".partial-")).count();
+        assert_eq!(partial, 0, "half-written files were left behind");
+        let _ = ebe_cache::shared::remove_tree(dir.parent().unwrap());
+        let _ = ebe_cache::shared::remove_tree(reference.parent().unwrap());
+    }
+
+    /// The embedded text of `vec.ebe`.
+    fn original_bytes() -> &'static [u8] {
+        CORE.get_file("vec.ebe").unwrap().contents()
     }
 
     #[test]

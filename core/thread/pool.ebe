@@ -27,13 +27,13 @@ static IN_A_POOL: Cell<bool> = Cell::new(false);
 ///
 /// Dropping the pool waits until every job it was given has run.
 pub struct Pool {
-    /// The way jobs get to the threads; gone once the pool is being dropped.
+    /// The channel that sends jobs to the threads. `None` once the pool is being dropped.
     jobs: Option<Sender<send ||>>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Pool {
-    /// A pool of `threads` threads; of one, when `threads` is 0.
+    /// Creates a pool of `threads` threads. When `threads` is 0, the pool has one thread.
     pub fn new(threads: usize) -> Pool {
         let (jobs, queue) = channel::<send ||>();
         let queue = Arc::new(queue);
@@ -67,7 +67,7 @@ impl Pool {
         self.workers.len()
     }
 
-    /// Queue a job. One of the pool's threads runs it when it is free.
+    /// Queues a job. One of the pool's threads runs it when it is free.
     pub fn run(&self, job: send ||) {
         if let Some(jobs) = &self.jobs {
             // the threads only stop taking jobs when the pool is dropped
@@ -75,7 +75,7 @@ impl Pool {
         }
     }
 
-    /// Queue a job with a value that is handed over to it, as `spawn_with` does for a
+    /// Queues a job with a value that is passed to it, as `spawn_with` does for a
     /// thread: what the job is to own and use up, such as a connection, is its argument.
     pub fn run_with<T: Send>(&self, value: T, job: send |T|) {
         let mut handed = Some(value);
@@ -86,7 +86,8 @@ impl Pool {
         });
     }
 
-    /// Queue a job that gives a result, which the `Task` this returns waits for.
+    /// Queues a job that returns a value. Returns a `Task`, whose `wait` method waits for that
+    /// value.
     pub fn submit<R: Send>(&self, job: send || -> R) -> Task<R> {
         let state = Arc::new(TaskState { result: Mutex::new(None), finished: Condvar::new() });
         let theirs = state.clone();
@@ -98,16 +99,16 @@ impl Pool {
         Task { state }
     }
 
-    /// Call `f` for every element of `items`, on the pool's threads and the calling one, and
-    /// return when all calls have: [par_for_each] without starting threads, for a loop that
-    /// runs often (every tick of a game). Called from one of a pool's jobs, it runs the loop
-    /// on the calling thread alone.
+    /// Calls `f` for every element of `items`, on the pool's threads and the calling one, and
+    /// returns when all calls have finished: [par_for_each] without starting threads, for a
+    /// loop that runs often (every tick of a game). Called from one of a pool's jobs, it runs
+    /// the loop on the calling thread alone.
     pub fn for_each<T: Sync>(&self, items: [T], f: sync |&T|) {
         let work = &f;
         self.spread(items.len(), |at| work(&items[at]));
     }
 
-    /// Split `items` into pieces of `size` elements (the last one may be shorter) and call
+    /// Splits `items` into pieces of `size` elements (the last one may be shorter) and calls
     /// `f` with each piece and its number, on the pool's threads and the calling one: what
     /// [par_chunks_mut] does, without starting threads. Each piece goes to one call only,
     /// which may change it. Called from one of a pool's jobs, it runs on the calling thread
@@ -145,8 +146,8 @@ impl Pool {
         });
     }
 
-    /// Call `body` with every number below `count`, each once, on as many of the pool's
-    /// threads as there is work for and on this one, and return when every call has. The
+    /// Calls `body` with every number below `count`, each once, on as many of the pool's
+    /// threads as there is work for and on this one, and returns when every call has. The
     /// jobs given to the pool borrow from this frame, so it waits for each of them, also
     /// one that starts after the work is gone.
     fn spread(&self, count: usize, body: sync |usize|) {
@@ -205,13 +206,13 @@ struct TaskState<R> {
     finished: Condvar,
 }
 
-/// A job that was given to a `Pool` with `submit`: `wait` gives its result.
+/// A job that was passed to `Pool::submit`. `wait` returns its result.
 pub struct Task<R> {
     state: Arc<TaskState<R>>,
 }
 
 impl<R> Task<R> {
-    /// Wait until the job has run, and take its result.
+    /// Waits until the job has run, and takes its result.
     pub fn wait(self) -> R {
         let mut result = self.state.result.lock();
         loop {
@@ -234,11 +235,12 @@ fn workers_for(count: usize) -> usize {
     if count < processors { count } else { processors }
 }
 
-/// Call `f` for every element of `items`, on as many threads as there are processors, and
-/// collect what it returns in the order of the elements.
+/// Calls `f` for every element of `items` in parallel, and returns the results in the order of the
+/// elements. Uses as many threads as there are processors.
 ///
-/// `f` is a `sync` closure: several threads call it at once, so it only reads what it
-/// captured. Worth it when one call does real work; for a cheap `f`, a plain loop is faster.
+/// `f` is a `sync` closure: several threads call it at once, so it can only read the variables it
+/// captured. Use `par_map` when one call takes significant time. For a cheap `f`, a plain loop is
+/// faster.
 ///
 /// ```
 /// use core::thread;
@@ -302,7 +304,7 @@ pub fn par_map<T: Sync, R: Send>(items: [T], f: sync |&T| -> R) -> Vec<R> {
     results
 }
 
-/// Call `f` for every element of `items`, on as many threads as there are processors. It
+/// Calls `f` for every element of `items`, on as many threads as there are processors. It
 /// returns when all calls have.
 pub fn par_for_each<T: Sync>(items: [T], f: sync |&T|) {
     let count = items.len();
@@ -334,7 +336,7 @@ pub fn par_for_each<T: Sync>(items: [T], f: sync |&T|) {
     }
 }
 
-/// Split `items` into pieces of `size` elements (the last one may be shorter) and call `f`
+/// Splits `items` into pieces of `size` elements (the last one may be shorter) and calls `f`
 /// with each piece and its number, on as many threads as there are processors. Each piece
 /// is given to one call only, which may change it: this is how a large array is filled or
 /// transformed in place by several threads.

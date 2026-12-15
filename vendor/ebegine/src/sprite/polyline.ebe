@@ -1,0 +1,171 @@
+//! Variable-thickness 2D polylines with rounded caps, joints, and optional outlines, emitted into
+//! [Shape2d].
+
+use core::math3d::{Vec2, Vec4};
+
+/// One control point of a [PolyLine2d] and its thickness at that point.
+#[copy]
+#[reflect]
+pub struct PolyLinePoint {
+    /// Local 2D position.
+    pub pos: Vec2,
+    /// Full width of the polyline at this point.
+    pub thickness: f32,
+}
+
+impl PolyLinePoint {
+    /// Creates a polyline point at `pos` with `thickness`.
+    pub fn new(pos: Vec2, thickness: f32) -> PolyLinePoint {
+        PolyLinePoint { pos, thickness }
+    }
+}
+
+/// A 2D polyline with per-point thickness and cached segment lengths.
+#[reflect]
+pub struct PolyLine2d {
+    /// Control points in order from tail to head.
+    pub points: Vec<PolyLinePoint>,
+    lengths: Vec<f32>,
+    total_length: f32,
+}
+
+impl Default for PolyLine2d {
+    fn default() -> PolyLine2d {
+        PolyLine2d { points: Vec::new(), lengths: Vec::new(), total_length: 0.0 }
+    }
+}
+
+impl PolyLine2d {
+    /// Creates a straight polyline from `from` to `to` subdivided into `segments` with thickness
+    /// interpolated from `start_thickness` to `end_thickness`.
+    pub fn from_to(from: Vec2, to: Vec2, start_thickness: f32, end_thickness: f32, segments: usize) -> PolyLine2d {
+        let mut line = PolyLine2d::default();
+        let n = if segments == 0 { 1 } else { segments };
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let pos = from.lerp(to, t);
+            let thickness = start_thickness + (end_thickness - start_thickness) * t;
+            line.points.push(PolyLinePoint::new(pos, thickness));
+        }
+        line.recalculate_lengths();
+        line
+    }
+
+    /// Creates a polyline from a slice of [PolyLinePoint]s.
+    pub fn new(points: [PolyLinePoint]) -> PolyLine2d {
+        let mut line = PolyLine2d::default();
+        line.points.extend_from_slice(points);
+        line.recalculate_lengths();
+        line
+    }
+
+    /// Appends `point` and updates cached segment lengths.
+    pub fn push(&mut self, point: PolyLinePoint) {
+        self.points.push(point);
+        self.recalculate_lengths();
+    }
+
+    /// Returns the length of each segment between consecutive points.
+    pub fn lengths(&self) -> [f32] {
+        self.lengths.as_slice()
+    }
+
+    /// Returns the total arc length of the polyline.
+    pub fn total_length(&self) -> f32 {
+        self.total_length
+    }
+
+    /// Recomputes cached segment lengths after editing [PolyLine2d::points].
+    pub fn recalculate_lengths(&mut self) {
+        self.lengths.clear();
+        self.total_length = 0.0;
+        for i in 1..self.points.len() {
+            let d = self.points[i - 1].pos.distance(self.points[i].pos);
+            self.lengths.push(d);
+            self.total_length += d;
+        }
+    }
+
+    /// Appends triangles for this polyline into `shape`, with optional outer outline strip
+    /// (`outline_width > 0.0`) and semicircular end caps (`cap_segments >= 3`).
+    ///
+    /// Outline vertices carry `data.x = 1.0`. Fill vertices carry `data.x = 0.0`.
+    pub fn emit_into(&self, shape: &mut Shape2d, color: Vec4, outline_width: f32, outline_color: Vec4, cap_segments: u32) {
+        if self.points.len() < 2 {
+            return;
+        }
+        if outline_width > 0.0 {
+            self.emit_strip(shape, outline_color, outline_width, 1.0, cap_segments);
+        }
+        self.emit_strip(shape, color, 0.0, 0.0, cap_segments);
+    }
+
+    fn emit_strip(&self, shape: &mut Shape2d, color: Vec4, extra_half_width: f32, outline_flag: f32, cap_segments: u32) {
+        let n = self.points.len();
+        let total = if self.total_length > 0.0001 { self.total_length } else { 1.0 };
+        let data = Vec4::new(outline_flag, 0.0, 0.0, 0.0);
+        let mut left_ids: Vec<u32> = Vec::with_capacity(n);
+        let mut right_ids: Vec<u32> = Vec::with_capacity(n);
+        let mut dist = 0.0f32;
+
+        for i in 0..n {
+            if i > 0 && i - 1 < self.lengths.len() {
+                dist += self.lengths[i - 1];
+            }
+            let p = self.points[i].pos;
+            let half = (self.points[i].thickness * 0.5 + extra_half_width).max(0.0);
+            let dir = if i == 0 {
+                (self.points[1].pos - p).normalize_or_zero()
+            } else if i + 1 == n {
+                (p - self.points[i - 1].pos).normalize_or_zero()
+            } else {
+                let d0 = (p - self.points[i - 1].pos).normalize_or_zero();
+                let d1 = (self.points[i + 1].pos - p).normalize_or_zero();
+                let avg = d0 + d1;
+                if avg.length_squared() > 0.0001 { avg.normalize() } else { d1 }
+            };
+            let normal = Vec2::new(-dir.y, dir.x);
+            let u = dist / total;
+            let l_id = shape.vertex(p + normal * half, Vec2::new(u, 0.0), color, data);
+            let r_id = shape.vertex(p - normal * half, Vec2::new(u, 1.0), color, data);
+            left_ids.push(l_id);
+            right_ids.push(r_id);
+        }
+
+        for i in 0..(n - 1) {
+            shape.quad(left_ids[i], left_ids[i + 1], right_ids[i + 1], right_ids[i]);
+        }
+
+        if cap_segments >= 3 {
+            // Start cap
+            let p0 = self.points[0].pos;
+            let r0 = (self.points[0].thickness * 0.5 + extra_half_width).max(0.0);
+            let d0 = (self.points[1].pos - p0).normalize_or_zero();
+            if r0 > 0.0 && d0.length_squared() > 0.0001 {
+                emit_semicircle(shape, p0, -d0, r0, 0.0, color, data, cap_segments);
+            }
+            // End cap
+            let pn = self.points[n - 1].pos;
+            let rn = (self.points[n - 1].thickness * 0.5 + extra_half_width).max(0.0);
+            let dn = (pn - self.points[n - 2].pos).normalize_or_zero();
+            if rn > 0.0 && dn.length_squared() > 0.0001 {
+                emit_semicircle(shape, pn, dn, rn, 1.0, color, data, cap_segments);
+            }
+        }
+    }
+}
+
+fn emit_semicircle(shape: &mut Shape2d, center: Vec2, forward: Vec2, radius: f32, u: f32, color: Vec4, data: Vec4, segments: u32) {
+    let hub = shape.vertex(center, Vec2::new(u, 0.5), color, data);
+    let base = forward.y.atan2(forward.x) - 1.5707964;
+    let mut prev = 0u32;
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let ang = base + t * 3.1415927;
+        let v = shape.vertex(Vec2::new(center.x + ang.cos() * radius, center.y + ang.sin() * radius), Vec2::new(u, t), color, data);
+        if i > 0 {
+            shape.triangle(hub, prev, v);
+        }
+        prev = v;
+    }
+}

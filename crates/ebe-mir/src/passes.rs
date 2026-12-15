@@ -126,6 +126,9 @@ impl Default for FnConfig {
 /// its blocks when it is instrumented for coverage.
 pub fn prepare<'a>(body: &'a Body, symbol: &str, config: &FnConfig, lang: &GlueLang) -> Cow<'a, Body> {
     let mut body = Cow::Borrowed(body);
+    if has_foldable_const_branch(&body, Some(config.debug_assertions), Some(config.development)) {
+        fold_const_branches(body.to_mut(), Some(config.debug_assertions), Some(config.development));
+    }
     if !config.bounds_checks {
         let panics: Vec<_> = [lang.panic_bounds, lang.panic_range].into_iter().flatten().collect();
         remove_bounds_checks(&mut body, &panics);
@@ -357,5 +360,92 @@ fn remove_bounds_checks(body: &mut Cow<Body>, panics: &[ebe_sema::ty::DefId]) {
             block.spans.pop();
         }
         block.term = Term::Goto(default);
+    }
+}
+
+fn const_switch_value(c: &Const, debug_assertions: Option<bool>, development: Option<bool>) -> Option<i128> {
+    match c {
+        Const::Bool(b) => Some(*b as i128),
+        Const::Int(n, _) => Some(*n),
+        Const::Char(ch) => Some(*ch as i128),
+        Const::DebugAssertions => debug_assertions.map(|b| b as i128),
+        Const::DevelopmentBuild => development.map(|b| b as i128),
+        _ => None,
+    }
+}
+
+fn block_switch_const(block: &Block, debug_assertions: Option<bool>, development: Option<bool>) -> Option<i128> {
+    let Term::Switch { value, .. } = &block.term else { return None };
+    match value {
+        Operand::Const(c) => const_switch_value(c, debug_assertions, development),
+        Operand::Copy(Place { local, proj }) | Operand::Move(Place { local, proj }) if proj.is_empty() => {
+            // Walk statements backwards to find the last assignment to `local` in this block.
+            for stmt in block.stmts.iter().rev() {
+                if let Stmt::Assign(Place { local: dst, proj: dproj }, rv) = stmt
+                    && dst == local
+                    && dproj.is_empty()
+                {
+                    if let Rvalue::Use(Operand::Const(c)) = rv {
+                        return const_switch_value(c, debug_assertions, development);
+                    }
+                    return None;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn has_foldable_const_branch(body: &Body, debug_assertions: Option<bool>, development: Option<bool>) -> bool {
+    body.blocks.iter().any(|b| block_switch_const(b, debug_assertions, development).is_some())
+}
+
+/// Fold `Term::Switch` on compile-time constant booleans/integers (such as `is_copy::<T>()`,
+/// `needs_drop::<T>()`, `debug_assertions()`, `development_build()`) into `Term::Goto`, and
+/// clear any blocks that become unreachable so dead branches are not monomorphized or emitted.
+pub fn fold_const_branches(body: &mut Body, debug_assertions: Option<bool>, development: Option<bool>) {
+    let mut changed = false;
+    for block in &mut body.blocks {
+        let Some(val) = block_switch_const(block, debug_assertions, development) else {
+            continue;
+        };
+        let Term::Switch { cases, default, .. } = &block.term else { continue };
+        let target = cases.iter().find(|(v, _)| *v == val as u64).map_or(*default, |(_, b)| *b);
+        block.term = Term::Goto(target);
+        changed = true;
+    }
+    if !changed || body.blocks.is_empty() {
+        return;
+    }
+    let mut reachable = vec![false; body.blocks.len()];
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(idx) = stack.pop() {
+        let mut visit = |b: BlockIdx| {
+            let b = b as usize;
+            if b < reachable.len() && !reachable[b] {
+                reachable[b] = true;
+                stack.push(b);
+            }
+        };
+        match &body.blocks[idx].term {
+            Term::Goto(b) => visit(*b),
+            Term::Switch { cases, default, .. } => {
+                for (_, b) in cases {
+                    visit(*b);
+                }
+                visit(*default);
+            }
+            Term::Call { target: Some(b), .. } | Term::Drop { target: b, .. } => visit(*b),
+            Term::Call { target: None, .. } | Term::Return | Term::Unreachable => {}
+        }
+    }
+    for (idx, block) in body.blocks.iter_mut().enumerate() {
+        if !reachable[idx] {
+            block.stmts.clear();
+            block.spans.clear();
+            block.term = Term::Unreachable;
+        }
     }
 }

@@ -1,7 +1,9 @@
-//! Declarative, incremental build-time asset baker (MonoGame MGCB parity): reads an
-//! `assets.toml` manifest, processes matched files only when their SHA-256 or rule options
-//! change (premultiplying sprites, custom processors for KTX2/meshopt), and optionally
-//! writes a `.pak` archive ready for [Source::add_pak] or [Source::add_pak_xor].
+//! A declarative, incremental asset baker for the build, which corresponds to MonoGame's MGCB. It
+//! reads an `assets.toml` manifest and processes a matched file only when the file's SHA-256
+//! digest or its rule's options changed.
+//!
+//! It premultiplies sprites and runs custom processors, for example for KTX2 or meshopt. It can
+//! also write a `.pak` archive for [Source::add_pak] or [Source::add_pak_xor].
 
 use core::digest;
 use core::fs;
@@ -24,11 +26,15 @@ pub struct BakeRule {
     /// Optional prefix stripped from matched paths when placing outputs.
     #[default]
     pub strip_prefix: String,
-    /// Processor kind: `"copy"` (default), `"premultiply"` (PNG alpha premultiplication),
-    /// `"shader_check"` (validates WGSL `#ifdef`/`#endif` directives), `"skip"` (the files it
-    /// matches are left out of the bake and the pak: a rule before the ones that would take
-    /// them, since the first matching rule handles a file), or a custom name
-    /// handled by [bake_manifest_with] (e.g. `"ktx2_color"`, `"ktx2_normal"` in `ebegine_bake`).
+    /// The name of the processor that handles the files. The first matching rule handles a file.
+    ///
+    /// - `"copy"` (the default) copies the file.
+    /// - `"premultiply"` premultiplies the alpha of a PNG.
+    /// - `"shader_check"` validates the `#ifdef` and `#endif` directives of a WGSL file.
+    /// - `"skip"` leaves the file out of the bake and the pak. Put this rule before other rules
+    ///   that match the same files.
+    /// - Any other name is passed to the function given to [bake_manifest_with], such as
+    ///   `"ktx2_color"` and `"ktx2_normal"` in `ebegine_bake`.
     #[default]
     pub kind: String,
     /// Optional replacement file extension (without leading dot, e.g. `"ktx2"`).
@@ -40,8 +46,8 @@ pub struct BakeRule {
     /// Treat image pixels as sRGB when premultiplying or encoding (default true).
     #[default(true)]
     pub srgb: bool,
-    /// Compress this entry inside the `.pak` archive (default true; set false for already
-    /// compressed media like Ogg/KTX2/PNG).
+    /// Whether to compress this entry inside the `.pak` archive (default true). Set it to false
+    /// for media that is already compressed, such as Ogg, KTX2 and PNG.
     #[default(true)]
     pub deflate: bool,
 }
@@ -82,7 +88,7 @@ pub struct BakeManifest {
     /// Optional non-zero XOR obfuscation key for the `.pak` ([Source::add_pak_xor]).
     #[default]
     pub pak_xor: u8,
-    /// Processing rules, evaluated in order; the first matching rule handles a file.
+    /// The processing rules in order. The first matching rule handles a file.
     #[default]
     pub rules: Vec<BakeRule>,
     /// Optional sprite-atlas packing jobs.
@@ -117,10 +123,10 @@ pub fn bake_manifest(root_dir: str, manifest: &BakeManifest) -> Result<BakeRepor
     bake_manifest_with(root_dir, manifest, |_rule: &BakeRule, bytes: [u8]| -> Result<Vec<u8>, String> { Ok(bytes.to_vec()) })
 }
 
-/// Runs an incremental bake of `manifest` rooted at `root_dir`, delegating any custom
-/// [BakeRule::kind] (other than `""`, `"copy"`, `"premultiply"`, `"shader_check"` and
-/// `"skip"`) to `custom` (for instance,
-/// invoking `texenc::encode_ktx2` or `meshopt`).
+/// Runs an incremental bake of `manifest` rooted at `root_dir`, and calls `custom` for rules with
+/// a custom [BakeRule::kind]. Custom kinds are all except `""`, `"copy"`, `"premultiply"`,
+/// `"shader_check"` and `"skip"`. For instance, `custom` can call `texenc::encode_ktx2` or
+/// `meshopt`.
 pub fn bake_manifest_with(root_dir: str, manifest: &BakeManifest, custom: |&BakeRule, [u8]| -> Result<Vec<u8>, String>) -> Result<BakeReport, String> {
     bake_manifest_for_target(root_dir, manifest, "", custom)
 }

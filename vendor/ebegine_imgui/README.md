@@ -5,9 +5,9 @@ inspector, a console, sliders for what is being tuned. On the desktop and in a b
 
 ```toml
 [dependencies]
-ebegine = { path = "../../vendor/ebegine" }
-ebegine_imgui = { path = "../../vendor/ebegine_imgui" }
-imgui = { path = "../../vendor/imgui" }
+ebegine = { vendor = true }
+ebegine_imgui = { vendor = true }
+imgui = { vendor = true }
 ```
 
 ```rust
@@ -41,7 +41,7 @@ pass.end();
 * `texture(gpu, view, filter)` makes a texture of the game known to ImGui, and
   `ebegine_imgui::image(it, size)` and `image_part` are the widgets that show it;
   `forget(it)` when it is gone.
-* ImGui's colours are sRGB; for a target that takes linear light they are decoded, so what
+* ImGui's colors are sRGB; for a target that takes linear light they are decoded, so what
   is opaque looks the same on every target. What is see-through is then mixed in linear
   light, a little lighter than ImGui mixes it.
 * Keyboard and gamepad navigation are off, so that the keys stay the game's until a field

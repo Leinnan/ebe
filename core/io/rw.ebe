@@ -1,17 +1,18 @@
 //! Reading and writing bytes, whatever they come from or go to: files, standard streams,
 //! sockets, memory. The traits [Read][core::io::Read], [Write][core::io::Write], [BufRead]
-//! and [Seek] say what a stream can do; [BufReader], [BufWriter] and [Cursor] are the
+//! and [Seek] define what a stream can do. [BufReader], [BufWriter] and [Cursor] are the
 //! streams every program can use.
 
-/// Something bytes can be read from.
+/// A source of bytes, such as a file or a socket.
 ///
-/// A type implements `read`; the rest comes with it.
+/// A type implements `read`. The other methods have default implementations that use it.
 pub trait Read {
-    /// Read into `buffer` and say how many bytes came: at least one, unless `buffer` is
-    /// empty or the end is reached, where it is zero. It may wait for bytes to arrive.
+    /// Reads bytes into `buffer` and returns the number of bytes read. It may block until bytes
+    /// arrive. The result is zero only when `buffer` is empty or the input has ended.
     fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error>;
 
-    /// Fill all of `buffer`, or fail with `ErrorKind::UnexpectedEof`.
+    /// Reads exactly enough bytes to fill `buffer`. Fails with `ErrorKind::UnexpectedEof` if the
+    /// input ends first.
     fn read_exact(&mut self, buffer: [mut u8]) -> Result<(), Error> {
         let mut done = 0;
         while done < buffer.len() {
@@ -24,7 +25,7 @@ pub trait Read {
         Ok(())
     }
 
-    /// Read until the end and add the bytes to `out`. The result is how many there were.
+    /// Reads until the end and appends the bytes to `out`. Returns the number of bytes read.
     fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
         let mut chunk: [u8; 8192] = [0; 8192];
         let mut total = 0;
@@ -40,7 +41,8 @@ pub trait Read {
         }
     }
 
-    /// Read until the end, as UTF-8 text; anything else is `ErrorKind::InvalidData`.
+    /// Reads until the end and returns the bytes as a string. Fails with `ErrorKind::InvalidData`
+    /// if they are not valid UTF-8.
     fn read_to_string(&mut self) -> Result<String, Error> {
         let mut bytes: Vec<u8> = Vec::new();
         self.read_to_end(&mut bytes)?;
@@ -48,17 +50,18 @@ pub trait Read {
     }
 }
 
-/// Something bytes can be written to.
+/// A destination for bytes, such as a file or a socket.
 ///
-/// A type implements `write` and `flush`; the rest comes with it.
+/// A type implements `write` and `flush`. The other methods have default implementations that use
+/// them.
 pub trait Write {
-    /// Write some of `bytes` and say how many were taken.
+    /// Writes some of `bytes` and returns the number of bytes written.
     fn write(&mut self, bytes: [u8]) -> Result<usize, Error>;
 
-    /// Hand on what is kept back in a buffer.
+    /// Writes out any bytes that are still held in a buffer.
     fn flush(&mut self) -> Result<(), Error>;
 
-    /// Write all of `bytes`.
+    /// Writes all of `bytes`.
     fn write_all(&mut self, bytes: [u8]) -> Result<(), Error> {
         let mut done = 0;
         while done < bytes.len() {
@@ -71,23 +74,24 @@ pub trait Write {
         Ok(())
     }
 
-    /// Write all of `text`: `out.write_str(format("{} items\n", n).as_str())?`.
+    /// Writes all of `text`: `out.write_str(format("{} items\n", n).as_str())?`.
     fn write_str(&mut self, text: str) -> Result<(), Error> {
         self.write_all(text.bytes())
     }
 }
 
-/// A reader with a buffer of its own, which can read up to a byte it looks for: lines,
-/// for one.
+/// A reader with an internal buffer, which can read up to a given byte, for example one line at a
+/// time.
 pub trait BufRead: Read {
-    /// What is in the buffer, reading more first when it is empty. Empty at the end.
+    /// Returns the bytes in the buffer, and reads more from the source first when the buffer is
+    /// empty. The result is empty at the end of the input.
     fn fill_buf(&mut self) -> Result<[u8], Error>;
 
-    /// Say that `count` bytes of what `fill_buf` gave are used up.
+    /// Marks `count` of the bytes that `fill_buf` returned as consumed.
     fn consume(&mut self, count: usize);
 
-    /// Read up to and including the next `byte`, or to the end, and add it to `out`. The
-    /// result is how many bytes were added; zero at the end.
+    /// Reads up to and including the next `byte`, or to the end of the input, and appends the bytes
+    /// to `out`. Returns the number of bytes appended, which is zero at the end.
     fn read_until(&mut self, byte: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
         let mut total = 0;
         loop {
@@ -115,8 +119,8 @@ pub trait BufRead: Read {
         }
     }
 
-    /// The next line as UTF-8 text, without its LF or CRLF, or `None` at the end. An
-    /// empty line is `Some` with an empty string.
+    /// Reads the next line as UTF-8 text and returns it without its LF or CRLF. Returns `None` at
+    /// the end of the input. An empty line is `Some` with an empty string.
     fn read_line(&mut self) -> Result<Option<String>, Error> {
         let mut bytes: Vec<u8> = Vec::new();
         if self.read_until(b'\n', &mut bytes)? == 0 {
@@ -133,30 +137,30 @@ pub trait BufRead: Read {
     }
 }
 
-/// Where `Seek::seek` moves to: a number of bytes from the start, from the end, or from
-/// where the stream is now.
+/// The target position of `Seek::seek`: a number of bytes from the start, from the end, or from the
+/// current position.
 #[copy]
 pub enum SeekFrom {
-    /// This many bytes from the start.
+    /// A number of bytes from the start.
     Start(u64),
-    /// This many bytes from the end; negative to go back from it.
+    /// A number of bytes from the end. A negative number is a position before the end.
     End(i64),
-    /// This many bytes from where the stream is; negative to go back.
+    /// A number of bytes from the current position. A negative number moves backward.
     Current(i64),
 }
 
-/// A stream that can move to another place in what it reads and writes, as a file can.
+/// A stream whose read and write position can be moved, such as a file.
 pub trait Seek {
-    /// Move, and give the new place as a number of bytes from the start.
+    /// Moves to a position and returns the new position as a number of bytes from the start.
     fn seek(&mut self, to: SeekFrom) -> Result<u64, Error>;
 
-    /// Go back to the start.
+    /// Goes back to the start.
     fn rewind(&mut self) -> Result<(), Error> {
         self.seek(SeekFrom::Start(0))?;
         Ok(())
     }
 
-    /// Where the stream is, as a number of bytes from the start.
+    /// Returns the current position as a number of bytes from the start.
     fn stream_position(&mut self) -> Result<u64, Error> {
         self.seek(SeekFrom::Current(0))
     }
@@ -170,13 +174,13 @@ pub trait AsFd {
     fn fd(&self) -> i32;
 }
 
-/// `bytes` as text, or `ErrorKind::InvalidData` saying where the first wrong byte is.
+/// `bytes` as text, or `ErrorKind::InvalidData` with the position of the first invalid byte.
 fn text(bytes: [u8]) -> Result<String, Error> {
     String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, format("not UTF-8 at byte {}", e.offset).as_str()))
 }
 
-/// Copy everything `from` gives to `to`, until the end. The result is how many bytes there
-/// were.
+/// Copies all bytes from the reader `from` to the writer `to`, until the end of the input. Returns
+/// the number of bytes copied.
 pub fn copy<R: Read, W: Write>(from: &mut R, to: &mut W) -> Result<u64, Error> {
     let mut chunk: [u8; 8192] = [0; 8192];
     let mut total: u64 = 0;
@@ -192,8 +196,8 @@ pub fn copy<R: Read, W: Write>(from: &mut R, to: &mut W) -> Result<u64, Error> {
 
 const BUFFER_BYTES: usize = 8192;
 
-/// A reader that reads ahead in large pieces and hands out what it has, which makes many
-/// small reads cheap and gives `read_line`.
+/// A reader that reads ahead from another reader in large blocks and serves small reads from its
+/// buffer. This makes many small reads cheap, and provides `read_line`.
 ///
 /// ```
 /// use core::fs::File;
@@ -212,13 +216,14 @@ const BUFFER_BYTES: usize = 8192;
 /// // bread
 /// ```
 ///
-/// What it wraps can still be written to through it, when it is a connection.
+/// When the wrapped reader can also be written to, such as a connection, you can write to it
+/// through the `BufReader`.
 pub struct BufReader<R> {
     inner: R,
     buffer: Vec<u8>,
-    /// What of `buffer` was handed out already.
+    /// The position in `buffer` of the first byte that has not been returned yet.
     start: usize,
-    /// How much of `buffer` holds bytes that were read.
+    /// The number of bytes of `buffer` that hold data read from `inner`.
     end: usize,
 }
 
@@ -249,12 +254,12 @@ impl<R> BufReader<R> {
         &mut self.inner
     }
 
-    /// What was read ahead and not handed out yet.
+    /// The bytes read ahead and not returned yet.
     pub fn buffered(&self) -> [u8] {
         self.buffer.as_slice()[self.start..self.end]
     }
 
-    /// The reader it wraps; what was read ahead is lost.
+    /// Returns the wrapped reader. Bytes that were read ahead are lost.
     pub fn into_inner(self) -> R {
         let BufReader { inner, buffer: _, start: _, end: _ } = self;
         inner
@@ -310,14 +315,15 @@ impl<R: AsFd> AsFd for BufReader<R> {
     }
 }
 
-/// A writer that gathers small writes and hands them on in large pieces. What is left is
-/// written when it is dropped, where an error goes unseen; `flush` or `into_inner` report
-/// one.
+/// A writer that collects small writes in a buffer and writes them out in large blocks. Dropping it
+/// writes the rest of the buffer but ignores any error. Call `flush` or `into_inner` to get the
+/// error.
 pub struct BufWriter<W> {
     inner: Option<W>,
     buffer: Vec<u8>,
     capacity: usize,
-    /// How the destructor hands on what is left, which it cannot ask `W` for itself.
+    /// The function with which the destructor writes out the rest of the buffer, because the
+    /// destructor cannot use the `Write` implementation of `W` directly.
     write_out: fn(&mut W, [u8]),
 }
 
@@ -355,7 +361,7 @@ impl<W: Write> BufWriter<W> {
         result
     }
 
-    /// Write what is kept back, and give the writer back.
+    /// Writes what is kept back, and gives the writer back.
     pub fn into_inner(self) -> Result<W, Error> {
         let mut writer = self;
         writer.write_buffer()?;
@@ -378,7 +384,7 @@ impl<W> BufWriter<W> {
         }
     }
 
-    /// What was written and not handed on yet.
+    /// The bytes written to this buffer and not written out yet.
     pub fn buffered(&self) -> [u8] {
         self.buffer.as_slice()
     }
@@ -449,7 +455,7 @@ impl Cursor {
         &self.bytes
     }
 
-    /// All the bytes, given back, whatever was read of them.
+    /// Returns all the bytes, including those already read.
     pub fn into_inner(self) -> Vec<u8> {
         let Cursor { bytes, at: _ } = self;
         bytes

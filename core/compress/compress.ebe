@@ -1,25 +1,30 @@
-//! DEFLATE, the compression of zip archives, gzip files, zlib streams and PNG images:
-//! [inflate] decompresses raw DEFLATE and [deflate] compresses it, [zlib_decompress],
-//! [gzip_decompress], [zlib_compress] and [gzip_compress] do the same for the two wrappers
-//! around it, which check the data with [adler32] and [crc32].
+//! DEFLATE compression and decompression, the format inside zip archives, gzip files, zlib
+//! streams and PNG images.
 //!
-//! It is written in Ebe and needs nothing from the system. It works on data held all at once;
-//! [core::zip] reads and writes zip archives with it. Compressing gives about what zlib gives
-//! at the same level.
+//! - [deflate] compresses raw DEFLATE data, and [inflate] decompresses it.
+//! - [zlib_compress] and [zlib_decompress] handle the zlib wrapper, which checks the data with
+//!   [adler32].
+//! - [gzip_compress] and [gzip_decompress] handle the gzip wrapper, which checks the data with
+//!   [crc32].
 //!
 //! ```ebe
 //! use core::compress;
 //!
-//! let bytes = compress::gzip_compress("hello, hello, hello".bytes(), compress::DEFAULT_LEVEL);
-//! let text = compress::gzip_decompress(bytes.as_slice())?;
-//! text.as_slice() == "hello, hello, hello".bytes()     // => true
+//! let text = "hello, hello, hello".bytes();
+//! let packed = compress::gzip_compress(text, compress::DEFAULT_LEVEL);
+//! let unpacked = compress::gzip_decompress(packed.as_slice())?;
+//! unpacked.as_slice() == text     // => true
 //! ```
+//!
+//! The package is written in Ebe and needs no system library. It works on data held in memory
+//! all at once. [core::zip] uses it to read and write zip archives. At the same level, its
+//! output is about the size that zlib produces.
 
 /// Why data could not be decompressed.
 pub struct Error {
-    /// What went wrong, in words.
+    /// A description of the failure, for a person to read.
     pub message: String,
-    /// How far into the compressed data it went wrong, in bytes.
+    /// The position in the compressed data where the failure occurred, in bytes.
     pub offset: usize,
 }
 
@@ -33,14 +38,15 @@ fn fail<T>(message: str, offset: usize) -> Result<T, Error> {
     Err(Error { message: String::from(message), offset })
 }
 
-/// Decompress raw DEFLATE data, as RFC 1951 describes it, to its end.
+/// Decompresses raw DEFLATE data, as RFC 1951 describes it, to its end.
 pub fn inflate(data: [u8]) -> Result<Vec<u8>, Error> {
     let (out, _) = inflate_prefix(data)?;
     Ok(out)
 }
 
-/// Decompress the raw DEFLATE data at the start of `data`; the bytes and how many bytes of
-/// `data` the compressed data took, for a format that puts something after it.
+/// Decompresses the raw DEFLATE stream at the start of `data`. Returns the decompressed bytes and
+/// the number of bytes of `data` that the stream occupied. Use it for a format that stores more
+/// data after the stream.
 pub fn inflate_prefix(data: [u8]) -> Result<(Vec<u8>, usize), Error> {
     let mut out: Vec<u8> = Vec::with_capacity(data.len() * 4);
     let mut r = Bits { pos: 0, buf: 0, count: 0, error: 0, error_at: 0 };
@@ -66,7 +72,7 @@ pub fn inflate_prefix(data: [u8]) -> Result<(Vec<u8>, usize), Error> {
     Ok((out, r.offset()))
 }
 
-/// Decompress a zlib stream (RFC 1950): a two-byte header, DEFLATE data and the Adler-32 of
+/// Decompresses a zlib stream (RFC 1950): a two-byte header, DEFLATE data and the Adler-32 of
 /// what it holds, which is checked.
 pub fn zlib_decompress(data: [u8]) -> Result<Vec<u8>, Error> {
     if data.len() < 6 {
@@ -91,7 +97,7 @@ pub fn zlib_decompress(data: [u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Decompress a gzip file (RFC 1952), every member of it one after another, checking each
+/// Decompresses a gzip file (RFC 1952), every member of it one after another, checking each
 /// member's CRC-32 and length.
 pub fn gzip_decompress(data: [u8]) -> Result<Vec<u8>, Error> {
     let mut out: Vec<u8> = Vec::new();
@@ -241,9 +247,10 @@ impl Crc32 {
     }
 }
 
-/// The input, read a bit at a time from the low bits of each byte up.
-/// What went wrong is kept rather than returned, so the bits and codes taken in the inner
-/// loop come back as plain numbers; the loops check it as they go.
+/// A bit reader over the input, which takes the bits of each byte from the lowest to the highest.
+/// An error is stored in the reader instead of being returned, so the functions that read bits and
+/// codes in the inner loop can return plain numbers. The decoding loops check for a stored error as
+/// they run.
 struct Bits {
     pos: usize,
     buf: u64,
@@ -256,7 +263,7 @@ const RAN_OUT: u32 = 1;
 const BAD_CODE: u32 = 2;
 
 impl Bits {
-    /// Fill the buffer with as many whole bytes as fit.
+    /// Fills the buffer with as many whole bytes as fit.
     fn refill(&mut self, data: [u8]) {
         while self.count <= 56 && self.pos < data.len() {
             self.buf |= (data[self.pos] as u64) << self.count;
@@ -280,7 +287,7 @@ impl Bits {
         v
     }
 
-    /// Keep the first error.
+    /// Keeps the first error.
     fn fail(&mut self, error: u32, at: usize) {
         if self.error == 0 {
             self.error = error;
@@ -309,12 +316,13 @@ impl Bits {
     }
 }
 
-/// Bits of a code looked up at once; longer codes are found a bit at a time.
+/// The number of bits that one table lookup decodes. Longer codes are decoded one bit at a time.
 const FAST_BITS: u32 = 9;
 
-/// A canonical Huffman code: how many codes there are of each length, the symbols in code
-/// order, and a table of the codes up to [FAST_BITS] long by their bits, each entry the symbol
-/// shifted left by 4 and the length, or 0.
+/// A canonical Huffman code. `counts` holds the number of codes of each length, and `symbols` holds
+/// the symbols in code order. `fast` is a lookup table for codes of up to [FAST_BITS] bits, indexed
+/// by the bits of the code. Each entry is the symbol shifted left by 4, combined with the code
+/// length, or 0 when there is no such code.
 struct Huffman {
     counts: [u16; 16],
     symbols: [u16; 288],
@@ -374,8 +382,8 @@ impl Huffman {
         Ok(Huffman { counts, symbols, fast })
     }
 
-    /// The next symbol in `r`; past the end or for a code not in the table, 256 (the end of a
-    /// block), with the error kept in `r`.
+    /// Decodes the next symbol from `r`. When the input ends early or the code is not in the table,
+    /// stores the error in `r` and returns 256, the end-of-block symbol.
     fn decode(&self, r: &mut Bits, data: [u8]) -> u32 {
         if r.count < 15 {
             r.refill(data);
@@ -421,7 +429,8 @@ const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 1
 const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 const CODE_LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
-/// A stored block: its bytes as they are, after the rest of the byte the header ended in.
+/// Copies a stored (uncompressed) block to `out`. Its bytes start at the next byte boundary after
+/// the block header.
 fn stored(r: &mut Bits, data: [u8], out: &mut Vec<u8>) -> Result<(), Error> {
     // go back to the first whole byte not yet taken
     let start = r.offset();

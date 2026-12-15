@@ -1,119 +1,122 @@
-//! The small enumerations of the GPU layer: texture formats, filters, comparisons, blending,
-//! vertex formats. Each is the part of WebGPU's own that OpenGL ES 3.0 has too, but for the
-//! formats past [Format::Rgb9e5], which [Gpu::supports] answers for.
+//! The small enumerations of the GPU layer: texture formats, filters, comparisons, blending and
+//! vertex formats. Each holds the values of the WebGPU enumeration that OpenGL ES 3.0 supports
+//! too. The exception is [Format], which also has formats that only some GPUs support
+//! ([Gpu::supports]).
 
 use wgpu;
 
-/// What a texel holds. The first eleven are the portable ones: each can be sampled, and all
-/// but [Format::Rgb9e5] can be drawn to. The rest are there or not with the GPU: ask
-/// [Gpu::supports] before making a texture of one.
+/// The format of a texture's texels.
+///
+/// Some formats depend on the GPU: the compressed ones (BC, ETC2 and ASTC) and
+/// [Format::Depth32Stencil8]. Call [Gpu::supports] before creating a texture with one of them. It
+/// also returns whether a format can be filtered, drawn to or written by compute shaders.
 #[copy]
 pub enum Format {
-    /// Four bytes, red first, stored as written.
+    /// Four 8-bit channels in the order RGBA, without sRGB encoding.
     Rgba8,
-    /// Four bytes, red first, sRGB: sampling gives linear light, drawing stores it encoded.
-    /// What colour images are.
+    /// Four 8-bit channels in the order RGBA with sRGB encoding, for color images. The GPU decodes
+    /// texels to linear color space when it samples them, and encodes colors when it draws.
     Rgba8Srgb,
-    /// Four bytes, blue first: what most windows are.
+    /// Four 8-bit channels in the order BGRA. Most windows use it.
     Bgra8,
-    /// Four bytes, blue first, sRGB.
+    /// Four 8-bit channels in the order BGRA with sRGB encoding.
     Bgra8Srgb,
-    /// One byte: masks, glyphs.
+    /// One 8-bit channel, for masks and glyphs.
     R8,
-    /// One half float.
+    /// One 16-bit float.
     R16Float,
-    /// Two half floats.
+    /// Two 16-bit floats.
     Rg16Float,
-    /// Four half floats: HDR colour.
+    /// Four 16-bit floats, for HDR color.
     Rgba16Float,
     /// Depth of at least 24 bits.
     Depth24,
     /// Depth of at least 24 bits with an 8-bit stencil buffer. Portable across WebGPU and
     /// OpenGL ES 3.0.
     Depth24Stencil8,
-    /// Depth as a 32-bit float: what shadow maps that are sampled are.
+    /// Depth as a 32-bit float, for shadow maps that shaders sample.
     Depth32,
-    /// Depth as a 32-bit float with an 8-bit stencil buffer. Only where
-    /// [Caps::depth32_stencil8] says so.
+    /// Depth as a 32-bit float with an 8-bit stencil buffer. Only where [Caps::depth32_stencil8] is
+    /// `true`.
     Depth32Stencil8,
-    /// 8-bit stencil buffer alone (no depth).
+    /// An 8-bit stencil buffer without depth.
     Stencil8,
-    /// Two bytes: masks, 2-channel data.
+    /// Two 8-bit channels, for masks and other two-channel data.
     Rg8,
-    /// Two 32-bit floats. Filtered only where [Caps::float32_filterable] says so.
+    /// Two 32-bit floats. Filtered only where [Caps::float32_filterable] is `true`.
     Rg32Float,
-    /// Four 32-bit floats: full-precision HDR/data. Filtered only where
-    /// [Caps::float32_filterable] says so.
+    /// Four 32-bit floats: full-precision HDR/data. Filtered only where [Caps::float32_filterable]
+    /// is `true`.
     Rgba32Float,
-    /// Three floats sharing an exponent, in four bytes: HDR images to sample, such as
-    /// environment maps. It cannot be drawn to.
+    /// Three floats that share an exponent, in four bytes. Use it for HDR images that shaders
+    /// sample, such as environment maps. It cannot be drawn to.
     Rgb9e5,
-    /// Three small floats without a sign, in four bytes: HDR colour at half the size of
-    /// [Format::Rgba16Float]. Drawn to only where [Caps::rg11b10_renderable] says so.
+    /// Three small unsigned floats in four bytes, for HDR color at half the size of
+    /// [Format::Rgba16Float]. It can be drawn to only where [Caps::rg11b10_renderable] is `true`.
     Rg11b10Float,
-    /// One 32-bit float: depth kept as a number, a pyramid of depths. Filtered only where
-    /// [Caps::float32_filterable] says so.
+    /// One 32-bit float, for example for depth values that a shader reads or a depth pyramid.
+    /// Filtered only where [Caps::float32_filterable] is `true`.
     R32Float,
-    /// One 32-bit number, read with `textureLoad`: counts, ids.
+    /// One 32-bit unsigned integer, read with `textureLoad`, for counts and IDs.
     R32Uint,
-    /// Two 16-bit numbers, read with `textureLoad`.
+    /// Two 16-bit unsigned integers, read with `textureLoad`.
     Rg16Uint,
-    /// BC1: colour in 4 bits a texel, alpha on or off. The BC formats are compressed in
-    /// blocks of 4 by 4 texels and are there where [Caps::bc] says so (desktops).
+    /// BC1: color with 1-bit alpha, at 4 bits per texel. The BC formats are compressed in blocks
+    /// of 4 by 4 texels and require that [Caps::bc] is `true` (desktops).
     Bc1,
     /// BC1, sRGB.
     Bc1Srgb,
-    /// BC3: colour and a smooth alpha in 8 bits a texel.
+    /// BC3: color with full alpha, at 8 bits per texel.
     Bc3,
     /// BC3, sRGB.
     Bc3Srgb,
-    /// BC4: one channel in 4 bits a texel: masks, heights.
+    /// BC4: one channel at 4 bits per texel, for masks and heights.
     Bc4,
-    /// BC5: two channels in 8 bits a texel: normal maps.
+    /// BC5: two channels at 8 bits per texel, for normal maps.
     Bc5,
-    /// BC6H: HDR colour without a sign in 8 bits a texel: environment and light maps.
+    /// BC6H: unsigned HDR color at 8 bits per texel, for environment maps and light maps.
     Bc6h,
-    /// BC7: colour and alpha in 8 bits a texel, the best of the BC formats.
+    /// BC7: color and alpha at 8 bits per texel, with the best quality of the BC formats.
     Bc7,
     /// BC7, sRGB.
     Bc7Srgb,
-    /// ETC2 with alpha, in 8 bits a texel and blocks of 4 by 4. Where [Caps::etc2] says so
-    /// (phones, Apple's chips).
+    /// ETC2 with alpha, at 8 bits per texel in blocks of 4 by 4 texels. It requires that
+    /// [Caps::etc2] is `true` (phones and Apple GPUs).
     Etc2Rgba8,
     /// ETC2 with alpha, sRGB.
     Etc2Rgba8Srgb,
-    /// ASTC in blocks of 4 by 4, 8 bits a texel. Where [Caps::astc] says so (phones,
-    /// Apple's chips).
+    /// ASTC in blocks of 4 by 4 texels, at 8 bits per texel. It requires that [Caps::astc] is
+    /// `true` (phones and Apple GPUs).
     Astc4x4,
-    /// ASTC in blocks of 4 by 4, sRGB.
+    /// ASTC in blocks of 4 by 4 texels, sRGB.
     Astc4x4Srgb,
 }
 
-/// What a texture of a format is asked to do, for [Gpu::supports].
+/// A way to use a texture of a given format, for [Gpu::supports].
 #[copy]
 pub enum Use {
-    /// Shaders read it.
+    /// Shaders read the texture.
     Sampled,
-    /// Shaders read it through a sampler that blends between texels.
+    /// Shaders read the texture through a sampler with linear filtering.
     Filtered,
-    /// Passes draw to it.
+    /// Render passes draw to the texture.
     Target,
-    /// Compute shaders write it texel by texel ([LayoutEntry::StorageTexture]).
+    /// Compute shaders write single texels of the texture ([LayoutEntry::StorageTexture]).
     Storage,
 }
 
 impl Format {
-    /// Whether it is a depth (or depth-stencil) format.
+    /// Returns whether this is a depth or depth-stencil format.
     pub fn is_depth(self) -> bool {
         self == Format::Depth24 || self == Format::Depth24Stencil8 || self == Format::Depth32 || self == Format::Depth32Stencil8 || self == Format::Stencil8
     }
 
-    /// Whether it holds an 8-bit stencil buffer.
+    /// Returns whether the format has an 8-bit stencil buffer.
     pub fn has_stencil(self) -> bool {
         self == Format::Depth24Stencil8 || self == Format::Depth32Stencil8 || self == Format::Stencil8
     }
 
-    /// Whether it is sRGB-encoded.
+    /// Returns whether the format is sRGB-encoded.
     pub fn is_srgb(self) -> bool {
         match self {
             Format::Rgba8Srgb => true,
@@ -127,21 +130,21 @@ impl Format {
         }
     }
 
-    /// Whether its texels are compressed in blocks ([Format::block]). Such a texture is
-    /// written a whole number of blocks at a time, and is neither drawn to nor read back.
+    /// Returns whether the texels are compressed in blocks ([Format::block]). Such a texture is
+    /// written in whole blocks and cannot be drawn to or read back.
     pub fn is_compressed(self) -> bool {
         let (width, _, _) = self.block();
         width > 1
     }
 
-    /// Whether its texels are whole numbers, which shaders read with `textureLoad` as
+    /// Returns whether the texels are unsigned integers, which shaders read with `textureLoad` as
     /// `texture_2d<u32>`.
     pub fn is_uint(self) -> bool {
         self == Format::R32Uint || self == Format::Rg16Uint
     }
 
-    /// The width and height in texels of the blocks it is stored in, and the bytes of one
-    /// block: `(1, 1, bytes of a texel)` for a format that is not compressed.
+    /// Returns the width and height of a compressed block in texels, and the size of a block in
+    /// bytes. For an uncompressed format this is `(1, 1, bytes per texel)`.
     pub fn block(self) -> (u32, u32, u32) {
         match self {
             Format::R8 => (1, 1, 1),
@@ -169,14 +172,14 @@ impl Format {
         }
     }
 
-    /// How many bytes a texel takes when it is written or read. For a format that is not
-    /// compressed: see [Format::block].
+    /// Returns the number of bytes per texel when the texture is written or read. For compressed
+    /// formats use [Format::block] instead.
     pub fn bytes_per_texel(self) -> u32 {
         let (_, _, bytes) = self.block();
         bytes
     }
 
-    /// The format with the same bytes and sRGB encoding, where there is one.
+    /// Returns the sRGB-encoded variant of the format, or the same format if it has none.
     pub fn to_srgb(self) -> Format {
         match self {
             Format::Rgba8 => Format::Rgba8Srgb,
@@ -190,8 +193,7 @@ impl Format {
         }
     }
 
-    /// A small number of its own, below 64: for the keys that pipelines made for a target
-    /// are kept under.
+    /// Returns a unique number below 64 for the format. Caches of pipelines use it in their keys.
     pub fn number(self) -> u64 {
         match self {
             Format::Rgba8 => 0,
@@ -270,7 +272,8 @@ impl Format {
         }
     }
 
-    /// The format of a window's surface, which is one of the four of 8 bits.
+    /// Returns the format of a window's surface, which is one of the four 8-bit RGBA and BGRA
+    /// formats.
     fn of_surface(raw: wgpu::TextureFormat) -> Format {
         match raw {
             wgpu::TextureFormat::RGBA8Unorm => Format::Rgba8,
@@ -281,12 +284,12 @@ impl Format {
     }
 }
 
-/// How a texture is read between its texels.
+/// The filter that a sampler uses when it reads between texels.
 #[copy]
 pub enum Filter {
-    /// The nearest texel: hard edges, for pixel art.
+    /// Returns the nearest texel. Edges stay hard, which suits pixel art.
     Nearest,
-    /// A blend of the neighbours.
+    /// Interpolates between the neighboring texels.
     Linear,
 }
 
@@ -306,14 +309,14 @@ impl Filter {
     }
 }
 
-/// What a texture gives outside 0..1.
+/// The address mode of a sampler, which sets the result for texture coordinates outside 0 to 1.
 #[copy]
 pub enum Address {
-    /// Its edge.
+    /// Uses the texel at the edge.
     Clamp,
-    /// Itself again.
+    /// Repeats the texture.
     Repeat,
-    /// Itself again, turned around each time.
+    /// Repeats the texture and mirrors every second repetition.
     Mirror,
 }
 
@@ -327,20 +330,21 @@ impl Address {
     }
 }
 
-/// A test of a new value against the one that is there: depth tests, shadow samplers.
+/// A comparison of a new value with the stored one, for depth tests, stencil tests and shadow
+/// samplers.
 #[copy]
 pub enum Compare {
     /// Never passes.
     Never,
     /// Passes when the new value is less.
     Less,
-    /// Passes when the two are equal.
+    /// Passes when the two values are equal.
     Equal,
     /// Passes when the new value is less or equal.
     LessEqual,
     /// Passes when the new value is greater.
     Greater,
-    /// Passes when the two differ.
+    /// Passes when the two values differ.
     NotEqual,
     /// Passes when the new value is greater or equal.
     GreaterEqual,
@@ -363,15 +367,15 @@ impl Compare {
     }
 }
 
-/// Which side of a triangle is not drawn. The front is the side whose corners go
-/// counter-clockwise.
+/// The side of a triangle that is not drawn. By default the front is the side whose corners run
+/// counter-clockwise ([FrontFace]).
 #[copy]
 pub enum Cull {
-    /// Both sides are drawn.
+    /// Draws both sides.
     None,
-    /// The front is left out.
+    /// Skips front faces.
     Front,
-    /// The back is left out.
+    /// Skips back faces.
     Back,
 }
 
@@ -385,7 +389,7 @@ impl Cull {
     }
 }
 
-/// Which winding order is considered the front face of a triangle.
+/// The winding order that marks the front face of a triangle.
 #[copy]
 pub enum FrontFace {
     /// Counter-clockwise corners face front (the default).
@@ -403,7 +407,7 @@ impl FrontFace {
     }
 }
 
-/// How triangles are rasterised.
+/// The rasterization of triangles.
 #[copy]
 pub enum FillMode {
     /// Filled triangles (the default).
@@ -421,10 +425,10 @@ impl FillMode {
     }
 }
 
-/// What a stencil test does to the stored stencil value.
+/// The change that a stencil test makes to the stored stencil value.
 #[copy]
 pub enum StencilOp {
-    /// Leaves the stored value as it is.
+    /// Leaves the stored value unchanged.
     Keep,
     /// Sets it to 0.
     Zero,
@@ -457,7 +461,7 @@ impl StencilOp {
     }
 }
 
-/// Colour channels a pipeline writes to a target: combine with `|`.
+/// Color channels a pipeline writes to a target: combine with `|`.
 pub struct ColorMask;
 
 impl ColorMask {
@@ -477,18 +481,18 @@ impl ColorMask {
     pub const ALL: u64 = wgpu::COLOR_WRITE_MASK_ALL;
 }
 
-/// What the vertices of a draw make.
+/// The primitives that the vertices of a draw call form.
 #[copy]
 pub enum Topology {
-    /// A triangle of every three.
+    /// Every three vertices form a triangle.
     Triangles,
-    /// A triangle of each vertex and the two before it.
+    /// Each vertex forms a triangle with the two vertices before it.
     TriangleStrip,
-    /// A line of every two.
+    /// Every two vertices form a line.
     Lines,
-    /// A line from each vertex to the next.
+    /// Each vertex forms a line with the next one.
     LineStrip,
-    /// A point each.
+    /// Each vertex is a point.
     Points,
 }
 
@@ -504,64 +508,69 @@ impl Topology {
     }
 }
 
-/// How what a pass draws is joined with what is there.
+/// A blend mode, which combines the drawn color (the source) with the color in the target (the
+/// destination).
 #[copy]
 pub enum Blend {
-    /// It replaces it.
+    /// Replaces the destination with the source.
     Replace,
-    /// It covers it by its alpha.
+    /// Alpha blending: the source covers the destination according to its alpha.
     Alpha,
-    /// It covers it by its alpha, its colour already multiplied by it.
+    /// Alpha blending for a source whose color is already multiplied by its alpha.
     Premultiplied,
-    /// It is added to it, scaled by its alpha: light, fire.
+    /// Adds the source, multiplied by its alpha, to the destination, for light and fire.
     Additive,
-    /// It multiplies it: shade, tint.
+    /// Multiplies the destination color by the source color, for shadows and tints. The
+    /// destination's alpha is kept.
     Multiply,
-    /// It is added to it, colour and alpha, whatever its alpha: sums.
+    /// Adds the source to the destination, color and alpha, without multiplying by the source's
+    /// alpha.
     Sum,
-    /// The larger of the two is kept, channel by channel, alpha too: coverage masks.
+    /// Keeps the larger value of each channel, including alpha, for coverage masks.
     Max,
-    /// The smaller of the two is kept, channel by channel, alpha too.
+    /// Keeps the smaller value of each channel, including alpha.
     Min,
-    /// It multiplies it twice over (`src·dst + dst·src`): a light map where 0.5 leaves the
-    /// colour as it is, darker values shade and brighter ones light; alpha is kept.
+    /// Multiplies the colors and doubles the result (`src·dst + dst·src`), for light maps. A
+    /// source of 0.5 leaves the destination unchanged, darker values darken it and brighter values
+    /// brighten it. The destination's alpha is kept.
     Multiply2x,
-    /// Factors and operations of the program's own, for colour and for alpha.
+    /// Custom blend factors and operations, first for color, then for alpha.
     Custom(BlendTerm, BlendTerm),
 }
 
-/// What a blend multiplies a colour by.
+/// A factor that a color is multiplied by before blending.
 #[copy]
 pub enum BlendFactor {
-    /// 0: the colour counts for nothing.
+    /// 0, so the color has no effect.
     Zero,
-    /// 1: the colour as it is.
+    /// 1, so the color is used unchanged.
     One,
-    /// The colour drawn.
+    /// The source color.
     Src,
-    /// 1 minus the colour drawn, channel by channel.
+    /// 1 minus the source color, per channel.
     OneMinusSrc,
-    /// The alpha of the colour drawn.
+    /// The source alpha.
     SrcAlpha,
-    /// 1 minus the alpha of the colour drawn.
+    /// 1 minus the source alpha.
     OneMinusSrcAlpha,
-    /// The colour already there.
+    /// The destination color.
     Dst,
-    /// 1 minus the colour already there, channel by channel.
+    /// 1 minus the destination color, per channel.
     OneMinusDst,
-    /// The alpha of the colour already there.
+    /// The destination alpha.
     DstAlpha,
-    /// 1 minus the alpha of the colour already there.
+    /// 1 minus the destination alpha.
     OneMinusDstAlpha,
-    /// `min(src.a, 1 - dst.a)` for colour, `1` for alpha.
+    /// `min(src.a, 1 - dst.a)` for color, `1` for alpha.
     SrcAlphaSaturated,
-    /// The constant colour set by [RenderPass::set_blend_constant].
+    /// The constant color set by [RenderPass::set_blend_constant].
     Constant,
-    /// 1 minus the constant colour set by [RenderPass::set_blend_constant].
+    /// 1 minus the constant color set by [RenderPass::set_blend_constant].
     OneMinusConstant,
 }
 
-/// How a blend joins the two scaled colours.
+/// The operation that combines the two multiplied colors, where `sf` and `df` are the source and
+/// destination factors.
 #[copy]
 pub enum BlendOp {
     /// `src·sf + dst·df`.
@@ -570,25 +579,26 @@ pub enum BlendOp {
     Subtract,
     /// `dst·df - src·sf`.
     ReverseSubtract,
-    /// The smaller of `src` and `dst`; the factors must be `One`.
+    /// The smaller of `src` and `dst`. Both factors must be `One`.
     Min,
-    /// The larger of `src` and `dst`; the factors must be `One`.
+    /// The larger of `src` and `dst`. Both factors must be `One`.
     Max,
 }
 
-/// One part of a [Blend::Custom]: `op(src · src_factor, dst · dst_factor)`.
+/// The color part or the alpha part of a [Blend::Custom]:
+/// `op(src · src_factor, dst · dst_factor)`.
 #[copy]
 pub struct BlendTerm {
-    /// How the two scaled colours are joined.
+    /// The operation that combines the two multiplied colors.
     pub op: BlendOp,
-    /// What the colour drawn is multiplied by.
+    /// The factor for the source, which is the drawn color.
     pub src_factor: BlendFactor,
-    /// What the colour already there is multiplied by.
+    /// The factor for the destination, which is the color in the target.
     pub dst_factor: BlendFactor,
 }
 
 impl BlendTerm {
-    /// `op(src · src_factor, dst · dst_factor)`.
+    /// Creates the term `op(src · src_factor, dst · dst_factor)`.
     pub fn new(op: BlendOp, src_factor: BlendFactor, dst_factor: BlendFactor) -> BlendTerm {
         BlendTerm { op, src_factor, dst_factor }
     }
@@ -657,28 +667,28 @@ impl Blend {
     }
 }
 
-/// What one attribute of a vertex is in its buffer.
+/// The format of one vertex attribute in its buffer.
 #[copy]
 pub enum VertexFormat {
     /// One float.
     F32,
-    /// Two floats: a place in 2D, texture coordinates.
+    /// Two floats, for a 2D position or texture coordinates.
     F32x2,
-    /// Three floats: a place, a normal.
+    /// Three floats, for a position or a normal.
     F32x3,
     /// Four floats.
     F32x4,
-    /// Four bytes read as 0..1: a colour.
+    /// Four unsigned bytes converted to 0 to 1, for a color.
     U8x4Norm,
-    /// Four signed bytes read as -1..1.
+    /// Four signed bytes converted to -1 to 1.
     I8x4Norm,
-    /// Four bytes read as numbers: the bones of a skinned vertex.
+    /// Four unsigned bytes read as integers, for the bone indices of a skinned vertex.
     U8x4,
-    /// Two signed 16-bit integers read as -1..1.
+    /// Two signed 16-bit integers converted to -1 to 1.
     I16x2Norm,
-    /// Four signed 16-bit integers read as -1..1.
+    /// Four signed 16-bit integers converted to -1 to 1.
     I16x4Norm,
-    /// Four 16-bit numbers.
+    /// Four unsigned 16-bit integers.
     U16x4,
     /// Two 16-bit floats.
     F16x2,
@@ -719,7 +729,7 @@ impl VertexFormat {
         }
     }
 
-    /// How many bytes it takes.
+    /// Returns the size of the attribute in bytes.
     pub fn size(self) -> u32 {
         match self {
             VertexFormat::F32 => 4,
@@ -743,12 +753,12 @@ impl VertexFormat {
     }
 }
 
-/// What the indices of an indexed draw are.
+/// The integer type of the indices of an indexed draw call.
 #[copy]
 pub enum IndexFormat {
-    /// 16-bit numbers: meshes of up to 65536 vertices.
+    /// 16-bit indices, for meshes of up to 65536 vertices.
     U16,
-    /// 32-bit numbers.
+    /// 32-bit indices.
     U32,
 }
 
@@ -767,5 +777,5 @@ pub const VERTEX: u32 = 1;
 pub const FRAGMENT: u32 = 2;
 /// Both stages of a render pipeline.
 pub const BOTH: u32 = 3;
-/// The stage of a compute pipeline. Only where [Caps::compute] says so.
+/// The stage of a compute pipeline. Only where [Caps::compute] is `true`.
 pub const COMPUTE: u32 = 4;

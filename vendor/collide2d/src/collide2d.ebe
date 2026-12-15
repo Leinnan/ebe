@@ -1,20 +1,24 @@
-//! Collision for 2D games that move their own bodies: circles, capsules and boxes in a
-//! [Space], which finds what each sensor touches every step and answers ray casts, shape
-//! casts and overlap queries, as avian2d does for kinematic and static bodies and sensors.
-//! There is no solver: nothing is pushed apart, which a game's own steering does.
+//! Collision detection for 2D games that move their own bodies: circles, capsules and boxes
+//! in a [Space], with sensors, contact events, ray casts, shape casts and overlap queries.
 //!
-//! - **Bodies.** [Space::add] puts a [Shape] at a position, with [Layers] (what it is and
-//!   what it meets) and a number of the game's own (an entity's bits). Move it with
-//!   [Space::set_position]; [Space::set_enabled] takes it out for a while, as a pool does.
-//! - **Contacts.** Each [Space::step] finds, for every sensor (and every body made
-//!   [BodyDesc::collecting]), the bodies it overlaps: [Space::colliding] lists them, as
-//!   avian's `CollidingEntities` does, and [Space::events] says which pairs started and
-//!   stopped touching.
-//! - **Queries.** [Space::cast_ray], [Space::cast_shape], [Space::intersections] and
-//!   [Space::point] with a [Filter] of layers and bodies to leave out.
+//! A [Space] finds which bodies overlap, but it does not push them apart. The game's own
+//! movement code resolves overlaps, as in a top-down shooter where enemies steer around each
+//! other. For bodies that should bounce and rest under gravity, [Physics2d] adds an optional
+//! rigid-body solver on top of a [Space].
 //!
-//! A uniform grid finds the bodies near each other; give [Space::new] a cell about the size
-//! of the common bodies.
+//! Start with these:
+//!
+//! - [Space]: holds the bodies. [Space::add] adds a body, [Space::set_position] moves it,
+//!   and [Space::step] finds the contacts.
+//! - [BodyDesc]: a body's [Shape], position and [Layers], built with [BodyDesc::new] and
+//!   its methods.
+//! - [Layers]: collision layers as two bitmasks, the layers a body belongs to and the layers
+//!   it can touch. Two bodies interact only when each body's filter mask shares a bit with
+//!   the other body's membership mask.
+//! - [Filter]: the layers and bodies that a query skips, for [Space::cast_ray],
+//!   [Space::cast_shape], [Space::intersections] and [Space::point].
+//! - [Physics2d]: the optional solver, with gravity, impulses, friction and restitution, and
+//!   [Physics2d::move_and_slide] for character controllers.
 //!
 //! ```
 //! use collide2d::{BodyDesc, Filter, Layers, Shape, Space};
@@ -28,9 +32,27 @@
 //! let enemy = space.add(BodyDesc::new(Shape::circle(8.0)).at(Vec2::new(40.0, 0.0)).layers(Layers::new(HITTABLE, ATTACK)));
 //! let bullet = space.add(BodyDesc::new(Shape::circle(3.0)).at(Vec2::new(33.0, 0.0)).layers(Layers::new(ATTACK, HITTABLE)).sensor());
 //! space.step();
-//! assert(space.colliding(bullet).contains(&enemy));
+//! space.colliding(bullet).contains(&enemy)    // => true
 //! let wall = space.cast_ray(Vec2::ZERO, Vec2::new(1.0, 0.0), 100.0, &Filter::mask(DEFAULT)); // => None
 //! ```
+//!
+//! ## Bodies
+//!
+//! Each body has a shape, a position, [Layers] and a `u64` that the game chooses, such as an
+//! entity's bits ([BodyDesc::user]). [Space::set_enabled] takes a body out of the space for
+//! a while without removing it, which suits a pool of reused bodies.
+//!
+//! ## Sensors and contacts
+//!
+//! A sensor is a body that reports what it touches. Each [Space::step] finds, for every
+//! sensor and every body made with [BodyDesc::collecting], the bodies it overlaps.
+//! [Space::colliding] lists them, and [Space::events] lists the pairs that started or
+//! stopped touching during the step.
+//!
+//! ## Broadphase
+//!
+//! The broadphase, the first pass that finds pairs of bodies close enough to test, uses a
+//! uniform grid. Give [Space::new] a cell size about as large as the common bodies.
 
 use core::math3d::Vec2;
 
@@ -68,13 +90,13 @@ impl Shape {
     }
 }
 
-/// What a body is and what it meets, as avian's `CollisionLayers`: two bodies meet when
-/// each one's `filters` has a bit of the other's `memberships`.
+/// The collision layers of a body: the layers it is a member of, and the layers it collides with.
+/// Two bodies collide when the `filters` of each contain at least one of the other's `memberships`.
 #[copy]
 pub struct Layers {
-    /// The layers it is a member of, a bit each.
+    /// The layers the body is a member of, one bit per layer.
     pub memberships: u32,
-    /// The layers it meets.
+    /// The layers the body collides with, one bit per layer.
     pub filters: u32,
 }
 
@@ -103,7 +125,8 @@ pub struct BodyId {
 }
 
 impl BodyId {
-    /// The slot of the body, for tables of the game's own.
+    /// Returns the slot index of the body, for use as an index into the game's tables. A slot is
+    /// reused after its body is removed.
     pub fn index(self) -> u32 {
         self.index
     }
@@ -123,16 +146,16 @@ pub struct BodyDesc {
     pub shape: Shape,
     /// Where it is.
     pub position: Vec2,
-    /// How far it is turned anticlockwise, in radians; boxes stay upright.
+    /// The counterclockwise rotation in radians. Boxes ignore it and stay upright.
     pub rotation: f32,
-    /// What it is and what it meets.
+    /// The layers the body belongs to and collides with.
     pub layers: Layers,
-    /// A sensor lists what it touches (it collects) and is left out of casts that leave
-    /// sensors out.
+    /// Whether the body is a sensor. Casts skip it when their filter leaves sensors out.
+    /// [BodyDesc::sensor] also sets `collecting`.
     pub sensor: bool,
-    /// Whether it lists what it touches, as avian's `CollidingEntities`.
+    /// Whether the space keeps a list of the bodies that this body touches.
     pub collecting: bool,
-    /// A number of the game's own, such as an entity's bits.
+    /// An application-defined number, such as an entity's bits.
     pub user: u64,
 }
 
@@ -167,7 +190,7 @@ impl BodyDesc {
         BodyDesc { collecting: true, ..self }
     }
 
-    /// With a number of the game's own.
+    /// Sets the application-defined number.
     pub fn user(self, user: u64) -> BodyDesc {
         BodyDesc { user, ..self }
     }
@@ -185,8 +208,8 @@ pub struct Contact {
     pub started: bool,
 }
 
-/// What a query may find: bodies of a layer in `mask`, sensors or not, and not the bodies
-/// left out.
+/// A filter that decides which bodies a query may find: members of a layer in `mask`, with or
+/// without sensors, except the excluded bodies.
 pub struct Filter {
     /// The layers a body must be a member of, one at least.
     pub mask: u32,
@@ -232,7 +255,8 @@ pub struct RayHit {
     pub distance: f32,
     /// Where the ray met it.
     pub point: Vec2,
-    /// The body's surface's normal there; against the ray when it starts inside.
+    /// The normal of the body's surface at `point`. It is opposite to the ray's direction when the
+    /// ray starts inside the body.
     pub normal: Vec2,
 }
 
@@ -551,7 +575,7 @@ fn cell_key(x: i64, y: i64) -> i64 {
     (x << 32) | (y & 4294967295)
 }
 
-/// Merge already ordered runs, retaining body-slot order within a sparse cell.
+/// Merges already ordered runs, retaining body-slot order within a sparse cell.
 fn merge_grid_runs<T>(out: &mut Vec<T>, statics: [T], moving: &mut Vec<T>) {
     if statics.is_empty() {
         core::swap(out, moving);
@@ -586,7 +610,7 @@ impl Space {
 
     // bodies
 
-    /// Add a body.
+    /// Adds a body.
     pub fn add(&mut self, desc: BodyDesc) -> BodyId {
         let placed = place(desc.shape, desc.position, desc.rotation);
         self.dirty = true;
@@ -611,7 +635,7 @@ impl Space {
         }
     }
 
-    /// Take a body away; `false` when it was gone already.
+    /// Takes a body away; `false` when it was gone already.
     pub fn remove(&mut self, id: BodyId) -> bool {
         if !self.contains(id) {
             return false;
@@ -651,7 +675,8 @@ impl Space {
         &mut self.bodies[id.index as usize]
     }
 
-    /// What the body was made of, where it is now.
+    /// Returns the description the body was created from, updated with its current position,
+    /// rotation, shape and layers.
     pub fn desc(&self, id: BodyId) -> BodyDesc {
         self.body(id).desc
     }
@@ -661,7 +686,7 @@ impl Space {
         self.body(id).desc.position
     }
 
-    /// The game's number of the body.
+    /// Returns the application-defined number of the body.
     pub fn user(&self, id: BodyId) -> u64 {
         self.body(id).desc.user
     }
@@ -677,7 +702,7 @@ impl Space {
         }
     }
 
-    /// Move the body.
+    /// Moves the body.
     pub fn set_position(&mut self, id: BodyId, position: Vec2) {
         let body = self.body_mut(id);
         body.desc.position = position;
@@ -699,7 +724,7 @@ impl Space {
         self.dirty = true;
     }
 
-    /// Give the body another shape.
+    /// Gives the body another shape.
     pub fn set_shape(&mut self, id: BodyId, shape: Shape) {
         let body = self.body_mut(id);
         body.desc.shape = shape;
@@ -708,13 +733,13 @@ impl Space {
         self.dirty = true;
     }
 
-    /// Put the body in other layers.
+    /// Puts the body in other layers.
     pub fn set_layers(&mut self, id: BodyId, layers: Layers) {
         self.body_mut(id).desc.layers = layers;
     }
 
-    /// Take the body out of contacts and queries, or put it back, as a pool disables an
-    /// entity; taken out, it touches nothing.
+    /// Enables or disables the body. A disabled body stays in the space, but it touches nothing and
+    /// queries do not find it. Use it for pooled entities.
     pub fn set_enabled(&mut self, id: BodyId, enabled: bool) {
         let body = self.body_mut(id);
         if body.enabled != enabled {
@@ -727,7 +752,7 @@ impl Space {
         }
     }
 
-    /// Whether the body takes part.
+    /// Returns whether the body is enabled.
     pub fn is_enabled(&self, id: BodyId) -> bool {
         self.body(id).enabled
     }
@@ -959,7 +984,7 @@ impl Space {
 
     // contacts
 
-    /// Find what every collecting body touches now, and the contacts that started and
+    /// Finds what every collecting body touches now, and the contacts that started and
     /// stopped since the last step.
     pub fn step(&mut self) {
         self.rebuild();
@@ -1055,7 +1080,8 @@ impl Space {
         distance(self.body(a).placed, self.body(b).placed) <= 0.0
     }
 
-    /// How far apart two bodies are; less than 0 by how deep they overlap.
+    /// Returns the distance between two bodies. The distance is negative when they overlap, by the
+    /// depth of the overlap.
     pub fn distance(&self, a: BodyId, b: BodyId) -> f32 {
         distance(self.body(a).placed, self.body(b).placed)
     }
@@ -1079,7 +1105,7 @@ impl Space {
         self.cast_ray_where(origin, direction, max, filter, |_b: BodyId| true)
     }
 
-    /// The first body `keep` says yes to that a ray meets, as avian's
+    /// The first body a ray meets for which `keep` returns `true`, as avian's
     /// `cast_ray_predicate`.
     pub fn cast_ray_where(&mut self, origin: Vec2, direction: Vec2, max: f32, filter: &Filter, keep: |BodyId| -> bool) -> Option<RayHit> {
         self.cast_ray_where_user(origin, direction, max, filter, |body: BodyId, _user: u64| keep(body))
@@ -1160,8 +1186,9 @@ impl Space {
         }
     }
 
-    /// The first body `shape`, turned `rotation`, meets when moved from `origin` along
-    /// `direction` for up to `max` units; a body it overlaps at the start is met at 0.
+    /// Moves `shape` from `origin` along `direction` for at most `max` units and returns the first
+    /// body it hits. `rotation` is the shape's rotation in radians. A body that overlaps the shape
+    /// at the start is hit at distance 0.
     pub fn cast_shape(&mut self, shape: Shape, origin: Vec2, rotation: f32, direction: Vec2, max: f32, filter: &Filter) -> Option<ShapeHit> {
         let d = match direction.try_normalize() {
             Some(d) => d,

@@ -255,13 +255,13 @@ use imgui;
 use imgui::vec2;
 
 struct State {
-    clicks: i32,
-    ticked: bool,
-    value: f32,
-    choice: i32,
     name: imgui::TextBuffer,
     typed: imgui::TextBuffer,
+    clicks: i32,
+    value: f32,
+    choice: i32,
     typed_at: imgui::Vec2,
+    ticked: bool,
     menu: bool,
 }
 

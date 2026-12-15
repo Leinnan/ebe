@@ -1,20 +1,28 @@
-//! Memory on top of the C allocator: [alloc], [grow] and [dealloc] for unchecked code that
-//! manages room for values itself, as `Vec` does, and the byte-level [alloc_bytes],
-//! [alloc_zeroed_bytes], [grow_bytes] and [dealloc_bytes] under them; [swap] and [replace],
-//! which move values in and out of places safely; [SendPtr], a raw pointer allowed to cross
-//! threads; and [trim_heap], which gives freed memory back to the system.
+//! Memory allocation on top of the C allocator, and functions that move values in memory:
 //!
-//! Every block of memory Ebe code allocates comes from these functions, so that one place
-//! decides how memory is handed out. Memory from C functions goes back to C's `free`, never
-//! to [dealloc].
+//! - [alloc], [grow] and [dealloc] allocate room for values, for unchecked code that manages
+//!   memory itself, as `Vec` does.
+//! - [alloc_bytes], [alloc_zeroed_bytes], [grow_bytes] and [dealloc_bytes] are the functions
+//!   below them, which work on bytes.
+//! - [swap] and [replace] move values in and out of places safely.
+//! - [SendPtr] is a raw pointer that can cross between threads.
+//! - [trim_heap] returns freed memory to the system.
 //!
-//! In a development build the blocks come from a debug allocator, which finds blocks freed
-//! twice, pointers freed that it did not hand out, writes past the end of a block and
-//! writes to a freed block, and reports them with the stacks the block was allocated and
-//! freed from. Fresh memory is filled with 0xA5 and freed memory with 0xDD, and a resized
-//! block always moves. `EBE_ALLOC=system` turns it off; `EBE_ALLOC_BREAK=<n>` stops at the
-//! allocation a report numbers `n`, in a debugger. Release builds use the C allocator as it
-//! is.
+//! All memory that Ebe code allocates comes from these functions. Free memory from a C function
+//! with C's `free`, never with [dealloc].
+//!
+//! In a development build the blocks come from a debug allocator. It detects these errors and
+//! reports them with the stacks that allocated and freed the block:
+//!
+//! - a block that is freed twice
+//! - a freed pointer that the allocator did not allocate
+//! - a write past the end of a block
+//! - a write to a freed block
+//!
+//! The debug allocator fills new memory with 0xA5 and freed memory with 0xDD, and resizing a block
+//! always moves it. Set `EBE_ALLOC=system` to turn the debug allocator off. Set
+//! `EBE_ALLOC_BREAK=<n>` to stop in a debugger at allocation number `n`, the number that a report
+//! shows. Release builds call the C allocator directly.
 
 extern "C" {
     fn malloc(size: usize) -> *u8;
@@ -51,12 +59,12 @@ extern "C" {
     fn _aligned_free(ptr: *u8);
 }
 
-/// The alignment every block from the C allocator has on the systems Ebe runs on. A type
-/// that needs more is given a block from the aligned functions instead.
+/// The alignment that the C allocator guarantees for every block on the systems Ebe runs on. A type
+/// that needs a larger alignment gets its memory from the aligned allocation functions.
 const SYSTEM_ALIGN: usize = 16;
 
-/// Size in bytes of `count` values of type `T`. Panics rather than wrap around: a wrapped
-/// size would allocate less room than the caller goes on to use.
+/// Returns the size in bytes of `count` values of type `T`. Panics when the size overflows, because
+/// a wrapped size would allocate less memory than the caller goes on to use.
 fn array_bytes<T>(count: usize) -> usize {
     let size = size_of::<T>();
     if size != 0 && count > isize::MAX as usize / size {
@@ -65,8 +73,8 @@ fn array_bytes<T>(count: usize) -> usize {
     count * size
 }
 
-/// Allocate `size` uninitialised bytes at an address that is a multiple of `align`, a power
-/// of two. Gives null for 0 bytes; panics when the system has no memory left.
+/// Allocates `size` uninitialized bytes at an address that is a multiple of `align`, a power of
+/// two. Returns null when `size` is 0. Panics when the system is out of memory.
 pub unchecked fn alloc_bytes(size: usize, align: usize) -> *u8 {
     if size == 0 {
         return null::<u8>();
@@ -85,7 +93,7 @@ pub unchecked fn alloc_bytes(size: usize, align: usize) -> *u8 {
     p
 }
 
-/// [alloc_bytes], with every byte zero.
+/// Allocates `size` bytes like [alloc_bytes] and sets them all to zero.
 pub unchecked fn alloc_zeroed_bytes(size: usize, align: usize) -> *u8 {
     if size == 0 {
         return null::<u8>();
@@ -108,10 +116,12 @@ pub unchecked fn alloc_zeroed_bytes(size: usize, align: usize) -> *u8 {
     p
 }
 
-/// Resize a block from [alloc_bytes] to `new_size` bytes, keeping its contents up to the
-/// smaller of the two sizes; the block may move. `old_size` is its size now, or 0 when the
-/// caller does not know it. A null `ptr` is a new allocation; a `new_size` of 0 leaves the
-/// block as it is.
+/// Resizes a block from [alloc_bytes] to `new_size` bytes and returns its new address, because the
+/// block may move. The contents are kept up to the smaller of the two sizes. `old_size` is the
+/// current size of the block, or 0 when the caller does not know it.
+///
+/// When `ptr` is null, this allocates a new block. When `new_size` is 0, the block does not change
+/// and this returns `ptr`. Panics when the system is out of memory.
 pub unchecked fn grow_bytes(ptr: *u8, old_size: usize, new_size: usize, align: usize) -> *u8 {
     if ptr.is_null() {
         return alloc_bytes(new_size, align);
@@ -134,8 +144,8 @@ pub unchecked fn grow_bytes(ptr: *u8, old_size: usize, new_size: usize, align: u
     p
 }
 
-/// Release a block from [alloc_bytes], given the alignment it was allocated with. `size`
-/// is its size, or 0 when the caller does not know it. Null pointers are ignored.
+/// Frees a block from [alloc_bytes]. `align` is the alignment it was allocated with, and `size` is
+/// its size, or 0 when the caller does not know it. Null pointers are ignored.
 pub unchecked fn dealloc_bytes(ptr: *u8, size: usize, align: usize) {
     if ptr.is_null() {
         return;
@@ -152,12 +162,12 @@ pub unchecked fn dealloc_bytes(ptr: *u8, size: usize, align: usize) {
     }
 }
 
-/// Allocate uninitialised room for `count` values of type `T`.
+/// Allocates uninitialized room for `count` values of type `T`.
 pub unchecked fn alloc<T>(count: usize) -> *T {
     alloc_bytes(array_bytes::<T>(count), align_of::<T>()) as *T
 }
 
-/// Resize an allocation made by `alloc` to hold `count` values.
+/// Resizes an allocation made by `alloc` to hold `count` values.
 pub unchecked fn grow<T>(ptr: *T, count: usize) -> *T {
     let bytes = array_bytes::<T>(count);
     if bytes == 0 {
@@ -166,7 +176,7 @@ pub unchecked fn grow<T>(ptr: *T, count: usize) -> *T {
     grow_bytes(ptr as *u8, 0, bytes, align_of::<T>()) as *T
 }
 
-/// Release an allocation made by `alloc` for values of type `T`. Null pointers are ignored.
+/// Frees an allocation made by `alloc` for values of type `T`. Null pointers are ignored.
 pub unchecked fn dealloc<T>(ptr: *T) {
     dealloc_bytes(ptr as *u8, 0, align_of::<T>());
 }
@@ -257,14 +267,14 @@ extern "C" {
     fn _heapmin() -> i32;
 }
 
-/// Give the system back the memory that freed allocations left with the C allocator, which
-/// otherwise keeps it for later allocations. Worth calling after much was freed at once,
-/// such as when a level is unloaded, so that the process's resident size falls; it costs a
-/// walk over the allocator's free memory, so not every frame.
+/// Returns freed memory that the C allocator keeps for later allocations to the system. This
+/// reduces the resident size of the process. Call it after freeing a lot of memory at once, for
+/// example after unloading a level. It walks the allocator's free memory, so do not call it every
+/// frame.
 ///
-/// This is glibc's `malloc_trim` on Linux, `mallopt(M_PURGE)` on Android,
-/// `malloc_zone_pressure_relief` on macOS and iOS, and `_heapmin` on Windows; in the browser
-/// it does nothing.
+/// This calls `malloc_trim` in glibc on Linux, `mallopt(M_PURGE)` on Android,
+/// `malloc_zone_pressure_relief` on macOS and iOS, and `_heapmin` on Windows. In the browser it
+/// does nothing.
 pub fn trim_heap() {
     unchecked {
         release_free_memory();
@@ -300,7 +310,7 @@ unchecked fn release_free_memory() {
     _heapmin();
 }
 
-/// Exchange two values.
+/// Exchanges two values.
 pub fn swap<T>(a: &mut T, b: &mut T) {
     unchecked {
         let pa = a as *T;
@@ -311,7 +321,7 @@ pub fn swap<T>(a: &mut T, b: &mut T) {
     }
 }
 
-/// Put `value` in `dest` and return what was there.
+/// Writes `value` to `dest` and returns the previous value.
 pub fn replace<T>(dest: &mut T, value: T) -> T {
     unchecked {
         let slot = dest as *T;
@@ -321,9 +331,9 @@ pub fn replace<T>(dest: &mut T, value: T) -> T {
     }
 }
 
-/// A raw pointer that can cross between threads, on the word of whoever makes one: the
-/// way for unchecked code that shares memory between threads to say that it knows what it
-/// is doing. Nothing is checked about what happens through it.
+/// A raw pointer that can cross between threads. Unchecked code that shares memory between threads
+/// uses it to state that the access is safe. Nothing checks this, so the code that creates the
+/// `SendPtr` is responsible for it.
 #[copy]
 pub struct SendPtr<T> {
     /// The pointer itself.

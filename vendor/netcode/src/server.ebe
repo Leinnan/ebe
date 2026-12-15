@@ -4,8 +4,8 @@
 use core::digest;
 use core::rand::Rng;
 
-/// The number a server gives a client for as long as it is connected; numbers are not used
-/// twice by one server.
+/// The number that a server assigns to a client for as long as it is connected. A server never uses
+/// the same number twice.
 pub type ClientId = u32;
 
 /// Why a connection ended.
@@ -13,7 +13,7 @@ pub type ClientId = u32;
 pub enum DisconnectReason {
     /// Nothing was heard from the other side for the time the config allows.
     TimedOut,
-    /// The other side said it was leaving.
+    /// The other side announced that it was leaving.
     Closed,
     /// This side ended it.
     Local,
@@ -41,7 +41,7 @@ impl Fmt for DisconnectReason {
     }
 }
 
-/// What the protocol needs to agree on and how patient it is. Client and server must have
+/// The settings of a connection: the protocol ID, limits and timeouts. Client and server must use
 /// the same `protocol_id`.
 #[copy]
 pub struct Config {
@@ -82,10 +82,12 @@ impl Config {
         }
     }
 
-    /// The config, with a key made from `passphrase`: a server with one takes only clients
-    /// with the same, which prove it by answering a challenge with it (HMAC-SHA256), so the
-    /// passphrase never travels and a request seen on the network cannot be replayed. An
-    /// empty passphrase is no key. Messages are not encrypted.
+    /// Returns the config with a key derived from `passphrase`. A server with a key accepts only
+    /// clients that have the same key. An empty passphrase sets no key.
+    ///
+    /// The client proves that it has the key by answering a challenge with HMAC-SHA256. The
+    /// passphrase is never sent over the network, and a recorded request cannot be replayed.
+    /// Messages are not encrypted.
     pub fn with_passphrase(self, passphrase: str) -> Config {
         let mut out = self;
         out.key = if passphrase.is_empty() { [0u8; 32] } else { digest::hmac_sha256("netcode key v1".bytes(), passphrase.bytes()) };
@@ -102,7 +104,7 @@ impl Config {
         false
     }
 
-    /// A protocol id made from a name such as `"snow-racing/1"`.
+    /// A protocol id made from a name such as `"my-game/1"`.
     pub fn named(name: str) -> Config {
         let mut h = 2166136261u32;
         for b in name.bytes().iter() {
@@ -112,7 +114,7 @@ impl Config {
     }
 }
 
-/// What happened on a server since [Server::events] was last called.
+/// An event of a server, returned by [Server::events].
 pub enum ServerEvent {
     /// A client connected, with the data it sent along (a name, a version: what the game
     /// puts in [Client::new]).
@@ -135,8 +137,8 @@ struct Pending {
 /// How many challenges a server keeps unanswered at once.
 const MAX_PENDING: usize = 64;
 
-/// What a client sends to prove it has the key: the MAC of the protocol, its salt, the
-/// server's nonce and its data.
+/// Returns the proof that a client has the key: the HMAC-SHA256 of the protocol ID, the client's
+/// salt, the server's nonce and the client's data.
 fn proof(key: [u8; 32], protocol_id: u32, client_salt: u64, nonce: u64, data: [u8]) -> [u8; 32] {
     let mut w = Writer::with_capacity(20 + data.len());
     w.write_u32(protocol_id);
@@ -472,12 +474,12 @@ impl Server {
         self.transport.send(peer, w.bytes(), now);
     }
 
-    /// What happened since the last call, oldest first.
+    /// Returns the events since the last call, oldest first, and clears them.
     pub fn events(&mut self) -> Vec<ServerEvent> {
         core::replace(&mut self.events, Vec::new())
     }
 
-    /// Queue a message for a client; it goes with the next [Server::flush].
+    /// Queues a message for a client. The next [Server::flush] sends it.
     pub fn send(&mut self, client: ClientId, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
         match self.index_of(client) {
             Some(i) => self.remotes[i].link.queue(delivery, bytes),
@@ -485,7 +487,7 @@ impl Server {
         }
     }
 
-    /// Queue a message for every client.
+    /// Queues a message for every client.
     pub fn broadcast(&mut self, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
         for i in 0..self.remotes.len() {
             self.remotes[i].link.queue(delivery, bytes)?;
@@ -493,7 +495,7 @@ impl Server {
         Ok(())
     }
 
-    /// Queue a message for every client but one.
+    /// Queues a message for every client but one.
     pub fn broadcast_except(&mut self, except: ClientId, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
         for i in 0..self.remotes.len() {
             if self.remotes[i].id != except {
@@ -503,7 +505,7 @@ impl Server {
         Ok(())
     }
 
-    /// Send what is queued, messages due again, and acknowledgements.
+    /// Sends what is queued, messages due again, and acknowledgements.
     pub fn flush(&mut self, now: f64) {
         for i in 0..self.remotes.len() {
             let packets = self.remotes[i].link.build(now, self.config.protocol_id, self.config.keepalive);
@@ -514,8 +516,8 @@ impl Server {
         }
     }
 
-    /// End a client's connection: it is told, and [ServerEvent::Disconnected] follows with
-    /// [DisconnectReason::Local].
+    /// Ends a client's connection. The client is notified, and [ServerEvent::Disconnected] follows
+    /// with [DisconnectReason::Local].
     pub fn disconnect(&mut self, client: ClientId, now: f64) {
         if let Some(i) = self.index_of(client) {
             self.drop_remote(i, DisconnectReason::Local, now);
@@ -535,7 +537,7 @@ impl Server {
         self.events.push(ServerEvent::Disconnected(gone.id, reason));
     }
 
-    /// Tell every client the server is going.
+    /// Tells every client the server is going.
     pub fn shutdown(&mut self, now: f64) {
         while !self.remotes.is_empty() {
             self.drop_remote(0, DisconnectReason::Local, now);

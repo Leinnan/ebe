@@ -1,9 +1,23 @@
-//! Immediate drawing on OpenGL 3.3 / OpenGL ES 3.0: what raylib's 2D drawing and rlgl's
-//! immediate 3D did, for a program that owns its GL context (SDL3) or shares one.
+//! Immediate-mode 2D and 3D drawing on OpenGL 3.3 and OpenGL ES 3.0, for a program that owns
+//! its GL context (as an SDL3 program does) or shares one with another renderer.
 //!
-//! Every call adds to one batch, drawn when the texture, shader, blend, scissor, view or
-//! primitive changes, at [flush], or when another renderer asks for it first (give
-//! `canvas::flush` to it as its flush hook).
+//! Immediate mode means that each call draws one shape, with no scene or retained objects to
+//! manage. The calls and the text layout match raylib's 2D drawing and rlgl's immediate 3D,
+//! so code moving off raylib keeps its output. Fonts are rendered with stb_truetype v1.26,
+//! which the package compiles from source.
+//!
+//! Start with these:
+//!
+//! - [set_screen] sets the window's logical size and its framebuffer size in pixels, once
+//!   per frame.
+//! - [draw_rectangle_rec], [draw_circle_v], [draw_line_ex] and [draw_texture_pro] draw 2D
+//!   shapes and textures.
+//! - [Font], [draw_text_ex] and [measure_text_ex] draw and measure text in TrueType fonts.
+//! - [begin_3d] and [end_3d] enclose debug 3D drawing in a camera's view.
+//! - [flush] draws everything that is batched so far.
+//!
+//! This example draws one frame. It needs a window with a GL context, so it is built but not
+//! run.
 //!
 //! ```no_run
 //! # use core::math3d::Vec2;
@@ -17,21 +31,40 @@
 //! # }
 //! ```
 //!
-//! - **Coordinates:** 2D is in the window's logical pixels from its top left, mapped over the
-//!   whole framebuffer ([set_screen] gives both sizes). [begin_view_2d] moves the origin to
-//!   a split-screen view and clips to it.
-//! - **Colours** are sRGB bytes, blended as they are (no linear light), as raylib drew them.
-//! - **Shaders** ([load_shader]) take raylib's inputs: `vertexPosition`, `vertexTexCoord`,
-//!   `vertexColor` in, `fragTexCoord` and `fragColor` out of the vertex shader, and
-//!   `texture0`, `colDiffuse` and `mvp`; a source without a `#version` line gets the
-//!   platform's ([gl::glsl]).
-//! - **Text** ([Font], [draw_text_ex], [measure_text_ex]) is laid out exactly as raylib's
-//!   `DrawTextEx` and `MeasureTextEx` (stb_truetype, the size the height from ascent to
-//!   descent, glyphs padded by 4 in their atlas).
-//! - **3D** ([begin_3d] with a camera's matrices): lines, cubes, spheres, cylinders,
-//!   capsules and grids for gizmos and debug drawing, depth-tested.
+//! A GL context must be current on the calling thread. The drawing state is per thread.
 //!
-//! A GL context must be current on the thread. The state is per thread.
+//! ## Batching
+//!
+//! Every call adds vertices to one batch. The batch is drawn when the texture, shader, blend
+//! mode, scissor rectangle, view or primitive type changes, when [flush] is called, or when
+//! another renderer needs the GPU first. To keep the order right, give `canvas::flush` to the
+//! other renderer as its flush hook.
+//!
+//! ## Coordinates and colors
+//!
+//! 2D coordinates are the window's logical pixels, with the origin at the top left, mapped
+//! over the whole framebuffer. [begin_view_2d] moves the origin to a split-screen view and
+//! clips drawing to it. Colors are sRGB bytes and blend without conversion to linear light,
+//! the same as in raylib.
+//!
+//! ## Shaders
+//!
+//! A shader from [load_shader] takes raylib's inputs. The vertex shader reads
+//! `vertexPosition`, `vertexTexCoord` and `vertexColor`, and writes `fragTexCoord` and
+//! `fragColor`. The uniforms are `texture0`, `colDiffuse` and `mvp`. A source without a
+//! `#version` line gets the platform's line from `gl::glsl`.
+//!
+//! ## Text
+//!
+//! Text is laid out exactly as raylib's `DrawTextEx` and `MeasureTextEx` lay it out. A font
+//! of size `n` is rendered so that its height from ascent to descent is `n` pixels, and each
+//! glyph has 4 pixels of padding in the font's atlas.
+//!
+//! ## Debug 3D
+//!
+//! Between [begin_3d] and [end_3d], with a camera's matrices, the package draws lines, cubes,
+//! spheres, cylinders, capsules and grids for gizmos and debug views. These shapes are
+//! depth-tested. [read_screen] copies the framebuffer's pixels for a screenshot.
 
 use core::Cell;
 use core::math3d::{Mat4, Vec2, Vec3, Vec4};
@@ -223,7 +256,7 @@ pub fn pixel_scale() -> f32 {
     f.fb_width as f32 / f.width
 }
 
-/// Clears the bound framebuffer (colour and depth) to `color`.
+/// Clears the bound framebuffer (color and depth) to `color`.
 pub fn clear_background(color: Color) {
     flush();
     gl::clear(color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0, color.a as f32 / 255.0);
@@ -349,7 +382,7 @@ fn vertex(b: &mut Batch, x: f32, y: f32, z: f32, u: f32, v: f32, c: Color) {
     b.colors.push(c.a);
 }
 
-/// Adds triangles: `points` three a triangle, each with its texture coordinate and colour,
+/// Adds triangles: `points` three per triangle, each with its texture coordinate and color,
 /// with `texture` (none for white).
 pub fn draw_triangles_raw(texture: Option<Texture>, points: [Vec3], uvs: [Vec2], colors: [Color]) {
     let id = match texture {
@@ -367,7 +400,7 @@ pub fn draw_triangles_raw(texture: Option<Texture>, points: [Vec3], uvs: [Vec2],
 }
 
 /// Adds one textured quad: the corners top left, bottom left, bottom right, top right, with
-/// their texture coordinates, in one colour each.
+/// their texture coordinates, in one color each.
 fn quad(texture: u32, corners: [Vec2; 4], uvs: [Vec2; 4], colors: [Color; 4]) {
     let mut b = batch_for(gl::TRIANGLES, texture, 6);
     let order: [usize; 6] = [0, 1, 2, 0, 2, 3];
@@ -379,7 +412,7 @@ fn quad(texture: u32, corners: [Vec2; 4], uvs: [Vec2; 4], colors: [Color; 4]) {
     put_batch(b);
 }
 
-/// Adds a quad of one colour.
+/// Adds a quad of one color.
 fn solid_quad(corners: [Vec2; 4], colors: [Color; 4]) {
     let z = Vec2::ZERO;
     quad(0, corners, [z, z, z, z], colors);
@@ -502,7 +535,7 @@ pub fn set_shader_value_f32s(shader: Shader, location: i32, values: [f32]) {
     }
 }
 
-/// Sets a `vec4[]` uniform of `shader` (four floats an element).
+/// Sets a `vec4[]` uniform of `shader` (four floats per element).
 pub fn set_shader_value_vec4s(shader: Shader, location: i32, values: [f32]) {
     if let Some(p) = uniform_program(shader, location) {
         p.set_vec4s(location, values);
@@ -612,8 +645,9 @@ pub fn end_3d() {
     FRAME.set(f);
 }
 
-/// Turns the depth test of 3D drawing on (the default) or off, for overlays drawn over the
-/// scene; flushes what was batched first (rlgl's `rlEnableDepthTest` / `rlDisableDepthTest`).
+/// Turns the depth test of 3D drawing on (the default) or off, for overlays drawn over the scene.
+/// Flushes the current batch first. It replaces rlgl's `rlEnableDepthTest` and
+/// `rlDisableDepthTest`.
 pub fn set_depth_test(on: bool) {
     flush();
     let mut f = FRAME.get();

@@ -97,7 +97,7 @@ fn a_project_leaves_the_tests_of_core_out() {
 
 /// The vendored packages whose tests run here, where they are (their dependencies are
 /// other vendored packages, by relative path).
-const VENDOR_SUITES: &[&str] = &["box3d_canvas", "canvas", "collide2d", "engine3d_sdl", "flecs", "gamekit_sdl", "gfx_core", "gltf", "i18n", "lua", "mcp", "meshopt", "nav", "netcode", "netcode_box3d", "netcode_world", "phosphor", "sdl3", "texenc", "ufbx", "world", "world_imgui", "yarn", "zstd"];
+const VENDOR_SUITES: &[&str] = &["basisu", "box3d_canvas", "canvas", "collide2d", "engine3d_sdl", "flecs", "gamekit_sdl", "gfx_core", "gltf", "i18n", "lua", "mcp", "meshopt", "nav", "netcode", "netcode_box3d", "netcode_world", "phosphor", "sdl3", "texenc", "ufbx", "world", "world_imgui", "yarn", "zstd"];
 
 /// Vendored packages with tests that are left out: they build Rust with cargo, which takes
 /// minutes the first time. Run them with `vendor_suites_built_with_cargo`.
@@ -108,7 +108,7 @@ const VENDOR_SUITES_WITH_WGPU: &[&str] = &["ebegine_bake", "ebegine_dev", "ebegi
 
 /// Vendored packages with tests that are left out: they build raylib from source, which needs
 /// the system's windowing libraries. Run them with `vendor_suites_built_with_raylib`.
-const VENDOR_SUITES_WITH_RAYLIB: &[&str] = &["engine3d", "gamekit"];
+const VENDOR_SUITES_WITH_RAYLIB: &[&str] = &["box3d_ragdoll", "engine3d", "gamekit"];
 
 fn has_tests(dir: &Path) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {

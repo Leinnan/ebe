@@ -1,10 +1,10 @@
-//! Shafts of light from the sun or the moon through gaps in what stands against the sky
-//! ([GodRays]), found in the picture itself.
+//! God rays: light shafts from the sun or the moon through gaps between objects in front of the sky
+//! ([GodRays]). They are a screen-space effect, computed from the image.
 //!
-//! The bright sky seen past the edges of trees, roofs and clouds is kept at half the
-//! picture's size (`god rays mask`), smeared towards where the light is on the screen
-//! (`god rays`), and added to the light (`god rays add`). They are passes of pictures, of
-//! every tier, for a view of one sample a texel.
+//! The effect has three passes. `god rays mask` extracts the bright sky between trees, roofs and
+//! clouds at half the image's size. `god rays` blurs it toward the position of the light on the
+//! screen (a radial blur), and `god rays add` adds the result to the light. They are fullscreen
+//! passes that work on every tier, for a view with one sample per texel.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -37,46 +37,52 @@ use ebegine::gpu::{Format, Gpu, Encoder};
 use ebegine::render::{Error, FrameGraph, SceneTargets, View, ViewId};
 use ebegine::shader::Library;
 
-/// How strong and how long [GodRays] are.
+/// The settings of [GodRays].
 #[copy]
 pub struct GodRaySettings {
-    /// How much of the smeared sky is added: 0 for none.
+    /// The strength of the light shafts. 0 turns them off.
     pub strength: f32,
-    /// Their colour, in linear light.
+    /// The color of the light shafts, in linear light.
     pub tint: Vec3,
-    /// The sky darker than this (its luminance) throws none.
+    /// The luminance above which the sky produces light shafts.
     pub threshold: f32,
-    /// The most light a part of the sky throws, so that the sun's disc does not outshine
-    /// the rest.
+    /// The maximum brightness that a texel of the sky contributes. The limit prevents the sun's
+    /// disc from outshining the rest.
     pub limit: f32,
-    /// How far from the light, as a part of the picture's height, the sky still throws
-    /// shafts.
+    /// The distance from the light on the screen within which the sky produces light shafts, as a
+    /// fraction of the image's height.
     pub radius: f32,
-    /// How many places each pixel looks at on its way to the light: 16 to 96.
+    /// The number of samples that each pixel takes toward the light. Values from 16 to 96 are
+    /// useful, and the limits are 4 and 128.
     pub samples: u32,
-    /// What each place further from the pixel counts for, times the one before.
+    /// The factor by which the weight decreases from each sample to the next one, starting at the
+    /// pixel.
     pub decay: f32,
-    /// How much of the way to the light a pixel looks along: 0 to 1.
+    /// The share of the distance from the pixel to the light that the samples cover, 0 to 1.
     pub reach: f32,
 }
 
 impl GodRaySettings {
-    /// Shafts of six tenths of the sky past 0.12 within a third of the picture of the light,
-    /// 48 places along 85% of the way, each counting 0.965 of the one before.
+    /// Returns the default settings: a strength of 0.6 for sky brighter than 0.12, within 35% of
+    /// the image's height around the light. Each pixel takes 48 samples over 85% of the distance to
+    /// the light, each with 0.965 of the weight of the one before.
     pub fn new() -> GodRaySettings {
         GodRaySettings { strength: 0.6, tint: Vec3::ONE, threshold: 0.12, limit: 1.5, radius: 0.35, samples: 48, decay: 0.965, reach: 0.85 }
     }
 
-    /// Shafts `strength` strong.
+    /// Returns the settings with the strength `strength`.
     pub fn with_strength(self, strength: f32) -> GodRaySettings {
         GodRaySettings { strength, ..self }
     }
 }
 
-/// Where the light is on the screen of `view`, from the way `to_light` to it, and how
-/// strong its shafts are there, from 0 to 1: none behind the camera, fading as it leaves
-/// the screen until it is six tenths of the screen past its edge, and weaker the farther
-/// it is from straight ahead (the square of the cosine).
+/// Returns the position of a light on the screen of `view` and the strength of its shafts there.
+///
+/// `to_light` is the direction to the light. The first two numbers are the position: (0, 0) is the
+/// top left corner and (1, 1) the bottom right. The third is the strength, 0 to 1. It is 0 behind
+/// the camera, and falls with the square of the cosine of the angle from the view direction. When
+/// the light leaves the screen, the strength fades to 0 at a distance of 0.6 screen sizes from the
+/// edge.
 pub fn light_on_screen(view: &View, to_light: Vec3) -> (f32, f32, f32) {
     let way = to_light.normalize_or(Vec3::Y);
     let clip = view.clip_from_world * Vec4::new(way.x, way.y, way.z, 0.0);
@@ -92,7 +98,7 @@ pub fn light_on_screen(view: &View, to_light: Vec3) -> (f32, f32, f32) {
     (u, v, facing * facing * fade)
 }
 
-/// Shafts of light added to a view's light. See the package's introduction.
+/// Adds god rays to the light of a view. The package documentation describes the effect.
 pub struct GodRays {
     mask: FullscreenPass,
     smear: FullscreenPass,
@@ -100,8 +106,8 @@ pub struct GodRays {
 }
 
 impl GodRays {
-    /// What draws them, whose shaders are put together in `library`, which gets the
-    /// modules `fullscreen` and `post_god_rays`.
+    /// Creates the effect. It composes its shaders in `library`, to which it adds the modules
+    /// `fullscreen` and `post_god_rays`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<GodRays, Error> {
         if !library.has("post_god_rays") {
             library.add("post_god_rays", GOD_RAYS_WGSL);
@@ -112,11 +118,12 @@ impl GodRays {
         Ok(GodRays { mask, smear, add })
     }
 
-    /// Adds the shafts of the light in the way `to_light` (from the scene towards the sun:
-    /// minus `Sun::direction`) to `scene`'s light, the view `id` as `view` saw it, in three
-    /// passes on `encoder`. Whether any were added: none when the light is behind the
-    /// camera or far off the screen, when they have no strength, or when the view's depth
-    /// has more than one sample a texel.
+    /// Adds god rays to the color of `scene`, the view `id` drawn from `view`, in three passes on
+    /// `encoder`. `to_light` is the direction from the scene to the light, which is the negated
+    /// `Sun::direction`.
+    ///
+    /// Returns whether any were added. There are none if the light is behind the camera or far off
+    /// the screen, if the strength is 0, or if the view's depth has more than one sample per texel.
     pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, scene: &SceneTargets, view: &View, to_light: Vec3, settings: &GodRaySettings) -> bool {
         let (u, v, seen) = light_on_screen(view, to_light);
         let strength = settings.strength * seen;
@@ -158,7 +165,7 @@ fn rays_name(name: str, id: ViewId) -> String {
     if id.index() == 0 { String::from(name) } else { format("{} {}", name, id.index()) }
 }
 
-/// The module `post_god_rays`: the three passes of [GodRays].
+/// The module `post_god_rays`, which contains the three passes of [GodRays].
 pub const GOD_RAYS_WGSL: str = "
 #import fullscreen
 

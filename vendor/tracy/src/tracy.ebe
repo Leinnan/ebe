@@ -1,5 +1,18 @@
-//! The [Tracy profiler](https://github.com/wolfpld/tracy)'s client, 0.15.0: the program
-//! sends what it does to the Tracy GUI while it runs, which draws it on a timeline.
+//! Sends timing data from a running program to the Tracy profiler, which draws it on a
+//! timeline.
+//!
+//! The package wraps the client of [Tracy](https://github.com/wolfpld/tracy) 0.15.0,
+//! compiled from source with the package.
+//!
+//! Start with these:
+//!
+//! - [zone] begins a zone, a span of time on one thread. The [Zone] it returns ends the
+//!   zone when it is dropped. Zones nest, and each records the file and line where it began.
+//! - [frame_mark] ends a frame of a game or an iteration of a loop. [frame_mark_named] and
+//!   [frame] mark other sets of frames, such as physics steps.
+//! - [plot] and [Plot] record a number over time.
+//! - [message] records a line of text at a point in time.
+//! - [memory_alloc] and [memory_free] feed Tracy's memory views.
 //!
 //! ```ebe no_run
 //! # struct Body { id: u64 }
@@ -25,33 +38,32 @@
 //! }
 //! ```
 //!
-//! - **Zones** are spans of time on a thread: [zone] begins one and the [Zone] it gives ends
-//!   it when dropped. Zones nest, and each knows the file and line it was begun at.
-//! - **Frames** cut the timeline into the frames of a game or the iterations of a loop:
-//!   [frame_mark] at the end of each. [frame_mark_named] and [frame] mark other sets of
-//!   frames, such as physics steps.
-//! - **Plots** draw a number over time ([plot], [Plot]); **messages** are lines of text at
-//!   a point in time ([message]); memory events ([memory_alloc]) feed the memory views.
+//! ## Connecting the profiler
 //!
-//! The profiler starts with the program and keeps what it records until a GUI connects:
-//! start the program, then connect the Tracy 0.15 GUI to it (GUIs of other versions cannot
-//! connect). `TRACY_NO_EXIT=1` in the environment makes the program wait at exit until the
-//! GUI has the data.
+//! The profiler starts with the program and keeps what it records until a Tracy GUI
+//! connects. Start the program, then connect the Tracy 0.15 GUI to it. GUIs of other
+//! versions cannot connect, because the network protocol changes between minor versions.
+//! With `TRACY_NO_EXIT=1` in the environment, the program waits at exit until the GUI has
+//! the data.
 //!
-//! **Switching it off.** Every function checks [ENABLED] first and does nothing when it is
-//! false; the check is a constant, so it costs nothing. It is false in the browser, where
-//! Tracy does not run. Elsewhere, for now, the Tracy client is compiled into every program
-//! that depends on this package, and runs: until packages have features, profiling is
-//! switched off by leaving the dependency out (or by setting [ENABLED] to false here).
+//! ## Turning profiling off
 //!
-//! [tracy::sys] is the C API under it.
+//! Every function checks [ENABLED] first and does nothing when it is `false`. The check is a
+//! constant, so it costs nothing. [ENABLED] is `false` in the browser, on iOS and on
+//! Android, where Tracy does not run.
+//!
+//! On the desktop, the Tracy client is compiled into every program that depends on this
+//! package, and it runs. To build without it, leave the dependency out, or make it an
+//! optional dependency behind a feature of the program.
+//!
+//! [tracy::sys] is the C API that the package calls.
 
 use core::sync::Mutex;
 use tracy::sys;
 
-/// Whether the package talks to Tracy. Each function checks it first and does nothing
-/// when it is false, so with it false the calls cost nothing. False in the browser and on
-/// iOS and Android, where Tracy does not run; true elsewhere.
+/// Whether the package sends data to Tracy. It is `false` in the browser and on iOS and Android,
+/// where Tracy does not run, and `true` elsewhere. Each function checks it first and does nothing
+/// when it is `false`, so the calls then cost nothing.
 pub const ENABLED: bool = NATIVE;
 
 /// Whether Tracy's client runs where the program is built for.
@@ -62,11 +74,13 @@ const NATIVE: bool = true;
 #[cfg(any(arch = "wasm32", os = "ios", os = "android"))]
 const NATIVE: bool = false;
 
-/// A zone that has begun: a span of time on this thread, ended when the value is dropped.
-/// Made by [zone]. Keep it in a variable for as long as the zone should last (`let _zone =
-/// tracy::zone("load")`; a bare `_` would end it at once) and drop zones in the reverse
-/// order of beginning them, as leaving nested blocks does. A zone ends on the thread that
-/// began it, so it is not `Send`.
+/// A zone in progress: a span of time on this thread, which ends when the value is dropped. [zone]
+/// creates one.
+///
+/// Keep it in a variable for as long as the zone should last, as in
+/// `let _zone = tracy::zone("load")`. A plain `_` would end it immediately. Drop zones in the
+/// reverse order of their creation, which nested blocks do by themselves. A zone must end on the
+/// thread that began it, so it is not `Send`.
 pub struct Zone {
     ctx: sys::ZoneCtx,
     /// Null: a raw pointer, which keeps the zone on its thread.
@@ -74,8 +88,8 @@ pub struct Zone {
 }
 
 impl Zone {
-    /// Add text to the zone, shown with it in the GUI. Text added before is kept, on a line
-    /// of its own.
+    /// Adds text to the zone, which the GUI shows with it. Text added earlier is kept, and each
+    /// addition starts a new line.
     pub fn text(&self, text: str) {
         if ENABLED {
             unchecked {
@@ -84,8 +98,8 @@ impl Zone {
         }
     }
 
-    /// Give the zone a name of its own for this run of it, in place of the one it began
-    /// with: the name of the asset being loaded, say.
+    /// Sets the name of this occurrence of the zone, in place of the name it began with. Use it for
+    /// the name of the asset being loaded, for example.
     pub fn name(&self, name: str) {
         if ENABLED {
             unchecked {
@@ -94,7 +108,7 @@ impl Zone {
         }
     }
 
-    /// Attach a number to the zone: an index, a count, an id.
+    /// Attaches a number to the zone: an index, a count, an id.
     pub fn value(&self, value: u64) {
         if ENABLED {
             unchecked {
@@ -103,7 +117,7 @@ impl Zone {
         }
     }
 
-    /// Draw the zone in a colour, `0xRRGGBB`.
+    /// Draws the zone in a color, `0xRRGGBB`.
     pub fn color(&self, color: u32) {
         if ENABLED {
             unchecked {
@@ -119,7 +133,7 @@ impl Zone {
 }
 
 impl Drop for Zone {
-    /// End the zone.
+    /// Ends the zone.
     fn drop(&mut self) {
         if ENABLED {
             unchecked {
@@ -129,7 +143,7 @@ impl Drop for Zone {
     }
 }
 
-/// Begin a zone named `name` on this thread, at the file and line of the call. The zone
+/// Begins a zone named `name` on this thread, at the file and line of the call. The zone
 /// ends when the [Zone] is dropped:
 ///
 /// ```ebe no_run
@@ -147,7 +161,7 @@ pub fn zone(name: str) -> Zone {
     begin(name, 0, 0, caller_location())
 }
 
-/// [zone], drawn in a colour, `0xRRGGBB`.
+/// [zone], drawn in a color, `0xRRGGBB`.
 #[track_caller]
 pub fn zone_colored(name: str, color: u32) -> Zone {
     begin(name, color, 0, caller_location())
@@ -160,7 +174,7 @@ pub fn zone_with_callstack(name: str, depth: i32) -> Zone {
     begin(name, 0, depth, caller_location())
 }
 
-/// Begin a zone at `location`, a `file:line` from `caller_location()`.
+/// Begins a zone at `location`, a `file:line` from `caller_location()`.
 fn begin(name: str, color: u32, depth: i32, location: str) -> Zone {
     if !ENABLED {
         return Zone { ctx: sys::ZoneCtx { id: 0, active: 0 }, on_this_thread: null::<u8>() };
@@ -189,7 +203,7 @@ fn split_location(location: str) -> (str, u32) {
     }
 }
 
-/// Mark the end of a frame of the program's main loop. The GUI cuts the timeline into
+/// Marks the end of a frame of the program's main loop. The GUI cuts the timeline into
 /// frames at these marks and shows how long each took. Call it once per frame, after the
 /// frame is presented.
 pub fn frame_mark() {
@@ -200,7 +214,7 @@ pub fn frame_mark() {
     }
 }
 
-/// Mark the end of a frame of another set of frames, named `name`, that follow one another
+/// Marks the end of a frame of another set of frames, named `name`, that follow one another
 /// without gaps: `frame_mark_named("physics")` after each physics step.
 pub fn frame_mark_named(name: str) {
     if ENABLED {
@@ -217,7 +231,7 @@ pub struct Frame {
 }
 
 impl Drop for Frame {
-    /// End the frame.
+    /// Ends the frame.
     fn drop(&mut self) {
         if ENABLED {
             unchecked {
@@ -227,8 +241,8 @@ impl Drop for Frame {
     }
 }
 
-/// Begin a frame of the set named `name`, whose frames have gaps between them (a job that
-/// runs now and then); it ends when the [Frame] is dropped. Frames of one set do not
+/// Begins a frame in the set named `name`, for work that runs with gaps in between, such as a job
+/// that runs occasionally. The frame ends when the [Frame] is dropped. Frames of one set do not
 /// overlap.
 pub fn frame(name: str) -> Frame {
     if !ENABLED {
@@ -241,11 +255,16 @@ pub fn frame(name: str) -> Frame {
     Frame { name: name as usize }
 }
 
-/// Send a picture of the frame, shown with the frame in the GUI: `width * height` pixels of
-/// four bytes, RGBA, row by row, for the frame `offset` frames before the current one (the
-/// GPU often reads a frame back a few frames later), upside down when `flip` is true, as
-/// OpenGL reads them back. Width and height are multiples of 4; Tracy copies and compresses
-/// the pixels, so keep the picture small (320 by 180).
+/// Sends an image of a frame, which the GUI shows with the frame. `pixels` holds `width * height`
+/// pixels of four bytes (RGBA), row by row.
+///
+/// `offset` is the number of frames between the pictured frame and the current one, because the GPU
+/// often reads a frame back a few frames later. `flip` is `true` for an image that is upside down,
+/// as OpenGL returns it.
+///
+/// Tracy copies and compresses the pixels, so keep the image small (320 by 180).
+///
+/// Panics if `width` or `height` is not a multiple of 4, or `pixels` is too short.
 pub fn frame_image(pixels: [u8], width: u16, height: u16, offset: u8, flip: bool) {
     assert(width % 4 == 0 && height % 4 == 0, "tracy::frame_image needs a width and height that are multiples of 4, not {}x{}", width, height);
     assert(pixels.len() >= width as usize * height as usize * 4, "tracy::frame_image needs {} bytes of pixels, not {}", width as usize * height as usize * 4, pixels.len());
@@ -269,11 +288,10 @@ pub enum PlotFormat {
     Watt = 3,
 }
 
-/// Add a value to the plot named `name`, which the GUI draws over time. The first value
-/// makes the plot.
+/// Adds a value to the plot named `name`, which the GUI draws over time. The first value creates
+/// the plot.
 ///
-/// Each call looks the name up behind a lock; a [Plot] kept from one frame to the next
-/// skips that.
+/// Each call looks the name up under a lock. Keep a [Plot] across frames to avoid the lookup.
 pub fn plot(name: str, value: f64) {
     if ENABLED {
         unchecked {
@@ -282,7 +300,7 @@ pub fn plot(name: str, value: f64) {
     }
 }
 
-/// Add an integer value to the plot named `name`.
+/// Adds an integer value to the plot named `name`.
 pub fn plot_int(name: str, value: i64) {
     if ENABLED {
         unchecked {
@@ -291,8 +309,8 @@ pub fn plot_int(name: str, value: i64) {
     }
 }
 
-/// Configure the plot named `name`: how its values are shown, steps between values rather
-/// than lines (`step`), the area under it filled (`fill`), and its colour, `0xRRGGBB` or 0
+/// Configures the plot named `name`: how its values are shown, steps between values rather
+/// than lines (`step`), the area under it filled (`fill`), and its color, `0xRRGGBB` or 0
 /// for Tracy's choice.
 pub fn plot_config(name: str, format: PlotFormat, step: bool, fill: bool, color: u32) {
     if ENABLED {
@@ -333,7 +351,7 @@ impl Plot {
         Plot::new(name)
     }
 
-    /// Add a value to the plot.
+    /// Adds a value to the plot.
     pub fn set(self, value: f64) {
         if ENABLED {
             unchecked {
@@ -342,7 +360,7 @@ impl Plot {
         }
     }
 
-    /// Add an integer value to the plot.
+    /// Adds an integer value to the plot.
     pub fn set_int(self, value: i64) {
         if ENABLED {
             unchecked {
@@ -352,7 +370,7 @@ impl Plot {
     }
 }
 
-/// Send a line of text, shown at this point of the timeline and in the GUI's list of
+/// Sends a line of text, shown at this point of the timeline and in the GUI's list of
 /// messages.
 pub fn message(text: str) {
     if ENABLED {
@@ -362,7 +380,7 @@ pub fn message(text: str) {
     }
 }
 
-/// [message], in a colour, `0xRRGGBB`.
+/// [message], in a color, `0xRRGGBB`.
 pub fn message_colored(text: str, color: u32) {
     if ENABLED {
         unchecked {
@@ -371,7 +389,7 @@ pub fn message_colored(text: str, color: u32) {
     }
 }
 
-/// Describe the program: text the GUI shows with the trace's information, such as its
+/// Describes the program: text the GUI shows with the trace's information, such as its
 /// version or the settings it runs with. It can be sent more than once.
 pub fn app_info(text: str) {
     if ENABLED {

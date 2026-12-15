@@ -9,6 +9,7 @@ npm run api      # optional: write .api/ with the real API data (needs ebe or ca
 npm run play:wasm  # the playground's compiler into public/play-wasm/ (needs wasm-pack)
 npm run build    # astro check, astro build, then the Pagefind index
 npm run audit    # privacy, links, twins, llms.txt, API data, size budgets
+npm run prose    # the guides, pages and doc comments against ../STYLE.md
 npm test         # unit tests (search ranking)
 npm run dev      # a local server with the same pages
 ```
@@ -33,5 +34,9 @@ npm run dev      # a local server with the same pages
   also writes `robots.txt` and `/.well-known/agent-skills/`; `EBE_SITE_BASE=/ebe` builds it
   as a GitHub project page without a domain. The audit reads the address from the build, so
   it needs neither variable.
+- **Prose.** `npm run prose` checks the published text against the rules of `../STYLE.md`
+  that a script can check, and compares the counts with `prose-baseline.json`: a page or
+  package may not get worse, and a new one must be clean. `--list <path>` prints the hits
+  under a path; after fixing text, `--update` lowers the baseline.
 - **Categories.** Every API package needs a category in `src/api.manifest.ts`; the build
   fails without one.

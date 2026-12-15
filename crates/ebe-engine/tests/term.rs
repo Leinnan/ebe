@@ -145,3 +145,88 @@ child: got hunter2
 echoed: false
 exit status 0
 ";
+
+/// A panic or `process::exit` while the terminal is raw puts its settings back: the
+/// person at it would otherwise get a shell that shows nothing they type.
+#[test]
+fn a_program_that_ends_in_raw_mode_puts_the_terminal_back() {
+    let out = run(
+        r#"
+use core::env;
+use core::io;
+use core::io::{Read, Write};
+use core::process;
+use core::process::{Command, Stdio};
+use core::term::{Key, Keys, Pty, RawMode, Size};
+
+fn child(how: str) -> Result<(), io::Error> {
+    let _raw = RawMode::enable()?;
+    println("ready");
+    let mut keys = Keys::new();
+    loop {
+        match keys.next()? {
+            Key::Char('q') => break,
+            _ => {
+                if how == "exit" {
+                    process::exit(5);
+                }
+                let empty: Vec<i32> = Vec::new();
+                println("{}", empty[3]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What `stty -a` says of the terminal, less a flag the system changes by itself.
+fn settings(tty: &core::fs::File) -> Result<String, io::Error> {
+    let out = Command::new("stty").arg("-a").stdin(Stdio::File(tty.try_clone()?)).output()?;
+    Ok(String::from_utf8_lossy(out.stdout.as_slice()).replace("-pendin", "pendin"))
+}
+
+fn ends(how: str, key: str) -> Result<(), io::Error> {
+    let mut pty = Pty::open()?;
+    pty.set_size(Size { cols: 80, rows: 24 })?;
+    let tty = pty.open_terminal()?;
+    let before = settings(&tty)?;
+    let exe = env::current_exe()?;
+    let mut child = Command::new(exe.as_str())
+        .arg(how)
+        .env("EBE_BACKTRACE", "0")
+        .stdin(Stdio::File(tty.try_clone()?))
+        .stdout(Stdio::File(tty.try_clone()?))
+        .stderr(Stdio::File(tty.try_clone()?))
+        .spawn()?;
+    let mut seen = String::new();
+    let mut chunk: [u8; 256] = [0; 256];
+    while !seen.contains("ready") {
+        let n = pty.read(chunk.as_mut_slice())?;
+        seen.push_str(String::from_utf8_lossy(chunk.as_slice()[0..n]).as_str());
+    }
+    let raw = settings(&tty)?;
+    pty.write_str(key)?;
+    let status = child.wait()?;
+    let after = settings(&tty)?;
+    println("{} {}: raw while it ran {}, put back {}, {}", how, key, raw != before, after == before, status.code().is_some());
+    Ok(())
+}
+
+fn main(args: Vec<String>) -> Result<(), io::Error> {
+    if args.len() > 1 {
+        return child(args[1].as_str());
+    }
+    ends("panic", "q")?;
+    ends("panic", "p")?;
+    ends("exit", "p")?;
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "panic q: raw while it ran true, put back true, true\n\
+         panic p: raw while it ran true, put back true, false\n\
+         exit p: raw while it ran true, put back true, true\n"
+    );
+}

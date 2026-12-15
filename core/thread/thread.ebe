@@ -1,20 +1,38 @@
-//! Threads: running code at the same time as the rest of the program.
+//! Threads, which run code at the same time as the rest of the program.
 //!
-//! A thread here is a thread of the operating system. [spawn] starts one running a
-//! closure and gives a [JoinHandle], whose `join` waits for it and takes what the closure
-//! returned; [spawn_with] hands the thread a value to own, and [Builder] names a thread or
-//! gives it a stack of its own size. The closure is a `send` closure, so everything the
-//! thread starts with is [core::Send]. Two things differ from what other languages do: a
-//! handle that is dropped waits for its thread (call `detach` to let it run on), and a
-//! panic on any thread ends the whole program.
+//! A thread here is a thread of the operating system.
 //!
-//! For many small jobs, a [Pool] keeps a few threads busy with a queue of them, and
-//! [par_map], [par_for_each] and [par_chunks_mut] spread a loop over all processors
-//! ([available_parallelism] says how many). What threads share, and how they hand values
-//! to each other, is [core::sync]: [core::sync::Arc], [core::sync::Mutex],
-//! [core::sync::channel]. Pausing a thread is [core::time::sleep].
+//! Start with these:
+//!
+//! * [spawn] starts a thread running a closure and returns a [JoinHandle]. Its `join` method
+//!   waits for the thread and returns the closure's result.
+//! * [spawn_with] passes the thread a value to own.
+//! * [Builder] names a thread or sets its stack size.
+//! * [Pool] runs many small jobs from a queue on a fixed number of threads.
+//! * [par_map], [par_for_each] and [par_chunks_mut] spread a loop over all processors.
+//!   [available_parallelism] returns how many processors there are.
+//!
+//! ```
+//! use core::thread;
+//!
+//! # fn expensive(n: i32) -> i32 { n * 2 }
+//! let worker = thread::spawn(|| expensive(42));
+//! expensive(7)                          // => 14
+//! worker.join()                         // => 84
+//! let squares = thread::par_map([1, 2, 3, 4].as_slice(), |n| *n * *n);
+//! squares                               // => [1, 4, 9, 16]
+//! ```
+//!
+//! The closure is a `send` closure, so everything the thread starts with is [core::Send].
+//! Two rules differ from many other languages. A [JoinHandle] that is dropped waits for its
+//! thread (call `detach` to let the thread run on). A panic on any thread ends the whole
+//! program.
+//!
+//! [core::sync] holds what threads share and how they pass values to each other:
+//! [core::sync::Arc], [core::sync::Mutex] and [core::sync::channel]. [core::time::sleep]
+//! pauses a thread.
 
-use core::{alloc, count_thread, dealloc, Cell, SendPtr};
+use core::{alloc, count_thread, dealloc, signal_stack_begin, Cell, SendPtr};
 use core::io;
 use core::sync::Atomic;
 
@@ -131,8 +149,8 @@ unchecked fn sysconf(name: i32) -> i64 {
 /// Room for a `pthread_attr_t`, which is 64 bytes at most on the systems Ebe runs on.
 const ATTR_BYTES: usize = 128;
 
-/// The stack a thread gets. The main thread has as much; what a system gives other
-/// threads by itself can be a sixteenth of that.
+/// The default stack size of a thread, which equals the main thread's. The default that a system
+/// uses for other threads can be a sixteenth of that.
 const STACK_BYTES: usize = 8388608;
 
 /// The least stack a thread gets, and what its size is rounded up to: 64 KiB, a whole number
@@ -144,8 +162,8 @@ const RUNNING: u32 = 0;
 const FINISHED: u32 = 1;
 const DETACHED: u32 = 2;
 
-/// What a thread and its handle share: where the thread leaves what its closure returned.
-/// Whichever of the two is done with it last gives it back.
+/// The heap allocation that a thread and its handle share, where the thread stores the return value
+/// of its closure. Whichever of the two finishes with it last frees it.
 struct Packet<R> {
     result: Option<R>,
     state: Atomic<u32>,
@@ -176,7 +194,7 @@ impl<R> JoinHandle<R> {
         }
     }
 
-    /// Let the thread run on by itself. Nothing waits for it: when `main` returns while it
+    /// Lets the thread run on by itself. Nothing waits for it: when `main` returns while it
     /// still runs, it ends with the program, wherever it is.
     pub fn detach(self) {
         unchecked {
@@ -212,8 +230,8 @@ unchecked impl<R: Send> Send for JoinHandle<R> {}
 
 unchecked impl<R: Send> Sync for JoinHandle<R> {}
 
-/// What a new thread starts in: the closure it was given, which was moved to the heap for
-/// the way here.
+/// The function that every new thread starts in. It takes the thread's closure from the heap and
+/// calls it.
 fn thread_main(arg: *u8) -> *u8 {
     unchecked {
         let boxed = arg as *send ||;
@@ -225,10 +243,10 @@ fn thread_main(arg: *u8) -> *u8 {
     null::<u8>()
 }
 
-/// Run a closure on a new thread.
+/// Runs a closure on a new thread and returns a handle to the thread.
 ///
-/// The closure is a `send` closure: everything it captured is `Send`. What it returns is
-/// what `join` gives.
+/// The closure is a `send` closure: everything it captures is `Send`. `join` on the handle returns
+/// the closure's return value.
 ///
 /// ```
 /// use core::thread;
@@ -241,8 +259,8 @@ fn thread_main(arg: *u8) -> *u8 {
 /// // 14 84
 /// ```
 ///
-/// A panic in any thread ends the whole program, and so does a system that will not start
-/// another thread; `Builder::spawn` says so instead.
+/// A panic in any thread ends the whole program. Panics if the system cannot start another thread.
+/// `Builder::spawn` returns an error in that case instead.
 #[track_caller]
 pub fn spawn<R: Send>(f: send || -> R) -> JoinHandle<R> {
     match start(f, STACK_BYTES, None) {
@@ -251,8 +269,8 @@ pub fn spawn<R: Send>(f: send || -> R) -> JoinHandle<R> {
     }
 }
 
-/// How a thread is to be started: with a name, which `current_name` gives inside it, and
-/// with a stack of a size of its own. `spawn` says when the system will not start it.
+/// The settings for starting a thread: its name, which `current_name` returns inside the thread,
+/// and its stack size. `spawn` returns an error when the system cannot start the thread.
 ///
 /// ```
 /// use core::thread;
@@ -277,13 +295,13 @@ impl Builder {
         Builder { name: Some(String::from(name)), stack_size: self.stack_size }
     }
 
-    /// Give the thread a stack of `bytes` bytes, rounded up to a multiple of 64 KiB.
+    /// Gives the thread a stack of `bytes` bytes, rounded up to a multiple of 64 KiB.
     pub fn stack_size(self, bytes: usize) -> Builder {
         let Builder { name, stack_size: _ } = self;
         Builder { name, stack_size: bytes }
     }
 
-    /// Start the thread running `f`, or say why the system would not.
+    /// Starts a thread that runs `f`, or returns the reason the system could not.
     pub fn spawn<R: Send>(self, f: send || -> R) -> Result<JoinHandle<R>, io::Error> {
         let Builder { name, stack_size } = self;
         match start(f, stack_size, name) {
@@ -305,7 +323,7 @@ pub fn current_name() -> Option<String> {
 #[thread_local]
 static THREAD_NAME: Cell<Option<String>> = Cell::new(None);
 
-/// Start a thread running `f` with a stack of `stack` bytes, or give the system's error code.
+/// Starts a thread running `f` with a stack of `stack` bytes, or gives the system's error code.
 fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result<JoinHandle<R>, i32> {
     unchecked {
         let packet = alloc::<Packet<R>>(1);
@@ -313,6 +331,8 @@ fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result
         let shared = SendPtr { ptr: packet };
         let mut named = Some(name);
         let job: send || = || {
+            // a development build reports an overflow of the thread's stack
+            signal_stack_begin();
             THREAD_NAME.set(named.take().unwrap_or(None));
             let value = f();
             unchecked {
@@ -350,10 +370,11 @@ fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result
     }
 }
 
-/// Run a closure on a new thread, with a value that is handed over to it.
+/// Runs a closure on a new thread, with a value that is passed to it.
 ///
-/// A closure cannot give away a variable it captured, since it may be called again. What
-/// the thread is to own, and pass on or send somewhere, goes to it as the argument:
+/// A closure cannot move a captured variable out, because the closure may be called again. Use the
+/// argument to pass a value that the thread must own, for example to consume it or send it
+/// elsewhere:
 ///
 /// ```
 /// use core::thread;
@@ -383,14 +404,14 @@ pub fn spawn_with<T: Send, R: Send>(arg: T, f: send |T| -> R) -> JoinHandle<R> {
     })
 }
 
-/// Let other threads run before this one goes on.
+/// Lets other threads run before this one goes on.
 pub fn yield_now() {
     unchecked {
         sched_yield();
     }
 }
 
-/// A number that tells the thread that asks apart from every other thread that is running.
+/// A number that identifies the calling thread among all running threads.
 pub fn current_id() -> u64 {
     unchecked { pthread_self() as u64 }
 }

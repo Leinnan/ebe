@@ -7,7 +7,7 @@ the GUI draws on a timeline down to the nanosecond.
 
 ```toml
 [dependencies]
-tracy = { path = "../../vendor/tracy" }
+tracy = { vendor = true }
 ```
 
 ```rust
@@ -71,7 +71,7 @@ what it records in memory and sends it all on connecting.
 | | |
 |---|---|
 | `tracy::zone(name)` | Begin a zone at the file and line of the call (`#[track_caller]`); the `Zone` it gives ends it when dropped. `zone_colored(name, 0xRRGGBB)`, `zone_with_callstack(name, depth)`. |
-| `zone.text(s)`, `zone.name(s)`, `zone.value(n)`, `zone.color(c)` | Text, a name for this run of the zone, a number, a colour. |
+| `zone.text(s)`, `zone.name(s)`, `zone.value(n)`, `zone.color(c)` | Text, a name for this run of the zone, a number, a color. |
 | `tracy::frame_mark()` | End a frame of the main loop. |
 | `tracy::frame_mark_named(name)` | End a frame of another set of frames that follow each other (physics steps). |
 | `tracy::frame(name)` | Begin a frame of a set with gaps between frames; the `Frame` ends it when dropped. |
@@ -102,7 +102,7 @@ rest of the program, found by a lookup behind a lock. A `Plot` does that lookup 
 
 Every function checks `tracy::ENABLED` first and does nothing when it is false. The check
 is on a constant, so it costs nothing, and what is left of a call is one that returns at
-once (none at all where the optimiser inlines it). It is false in the browser and on iOS and Android, where Tracy
+once (none at all where the optimizer inlines it). It is false in the browser and on iOS and Android, where Tracy
 does not run (a program for `wasm32-emscripten`, `ios` or `android` links against empty C functions instead of Tracy).
 
 **For now, Tracy is compiled in and runs whenever the package is a dependency:** the client

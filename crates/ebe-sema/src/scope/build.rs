@@ -1,6 +1,6 @@
 use super::*;
 use super::consts::{AggCx, AliasCx, ConstCx};
-use super::extern_abi::{extern_ty_problem, number_variants, reflect_blocker, stores_inline};
+use super::extern_abi::{expanding_fields, extern_ty_problem, number_variants, reflect_blocker, stores_inline};
 
 /// Longest prefix of `path` that names an existing package.
 fn package_prefix_len(path: &[String], packages: &BTreeSet<String>) -> usize {
@@ -93,6 +93,9 @@ pub struct PackageInput<'a> {
     /// such as `imgui_sdl3` for imgui): it names the project's packages by the project's
     /// name, as the project's own sources may.
     pub names_project: bool,
+    /// Virtual package paths synthesized for `openapi <alias> from "<path>";` declarations,
+    /// keyed by `(file, alias)`.
+    pub openapi_imports: BTreeMap<(FileId, String), String>,
 }
 
 pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
@@ -121,7 +124,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 continue;
             }
             let table = match def.kind {
-                DefKind::Struct(_) | DefKind::Enum(_) => {
+                DefKind::Struct(_) | DefKind::Enum(_) | DefKind::SchemaNewtype(_) => {
                     own_arity.insert(id, def.generics.len());
                     let unsized_params = maybe_unsized(&def.bounds, &def.generics);
                     if !unsized_params.is_empty() {
@@ -129,8 +132,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     }
                     &mut types
                 }
-                DefKind::Trait(_) | DefKind::TypeAlias(_) => &mut types,
+                DefKind::Trait(_) | DefKind::TypeAlias(_) | DefKind::Api(_) => &mut types,
                 DefKind::Fn(_) | DefKind::Const(_) | DefKind::Static(_) => &mut values,
+                DefKind::OpenApiImport(_) => continue,
             };
             if table.contains_key(&def.name) {
                 diags.push((
@@ -153,6 +157,16 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     let mut imports: BTreeMap<FileId, BTreeMap<String, Import>> = BTreeMap::new();
     for (file, tree) in &input.files {
         let table = imports.entry(*file).or_default();
+        for def in &tree.defs {
+            if let DefKind::OpenApiImport(o) = &def.kind
+                && let Some(pkg_path) = input.openapi_imports.get(&(*file, def.name.clone()))
+            {
+                table.insert(
+                    def.name.clone(),
+                    Import { package: Some(pkg_path.clone()), ty: None, value: None, span: o.span },
+                );
+            }
+        }
         for u in &tree.uses {
             let mut import = Import { span: u.span, ..Import::default() };
             // the project's own sources may name themselves as code that uses them does
@@ -356,6 +370,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         || scope.statics.get(&id).map(|s| s.is_pub).unwrap_or(false)
                         || scope.traits.get(&id).map(|t| t.is_pub).unwrap_or(false)
                         || scope.aliases.get(&id).is_some_and(|a| a.is_pub)
+                        || scope.apis.get(&id).is_some_and(|a| a.is_pub)
                 };
                 if ty.is_none() && value.is_none() {
                     diags.push((
@@ -489,7 +504,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             own_arity: &own_arity,
             own_traits: &own_traits,
             assoc_consts: &assoc_consts,
-            aliases: &early_aliases,
+            aliases: early_aliases.clone(),
+            own_unsized: &own_unsized,
             done: BTreeMap::new(),
             visiting: Vec::new(),
             diags: Vec::new(),
@@ -550,6 +566,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             let mut local = Vec::new();
             let cx = TyCx::new(&def.generics, None);
             let resolve_fields = |fields: &[crate::item_tree::FieldDecl],
+                                      rename_all: Option<&str>,
                                       local: &mut Vec<Diagnostic>| {
                 let mut seen = BTreeSet::new();
                 fields
@@ -561,17 +578,32 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                                 format!("field `{}` is declared more than once", f.name),
                             ));
                         }
+                        let wire_name = f
+                            .rename
+                            .clone()
+                            .unwrap_or_else(|| match rename_all {
+                                Some(case) => crate::schema_check::recase(&f.name, case),
+                                None => f.name.clone(),
+                            });
                         FieldDef {
                             name: f.name.clone(),
                             ty: resolver.resolve_type(&f.ty, &cx, local),
                             is_pub: f.is_pub,
                             doc: f.doc.clone(),
                             attrs: f.attrs.clone(),
+                            constraints: ebe_openapi::ConstraintIr::default(),
+                            wire_name,
+                            deprecated: f.deprecated.clone(),
+                            read_only: f.read_only,
+                            write_only: f.write_only,
+                            flatten: f.flatten,
+                            skip: f.skip,
+                            alias: f.alias.clone(),
                         }
                     })
                     .collect::<Vec<_>>()
             };
-            if matches!(def.kind, DefKind::Struct(_) | DefKind::Enum(_))
+            if matches!(def.kind, DefKind::Struct(_) | DefKind::Enum(_) | DefKind::SchemaNewtype(_))
                 && let Some(pred) =
                     def.bounds.iter().find(|p| p.bounds.iter().any(|b| !is_maybe_sized(b)))
             {
@@ -582,16 +614,28 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 ));
             }
             let mut simd = false;
-            let (kind, copy, reflect, type_attrs) = match &def.kind {
+            let (kind, copy, reflect, type_attrs, schema_meta) = match &def.kind {
                 DefKind::Struct(s) => {
-                    let fields = resolve_fields(&s.fields, &mut local);
+                    let fields = resolve_fields(&s.fields, s.rename_all.as_deref(), &mut local);
                     if s.simd {
                         match simd_problem(&input.path, s, &fields, &def.generics) {
                             Some(problem) => local.push(Diagnostic::error(def.name_span, problem)),
                             None => simd = true,
                         }
                     }
-                    (AdtKind::Struct(fields), s.copy, s.reflect, s.attrs.clone())
+                    let meta = if s.is_schema || s.strict || s.rename_all.is_some() {
+                        Some(SchemaAdtMeta {
+                            is_schema: s.is_schema,
+                            is_newtype: false,
+                            strict: s.strict,
+                            rename_all: s.rename_all.clone(),
+                            tagging: crate::item_tree::SchemaTagging::External,
+                            constraints: ebe_openapi::ConstraintIr::default(),
+                        })
+                    } else {
+                        None
+                    };
+                    (AdtKind::Struct(fields), s.copy, s.reflect, s.attrs.clone(), meta)
                 }
                 DefKind::Enum(e) => {
                     let mut seen = BTreeSet::new();
@@ -605,18 +649,69 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                                     format!("variant `{}` is declared more than once", v.name),
                                 ));
                             }
+                            let wire_name = v
+                                .rename
+                                .clone()
+                                .unwrap_or_else(|| match e.rename_all.as_deref() {
+                                    Some(case) => crate::schema_check::recase(&v.name, case),
+                                    None => v.name.clone(),
+                                });
                             VariantDef {
                                 name: v.name.clone(),
                                 kind: v.kind,
-                                fields: resolve_fields(&v.fields, &mut local),
+                                fields: resolve_fields(&v.fields, None, &mut local),
                                 value: 0,
                                 doc: v.doc.clone(),
                                 attrs: v.attrs.clone(),
+                                wire_name,
+                                deprecated: v.deprecated.clone(),
                             }
                         })
                         .collect();
                     let variants = number_variants(variants, &e.variants, &resolver, &mut local);
-                    (AdtKind::Enum(variants), e.copy, e.reflect, e.attrs.clone())
+                    let meta = if e.is_schema
+                        || !matches!(e.tagging, crate::item_tree::SchemaTagging::External)
+                        || e.rename_all.is_some()
+                    {
+                        Some(SchemaAdtMeta {
+                            is_schema: e.is_schema,
+                            is_newtype: false,
+                            strict: false,
+                            rename_all: e.rename_all.clone(),
+                            tagging: e.tagging.clone(),
+                            constraints: ebe_openapi::ConstraintIr::default(),
+                        })
+                    } else {
+                        None
+                    };
+                    (AdtKind::Enum(variants), e.copy, e.reflect, e.attrs.clone(), meta)
+                }
+                DefKind::SchemaNewtype(sn) => {
+                    let base_ty = resolver.resolve_type(&sn.base, &cx, &mut local);
+                    let inner_field = FieldDef {
+                        name: "value".to_string(),
+                        ty: base_ty,
+                        is_pub: false,
+                        doc: None,
+                        attrs: Vec::new(),
+                        constraints: ebe_openapi::ConstraintIr::default(),
+                        wire_name: "value".to_string(),
+                        deprecated: None,
+                        read_only: false,
+                        write_only: false,
+                        flatten: false,
+                        skip: false,
+                        alias: None,
+                    };
+                    let meta = Some(SchemaAdtMeta {
+                        is_schema: true,
+                        is_newtype: true,
+                        strict: false,
+                        rename_all: None,
+                        tagging: crate::item_tree::SchemaTagging::External,
+                        constraints: ebe_openapi::ConstraintIr::default(),
+                    });
+                    (AdtKind::Struct(vec![inner_field]), sn.copy, true, sn.attrs.clone(), meta)
                 }
                 _ => continue,
             };
@@ -670,11 +765,14 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     doc: def.doc.clone(),
                     attrs: type_attrs,
                     simd,
+                    keep_order: matches!(&def.kind, DefKind::Struct(s) if s.keep_order),
                     must_use: match &def.kind {
                         DefKind::Struct(s) => s.must_use.clone(),
                         DefKind::Enum(e) => e.must_use.clone(),
+                        DefKind::SchemaNewtype(sn) => sn.must_use.clone(),
                         _ => None,
                     },
+                    schema: schema_meta,
                 },
             );
         }
@@ -811,6 +909,45 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         }
         diags.append(&mut agg.diags);
     }
+    for sig in consts.values_mut() {
+        if sig.eval_in_mir {
+            sig.init = Some(Box::new(FnSig {
+                id: sig.id,
+                name: sig.name.clone(),
+                generics: Vec::new(),
+                params: Vec::new(),
+                param_mut: Vec::new(),
+                ret: sig.ty.clone(),
+                self_kind: None,
+                unchecked: false,
+                is_const: true,
+                is_extern: false,
+                variadic: false,
+                link_lib: None,
+                link_name: None,
+                export: None,
+                has_body: true,
+                is_pub: sig.is_pub,
+                parent: None,
+                prim_self: None,
+                test: None,
+                track_caller: false,
+                must_use: None,
+                inline: None,
+                cold: false,
+                optimize: None,
+                package: input.path.clone(),
+                impl_arity: 0,
+                self_ty: None,
+                trait_decl: None,
+                trait_impl: None,
+                has_proj: false,
+                maybe_unsized: Vec::new(),
+                bounds: Vec::new(),
+                own_bounds: 0,
+            }));
+        }
+    }
 
     // 4. functions, methods and constants
     let mut impls: BTreeMap<ImplId, ImplDef> = BTreeMap::new();
@@ -822,6 +959,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     let mut trait_methods: BTreeMap<DefId, (BTreeMap<String, DefId>, Vec<DefId>)> = BTreeMap::new();
     let mut fns: BTreeMap<DefId, FnSig> = BTreeMap::new();
     let mut statics: BTreeMap<DefId, StaticSig> = BTreeMap::new();
+    let mut generic_const_updates: Vec<(DefId, Ty, FnSig)> = Vec::new();
     let mut methods: BTreeMap<DefId, BTreeMap<String, DefId>> = BTreeMap::new();
     let mut prim_methods: BTreeMap<String, BTreeMap<String, DefId>> = BTreeMap::new();
     for (file, tree) in &input.files {
@@ -1024,7 +1162,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         local.push(Diagnostic::error(
                             imp.span,
                             "an impl must use exactly the type's own generic parameters, in order \
-                             (for example `impl<T> Vec<T>`)",
+                             (for example `impl<T> Vec<T>`); for methods of one instance, such as \
+                             `Matrix<f64>`, declare a trait and implement it for that instance",
                         ));
                         None
                     } else {
@@ -1276,6 +1415,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     ret,
                     self_kind: if self_ty.is_some() { f.self_param } else { None },
                     unchecked: f.unchecked,
+                    is_const: f.is_const,
                     is_extern,
                     variadic: f.variadic,
                     link_lib: f.link_lib.clone(),
@@ -1403,6 +1543,63 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 }
                 fns.insert(id, sig);
             }
+            if let DefKind::Const(decl) = &def.kind
+                && !def.generics.is_empty()
+            {
+                let self_ty = def
+                    .parent_impl
+                    .and_then(|idx| impl_targets.get(idx as usize))
+                    .and_then(|t| t.as_ref())
+                    .map(|t| match t {
+                        ImplTarget::Inherent(Some(_), _) => {
+                            let imp = &tree.impls[def.parent_impl.unwrap() as usize];
+                            resolver.resolve_type(&imp.target, &TyCx::new(&def.generics, None), &mut Vec::new())
+                        }
+                        _ => Ty::Error,
+                    });
+                let ty = resolver.resolve_type(&decl.ty, &TyCx::new(&def.generics, self_ty.as_ref()), &mut local);
+                let bounds: Vec<Bound> = def
+                    .parent_impl
+                    .and_then(|idx| all_impl_bounds.get(idx as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                let init = FnSig {
+                    id,
+                    name: def.name.clone(),
+                    generics: def.generics.clone(),
+                    params: Vec::new(),
+                    param_mut: Vec::new(),
+                    ret: ty.clone(),
+                    self_kind: None,
+                    unchecked: false,
+                    is_const: true,
+                    is_extern: false,
+                    variadic: false,
+                    link_lib: None,
+                    link_name: None,
+                    export: None,
+                    has_body: true,
+                    is_pub: def.is_pub,
+                    parent: None,
+                    prim_self: None,
+                    test: None,
+                    track_caller: false,
+                    must_use: None,
+                    inline: None,
+                    cold: false,
+                    optimize: None,
+                    package: input.path.clone(),
+                    impl_arity: def.generics.len() as u32,
+                    self_ty,
+                    trait_decl: None,
+                    trait_impl: None,
+                    has_proj: false,
+                    maybe_unsized: Vec::new(),
+                    bounds,
+                    own_bounds: 0,
+                };
+                generic_const_updates.push((id, ty, init));
+            }
             if let DefKind::Static(decl) = &def.kind {
                 let ty = resolver.resolve_type(&decl.ty, &TyCx::new(&[], None), &mut local);
                 // the value is what a function without parameters returns
@@ -1415,6 +1612,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     ret: ty.clone(),
                     self_kind: None,
                     unchecked: false,
+                    is_const: false,
                     is_extern: false,
                     variadic: false,
                     link_lib: None,
@@ -1440,6 +1638,14 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     bounds: Vec::new(),
                     own_bounds: 0,
                 };
+                fn is_pure_ro_ty(ty: &Ty) -> bool {
+                    match ty {
+                        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit => true,
+                        Ty::Array(e, _) | Ty::Slice(e, false) => is_pure_ro_ty(e),
+                        _ => false,
+                    }
+                }
+                let const_promoted = !decl.thread_local && decl.pure_const_init && is_pure_ro_ty(&ty);
                 statics.insert(
                     id,
                     StaticSig {
@@ -1450,6 +1656,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         thread_local: decl.thread_local,
                         ty_span: decl.ty_span,
                         init,
+                        const_promoted,
                     },
                 );
             }
@@ -1496,6 +1703,13 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     }
 
     // A type's constants are named like its functions, `Type::NAME`, and kept with them.
+    for (id, ty, init) in generic_const_updates {
+        if let Some(sig) = consts.get_mut(&id) {
+            sig.ty = ty;
+            sig.eval_in_mir = true;
+            sig.init = Some(Box::new(init));
+        }
+    }
     for (adt, table) in &assoc_consts {
         let own = methods.entry(*adt).or_default();
         for (name, id) in table {
@@ -1552,15 +1766,35 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             let is_reflect =
                 |id: DefId| adts.get(&id).map(|a| a.reflect).or(env.adt(id).map(|a| a.reflect));
             for f in adt.all_fields() {
+                // an array has no `Default`: what reads a document without the field would
+                // only find out then
+                if matches!(f.ty, Ty::Array(..)) && f.attrs.iter().any(|a| a.name == "default" && a.args.is_empty()) {
+                    diags.push((
+                        adt.id.file,
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "field `{}` of `{}` is `#[default]`, but an array does not implement `Default`; \
+                                 write the value in the attribute, or make the field an `Option`",
+                                f.name, adt.name
+                            ),
+                        ),
+                    ));
+                }
                 let Some(blocker) = reflect_blocker(&f.ty, &is_reflect) else { continue };
                 let name = adts.get(&blocker).or(env.adt(blocker)).map_or("?", |a| a.name.as_str());
+                // a type that is marked is only named for holding a `dyn` value
+                let why = if is_reflect(blocker) == Some(true) {
+                    format!("holds a `{name}` of a `dyn` value, whose type is only known when the program runs")
+                } else {
+                    format!("holds a `{name}`, which is not marked `#[reflect]`")
+                };
                 diags.push((
                     adt.id.file,
                     Diagnostic::error(
                         span,
                         format!(
-                            "`#[reflect]` type `{}` has a field that cannot be described: `{}` \
-                             holds a `{name}`, which is not marked `#[reflect]`",
+                            "`#[reflect]` type `{}` has a field that cannot be described: `{}` {why}",
                             adt.name, f.name
                         ),
                     ),
@@ -1583,6 +1817,173 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         }
     }
 
+    // a type that holds itself with a larger type argument each time. The field is left
+    // without a type, so that what goes through the fields of the type comes to an end.
+    for (id, variant, field) in expanding_fields(&adts) {
+        let Some(adt) = adts.get_mut(&id) else { continue };
+        let (place, slot) = match (&mut adt.kind, variant) {
+            (AdtKind::Struct(fields), _) => {
+                let Some(f) = fields.get_mut(field) else { continue };
+                (format!("field `{}`", f.name), &mut f.ty)
+            }
+            (AdtKind::Enum(variants), Some(v)) => {
+                let Some(variant) = variants.get_mut(v) else { continue };
+                let place = format!("variant `{}`", variant.name);
+                let Some(f) = variant.fields.get_mut(field) else { continue };
+                (place, &mut f.ty)
+            }
+            (AdtKind::Enum(_), None) => continue,
+        };
+        *slot = Ty::Error;
+        diags.push((
+            id.file,
+            Diagnostic::error(
+                def_info.get(&id).map_or((0, 0), |d| d.name_span),
+                format!(
+                    "type `{}` holds itself with a larger type argument each time, in {place}: \
+                     such a type has no end; pass its type parameters on as they are",
+                    adt.name
+                ),
+            ),
+        ));
+    }
+
+    // Resolve & validate schema constraints on `schema` newtypes, struct fields, and enum fields.
+    for (file, tree) in &input.files {
+        for (index, def) in tree.defs.iter().enumerate() {
+            let id = DefId { file: *file, index: tree.def_index(index) };
+            let mut local = Vec::new();
+            match &def.kind {
+                DefKind::SchemaNewtype(sn) => {
+                    if let Some(adt) = adts.get(&id).cloned()
+                        && let Some(base_ty) = adt.schema_newtype_inner()
+                    {
+                        let compiled =
+                            crate::schema_check::check_constraints(base_ty, &sn.constraints, env, &adts, &mut local);
+                        let auto_copy = adt.copy || is_copy_field(base_ty, &adts);
+                        if let Some(slot) = adts.get_mut(&id) {
+                            slot.copy = auto_copy;
+                            if let Some(meta) = slot.schema.as_mut() {
+                                meta.constraints = compiled;
+                            }
+                        }
+                    }
+                }
+                DefKind::Struct(s) if s.is_schema => {
+                    if let Some(adt) = adts.get(&id).cloned()
+                        && let AdtKind::Struct(fields) = &adt.kind
+                    {
+                        let mut compiled_fields = Vec::with_capacity(fields.len());
+                        for (decl, fdef) in s.fields.iter().zip(fields.iter()) {
+                            compiled_fields.push(crate::schema_check::check_constraints(
+                                &fdef.ty,
+                                &decl.constraints,
+                                env,
+                                &adts,
+                                &mut local,
+                            ));
+                        }
+                        if let Some(slot) = adts.get_mut(&id)
+                            && let AdtKind::Struct(sfields) = &mut slot.kind
+                        {
+                            for (f, c) in sfields.iter_mut().zip(compiled_fields) {
+                                f.constraints = c;
+                            }
+                        }
+                    }
+                }
+                DefKind::Enum(e) if e.is_schema => {
+                    if let Some(adt) = adts.get(&id).cloned()
+                        && let AdtKind::Enum(variants) = &adt.kind
+                    {
+                        let mut compiled_all = Vec::with_capacity(variants.len());
+                        for (vdecl, vdef) in e.variants.iter().zip(variants.iter()) {
+                            let mut vc = Vec::with_capacity(vdef.fields.len());
+                            for (fdecl, fdef) in vdecl.fields.iter().zip(vdef.fields.iter()) {
+                                vc.push(crate::schema_check::check_constraints(
+                                    &fdef.ty,
+                                    &fdecl.constraints,
+                                    env,
+                                    &adts,
+                                    &mut local,
+                                ));
+                            }
+                            compiled_all.push(vc);
+                        }
+                        if let Some(slot) = adts.get_mut(&id)
+                            && let AdtKind::Enum(svariants) = &mut slot.kind
+                        {
+                            for (v, vc) in svariants.iter_mut().zip(compiled_all) {
+                                for (f, c) in v.fields.iter_mut().zip(vc) {
+                                    f.constraints = c;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            diags.extend(local.into_iter().map(|d| (*file, d)));
+        }
+    }
+    for adt in adts.values() {
+        if adt.schema.as_ref().is_some_and(|m| m.is_schema) {
+            let span = def_info.get(&adt.id).map_or((0, 0), |d| d.name_span);
+            let mut local = Vec::new();
+            crate::schema_check::check_schema_adt(adt, span, env, &adts, &mut local);
+            diags.extend(local.into_iter().map(|d| (adt.id.file, d)));
+        }
+    }
+
+    // Resolve and validate `api` contract declarations.
+    let mut apis: BTreeMap<DefId, ApiDef> = BTreeMap::new();
+    for (file, tree) in &input.files {
+        let resolver = Resolver {
+            env,
+            pkg: &input.path,
+            file: None,
+            types: &types,
+            values: &values,
+            imports: imports.get(file),
+            own_arity: Some(&own_arity),
+            own_consts: Some(&consts),
+            own_traits: Some(&own_traits),
+            own_trait_defs: Some(&traits),
+            own_unsized: Some(&own_unsized),
+            own_assoc_consts: Some(&assoc_consts),
+            own_aliases: Some(&aliases),
+        };
+        for (index, def) in tree.defs.iter().enumerate() {
+            let DefKind::Api(api_decl) = &def.kind else { continue };
+            let id = DefId { file: *file, index: tree.def_index(index) };
+            if types.get(&def.name) != Some(&id) {
+                continue;
+            }
+            let mut local = Vec::new();
+            let api_def = crate::schema_check::check_and_build_api(
+                def,
+                api_decl,
+                id,
+                &input.path,
+                &resolver,
+                env,
+                &adts,
+                &mut local,
+            );
+            diags.extend(local.into_iter().map(|d| (*file, d)));
+            apis.insert(id, api_def);
+        }
+    }
+    // Verify `#[conforms_to(...)]` after all APIs in the package are resolved.
+    for api_def in apis.values() {
+        if api_def.conforms_to.is_some() {
+            let span = def_info.get(&api_def.id).map_or((0, 0), |d| d.name_span);
+            let mut local = Vec::new();
+            crate::schema_check::check_conforms_to(api_def, span, env, &adts, &apis, &mut local);
+            diags.extend(local.into_iter().map(|d| (api_def.id.file, d)));
+        }
+    }
+
     let mut scope = PackageScope {
         path: input.path.clone(),
         files: input.files.iter().map(|f| f.0).collect(),
@@ -1593,6 +1994,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         consts,
         statics,
         aliases,
+        apis,
         methods,
         prim_methods,
         imports,
@@ -1753,6 +2155,7 @@ fn interface_hash(scope: &PackageScope) -> [u8; 32] {
             &scope.fns,
             &scope.consts,
             &scope.aliases,
+            &scope.apis,
             &scope.methods,
             &scope.prim_methods,
             &scope.owner,

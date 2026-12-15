@@ -20,15 +20,15 @@ pub type PeerId = u64;
 pub struct Datagram {
     /// The peer it came from.
     pub from: PeerId,
-    /// What it holds.
+    /// The contents of the datagram.
     pub bytes: Vec<u8>,
 }
 
-/// Datagrams to and from peers. Neither call waits: `send` hands the bytes over or drops
-/// them, `recv` gives what has arrived or `None`. `now` is the time in seconds of the
-/// clock the protocol runs on, for transports that make up delays.
+/// Sends and receives datagrams between peers. Neither call blocks. `send` passes the bytes to the
+/// network or drops them, and `recv` returns a datagram that has arrived or `None`. `now` is the
+/// protocol's clock in seconds, which transports that simulate delays need.
 pub trait Transport {
-    /// Send `bytes` to `to`. A datagram that cannot be sent is dropped, as the network
+    /// Sends `bytes` to `to`. A datagram that cannot be sent is dropped, as the network
     /// may drop it.
     fn send(&mut self, to: PeerId, bytes: [u8], now: f64);
     /// The next datagram that has arrived, if one has.
@@ -51,7 +51,7 @@ pub struct UdpTransport {
     buffer: Vec<u8>,
 }
 
-/// What a UDP datagram can hold without IP splitting it on any usual path: 1200 bytes.
+/// The largest UDP payload that IP does not fragment on common network paths: 1200 bytes.
 pub const UDP_MAX_DATAGRAM: usize = 1200;
 
 impl UdpTransport {
@@ -162,13 +162,13 @@ impl Transport for NullTransport {
 // ---------------------------------------------------------------------------------------
 // Loopback
 
-/// What a [LoopbackNet] does to datagrams on their way, as a real network might.
+/// The simulated network conditions of a [LoopbackNet]: delay, loss and duplication.
 #[copy]
 pub struct Conditions {
     /// Seconds each datagram takes, one way.
     pub latency: f64,
-    /// Up to this many seconds more, at random for each datagram; datagrams overtake one
-    /// another when it is more than the time between them.
+    /// The largest random extra delay of a datagram, in seconds. Datagrams can arrive out of order
+    /// when the jitter is larger than the time between them.
     pub jitter: f64,
     /// The share of datagrams lost, from 0 to 1.
     pub loss: f64,
@@ -208,16 +208,17 @@ struct LoopState {
     dropped: u64,
 }
 
-/// A network inside the process: each [LoopbackNet::endpoint] is a peer the others can send
-/// to, by its [LoopbackTransport::id]. Datagrams take the time [Conditions] say, on the
-/// clock the endpoints are given; the same seed and the same calls lose the same datagrams.
-/// A listen-server's own client, and tests, use it.
+/// A network inside the process, for tests and for the local client of a listen server. Each
+/// [LoopbackNet::endpoint] is a peer that the others can send to by its [LoopbackTransport::id].
+///
+/// Datagrams are delayed as [Conditions] specifies, measured on the clock that the endpoints are
+/// given. The same seed and the same calls always lose the same datagrams.
 pub struct LoopbackNet {
     state: Arc<Mutex<LoopState>>,
 }
 
 impl LoopbackNet {
-    /// A network that treats datagrams as `conditions` say, its chance decided by `seed`.
+    /// A network that treats datagrams as `conditions` specifies, its chance decided by `seed`.
     pub fn new(conditions: Conditions, seed: u64) -> LoopbackNet {
         let state = LoopState {
             conditions,
@@ -238,7 +239,7 @@ impl LoopbackNet {
         LoopbackTransport { state: self.state.share(), id }
     }
 
-    /// Change what happens to datagrams sent from now on.
+    /// Changes what happens to datagrams sent from now on.
     pub fn set_conditions(&self, conditions: Conditions) {
         self.state.lock().conditions = conditions;
     }

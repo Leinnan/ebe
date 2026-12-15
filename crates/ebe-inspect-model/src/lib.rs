@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub mod layout;
+pub use layout::{LayoutQuery, LayoutSort, TypeLayout};
+
 /// Which packages `ebe inspect` includes in its graph.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,10 +197,63 @@ pub struct PackageEdge {
 #[serde(rename_all = "snake_case")]
 pub enum CallKind {
     Direct,
+    /// A call of a trait's method for a type parameter: the edge ends at the method the
+    /// trait declares, and [CallKind::TraitImpl] edges lead on to the impls.
     TraitDispatch,
+    /// A call through a value: a closure or a function pointer. It ends at `<indirect>`;
+    /// what it runs is not known.
     ClosureOrDyn,
     ExternC,
     DerivedGlue,
+    /// A call of a method of a `dyn` value: the edge ends at the method the trait declares,
+    /// as a [CallKind::TraitDispatch] edge does.
+    DynDispatch,
+    /// Not a call site: from the method a trait declares to the method of an impl of the
+    /// trait, which a call of the trait's method for a type parameter or a `dyn` value may
+    /// run. `file` and `line` are the impl's method.
+    TraitImpl,
+    /// Not written as a call: the destructor (`impl Drop`) of a value the function drops,
+    /// when the value goes out of scope or is assigned over, or of a value inside it (a
+    /// field, an element of a `Vec`). Only destructors of the graph's scope have such edges,
+    /// and the drop of a value whose type is a type parameter or a `dyn` type has none.
+    ImplicitDrop,
+    /// Not a call: the function is used as a value (passed, stored, returned), so that a
+    /// call through a function pointer or a closure elsewhere may run it.
+    FnValue,
+    /// A use of a `static`: the edge ends at the static, whose value its initializer makes
+    /// the first time the static is used. The calls of the initializer are edges from the
+    /// static.
+    StaticUse,
+}
+
+impl CallKind {
+    /// Whether the edge leads to a symbol that the function runs or may cause to run, so
+    /// that `callers`, `callees`, `path` and the blast radius of a diff follow it.
+    pub fn followed(self) -> bool {
+        matches!(
+            self,
+            CallKind::Direct
+                | CallKind::TraitDispatch
+                | CallKind::DynDispatch
+                | CallKind::TraitImpl
+                | CallKind::ExternC
+                | CallKind::ImplicitDrop
+                | CallKind::FnValue
+                | CallKind::StaticUse
+        )
+    }
+
+    /// Whether the edge is a call written at its place: not a drop, not a use of a function
+    /// as a value or of a static, and not the link from a trait's method to an impl.
+    pub fn written_call(self) -> bool {
+        !matches!(self, CallKind::TraitImpl | CallKind::ImplicitDrop | CallKind::FnValue | CallKind::StaticUse)
+    }
+
+    /// Whether which code runs is decided by a type that the call site does not name: the
+    /// callee is one of the candidates, not a certainty.
+    pub fn dispatched(self) -> bool {
+        matches!(self, CallKind::TraitDispatch | CallKind::DynDispatch | CallKind::TraitImpl)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +364,15 @@ pub struct HotspotEntry {
     pub score: usize,
 }
 
+impl HotspotEntry {
+    /// What hotspots are ranked by: `cyclomatic × (fan_in + 1) + lines / 4`. A function that
+    /// is hard to follow counts once for itself and once for each function that depends on
+    /// it, and long functions come before short ones of the same weight.
+    pub fn score_of(cyclomatic: usize, fan_in: usize, lines: usize) -> usize {
+        cyclomatic.saturating_mul(fan_in + 1) + lines / 4
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleViolation {
     pub rule: String,
@@ -361,6 +426,26 @@ pub struct SymbolChange {
     pub removed_calls: Vec<String>,
     pub added_unchecked: bool,
     pub complexity_delta: i32,
+    /// Where the symbol is written at the base revision; `None` for an added symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<SourceRange>,
+    /// Where the symbol is written in the working tree; `None` for a removed symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<SourceRange>,
+}
+
+/// The lines of a file that a symbol's declaration takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRange {
+    pub file: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+impl SourceRange {
+    pub fn of(symbol: &SymbolNode) -> Self {
+        SourceRange { file: symbol.file.clone(), start_line: symbol.start_line, end_line: symbol.end_line }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,11 +463,19 @@ pub struct BlastRadiusItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewCluster {
+    /// The cluster's packages and the changed symbol most functions depend on, as
+    /// `shapes: Square::area and 3 more`. No two clusters of a diff share a title.
     pub title: String,
     pub packages: Vec<String>,
     pub symbols: Vec<String>,
     pub blast_radius_count: usize,
+    /// What clusters are ordered by, the highest first: 1 for each changed symbol, 5 for
+    /// each changed signature, 10 for each symbol that adds `unchecked` code, 15 for each
+    /// new rule violation and 2 for each unchanged function that reaches the cluster.
     pub priority: usize,
+    /// The parts of `priority` that are not zero, in words: `2 signatures changed`.
+    #[serde(default)]
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -548,12 +641,24 @@ pub struct ErrorFlowEdge {
     pub kind: ErrorFlowKind,
     pub error_type: String,
     pub line: u32,
+    /// For a `?` that wraps the error it passes on: the error type of the function it
+    /// returns from, when that is not `error_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorFlowGraph {
     pub nodes: Vec<ErrorFlowNode>,
     pub edges: Vec<ErrorFlowEdge>,
+    /// How many functions of the scope return a `Result` or an `Option`. `nodes` also has
+    /// the functions that only handle or discard what such a function returns.
+    #[serde(default)]
+    pub fallible_functions: usize,
+    /// The errors of the files in scope. A function with an error has no body to look at,
+    /// so its part of the graph is missing when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<AnalysisDiagnostic>,
 }
 
 // --- Phase 4: Runtime Trace & Coverage Overlays ---------------------------------------------
@@ -590,6 +695,8 @@ pub struct DynamicCallEdge {
     pub from: String,
     pub to: String,
     pub calls: u64,
+    /// Time inside the calls of the edge, summed over the threads. A call inside another
+    /// call of the same edge (recursion) is counted in that one, not again.
     pub total_ns: u64,
 }
 
@@ -793,6 +900,9 @@ pub enum InspectRequest {
     Source {
         file: String,
     },
+    Layout {
+        query: LayoutQuery,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -805,4 +915,6 @@ pub enum InspectResponse {
     Slice(Box<SliceResult>),
     ErrorFlow(Box<ErrorFlowGraph>),
     Source { file: String, contents: String },
+    /// A struct variant: a tagged enum cannot hold a bare list.
+    Layout { layouts: Vec<TypeLayout> },
 }

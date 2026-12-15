@@ -1,20 +1,42 @@
-//! HTTP/1.1 clients and servers, over the connections of [core::net].
+//! An HTTP/1.1 client and server, over the TCP connections of [core::net].
 //!
-//! A [Client] sends a [Request] and reads the [Response]: it follows redirects, keeps a
-//! connection to each server open for the next request, and limits how long it waits and
-//! how much it reads. [get] sends one request with a client of its own, and [Client::open]
-//! gives a [Streaming] response whose body is read as it arrives. A [Server] accepts
-//! connections on a port and answers each request with a handler, `|&Request| -> Response`,
-//! on a pool of threads. Both ends share the messages: a [Method], [Headers] in order, and
-//! a body of bytes, with helpers for text, HTML, JSON and forms.
+//! - [get] sends one GET request with a new default [Client].
+//! - [Client] sends a [Request] and reads the [Response]. It follows redirects, keeps a
+//!   connection to each server open for the next request, and limits how long it waits and how
+//!   much it reads.
+//! - [Client::open] returns a [Streaming] response, whose body is read as it arrives.
+//! - [Server] accepts connections on a port and answers each request with a handler,
+//!   `|&Request| -> Response`, on a pool of threads.
 //!
-//! Every failure is an [Error]: the connection's [core::io::Error], a URL that cannot be
-//! asked for, a message that breaks the protocol, one larger than its [Limits], or too many
-//! redirects. URLs are [core::url::Url]s; dates in headers are [format_date]'s.
+//! Both ends share the message types: a [Method], [Headers] in order, and a body of bytes,
+//! with helpers for text, HTML, JSON and forms.
 //!
-//! The client speaks plain TCP, for `http:` and `ws:` URLs. For `https:` it needs a
-//! [Connector] that speaks TLS, such as the one the `tls` package in `vendor/` gives,
-//! through [Client::connector]. The pieces both ends are made of are public too, for code
-//! that has a connection of its own: reading heads and bodies ([read_request_head],
-//! [BodyReader]), [serve_connection] and [write_response]. WebSocket is [core::http::ws].
-//! Only HTTP/1.0 and HTTP/1.1 are spoken.
+//! ```no_run
+//! use core::http;
+//! use core::http::{Response, Server};
+//!
+//! let page = http::get("http://example.com/")?;
+//! println("{} {}", page.status, page.text_body()?);
+//!
+//! let server = Server::bind("127.0.0.1", 8080)?;
+//! server.serve(8, |request| {
+//!     let body = format("you asked for {}", request.path());
+//!     Response::text(200, body.as_str())
+//! })?;
+//! ```
+//!
+//! Every failure is an [Error], for one of these causes: the connection's [core::io::Error], a
+//! URL that cannot be requested, a message that breaks the protocol, a message larger than its
+//! [Limits], or too many redirects. URLs are [core::url::Url] values, and [format_date] formats
+//! the dates in headers.
+//!
+//! ## HTTPS and lower-level pieces
+//!
+//! The client uses plain TCP, for `http:` and `ws:` URLs. For `https:` it needs a [Connector]
+//! that implements TLS (Transport Layer Security), such as the one in the `tls` package in
+//! `vendor/`, set with [Client::connector].
+//!
+//! The pieces that both ends are built from are public too, for code that manages its own
+//! connections: reading heads and bodies ([read_request_head], [BodyReader]),
+//! [serve_connection] and [write_response]. WebSocket is in [core::http::ws]. Only HTTP/1.0 and
+//! HTTP/1.1 are supported.

@@ -10,7 +10,7 @@ come with it:
 
 | Package | What it does | Use it for |
 |---|---|---|
-| [`vendor/imgui_raylib`](../imgui_raylib) | ImGui inside a raylib window, through [rlImGui](https://github.com/raylib-extras/rlImGui) | panels over a raylib game or visualisation |
+| [`vendor/imgui_raylib`](../imgui_raylib) | ImGui inside a raylib window, through [rlImGui](https://github.com/raylib-extras/rlImGui) | panels over a raylib game or visualization |
 | [`vendor/imgui_glfw`](../imgui_glfw) | a window of its own: GLFW and ImGui's OpenGL 3 backend | a standalone tool |
 
 A program uses one of them. Both carry GLFW, so `imgui_glfw` and `raylib` cannot be linked
@@ -18,8 +18,8 @@ into the same program.
 
 ```toml
 [dependencies]
-imgui = { path = "../../vendor/imgui" }
-imgui_glfw = { path = "../../vendor/imgui_glfw" }
+imgui = { vendor = true }
+imgui_glfw = { vendor = true }
 ```
 
 ```rust
@@ -86,22 +86,22 @@ fn main() {
 * **Constants for the enumerations**, named from ImGui's: `ImGuiWindowFlags_NoTitleBar` is
   `imgui::WINDOW_FLAGS_NO_TITLE_BAR`, `ImGuiCol_Text` is `COL_TEXT`, `ImGuiKey_Escape` is
   `KEY_ESCAPE`. Combine flags with `|`.
-* **Colours** are `Vec4` (components 0 to 1) or packed `u32` from `rgba(r, g, b, a)`; the draw
+* **Colors** are `Vec4` (components 0 to 1) or packed `u32` from `rgba(r, g, b, a)`; the draw
   list takes the packed kind.
 * **One thread.** ImGui's context belongs to the thread that made it.
 
 | File | What it wraps |
 |---|---|
 | `context.ebe` | the context, `new_frame`/`render`/`draw_data`, the demo, metrics, about and style editor windows |
-| `io.ebe`, `style.ebe`, `font.ebe` | `Io` (configuration, input events, what ImGui wants), `Style` and push/pop of colours and sizes, `FontAtlas` and `Font` |
+| `io.ebe`, `style.ebe`, `font.ebe` | `Io` (configuration, input events, what ImGui wants), `Style` and push/pop of colors and sizes, `FontAtlas` and `Font` |
 | `window.ebe`, `layout.ebe` | windows, child windows, scrolling, `Viewport`; lines, spacing, groups, the cursor, item widths, the ID stack |
-| `widgets.ebe` | text, buttons, check boxes, radio buttons, progress bars, combo boxes, list boxes, selectables, trees, colour editors, plots |
+| `widgets.ebe` | text, buttons, check boxes, radio buttons, progress bars, combo boxes, list boxes, selectables, trees, color editors, plots |
 | `drag_slider.ebe`, `input.ebe` | drags and sliders; `TextBuffer` and the text and number fields |
 | `menu.ebe`, `table.ebe` | menus, tooltips, popups; tables, sorting, tab bars |
 | `docking.ebe` | docking: `enable_docking`, dock spaces, `DockLayout` (a dock space's first arrangement, split by the program), `Workspaces` (several arrangements, one shown) |
 | `query.ebe` | the last item, the keyboard and the mouse, focus, the clipboard, settings, drag and drop, clipping |
 | `draw_list.ebe`, `helpers.ebe` | `DrawList`: shapes, text and paths; `ListClipper` for long lists, `TextFilter` |
-| `support.ebe` | `Vec2`, `Vec4`, colours |
+| `support.ebe` | `Vec2`, `Vec4`, colors |
 | `enums.ebe` | every enumeration as constants (generated) |
 | `sys/ffi.ebe` | the whole C API (generated): `imgui::sys` |
 
@@ -177,7 +177,7 @@ not used: no backend here makes platform windows for ImGui.
 ## The vendored library
 
 * `native/imgui`: ocornut/imgui at tag `v1.93.1-docking` (commit
-  `144727fad6ded3055d388dadc4072c9c25ee1891`, 27 November 2026), the docking branch, under the MIT licence in
+  `144727fad6ded3055d388dadc4072c9c25ee1891`, 27 November 2026), the docking branch, under the MIT license in
   `native/imgui/LICENSE.txt`: `imgui.cpp`, `imgui_demo.cpp`, `imgui_draw.cpp`,
   `imgui_tables.cpp`, `imgui_widgets.cpp`, their headers, and from `backends/` the GLFW and
   OpenGL 3 backends that `vendor/imgui_glfw` builds. Unmodified. The other backends, the
@@ -221,7 +221,7 @@ the tooltip of its name.
   bits, so a `u64` keeps its whole range.
 * `bool` gets a check box, `String` a text field, an enum of names a combo box.
 * A struct of two to four numbers (a vector, a grid position) is one row of drags, and a struct
-  of `u8` fields named `r`, `g`, `b` and maybe `a` is a colour: a swatch that opens a picker.
+  of `u8` fields named `r`, `g`, `b` and maybe `a` is a color: a swatch that opens a picker.
   `#[inspect(tree)]` on the type or the field opens it as a tree instead.
 * An `Option` has a check box for `Some`. Ticking it makes a value of the inner type from zeros,
   empty text and collections, `None` and first variants, when one can be made.
@@ -229,7 +229,7 @@ the tooltip of its name.
   summary beside them: the type, the variant, or how many elements. A collection longer than
   64 shows 64 at a time under a page slider, and an element with a `kind` or `name` field is
   summed up by it (`[3]  Leshy`).
-* `#[hide]` leaves a field out; `#[readonly]` shows it greyed, without editing it.
+* `#[hide]` leaves a field out; `#[readonly]` shows it grayed, without editing it.
   `inspect_ref` shows a whole value that way.
 
 `inspect_filtered` takes a `TextFilter` too, and shows only the fields whose names pass it,

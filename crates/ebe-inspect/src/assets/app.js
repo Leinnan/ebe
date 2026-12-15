@@ -23,19 +23,38 @@
     traceLoading: null,
     reviewedClusters: new Set(),
     sourceCache: new Map(),
+    archZoom: null,
+    archFilter: '',
+    archSize: null,
+    archPos: new Map(),
+    hot: { key: 'score', desc: true, limit: 20 },
+    cfgExpanded: new Set(),
+    diffChange: null,
+    diffRef: null,
+    diffLoading: false,
+    graphLoading: false,
+    graphError: null,
   };
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const pkgLabel = (p) => (p ? p : 'root');
 
+  async function responseError(res) {
+    const body = await res.text();
+    if (body && body.trim()) return new Error(body);
+    return new Error(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`);
+  }
+
   async function api(url) {
     const res = await fetch(url);
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw await responseError(res);
     return res.json();
   }
 
   let epoch = 0;
+  let diffRunId = 0;
+  let currentGraphLoad = null;
   const requests = new Map();
   function ticket(panel) {
     const currentEpoch = epoch;
@@ -80,6 +99,55 @@
     const l = Math.max(1, line || 1);
     return `<a href="vscode://file/${encodeURI(abs)}:${l}">VS Code</a><a href="zed://file/${encodeURI(abs)}:${l}">Zed</a>`;
   }
+
+  // --- Coverage overlay --------------------------------------------------------------------
+  const covOn = () => !!state.coverage && $('coverage-toggle').checked;
+
+  /** How many of the instrumented lines `start..=end` of `file` ran, or null when none is instrumented. */
+  function rangeCoverage(file, start, end) {
+    const lines = state.coverage?.file_lines?.[file];
+    if (!lines) return null;
+    let hit = 0, total = 0;
+    for (const [line, hits] of Object.entries(lines)) {
+      const n = Number(line);
+      if (n < start || n > end) continue;
+      total++;
+      if (hits > 0) hit++;
+    }
+    return total ? { hit, total } : null;
+  }
+
+  /** Line coverage of a function; one the report only names (`symbol_hits`) counts as one line. */
+  function symCoverage(s) {
+    const lines = rangeCoverage(s.file, s.start_line, s.end_line);
+    if (lines) return lines;
+    const hits = state.coverage?.symbol_hits;
+    return hits && Object.hasOwn(hits, s.id) ? { hit: hits[s.id] > 0 ? 1 : 0, total: 1 } : null;
+  }
+
+  function pkgCoverage(g, pkgPath) {
+    let hit = 0, total = 0;
+    for (const f of g.files || []) {
+      if (f.package !== pkgPath || f.is_test) continue;
+      const c = rangeCoverage(f.path, 1, Infinity);
+      if (c) { hit += c.hit; total += c.total; }
+    }
+    return total ? { hit, total } : null;
+  }
+
+  const covPct = (c) => Math.round((c.hit * 100) / c.total);
+  /** From red at 0% to green at 100%, darker for the fill of a box. */
+  const covColor = (ratio, light = 42) => `hsl(${Math.round(ratio * 120)}, 62%, ${light}%)`;
+
+  function covCell(c) {
+    if (!c) return '<td class="muted" title="No instrumented line">–</td>';
+    const ratio = c.hit / c.total;
+    return `<td class="cov-cell" data-cov="${covPct(c)}" title="${c.hit} of ${c.total} instrumented lines ran in the tests">`
+      + `<span class="cov-bar"><i style="width:${covPct(c)}%;background:${covColor(ratio)}"></i></span>${covPct(c)}%</td>`;
+  }
+
+  const COV_LEGEND = '<span class="cov-legend"><span class="cov-key hit"></span>ran in a test'
+    + '<span class="cov-key miss"></span>did not run<span class="cov-key none"></span>no code to count</span>';
 
   function switchTab(name) {
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -144,15 +212,11 @@
       });
     });
 
-    const useCov = $('coverage-toggle').checked && state.coverage;
-    const pkgCovRatio = (pkgPath) => {
-      if (!useCov) return null;
-      const syms = g.symbols.filter((s) => s.package === pkgPath && !s.is_test
-        && (s.kind === 'fn' || s.kind === 'method') && Object.hasOwn(state.coverage.symbol_hits, s.id));
-      if (!syms.length) return null;
-      const hit = syms.filter((s) => (state.coverage.symbol_hits[s.id] || 0) > 0).length;
-      return hit / syms.length;
-    };
+    // a package that the scope no longer has cannot stay selected
+    if (state.selectedPkg !== null && !pos.has(state.selectedPkg)) state.selectedPkg = null;
+    const useCov = covOn();
+    const matches = archMatches(g);
+    const touches = (e) => state.selectedPkg !== null && (e.from === state.selectedPkg || e.to === state.selectedPkg);
 
     let edgesSvg = '';
     for (const e of g.package_edges) {
@@ -161,67 +225,182 @@
       const x1 = a.x + boxW / 2, y1 = a.y + boxH;
       const x2 = b.x + boxW / 2, y2 = b.y;
       const midY = (y1 + y2) / 2;
-      const stroke = e.violates_rule || e.in_cycle ? '#f85149' : '#58a6ff66';
-      const dash = e.violates_rule || e.in_cycle ? 'stroke-dasharray="5,4"' : '';
-      edgesSvg += `<path d="M${x1},${y1} C${x1},${midY} ${x2},${midY} ${x2},${y2}" fill="none" stroke="${stroke}" stroke-width="${e.violates_rule ? 2.2 : 1.5}" ${dash} marker-end="url(#arrow)" />`;
+      const bad = e.violates_rule || e.in_cycle;
+      // with a package selected (or a filter typed) the other edges step back
+      const faded = (state.selectedPkg !== null && !touches(e)) || (matches && !(matches.has(e.from) && matches.has(e.to)));
+      const stroke = bad ? '#f85149' : touches(e) ? '#58a6ff' : '#58a6ff66';
+      const dash = bad ? 'stroke-dasharray="5,4"' : '';
+      edgesSvg += `<path d="M${x1},${y1} C${x1},${midY} ${x2},${midY} ${x2},${y2}" fill="none" stroke="${stroke}" stroke-width="${e.violates_rule || touches(e) ? 2.2 : 1.5}" ${dash} ${faded ? 'opacity="0.12"' : ''} marker-end="url(#arrow)" />`;
     }
 
     let nodesSvg = '';
     for (const [path, { x, y, pkg }] of pos.entries()) {
       const selected = state.selectedPkg === path;
-      let fill = '#161b22';
-      const cov = pkgCovRatio(path);
-      if (cov !== null) {
-        fill = cov > 0.7 ? '#123524' : cov > 0.2 ? '#3b2e10' : '#3a161a';
-      }
-      const stroke = pkg.in_cycle ? '#f85149' : selected ? '#58a6ff' : '#30363d';
-      const sw = selected || pkg.in_cycle ? 2.2 : 1.2;
+      const cov = useCov ? pkgCoverage(g, path) : null;
+      const fill = cov ? covColor(cov.hit / cov.total, 15) : '#161b22';
+      const stroke = pkg.in_cycle ? '#f85149' : selected ? '#58a6ff' : matches?.has(path) ? '#d29922' : '#30363d';
+      const sw = selected || pkg.in_cycle || matches?.has(path) ? 2.2 : 1.2;
+      const covMark = cov
+        ? `<text class="pkg-cov" x="${x + boxW - 8}" y="${y + 21}" text-anchor="end" fill="#e6edf3" font-size="11" font-weight="600">${covPct(cov)}%</text>`
+          + `<rect x="${x + 8}" y="${y + boxH - 8}" width="${boxW - 16}" height="3" rx="1.5" fill="#30363d"/>`
+          + `<rect x="${x + 8}" y="${y + boxH - 8}" width="${((boxW - 16) * cov.hit / cov.total).toFixed(1)}" height="3" rx="1.5" fill="${covColor(cov.hit / cov.total)}"/>`
+        : '';
+      const tip = `${pkgLabel(path)}: ${pkg.files} files, ${pkg.symbols} symbols, complexity ${pkg.total_complexity}`
+        + (cov ? `, ${cov.hit} of ${cov.total} lines ran in the tests` : useCov ? ', no coverage data' : '');
       nodesSvg += `
-        <g class="node-box" data-pkg="${esc(path)}">
+        <g class="node-box${selected ? ' selected' : ''}" data-pkg="${esc(path)}" ${matches && !matches.has(path) ? 'opacity="0.25"' : ''}>
+          <title>${esc(tip)}</title>
           <rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="7" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />
-          <text x="${x + 10}" y="${y + 21}" fill="#e6edf3" font-size="12" font-weight="600" font-family="ui-monospace,monospace">${esc(pkgLabel(path).slice(0, 20))}</text>
-          <text x="${x + 10}" y="${y + 39}" fill="#8b949e" font-size="11">${pkg.files}f · ${pkg.symbols}s · cc ${pkg.total_complexity}${pkg.has_unchecked ? ' · ⚠' : ''}</text>
+          <text x="${x + 10}" y="${y + 21}" fill="#e6edf3" font-size="12" font-weight="600" font-family="ui-monospace,monospace">${esc(pkgLabel(path).slice(0, cov ? 15 : 20))}</text>
+          <text x="${x + 10}" y="${y + 39}" fill="#8b949e" font-size="11">${pkg.files}f · ${pkg.symbols}s · cc ${pkg.total_complexity}${pkg.has_unchecked ? ' · ⚠' : ''}</text>${covMark}
         </g>`;
     }
 
+    state.archSize = { w: svgW, h: svgH };
+    state.archPos = new Map([...pos].map(([path, { x, y }]) => [path, { x, y, w: boxW, h: boxH }]));
+    const scale = archScale();
     $('arch-svg-host').innerHTML = `
-      <svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+      <svg width="${Math.round(svgW * scale)}" height="${Math.round(svgH * scale)}" viewBox="0 0 ${svgW} ${svgH}">
         <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ffaa"/></marker></defs>
         ${edgesSvg}${nodesSvg}
       </svg>`;
+    $('arch-zoom-val').textContent = `${Math.round(scale * 100)}%`;
+    $('arch-filter-status').textContent = matches ? `${matches.size} of ${g.packages.length} packages match` : '';
+    $('arch-legend').innerHTML = useCov ? `Line coverage of each package: <span class="cov-scale"></span> 0% to 100%` : '';
 
     $('arch-svg-host').querySelectorAll('[data-pkg]').forEach((el) => {
-      activate(el, () => {
-        state.selectedPkg = el.dataset.pkg;
-        renderArch();
-        renderPkgDetail(el.dataset.pkg);
-      });
+      activate(el, () => selectPackage(el.dataset.pkg), `Package ${pkgLabel(el.dataset.pkg)}`);
     });
 
-    // Hotspots table
-    const rows = m.hotspots.slice(0, 20).map((h) => `
-      <tr class="clickable" data-sym="${esc(h.symbol_id)}">
+    renderHotspots();
+    renderArchDetail();
+  }
+
+  /** The packages whose name has the text typed in the map's filter; null when nothing is typed. */
+  function archMatches(g) {
+    const q = state.archFilter.trim().toLowerCase();
+    if (!q) return null;
+    return new Set(g.packages.filter((p) => pkgLabel(p.path).toLowerCase().includes(q)).map((p) => p.path));
+  }
+
+  /** The map's zoom: what the user set, else the whole map in view (never larger than life). */
+  function archScale() {
+    if (state.archZoom) return state.archZoom;
+    return archFit();
+  }
+
+  function archFit() {
+    const size = state.archSize;
+    const host = $('arch-svg-host');
+    if (!size) return 1;
+    // the host grows with the map up to 540px (style.css), so that is the height to fit
+    return Math.max(0.2, Math.min(1, ((host.clientWidth || 800) - 4) / size.w, 534 / size.h));
+  }
+
+  /** Zoom the map to `scale` (null: fit it in view), keeping the point at (`cx`, `cy`) of the host in place. */
+  function setArchZoom(scale, cx, cy) {
+    const host = $('arch-svg-host');
+    const before = archScale();
+    state.archZoom = scale === null ? null : Math.max(0.2, Math.min(2.5, scale));
+    const after = archScale();
+    const svg = host.querySelector('svg');
+    if (svg && state.archSize) {
+      svg.setAttribute('width', Math.round(state.archSize.w * after));
+      svg.setAttribute('height', Math.round(state.archSize.h * after));
+      const x = cx ?? host.clientWidth / 2, y = cy ?? host.clientHeight / 2;
+      host.scrollLeft = ((host.scrollLeft + x) / before) * after - x;
+      host.scrollTop = ((host.scrollTop + y) / before) * after - y;
+    }
+    $('arch-zoom-val').textContent = `${Math.round(after * 100)}%`;
+  }
+
+  function scrollToPackage(path) {
+    const box = state.archPos.get(path);
+    const host = $('arch-svg-host');
+    if (!box) return;
+    const scale = archScale();
+    host.scrollLeft = Math.max(0, (box.x + box.w / 2) * scale - host.clientWidth / 2);
+    host.scrollTop = Math.max(0, (box.y + box.h / 2) * scale - host.clientHeight / 2);
+  }
+
+  /** Select `path` on the map and in the panel together; null goes back to the package list. */
+  function selectPackage(path) {
+    state.selectedPkg = path;
+    renderArch();
+  }
+
+  // The same ranking as `ebe inspect hotspots` (HotspotEntry::score_of), over every function.
+  const HOT_SCORE = 'Score = complexity × (callers + 1) + lines ÷ 4: a function that is hard to follow counts once for itself and once for each function that depends on it.';
+  const HOT_COLUMNS = [
+    ['score', 'Score', HOT_SCORE], ['qualified', 'Symbol', ''], ['cyclomatic', 'CC', 'Cyclomatic complexity: decisions written in the function, plus one'],
+    ['fan_in', 'In', 'Functions that call or use it'], ['fan_out', 'Out', 'Functions it calls or uses'], ['lines', 'Lines', ''],
+  ];
+  function hotspotRows(g) {
+    return g.symbols.filter((s) => (s.kind === 'fn' || s.kind === 'method') && !s.is_test)
+      .map((s) => ({ ...s, score: s.cyclomatic * (s.fan_in + 1) + Math.floor(s.lines / 4), cov: covOn() ? symCoverage(s) : null }));
+  }
+
+  function renderHotspots() {
+    const g = state.graph;
+    if (!g) return;
+    const { key, desc, limit } = state.hot;
+    const withCov = covOn();
+    const value = (r) => (key === 'cov' ? (r.cov ? r.cov.hit / r.cov.total : -1) : r[key]);
+    const all = hotspotRows(g).sort((a, b) => {
+      const x = value(a), y = value(b);
+      const c = typeof x === 'string' ? x.localeCompare(y) : x - y;
+      return (desc ? -c : c) || b.score - a.score || cmp(a.id, b.id);
+    });
+    const shown = all.slice(0, limit);
+    const columns = withCov ? [...HOT_COLUMNS, ['cov', 'Cov', 'Lines of the function that ran in the tests']] : HOT_COLUMNS;
+    const head = columns.map(([k, label, tip]) =>
+      `<th data-hot-sort="${k}" tabindex="0" title="${esc(tip)}" class="${k === key ? 'sorted' : ''}" aria-sort="${k === key ? (desc ? 'descending' : 'ascending') : 'none'}">${label}${k === key ? (desc ? ' ▾' : ' ▴') : ''}</th>`).join('');
+    const rows = shown.map((h) => `
+      <tr class="clickable" data-sym="${esc(h.id)}" tabindex="0">
         <td><strong>${h.score}</strong></td>
         <td><code>${esc(h.qualified)}</code></td>
         <td>${h.cyclomatic}</td>
         <td>${h.fan_in}</td>
         <td>${h.fan_out}</td>
         <td>${h.lines}</td>
+        ${withCov ? covCell(h.cov) : ''}
         <td class="muted">${esc(h.file)}:${h.start_line}</td>
       </tr>`).join('');
-    $('hotspots-wrap').innerHTML = `<table><thead><tr><th>Score</th><th>Symbol</th><th>CC</th><th>In</th><th>Out</th><th>Lines</th><th>Location</th></tr></thead><tbody>${rows}</tbody></table>`;
-    $('hotspots-wrap').querySelectorAll('[data-sym]').forEach((tr) => {
-      activate(tr, () => {
-        selectCallSymbol(tr.dataset.sym);
-        switchTab('calls');
-      });
-    });
+    const rest = all.length - shown.length;
+    $('hotspots-wrap').innerHTML = `<table><thead><tr>${head}<th>Location</th></tr></thead><tbody>${rows}</tbody></table>`;
+    $('hotspots-more').innerHTML = `<span class="muted">${shown.length} of ${all.length} functions</span>`
+      + (rest > 0 ? `<button class="btn" type="button" data-hot-more="50">Show ${Math.min(50, rest)} more</button><button class="btn" type="button" data-hot-more="all">Show all</button>` : '')
+      + (limit > 20 ? '<button class="btn" type="button" data-hot-more="reset">Show 20</button>' : '');
+  }
 
-    if (state.selectedPkg !== null) renderPkgDetail(state.selectedPkg);
-    else if (g.violations.length > 0) {
-      $('arch-detail').innerHTML = `<div class="card-header"><h3>Rule Violations (${g.violations.length})</h3></div>` +
-        g.violations.map((v) => `<div style="margin-bottom:8px"><span class="badge red">${esc(v.rule)}</span> ${esc(v.message)}</div>`).join('');
-    }
+  function sortHotspots(key) {
+    state.hot = { ...state.hot, key, desc: state.hot.key === key ? !state.hot.desc : key !== 'qualified' };
+    renderHotspots();
+  }
+
+  function showMoreHotspots(how) {
+    state.hot.limit = how === 'all' ? Infinity : how === 'reset' ? 20 : state.hot.limit + Number(how);
+    renderHotspots();
+  }
+
+  /** The side panel: the selected package, else the rule violations and every package. */
+  function renderArchDetail() {
+    const g = state.graph;
+    if (state.selectedPkg !== null) return renderPkgDetail(state.selectedPkg);
+    const matches = archMatches(g);
+    const withCov = covOn();
+    const packages = g.packages.filter((p) => !matches || matches.has(p.path))
+      .slice().sort((a, b) => b.total_complexity - a.total_complexity || cmp(a.path, b.path));
+    $('arch-detail').innerHTML =
+      (g.violations.length ? `<div class="card-header"><h3>Rule Violations (${g.violations.length})</h3></div>` +
+        g.violations.map((v) => `<div style="margin-bottom:8px"><span class="badge red">${esc(v.rule)}</span> ${esc(v.message)}</div>`).join('') : '') +
+      `<div class="card-header"><h3>Packages (${packages.length}${matches ? ` of ${g.packages.length}` : ''})</h3><span class="muted">Click one to see its symbols</span></div>
+      <div class="table-wrap tall"><table><thead><tr><th>Package</th><th>Files</th><th>Symbols</th><th>CC</th>${withCov ? '<th>Cov</th>' : ''}</tr></thead><tbody>
+        ${packages.map((p) => `<tr class="clickable" data-pkg-row="${esc(p.path)}"><td><code>${esc(pkgLabel(p.path))}</code></td><td>${p.files}</td><td>${p.symbols}</td><td>${p.total_complexity}</td>${withCov ? covCell(pkgCoverage(g, p.path)) : ''}</tr>`).join('')}
+      </tbody></table></div>`;
+    $('arch-detail').querySelectorAll('[data-pkg-row]').forEach((tr) => {
+      activate(tr, () => { selectPackage(tr.dataset.pkgRow); scrollToPackage(tr.dataset.pkgRow); });
+    });
   }
 
   function renderPkgDetail(pkgPath) {
@@ -229,6 +408,9 @@
     const pkg = g.packages.find((p) => p.path === pkgPath);
     if (!pkg) return;
     const syms = g.symbols.filter((s) => s.package === pkgPath && !s.is_test);
+    const withCov = covOn();
+    const pkgCov = withCov ? pkgCoverage(g, pkgPath) : null;
+    const isFn = (s) => s.kind === 'fn' || s.kind === 'method';
     const outEdges = g.package_edges.filter((e) => e.from === pkgPath);
     const inEdges = g.package_edges.filter((e) => e.to === pkgPath);
     const viols = g.violations.filter((v) => v.from === pkgPath || v.to === pkgPath);
@@ -237,6 +419,7 @@
       <div class="card-header">
         <h3>Package: <code>${esc(pkgLabel(pkgPath))}</code></h3>
         <span class="pill">layer ${pkg.layer}</span>
+        <button class="btn" type="button" id="arch-all-packages">All packages</button>
       </div>
       ${pkg.doc ? `<p class="muted">${esc(pkg.doc.slice(0, 240))}</p>` : ''}
       <div class="meta-badges">
@@ -246,20 +429,23 @@
         <span class="badge">fan-out ${pkg.fan_out}</span>
         ${pkg.in_cycle ? '<span class="badge red">in cycle</span>' : ''}
         ${pkg.has_unchecked ? '<span class="badge amber">unchecked</span>' : ''}
+        ${pkgCov ? `<span class="badge" title="${pkgCov.hit} of ${pkgCov.total} instrumented lines ran in the tests">coverage ${covPct(pkgCov)}%</span>` : ''}
       </div>
       ${viols.length ? `<div style="margin:8px 0">${viols.map((v) => `<div><span class="badge red">${esc(v.rule)}</span> ${esc(v.message)}</div>`).join('')}</div>` : ''}
       <div class="muted" style="margin:8px 0 4px">Depends on: ${outEdges.map((e) => `<code>${esc(pkgLabel(e.to))}</code>`).join(', ') || 'none'}</div>
       <div class="muted" style="margin-bottom:10px">Used by: ${inEdges.map((e) => `<code>${esc(pkgLabel(e.from))}</code>`).join(', ') || 'none'}</div>
       <div class="table-wrap">
-        <table><thead><tr><th>Kind</th><th>Symbol</th><th>CC</th><th>In/Out</th></tr></thead><tbody>
+        <table><thead><tr><th>Kind</th><th>Symbol</th><th>CC</th><th>In/Out</th>${withCov ? '<th>Cov</th>' : ''}</tr></thead><tbody>
           ${syms.map((s) => `<tr class="clickable" data-sym="${esc(s.id)}">
             <td><span class="badge">${esc(s.kind)}</span></td>
-            <td><code>${esc(s.name)}</code></td>
+            <td><code title="${esc(s.qualified)}">${esc(shortName(s))}</code></td>
             <td>${s.cyclomatic || '-'}</td>
             <td>${s.fan_in}/${s.fan_out}</td>
+            ${withCov ? (isFn(s) ? covCell(symCoverage(s)) : '<td></td>') : ''}
           </tr>`).join('')}
         </tbody></table>
       </div>`;
+    $('arch-all-packages').addEventListener('click', () => selectPackage(null));
     $('arch-detail').querySelectorAll('[data-sym]').forEach((tr) => {
       activate(tr, () => {
         selectCallSymbol(tr.dataset.sym);
@@ -499,12 +685,13 @@
   function renderCallTrail() {
     const map = symMap();
     const items = state.callTrail.filter((id) => map.has(id));
-    $('call-trail').innerHTML = items.map((id) => {
+    // the functions looked at, oldest first: a history, not a call path
+    $('call-trail').innerHTML = (items.length ? '<span class="trail-label" title="The functions you looked at, oldest first. This is not a call path.">Visited:</span>' : '') + items.map((id) => {
       const s = map.get(id);
       return id === state.callSymbol
         ? `<strong title="${esc(s.qualified)}">${esc(shortName(s))}</strong>`
         : `<button class="trail-link" data-id="${esc(id)}" title="${esc(s.qualified)}">${esc(shortName(s))}</button>`;
-    }).join('<span class="trail-sep" aria-hidden="true">›</span>');
+    }).join('<span class="trail-sep" aria-hidden="true">·</span>');
     $('call-trail').querySelectorAll('.trail-link').forEach((b) => b.addEventListener('click', () => selectCallSymbol(b.dataset.id)));
   }
 
@@ -538,20 +725,13 @@
     }
     $('call-source-title').textContent = `${sym.file}:${sym.start_line}`;
     $('call-editor-links').innerHTML = editorLinks(sym.file, sym.start_line);
-    $('call-symbol-meta').innerHTML = `
-      <span class="badge blue">${esc(sym.kind)}</span>
-      <span class="badge">cc ${sym.cyclomatic}</span>
-      <span class="badge">fan-in ${sym.fan_in}</span>
-      <span class="badge">fan-out ${sym.fan_out}</span>
-      ${sym.has_unchecked ? '<span class="badge amber">unchecked</span>' : ''}
-      ${sym.returns_result ? '<span class="badge purple">fallible</span>' : ''}
-      ${sym.is_entry ? '<span class="badge green">entry</span>' : ''}
-    `;
+    renderCallMeta();
     try {
       const text = await getSource(sym.file);
       if (!current()) return;
-      renderSource($('call-source-view'), text, sym.start_line, sym.end_line);
-      const lines = (state.graph.call_edges || []).filter((e) => e.from === id).map((e) => e.line);
+      renderSource($('call-source-view'), text, sym.start_line, sym.end_line, null, null, [], sym.file);
+      // a `trait_impl` edge is at the impl's method, not at a call in this function
+      const lines = (state.graph.call_edges || []).filter((e) => e.from === id && e.kind !== 'trait_impl' && e.kind !== 'implicit_drop').map((e) => e.line);
       markSourceLines('call-line', lines);
     } catch (err) {
       if (current()) $('call-source-view').textContent = err.message;
@@ -565,19 +745,114 @@
     if (scroll && lines.length) view.querySelector(`[data-line="${lines[0]}"]`)?.scrollIntoView({ block: 'center' });
   }
 
+  // The edge kinds each filter of the toolbar shows.
+  const KIND_FILTERS = {
+    'filter-direct': ['direct'],
+    'filter-trait': ['trait_dispatch', 'dyn_dispatch', 'trait_impl'],
+    'filter-extern': ['extern_c'],
+    'filter-drop': ['implicit_drop'],
+    'filter-value': ['fn_value'],
+    'filter-static': ['static_use'],
+    'filter-glue': ['derived_glue'],
+    'filter-indirect': ['closure_or_dyn'],
+  };
+  // How an edge of each kind is drawn and named. Kinds that are not calls written at the
+  // place say so on the edge and on the box.
+  const EDGE_KINDS = {
+    direct: { cls: '', mark: '', sub: '' },
+    extern_c: { cls: '', mark: '', sub: 'extern C' },
+    trait_dispatch: { cls: 'dispatch', mark: 'trait', sub: 'through a trait' },
+    dyn_dispatch: { cls: 'dispatch', mark: 'dyn', sub: 'through dyn' },
+    trait_impl: { cls: 'impl', mark: 'impl', sub: 'impl that may run' },
+    implicit_drop: { cls: 'drop', mark: 'drop', sub: 'runs when a value drops' },
+    fn_value: { cls: 'value', mark: 'passes', sub: 'passed, not called' },
+    static_use: { cls: 'static', mark: 'static', sub: 'static it uses' },
+  };
+  // Not targets a function calls: pseudo sites, and the impls behind a trait's method.
+  const NOT_A_CALLEE = new Set(['derived_glue', 'closure_or_dyn', 'trait_impl']);
+
   function callFilters() {
     const allowed = new Set();
-    if ($('filter-direct').checked) allowed.add('direct');
-    if ($('filter-trait').checked) allowed.add('trait_dispatch');
-    if ($('filter-extern').checked) allowed.add('extern_c');
-    if ($('filter-glue').checked) allowed.add('derived_glue');
-    if ($('filter-indirect').checked) allowed.add('closure_or_dyn');
+    for (const [id, kinds] of Object.entries(KIND_FILTERS)) if ($(id).checked) kinds.forEach((kind) => allowed.add(kind));
     return {
       allowed,
       maxDepth: Number($('call-depth').value),
       hideTests: $('filter-hide-tests').checked,
       core: $('filter-core').checked,
     };
+  }
+  const ALL_SHOWN = { allowed: new Set(Object.values(KIND_FILTERS).flat()), hideTests: false, core: true };
+
+  /** Whether the filters `f` keep the function `id`: a test, or a function of core outside the scope. */
+  function keepsTarget(id, f) {
+    const s = symMap().get(id);
+    return s ? !(f.hideTests && s.is_test) : !isPseudo(id) && (f.core || scopeTag(id) !== 'core');
+  }
+
+  /**
+   * The functions next to `focusId` under the filters `f`: who calls or uses it, and what it
+   * calls or uses. One count for the graph's focus box and the badges over the source; with
+   * every filter on it is the model's fan-in and fan-out.
+   */
+  function focusCounts(g, focusId, f) {
+    const callers = new Set(), callees = new Set();
+    let impls = 0, sites = 0;
+    for (const e of g.call_edges) {
+      if (e.from !== focusId && e.to !== focusId) continue;
+      if (!f.allowed.has(e.kind)) continue;
+      if (e.kind === 'trait_impl') { if (e.from === focusId && keepsTarget(e.to, f)) impls++; continue; }
+      if (NOT_A_CALLEE.has(e.kind)) { if (e.from === focusId) sites++; continue; }
+      if (e.from === focusId && keepsTarget(e.to, f)) callees.add(e.to);
+      if (e.to === focusId && keepsTarget(e.from, f)) callers.add(e.from);
+    }
+    return { callers: callers.size, callees: callees.size, impls, sites };
+  }
+
+  /** How many neighbours of `focusId` each filter that is off (or `Hide tests`, on) leaves out. */
+  function hiddenByFilters(g, focusId) {
+    const hidden = {};
+    const map = symMap();
+    const count = (id, key) => { (hidden[id] ||= new Set()).add(key); };
+    const kindFilter = new Map(Object.entries(KIND_FILTERS).flatMap(([id, kinds]) => kinds.map((kind) => [kind, id])));
+    for (const e of g.call_edges) {
+      if (e.from !== focusId && e.to !== focusId) continue;
+      const other = e.from === focusId ? e.to : e.from;
+      const key = isPseudo(other) ? `${other}:${e.line}:${e.span?.[0] ?? 0}` : `${e.from === focusId ? '>' : '<'}${other}`;
+      const filter = kindFilter.get(e.kind);
+      if (filter && !$(filter).checked) count(filter, key);
+      if (isPseudo(other)) continue;
+      if ($('filter-hide-tests').checked && map.get(other)?.is_test) count('filter-hide-tests', key);
+      if (!$('filter-core').checked && !map.has(other) && scopeTag(other) === 'core') count('filter-core', key);
+    }
+    return Object.fromEntries(Object.entries(hidden).map(([id, set]) => [id, set.size]));
+  }
+
+  /** The badges over the source and the "N hidden" notes beside the filters. */
+  function renderCallMeta() {
+    const g = state.graph;
+    const sym = g && symMap().get(state.callSymbol);
+    const hidden = sym ? hiddenByFilters(g, sym.id) : {};
+    for (const id of [...Object.keys(KIND_FILTERS), 'filter-hide-tests', 'filter-core']) {
+      $(`${id}-hidden`).textContent = hidden[id] ? `(${hidden[id]} hidden)` : '';
+    }
+    if (!sym) {
+      $('call-symbol-meta').innerHTML = '';
+      return { hidden, total: 0 };
+    }
+    const shown = focusCounts(g, sym.id, callFilters());
+    const all = focusCounts(g, sym.id, ALL_SHOWN);
+    const part = (n, of) => (n === of ? `${n}` : `${n} of ${of}`);
+    $('call-symbol-meta').innerHTML = `
+      <span class="badge blue">${esc(sym.kind)}</span>
+      <span class="badge">cc ${sym.cyclomatic}</span>
+      <span class="badge" data-count="fan-in" title="Functions that call or use it${shown.callers === all.callers ? '' : '; the filters hide the rest'}">fan-in ${part(shown.callers, all.callers)}</span>
+      <span class="badge" data-count="fan-out" title="Functions it calls or uses${shown.callees === all.callees ? '' : '; the filters hide the rest'}">fan-out ${part(shown.callees, all.callees)}</span>
+      ${sym.has_unchecked ? '<span class="badge amber">unchecked</span>' : ''}
+      ${sym.returns_result ? '<span class="badge purple">fallible</span>' : ''}
+      ${sym.is_entry ? '<span class="badge green">entry</span>' : ''}
+      ${covOn() && symCoverage(sym) ? `<span class="badge" title="Lines of the function that ran in the tests">coverage ${covPct(symCoverage(sym))}%</span>` : ''}
+    `;
+    return { hidden, shown, all, total: Object.values(hidden).reduce((a, b) => a + b, 0) };
   }
 
   /**
@@ -588,7 +863,7 @@
   function callNeighborhood(g, focusId, f) {
     const map = symMap();
     // Calls outside the scope stay (tagged), except calls into core unless asked for.
-    const keep = (id) => (map.has(id) ? !(f.hideTests && map.get(id).is_test) : !isPseudo(id) && (f.core || scopeTag(id) !== 'core'));
+    const keep = (id) => keepsTarget(id, f);
     const incoming = new Map();
     const outgoing = new Map();
     const sites = new Map();
@@ -620,8 +895,14 @@
               if (!nodes.has(key)) nodes.set(key, { id: key, depth, parent: from, pseudo: e });
               continue;
             }
-            if (id === focusId || nodes.has(id) || !keep(id)) continue;
-            nodes.set(id, { id, depth, parent: from, external: !map.has(id) });
+            if (id === focusId || !keep(id)) continue;
+            if (nodes.has(id)) {
+              // reached by a call as well as by a drop or as a value: the call names the box
+              const node = nodes.get(id);
+              if (node.parent === from && EDGE_KINDS[node.via]?.mark && !EDGE_KINDS[e.kind]?.mark) node.via = e.kind;
+              continue;
+            }
+            nodes.set(id, { id, depth, parent: from, external: !map.has(id), via: e.kind });
             if (map.has(id)) next.push(id);
           }
         }
@@ -634,8 +915,10 @@
     for (const e of g.call_edges) {
       if (!f.allowed.has(e.kind)) continue;
       const to = isPseudo(e.to) ? `site:${e.line}:${e.span?.[0] ?? 0}:${e.to}` : e.to;
-      const key = `${e.from}\u0000${to}`;
-      const site = sites.get(key) || { from: e.from, to, count: 0, lines: [], loop: false, conditional: true, closure: false };
+      // one line for the calls of an edge and one for each other way it is reached
+      const style = EDGE_KINDS[e.kind]?.cls || '';
+      const key = `${e.from}\u0000${to}${style ? `\u0000${style}` : ''}`;
+      const site = sites.get(key) || { from: e.from, to, kind: e.kind, count: 0, lines: [], loop: false, conditional: true, closure: false };
       site.count++;
       site.lines.push(e.line);
       site.loop ||= (e.loop_depth || 0) > 0;
@@ -643,7 +926,7 @@
       site.closure ||= !!e.in_closure;
       sites.set(key, site);
     }
-    return { callers, callees, sites, recursive: sites.has(`${focusId}\u0000${focusId}`) };
+    return { callers, callees, sites, recursive: [...sites.values()].some((site) => site.from === focusId && site.to === focusId) };
   }
 
   function renderCallGraph() {
@@ -709,8 +992,12 @@
         sub = `${scopeTag(n.id)} · outside scope`;
         title = `${n.id} (not in the ${state.scope} scope)`;
       } else {
-        sub = `${pkgLabel(s.package)} · hop ${n.depth}${both.has(n.id) ? ' · ⟲ cycle' : ''}${sites.has(`${n.id}\u0000${n.id}`) ? ' · ↺' : ''}`;
-        title = `${s.qualified}\n${s.signature}\n${s.file}:${s.start_line}`;
+        const how = EDGE_KINDS[n.via]?.sub;
+        if (EDGE_KINDS[n.via]?.cls) cls += ` via-${EDGE_KINDS[n.via].cls}`;
+        sub = how && EDGE_KINDS[n.via].mark
+          ? `${how} · hop ${n.depth}`
+          : `${pkgLabel(s.package)} · hop ${n.depth}${both.has(n.id) ? ' · ⟲ cycle' : ''}${sites.has(`${n.id}\u0000${n.id}`) ? ' · ↺' : ''}`;
+        title = `${s.qualified}\n${s.signature}\n${s.file}:${s.start_line}${how ? `\n${how}` : ''}`;
       }
       const attrs = s ? `data-call-id="${esc(n.id)}"` : '';
       nodesSvg += `<g class="cg-node ${cls}" ${attrs} data-key="${esc(n.id)}" transform="translate(${x},${y})">`
@@ -734,9 +1021,14 @@
 
     let edgesSvg = '';
     const drawEdge = (site, a, b) => {
-      const y1 = a.y + a.h / 2, y2 = b.y + b.h / 2;
-      const cls = `cg-edge${site.conditional ? ' conditional' : ''}${site.loop ? ' loop' : ''}`;
-      const tip = `${site.count} call site${site.count > 1 ? 's' : ''}: line ${site.lines.join(', ')}`
+      const style = EDGE_KINDS[site.kind] || EDGE_KINDS.direct;
+      // a second line between the same boxes (a call and a drop, say) runs beside the first
+      const shift = style.mark && sites.has(`${site.from}\u0000${site.to}`) ? 9 : 0;
+      const y1 = a.y + a.h / 2 + shift, y2 = b.y + b.h / 2 + shift;
+      const written = !['impl', 'drop', 'value', 'static'].includes(style.cls);
+      const cls = `cg-edge${style.cls ? ` ${style.cls}` : ''}${written && site.conditional ? ' conditional' : ''}${written && site.loop ? ' loop' : ''}`;
+      const what = { impl: 'an impl of the method, which a call of it may run', drop: 'the destructor runs when a value is dropped', value: 'passed or stored as a value, not called', static: 'uses the static' }[style.cls];
+      const tip = (what ? `${what}: line ${[...new Set(site.lines)].join(', ')}` : `${site.count} call site${site.count > 1 ? 's' : ''}${style.sub ? ` ${style.sub}` : ''}: line ${site.lines.join(', ')}`)
         + `${site.loop ? ' · in a loop' : ''}${site.conditional ? ' · only in a branch' : ''}${site.closure ? ' · in a closure' : ''}`;
       let d, lx, ly;
       if (b.x > a.x) {
@@ -749,8 +1041,8 @@
         d = `M${a.x + boxW},${y1 - 6} C${side},${y1 - 14} ${side},${y2 + 14} ${b.x + boxW},${y2 + 6}`;
         lx = side - 6; ly = (y1 + y2) / 2;
       }
-      const marks = `${site.loop ? '↻' : ''}${site.count > 1 ? ` ×${site.count}` : ''}`.trim();
-      edgesSvg += `<g class="${cls}"><title>${esc(tip)}</title><path d="${d}" marker-end="url(#call-arrow)"/>`
+      const marks = `${style.mark} ${site.loop ? '↻' : ''}${written && site.count > 1 ? ` ×${site.count}` : ''}`.trim();
+      edgesSvg += `<g class="${cls}" data-kind="${esc(site.kind)}"><title>${esc(tip)}</title><path d="${d}" marker-end="url(#call-arrow${style.cls ? `-${style.cls}` : ''})"/>`
         + (marks ? `<text class="cg-mark" x="${lx}" y="${ly}" text-anchor="middle">${esc(marks)}</text>` : '') + '</g>';
     };
     for (const site of sites.values()) {
@@ -761,26 +1053,32 @@
       if (inA && inB && !(outA && outB && inA === outA && inB === outB)) drawEdge(site, inA, inB);
     }
 
-    const calleeCount = [...callees.values()].filter((n) => !n.pseudo).length;
+    // the same numbers as the badges over the source: the functions one hop away
+    const meta = renderCallMeta();
+    const counts = meta.shown;
+    const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+    const focusSub = `${plural(counts.callers, 'caller')} · ${plural(counts.callees, 'callee')}`
+      + `${counts.impls ? ` · ${plural(counts.impls, 'impl')}` : ''} · cc ${focus.cyclomatic}${recursive ? ' · ↺ recursive' : ''}`;
     nodesSvg += `<g class="cg-node focus" data-call-id="${esc(focus.id)}" data-key="${esc(focus.id)}" transform="translate(${focusX},${focusY})">`
       + `<title>${esc(`${focus.qualified}\n${focus.signature}`)}</title><rect width="${boxW}" height="${FOCUS_H}" rx="8"/>`
       + `<text class="cg-name" x="10" y="22">${esc(fit(shortName(focus)))}</text>`
-      + `<text class="cg-sub" x="10" y="40">${esc(`${callers.size} callers · ${calleeCount} callees · cc ${focus.cyclomatic}${recursive ? ' · ↺ recursive' : ''}`)}</text></g>`;
+      + `<text class="cg-sub" x="10" y="40">${esc(focusSub)}</text></g>`;
 
     const notes = [];
     if (state.callNotice) notes.push(state.callNotice);
-    notes.push(hidden ? `${hidden} more nodes are hidden. Lower the depth or refocus to see them.`
-      : '↻ in a loop · dashed: only in a branch · ×N call sites');
+    if (hidden) notes.push(`${hidden} more nodes are hidden. Lower the depth or refocus to see them.`);
+    if (meta.total) notes.push(`The filters hide ${meta.total} of this function's neighbours; each filter says how many.`);
     $('call-limit').textContent = notes.join(' ');
+    const marker = (cls) => `<marker id="call-arrow${cls ? `-${cls}` : ''}" class="cg-arrow ${cls}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10z"/></marker>`;
     $('call-svg-host').innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">`
-      + '<defs><marker id="call-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10z"/></marker></defs>'
+      + `<defs>${['', 'dispatch', 'impl', 'drop', 'value', 'static'].map(marker).join('')}</defs>`
       + `${edgesSvg}${nodesSvg}</svg>`;
 
     const focusLines = (key) => {
       let n = callees.get(key);
       while (n && n.parent !== focus.id) n = callees.get(n.parent);
       if (!n) return [];
-      return sites.get(`${focus.id}\u0000${n.id}`)?.lines || [];
+      return [...sites.values()].filter((site) => site.from === focus.id && site.to === n.id).flatMap((site) => site.lines);
     };
     $('call-svg-host').querySelectorAll('.cg-node').forEach((el) => {
       const id = el.dataset.callId;
@@ -799,6 +1097,7 @@
       b.setAttribute('aria-pressed', String(b.dataset.view === view));
     });
     $('call-svg-host').style.display = view === 'graph' ? '' : 'none';
+    $('call-legend').style.display = view === 'graph' ? '' : 'none';
     $('call-outline-host').style.display = view === 'outline' ? '' : 'none';
     if (view === 'outline') loadCallOutline();
     else renderCallGraph();
@@ -830,9 +1129,8 @@
     const kept = [];
     for (const n of nodes) {
       if (n.kind === 'call') {
-        if (!f.allowed.has(n.call_kind)) continue;
         if (!n.in_scope && !f.core && scopeTag(n.target) === 'core') { counts.hiddenCore++; continue; }
-        if (f.hideTests && map.get(n.target)?.is_test) continue;
+        if (!f.allowed.has(n.call_kind) || (f.hideTests && map.get(n.target)?.is_test)) { counts.hidden++; continue; }
         kept.push(n);
       } else {
         kept.push({ ...n, children: filterOutline(n.children || [], f, counts) });
@@ -847,14 +1145,18 @@
     if (n.kind === 'call') {
       const s = symMap().get(n.target);
       const tags = [];
-      if (n.call_kind === 'trait_dispatch') tags.push('<span class="badge purple">trait</span>');
+      if (n.call_kind === 'trait_dispatch') tags.push('<span class="badge purple" title="A call through a trait: one of its impls runs">trait</span>');
+      if (n.call_kind === 'dyn_dispatch') tags.push('<span class="badge purple" title="A call through a dyn value: one of the trait\'s impls runs">dyn</span>');
       if (n.call_kind === 'extern_c') tags.push('<span class="badge amber">extern</span>');
+      if (n.call_kind === 'fn_value') tags.push('<span class="badge green" title="The function is passed or stored as a value here; it is not called here">passed, not called</span>');
+      if (n.call_kind === 'implicit_drop') tags.push('<span class="badge red" title="A value is dropped here, which runs this destructor">drop</span>');
+      if (n.call_kind === 'static_use') tags.push('<span class="badge" title="The static is used here; its initializer runs at the first use">static</span>');
       if (!n.in_scope) tags.push(`<span class="badge">${scopeTag(n.target)}</span>`);
       const pseudo = n.call_kind === 'closure_or_dyn' || n.call_kind === 'derived_glue';
       const name = s
         ? `<button class="ol-name" data-call-id="${esc(n.target)}" title="${esc(s.qualified)}">${esc(shortName(s))}</button>`
         : `<span class="ol-name ext" title="${esc(n.target_qualified)}">${esc(n.target_qualified)}</span>`;
-      return `<li class="ol-call${pseudo ? ' dim' : ''}" role="treeitem" data-line="${n.line}">${name}${tags.join('')}${line}</li>`;
+      return `<li class="ol-call${pseudo ? ' dim' : ''}" role="treeitem" data-line="${n.line}" data-kind="${esc(n.call_kind)}">${name}${tags.join('')}${line}</li>`;
     }
     const [icon, text, cls] = {
       loop: ['↻', n.header, 'loop'],
@@ -873,11 +1175,12 @@
     const o = state.callOutline;
     const host = $('call-outline-host');
     if (!o) return;
-    const counts = { hiddenCore: 0 };
+    const counts = { hiddenCore: 0, hidden: 0 };
     const nodes = filterOutline(o.nodes, callFilters(), counts);
-    const more = counts.hiddenCore
+    const more = (counts.hiddenCore
       ? `<p class="muted ol-foot">${counts.hiddenCore} calls into core (such as formatting and printing) are hidden. <button class="btn" id="ol-show-core">Show them</button></p>`
-      : '';
+      : '')
+      + (counts.hidden ? `<p class="muted ol-foot">${counts.hidden} more entries are hidden by the filters above; each filter says how many it hides.</p>` : '');
     host.innerHTML = nodes.length
       ? `<div class="ol-head"><code>${esc(o.qualified)}</code> <span class="muted">${esc(o.file)}:${o.start_line}</span></div><ul class="outline" role="tree">${nodes.map(outlineItem).join('')}</ul>${more}`
       : `<div class="empty">${esc(o.qualified)} makes no calls the current filters show.</div>${more}`;
@@ -897,8 +1200,13 @@
     });
   }
 
-  function renderSource(el, text, hlStart, hlEnd, slice, selectLocal, occurrences = []) {
+  /**
+   * Draws `text` with the lines `hlStart..=hlEnd` picked out. With `file` and coverage loaded,
+   * each instrumented line is marked as run or not run, and a legend says which is which.
+   */
+  function renderSource(el, text, hlStart, hlEnd, slice, selectLocal, occurrences = [], file = null) {
     const lines = text.split('\n');
+    const hits = file && covOn() ? state.coverage.file_lines?.[file] : null;
     const focusLines = new Set();
     const moveLines = new Set();
     const dropLines = new Set();
@@ -936,9 +1244,14 @@
         }
         content += esc(line.slice(cursor));
       }
-      return `<div class="${cls}" data-line="${ln}"><span class="src-ln">${ln}</span><span>${content}</span></div>`;
+      let gutter = '';
+      if (hits && Object.hasOwn(hits, ln)) {
+        cls += hits[ln] > 0 ? ' cov-hit' : ' cov-miss';
+        gutter = ` title="${hits[ln] > 0 ? `ran ${hits[ln]} time${hits[ln] === 1 ? '' : 's'} in the tests` : 'did not run in the tests'}"`;
+      }
+      return `<div class="${cls}" data-line="${ln}"><span class="src-ln"${gutter}>${ln}</span><span>${content}</span></div>`;
     }).join('');
-    el.innerHTML = html;
+    el.innerHTML = (hits ? `<div class="src-legend">${COV_LEGEND}</div>` : '') + html;
     el.querySelectorAll('.source-token').forEach((token) => {
       token.addEventListener('click', () => selectLocal(Number(token.dataset.offset)));
     });
@@ -973,33 +1286,217 @@
         <div class="muted">${esc(t.file)}:${t.start_line} · ${esc(t.signature)}</div>
       </div>`).join('');
 
-    const visible = types.slice(0, 28);
-    const idSet = new Set(visible.map((t) => t.id));
-    const cols = 3, boxW = 190, boxH = 44, gapX = 36, gapY = 24;
-    const svgW = Math.max(660, cols * (boxW + gapX) + 40);
-    const rows = Math.ceil(visible.length / cols);
-    const svgH = Math.max(220, rows * (boxH + gapY) + 40);
-    const pos = new Map();
-    visible.forEach((t, i) => {
-      pos.set(t.id, { x: 20 + (i % cols) * (boxW + gapX), y: 20 + Math.floor(i / cols) * (boxH + gapY), t });
-    });
-    let svg = '';
+    // types with relations first, so that the limit leaves out lone ones
+    const shownKinds = { field_contains: 'contains', variant_contains: 'contains', trait_impl: 'implements' };
+    const typeIds = new Set(types.map((t) => t.id));
+    const related = new Set();
     for (const e of g.type_edges) {
-      if (!idSet.has(e.from) || !idSet.has(e.to)) continue;
-      if (e.kind !== 'field_contains' && e.kind !== 'variant_contains' && e.kind !== 'trait_impl') continue;
-      const a = pos.get(e.from), b = pos.get(e.to);
-      const stroke = e.kind === 'trait_impl' ? '#bc8cffaa' : '#58a6ff88';
-      const dash = e.kind === 'trait_impl' ? 'stroke-dasharray="4,3"' : '';
-      svg += `<line x1="${a.x + boxW/2}" y1="${a.y + boxH/2}" x2="${b.x + boxW/2}" y2="${b.y + boxH/2}" stroke="${stroke}" stroke-width="1.3" ${dash}/>`;
+      if (shownKinds[e.kind] && typeIds.has(e.from) && typeIds.has(e.to)) { related.add(e.from); related.add(e.to); }
     }
-    for (const { x, y, t } of pos.values()) {
+    const TYPE_LIMIT = 60;
+    const visible = [...types.filter((t) => related.has(t.id)), ...types.filter((t) => !related.has(t.id))].slice(0, TYPE_LIMIT);
+    const idSet = new Set(visible.map((t) => t.id));
+    const boxW = 190, boxH = 44;
+    const edges = [];
+    const seen = new Set();
+    for (const e of g.type_edges) {
+      const kind = shownKinds[e.kind];
+      if (!kind || !idSet.has(e.from) || !idSet.has(e.to)) continue;
+      const key = `${e.from}\u0000${e.to}\u0000${kind}`;
+      if (seen.has(key)) { edges.find((x) => x.key === key).labels.push(e.label); continue; }
+      seen.add(key);
+      edges.push({ from: e.from, to: e.to, kind, key, labels: [e.label] });
+    }
+    const layout = layeredLayout(visible.map((t) => ({ id: t.id, w: boxW, h: boxH })), edges, { maxRow: 6 });
+    state.typesLayout = layout;
+    const byId = new Map(visible.map((t) => [t.id, t]));
+    let svg = '';
+    const edgeTip = (e) => (e.kind === 'implements'
+      ? `${byId.get(e.from).name} implements ${byId.get(e.to).name}`
+      : `${byId.get(e.from).name} contains ${byId.get(e.to).name} (${e.labels.join(', ')})`);
+    for (const route of layout.routes) {
+      const e = route.edge;
+      svg += `<g class="rel-edge ${e.kind}" data-from="${esc(e.from)}" data-to="${esc(e.to)}"><title>${esc(edgeTip(e))}</title>`
+        + `<path d="${routePath(route.points)}" marker-end="url(#rel-arrow-${e.kind})"/></g>`;
+    }
+    for (const e of layout.loops) {
+      const b = layout.pos.get(e.from);
+      svg += `<g class="rel-edge ${e.kind}"><title>${esc(edgeTip(e))}</title>`
+        + `<path d="${loopPath(b)}" marker-end="url(#rel-arrow-${e.kind})"/></g>`;
+    }
+    for (const t of visible) {
+      const { x, y } = layout.pos.get(t.id);
       const stroke = t.kind === 'trait' ? '#bc8cff' : t.needs_drop ? '#d29922' : '#30363d';
-      svg += `<g class="node-box"><rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="6" fill="#161b22" stroke="${stroke}" stroke-width="1.4"/>
+      svg += `<g class="node-box" data-type="${esc(t.id)}"><title>${esc(`${t.qualified}\n${t.signature}`)}</title><rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="6" fill="#161b22" stroke="${stroke}" stroke-width="1.4"/>
         <text x="${x+8}" y="${y+18}" fill="#e6edf3" font-size="11" font-family="ui-monospace,monospace">${esc(t.name.slice(0, 24))}</text>
         <text x="${x+8}" y="${y+34}" fill="#8b949e" font-size="10">${esc(t.kind)}${t.is_copy ? ' · copy' : ''}${t.needs_drop ? ' · drop' : ''}</text></g>`;
     }
-    $('type-limit').textContent = types.length > visible.length ? `Diagram shows ${visible.length} of ${types.length}. Filter to see specific types.` : '';
-    $('types-svg-host').innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">${svg}</svg>`;
+    $('type-limit').textContent = types.length > visible.length ? `Diagram shows ${visible.length} of ${types.length}, those with relations first. Filter to see specific types.` : '';
+    $('types-svg-host').innerHTML = `<svg width="${layout.width}" height="${Math.max(220, layout.height)}" viewBox="0 0 ${layout.width} ${Math.max(220, layout.height)}">
+      <defs>${relMarker('implements')}${relMarker('contains')}</defs>${svg}</svg>`;
+  }
+
+  const relMarker = (kind) => `<marker id="rel-arrow-${kind}" class="rel-arrow ${kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10z"/></marker>`;
+
+  // --- Layered diagrams ---------------------------------------------------------------------
+  /**
+   * Places boxes in rows so that every edge runs from a row to a lower one and passes other
+   * rows in a lane of its own: no line crosses a box it does not start or end at.
+   *
+   * `nodes` are `{ id, w, h }`; `edges` are `{ from, to }` and may form cycles (the edges that
+   * close one are drawn upwards). Returns `pos` (id to `{ x, y, w, h }`), `routes`
+   * (`{ edge, points, up }`, the points from the edge's start to its end), `loops` (edges
+   * from a box to itself), `width` and `height`. Boxes with no edge go in rows at the bottom.
+   */
+  function layeredLayout(nodes, edges, { gapX = 30, gapY = 46, pad = 20, lane = 16, maxRow = Infinity } = {}) {
+    const ids = new Set(nodes.map((n) => n.id));
+    const loops = edges.filter((e) => e.from === e.to && ids.has(e.from));
+    const real = edges.filter((e) => e.from !== e.to && ids.has(e.from) && ids.has(e.to));
+    const out = new Map(nodes.map((n) => [n.id, []]));
+    for (const e of real) out.get(e.from).push(e);
+    // edges that close a cycle, found depth-first in the order the nodes are given
+    const up = new Set();
+    const mark = new Map();
+    for (const n of nodes) {
+      if (mark.has(n.id)) continue;
+      const stack = [[n.id, 0]];
+      mark.set(n.id, 1);
+      while (stack.length) {
+        const top = stack[stack.length - 1];
+        const e = out.get(top[0])[top[1]++];
+        if (!e) { mark.set(top[0], 2); stack.pop(); continue; }
+        if (mark.get(e.to) === 1) up.add(e);
+        else if (!mark.has(e.to)) { mark.set(e.to, 1); stack.push([e.to, 0]); }
+      }
+    }
+    const links = real.map((e) => (up.has(e) ? { a: e.to, b: e.from, edge: e, up: true } : { a: e.from, b: e.to, edge: e, up: false }));
+    // each node one row below the lowest node that leads to it
+    const row = new Map(nodes.map((n) => [n.id, 0]));
+    const waiting = new Map(nodes.map((n) => [n.id, 0]));
+    const below = new Map(nodes.map((n) => [n.id, []]));
+    for (const l of links) { waiting.set(l.b, waiting.get(l.b) + 1); below.get(l.a).push(l); }
+    const ready = nodes.filter((n) => !waiting.get(n.id)).map((n) => n.id);
+    for (let i = 0; i < ready.length; i++) {
+      for (const l of below.get(ready[i])) {
+        row.set(l.b, Math.max(row.get(l.b), row.get(ready[i]) + 1));
+        waiting.set(l.b, waiting.get(l.b) - 1);
+        if (!waiting.get(l.b)) ready.push(l.b);
+      }
+    }
+    const linked = new Set(links.flatMap((l) => [l.a, l.b]));
+    // rows of at most `maxRow` boxes: a fuller row is split, and the rows after it move down
+    let rows = [];
+    for (const n of nodes) if (linked.has(n.id)) (rows[row.get(n.id)] ||= []).push({ id: n.id, w: n.w, h: n.h });
+    rows = rows.filter(Boolean).flatMap((r) => {
+      const parts = [];
+      for (let i = 0; i < r.length; i += maxRow) parts.push(r.slice(i, i + maxRow));
+      return parts;
+    });
+    rows.forEach((r, i) => r.forEach((item) => row.set(item.id, i)));
+    // an edge that passes rows takes a lane in each; edges of one kind to the same box share
+    // the lane, so that a box many lead to does not widen every row above it
+    const lanes = new Map();
+    const chains = links.map((l) => {
+      const chain = [];
+      for (let r = row.get(l.a) + 1; r < row.get(l.b); r++) {
+        const key = `${r}\u0000${l.up ? `a${l.a}` : `b${l.b}`}\u0000${l.edge.kind ?? ''}`;
+        let slot = lanes.get(key);
+        if (!slot) {
+          slot = { lane: true, w: lane, h: 0 };
+          lanes.set(key, slot);
+          rows[r].push(slot);
+        }
+        chain.push(slot);
+      }
+      return chain;
+    });
+    // order each row by where its neighbours are, a few times down and up
+    const neighbours = new Map();
+    const tie = (a, b) => { (neighbours.get(a) || neighbours.set(a, []).get(a)).push(b); (neighbours.get(b) || neighbours.set(b, []).get(b)).push(a); };
+    const item = new Map(rows.flat().filter((it) => !it.lane).map((it) => [it.id, it]));
+    links.forEach((l, i) => {
+      const path = [item.get(l.a), ...chains[i], item.get(l.b)];
+      for (let k = 1; k < path.length; k++) tie(path[k - 1], path[k]);
+    });
+    const rowOf = new Map();
+    rows.forEach((r, i) => r.forEach((it, k) => { rowOf.set(it, i); it.order = k; }));
+    const sweep = (r, other) => {
+      for (const it of rows[r]) {
+        const near = (neighbours.get(it) || []).filter((n) => rowOf.get(n) === other);
+        it.bary = near.length ? near.reduce((acc, n) => acc + n.order, 0) / near.length : it.order;
+      }
+      rows[r].sort((a, b) => a.bary - b.bary || a.order - b.order);
+      rows[r].forEach((it, k) => { it.order = k; });
+    };
+    for (let pass = 0; pass < 4; pass++) {
+      for (let r = 1; r < rows.length; r++) sweep(r, r - 1);
+      for (let r = rows.length - 2; r >= 0; r--) sweep(r, r + 1);
+    }
+    // boxes with no edge: rows of their own under the rest
+    const lone = nodes.filter((n) => !linked.has(n.id)).map((n) => ({ id: n.id, w: n.w, h: n.h }));
+    const perRow = Number.isFinite(maxRow) ? maxRow : 4;
+    for (let i = 0; i < lone.length; i += perRow) rows.push(lone.slice(i, i + perRow));
+
+    const rowW = (r) => r.reduce((acc, it) => acc + it.w, 0) + Math.max(0, r.length - 1) * gapX;
+    const width = Math.max(560, pad * 2 + Math.max(0, ...rows.map(rowW)));
+    const pos = new Map();
+    let y = pad;
+    for (const r of rows) {
+      const height = Math.max(0, ...r.map((it) => it.h));
+      let x = (width - rowW(r)) / 2;
+      for (const it of r) {
+        it.x = x; it.y = y; it.bottom = y + height;
+        if (!it.lane) pos.set(it.id, { x, y, w: it.w, h: it.h, bottom: y + height });
+        x += it.w + gapX;
+      }
+      y += height + gapY;
+    }
+    const height = y - gapY + pad;
+    // where each edge leaves and enters a box: spread along its side, in the order of the other ends
+    const ports = (side) => {
+      const at = new Map();
+      links.forEach((l, i) => {
+        const box = side === 'out' ? l.a : l.b;
+        const next = side === 'out' ? (chains[i][0] || item.get(l.b)) : (chains[i][chains[i].length - 1] || item.get(l.a));
+        (at.get(box) || at.set(box, []).get(box)).push({ i, x: next.x + next.w / 2 });
+      });
+      const xs = new Map();
+      for (const [box, list] of at) {
+        const b = pos.get(box);
+        list.sort((p, q) => p.x - q.x).forEach((p, k) => xs.set(p.i, b.x + (b.w * (k + 1)) / (list.length + 1)));
+      }
+      return xs;
+    };
+    const outX = ports('out'), inX = ports('in');
+    const routes = links.map((l, i) => {
+      const a = pos.get(l.a), b = pos.get(l.b);
+      // down the row's height first, so the curve to the next row stays between the rows
+      const points = [[outX.get(i), a.y + a.h], [outX.get(i), a.bottom]];
+      for (const slot of chains[i]) points.push([slot.x + slot.w / 2, slot.y], [slot.x + slot.w / 2, slot.bottom]);
+      points.push([inX.get(i), b.y]);
+      return { edge: l.edge, up: l.up, points: l.up ? points.reverse() : points };
+    });
+    return { pos, routes, loops, width, height };
+  }
+
+  /** The SVG path through the points of a route: straight down a row, curved between rows. */
+  function routePath(points) {
+    let d = `M${points[0][0].toFixed(1)},${points[0][1].toFixed(1)}`;
+    for (let i = 1; i < points.length; i++) {
+      const [x0, y0] = points[i - 1], [x1, y1] = points[i];
+      if (x0 === x1) d += ` L${x1.toFixed(1)},${y1.toFixed(1)}`;
+      else {
+        const mid = ((y0 + y1) / 2).toFixed(1);
+        d += ` C${x0.toFixed(1)},${mid} ${x1.toFixed(1)},${mid} ${x1.toFixed(1)},${y1.toFixed(1)}`;
+      }
+    }
+    return d;
+  }
+
+  /** A small arc at the right side of a box, for an edge from the box to itself. */
+  function loopPath(b) {
+    const x = b.x + b.w;
+    return `M${x},${b.y + b.h * 0.3} C${x + 22},${b.y + b.h * 0.1} ${x + 22},${b.y + b.h * 0.9} ${x},${b.y + b.h * 0.7}`;
   }
 
   // --- 4. Semantic Diff ---------------------------------------------------------------------
@@ -1007,41 +1504,217 @@
     for (const id of ids) $(id).replaceChildren();
   }
 
+  function setDiffError(message) {
+    const box = $('diff-error');
+    const text = message == null ? '' : String(message);
+    box.textContent = text;
+    box.hidden = !text;
+  }
+
+  function setDiffButton(busy) {
+    const button = $('diff-run-btn');
+    button.disabled = busy;
+    button.textContent = busy ? 'Computing…' : 'Compute Semantic Diff';
+  }
+
+  function showDiffStage(stage) {
+    $('diff-status').textContent = stage;
+    if (!state.diffLoading) return;
+    const host = $('diff-changes-wrap');
+    const currentStage = host.querySelector?.('.diff-loading .stage');
+    if (currentStage) currentStage.textContent = stage;
+    else host.innerHTML = `<div class="diff-loading"><span class="stage">${esc(stage)}</span></div>`;
+  }
+
+  function beginDiff(stage) {
+    state.diffLoading = true;
+    setDiffButton(true);
+    setDiffError('');
+    $('diff-status').textContent = stage;
+    $('diff-changes-wrap').innerHTML = `<div class="diff-loading"><span class="stage">${esc(stage)}</span></div>`;
+  }
+
+  function failDiff(message) {
+    state.diff = null;
+    state.diffLoading = false;
+    setDiffButton(false);
+    $('diff-status').textContent = 'Diff failed.';
+    $('diff-changes-wrap').innerHTML = '';
+    setDiffError(message || 'The diff could not be computed.');
+  }
+
+  function diffPollDelay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function startDiffJob(baseRef, runId, current) {
+    const res = await fetch(`/api/diff?base=${encodeURIComponent(baseRef)}&scope=${encodeURIComponent(state.scope)}`, {
+      method: 'POST',
+      headers: { 'X-Ebe-Inspect': '1' },
+    });
+    if (!res.ok) throw await responseError(res);
+    const payload = await res.json();
+    if (res.status !== 202) return payload;
+    const generation = payload.generation;
+    for (;;) {
+      if (runId !== diffRunId || !current()) return null;
+      const statusRes = await fetch(`/api/diff/status?generation=${encodeURIComponent(generation)}`);
+      if (statusRes.status === 202) {
+        const status = await statusRes.json();
+        if (runId !== diffRunId || !current()) return null;
+        if (status.stage) showDiffStage(status.stage);
+        await diffPollDelay(150);
+        continue;
+      }
+      if (!statusRes.ok) throw await responseError(statusRes);
+      return await statusRes.json();
+    }
+  }
+
   async function loadDiff(baseRef) {
+    const requested = String(baseRef ?? '').trim() || 'HEAD~1';
+    state.diffRef = requested;
+    diffRunId++;
+    const runId = diffRunId;
     const current = ticket('diff');
     state.diff = null;
-    clear(['diff-stats', 'diff-changes-wrap', 'diff-blast-wrap', 'diff-clusters', 'diff-source']);
-    $('diff-status').textContent = `Computing diff against ${baseRef}…`;
+    clear(['diff-stats', 'diff-blast-wrap', 'diff-clusters', 'diff-source']);
+    beginDiff(`Computing diff against ${requested}…`);
     try {
-      const diff = await atRevision(`/api/diff?base=${encodeURIComponent(baseRef)}&scope=${state.scope}`);
-      if (!current()) return;
+      if (currentGraphLoad) await currentGraphLoad;
+      if (runId !== diffRunId || !current()) return;
+      if (!state.graph) {
+        throw new Error(state.graphError ? `The workspace graph is unavailable: ${state.graphError}` : 'The workspace graph is not ready yet.');
+      }
+      const diff = await startDiffJob(requested, runId, current);
+      if (!diff || runId !== diffRunId || !current()) return;
       if (diff.head_revision !== state.revision) throw new Error('The saved revision changed. Run the diff again.');
       state.diff = diff;
       const review = JSON.stringify([diff.base_commit, diff.head_revision, diff.scope, diff.symbol_changes]);
       if (state.reviewKey !== review) state.reviewedClusters.clear();
       state.reviewKey = review;
-      $('diff-status').textContent = `${diff.base_ref} (${diff.base_commit.slice(0, 12)}) → saved revision ${diff.head_revision}. Impact follows resolved static calls · ${diff.unresolved_calls} indirect or trait-dispatch sites across both snapshots.`;
+      const commit = diff.base_commit ? String(diff.base_commit).slice(0, 12) : diff.base_ref || 'base';
+      $('diff-status').textContent = `${diff.base_ref} (${commit}) → saved revision ${diff.head_revision}. Impact follows direct calls and calls through traits · ${diff.unresolved_calls} indirect call sites (closures, function pointers) across both snapshots are not followed.`;
       renderDiff();
     } catch (err) {
-      if (current()) $('diff-status').textContent = err.message;
+      if (runId === diffRunId && current()) failDiff(err.message);
+    } finally {
+      if (runId === diffRunId) {
+        state.diffLoading = false;
+        setDiffButton(false);
+      }
     }
   }
 
-  async function openChange(change, diff) {
-    if (change.change !== 'removed') {
-      selectCallSymbol(change.id);
-      switchTab('calls');
-      return;
+  /**
+   * The lines of `a` and `b` side by side: rows of `{ left, right, changed }`, where `left`
+   * and `right` are indices into `a` and `b`, or null where a side has no line.
+   */
+  function diffLines(a, b) {
+    let head = 0;
+    while (head < a.length && head < b.length && a[head] === b[head]) head++;
+    let tail = 0;
+    while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+    const n = a.length - head - tail, m = b.length - head - tail;
+    const ops = [];
+    for (let i = 0; i < head; i++) ops.push(['same', i, i]);
+    if (n * m > 4e6) {
+      // too long to align line by line: everything between the equal ends is shown as changed
+      for (let i = 0; i < n; i++) ops.push(['del', head + i, null]);
+      for (let j = 0; j < m; j++) ops.push(['add', null, head + j]);
+    } else {
+      // longest common subsequence of the middle
+      const lcs = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          lcs[i][j] = a[head + i] === b[head + j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+        }
+      }
+      let i = 0, j = 0;
+      while (i < n || j < m) {
+        if (i < n && j < m && a[head + i] === b[head + j]) ops.push(['same', head + i++, head + j++]);
+        else if (j < m && (i === n || lcs[i][j + 1] >= lcs[i + 1][j])) ops.push(['add', null, head + j++]);
+        else ops.push(['del', head + i++, null]);
+      }
     }
+    for (let k = 0; k < tail; k++) ops.push(['same', a.length - tail + k, b.length - tail + k]);
+    // a run of removed and added lines becomes rows that pair them, the old beside the new
+    const rows = [];
+    for (let k = 0; k < ops.length;) {
+      if (ops[k][0] === 'same') { rows.push({ left: ops[k][1], right: ops[k][2], changed: false }); k++; continue; }
+      const dels = [], adds = [];
+      while (k < ops.length && ops[k][0] !== 'same') { (ops[k][0] === 'del' ? dels : adds).push(ops[k][0] === 'del' ? ops[k][1] : ops[k][2]); k++; }
+      for (let r = 0; r < Math.max(dels.length, adds.length); r++) rows.push({ left: dels[r] ?? null, right: adds[r] ?? null, changed: true });
+    }
+    return rows;
+  }
+
+  /** Why the diff counts `change` as changed, as far as the diff knows. */
+  function changeReasons(change, differing) {
+    const reasons = [];
+    if (change.old_signature && change.new_signature && change.old_signature !== change.new_signature) {
+      reasons.push(`Signature: <code>${esc(change.old_signature)}</code> → <code>${esc(change.new_signature)}</code>`);
+    }
+    if (change.added_calls?.length) reasons.push(`Now calls or uses ${change.added_calls.map((c) => `<code>${esc(c)}</code>`).join(', ')}`);
+    if (change.removed_calls?.length) reasons.push(`No longer calls or uses ${change.removed_calls.map((c) => `<code>${esc(c)}</code>`).join(', ')}`);
+    if (change.complexity_delta && change.change !== 'added' && change.change !== 'removed') {
+      reasons.push(`Complexity ${change.complexity_delta > 0 ? '+' : ''}${change.complexity_delta}`);
+    }
+    if (change.added_unchecked) reasons.push('Adds unchecked code');
+    if (differing === 0 && (change.change === 'behavior_changed' || change.change === 'signature_changed')) {
+      reasons.push('The text of the declaration is the same on both sides: what it compiles to changed because something it refers to did (a type, a constant, the signature of a callee)');
+    }
+    return reasons;
+  }
+
+  /** Shows what changed in `change`: the declaration at the base beside the working tree's. */
+  async function openChange(change, diff) {
+    if (!change) return;
     const current = ticket('diff-source');
     const host = $('diff-source');
-    host.textContent = `Loading ${change.file} from ${diff.base_commit.slice(0, 12)}…`;
+    const commit = diff.base_commit || '';
+    // a diff made by an older server has no ranges: the line it names, on the side it is from
+    const only = { file: change.file, start_line: change.line, end_line: change.line };
+    const base = change.base || (change.change === 'removed' ? only : null);
+    const head = change.head || (change.change !== 'removed' && !change.base ? only : null);
+    state.diffChange = change.id;
+    host.innerHTML = `<p class="muted">Loading ${esc(change.qualified)}…</p>`;
     try {
-      const url = `/api/source?file=${encodeURIComponent(change.file)}&base_commit=${encodeURIComponent(diff.base_commit)}`;
-      const { contents } = await api(url);
+      const [baseText, headText] = await Promise.all([
+        base ? api(`/api/source?file=${encodeURIComponent(base.file)}&base_commit=${encodeURIComponent(commit)}`).then((r) => r.contents) : null,
+        head ? getSource(head.file) : null,
+      ]);
       if (!current() || state.diff !== diff) return;
-      host.innerHTML = `<h3>${esc(change.file)} at ${esc(diff.base_commit.slice(0, 12))}</h3><div class="source-view"></div>`;
-      renderSource(host.lastElementChild, contents, change.line, change.line);
+      const cut = (text, range) => (text === null ? [] : text.split('\n').slice(range.start_line - 1, range.end_line));
+      const a = cut(baseText, base), b = cut(headText, head);
+      const rows = base && head ? diffLines(a, b)
+        : base ? a.map((_, i) => ({ left: i, right: null, changed: true }))
+        : b.map((_, i) => ({ left: null, right: i, changed: true }));
+      const differing = rows.filter((r) => r.changed).length;
+      const hits = head && covOn() ? state.coverage.file_lines?.[head.file] : null;
+      const cell = (lines, index, range, side) => {
+        if (index === null) return '<td class="diff-ln"></td><td class="diff-none"></td>';
+        const ln = range.start_line + index;
+        let cov = '';
+        if (side === 'head' && hits && Object.hasOwn(hits, ln)) cov = hits[ln] > 0 ? ' cov-hit' : ' cov-miss';
+        return `<td class="diff-ln${cov}">${ln}</td><td class="diff-text" data-side="${side}" data-line="${ln}">${esc(lines[index])}</td>`;
+      };
+      const body = rows.map((r) => `<tr class="${r.changed ? 'diff-changed' : ''}${r.changed && r.left !== null ? ' has-del' : ''}${r.changed && r.right !== null ? ' has-add' : ''}">`
+        + `${cell(a, r.left, base, 'base')}${cell(b, r.right, head, 'head')}</tr>`).join('');
+      const where = (range) => `${esc(range.file)}:${range.start_line}–${range.end_line}`;
+      const reasons = changeReasons(change, base && head ? differing : null);
+      const inGraph = symMap().has(change.id);
+      host.innerHTML = `<div class="card-header" style="margin-top:16px"><h3><code>${esc(change.qualified)}</code> <span class="badge">${esc(change.change)}</span></h3>`
+        + `<div class="links">${inGraph ? '<button type="button" class="btn" id="diff-open-call">Open in Call Explorer</button>' : ''}${head ? editorLinks(head.file, head.start_line) : ''}</div></div>`
+        + `<p class="muted">${base && head ? `${differing} of ${rows.length} lines differ.` : base ? 'Removed: the working tree does not have it.' : 'Added: the base does not have it.'}`
+        + `${hits ? ` ${COV_LEGEND}` : ''}</p>`
+        + (reasons.length ? `<ul class="diff-reasons">${reasons.map((r) => `<li>${r}</li>`).join('')}</ul>` : '')
+        + `<div class="diff-wrap"><table class="diff-table"><colgroup><col class="ln"/><col/><col class="ln"/><col/></colgroup><thead><tr>`
+        + `<th colspan="2">${base ? `Base ${esc(commit.slice(0, 12))} · ${where(base)}` : `Not in base ${esc(commit.slice(0, 12))}`}</th>`
+        + `<th colspan="2">${head ? `Working tree · ${where(head)}` : 'Not in the working tree'}</th>`
+        + `</tr></thead><tbody>${body}</tbody></table></div>`;
+      if (inGraph) $('diff-open-call').addEventListener('click', () => { selectCallSymbol(change.id); switchTab('calls'); });
+      host.scrollIntoView?.({ block: 'nearest' });
     } catch (err) {
       if (current() && state.diff === diff) host.textContent = err.message;
     }
@@ -1060,7 +1733,7 @@
       <div class="stat ${d.new_violations.length ? 'danger' : 'ok'}"><div class="k">New Violations</div><div class="v">${d.new_violations.length}</div></div>
     `;
     const color = { added: 'green', removed: 'red', signature_changed: 'purple', behavior_changed: 'amber', cosmetic_only: '' };
-    $('diff-changes-wrap').innerHTML = `<table><thead><tr><th>Change</th><th>Symbol</th><th>CC Δ</th><th>Calls Δ</th><th>Location</th></tr></thead><tbody>` +
+    $('diff-changes-wrap').innerHTML = `<p class="muted">Click a symbol to see its text at the base beside the working tree's.</p><table><thead><tr><th>Change</th><th>Symbol</th><th>CC Δ</th><th>Calls Δ</th><th>Location</th></tr></thead><tbody>` +
       visible.map((c) => `<tr class="clickable" data-sym="${esc(c.id)}">
         <td><span class="badge ${color[c.change] || ''}">${esc(c.change)}</span></td>
         <td><code>${esc(c.qualified)}</code>${c.added_unchecked ? ' <span class="badge red">+unchecked</span>' : ''}</td>
@@ -1118,6 +1791,7 @@
     setPickerValue($('flow-symbol-input'), symMap().get(symbol), symbol);
     state.flow = null;
     state.slice = null;
+    state.cfgExpanded.clear();
     clear(['cfg-svg-host', 'ownership-wrap', 'flow-source-view', 'flow-locals']);
     $('flow-source-title').textContent = 'Source';
     $('slice-status').textContent = 'Select a local in the source or use a local chip';
@@ -1135,48 +1809,7 @@
     const f = state.flow;
     if (!f) return;
     const current = ticket('flow-source');
-    // Layout CFG blocks in a clean 2-column or topological grid
-    const boxW = 240, boxH = 74, gapX = 48, gapY = 36;
-    const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(f.blocks.length))));
-    const rows = Math.ceil(f.blocks.length / cols);
-    const svgW = Math.max(560, cols * (boxW + gapX) + 40);
-    const svgH = Math.max(240, rows * (boxH + gapY) + 48);
-    const pos = new Map();
-    f.blocks.forEach((b, idx) => {
-      pos.set(b.id, { x: 24 + (idx % cols) * (boxW + gapX), y: 24 + Math.floor(idx / cols) * (boxH + gapY), b });
-    });
-    const sliceBlocks = new Set(state.slice?.blocks || []);
-
-    let edgesSvg = '';
-    for (const e of f.edges) {
-      const a = pos.get(e.from), b = pos.get(e.to);
-      if (!a || !b) continue;
-      const x1 = a.x + boxW / 2, y1 = a.y + boxH;
-      const x2 = b.x + boxW / 2, y2 = b.y;
-      const stroke = e.kind === 'loop_back' ? '#d29922' : e.kind === 'drop_cleanup' ? '#8b949e' : e.kind === 'branch_false' ? '#f85149aa' : '#58a6ffaa';
-      const dash = e.kind === 'drop_cleanup' ? 'stroke-dasharray="4,3"' : '';
-      const ctrlX = e.kind === 'loop_back' ? Math.max(x1, x2) + 60 : (x1 + x2) / 2;
-      edgesSvg += `<path d="M${x1},${y1} Q${ctrlX},${(y1 + y2) / 2} ${x2},${y2}" fill="none" stroke="${stroke}" stroke-width="1.5" ${dash} marker-end="url(#cfg-arrow)"/>`;
-    }
-
-    let nodesSvg = '';
-    for (const { x, y, b } of pos.values()) {
-      const dim = state.slice && !sliceBlocks.has(b.id) ? 'opacity="0.28"' : '';
-      const stroke = b.is_loop_header ? '#d29922' : b.is_diverging ? '#f85149' : b.is_cleanup ? '#8b949e' : '#30363d';
-      const dash = b.is_cleanup ? 'stroke-dasharray="4,3"' : '';
-      const line1 = `bb${b.id} · L${b.start_line}${b.end_line > b.start_line ? '-' + b.end_line : ''}${b.is_loop_header ? ' [loop]' : ''}${b.is_cleanup ? ' [drop]' : ''}`;
-      const line2 = (b.summary[0] || '').slice(0, 32);
-      const line3 = b.terminator.slice(0, 34);
-      nodesSvg += `<g ${dim}>
-        <rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="6" fill="#161b22" stroke="${stroke}" stroke-width="1.5" ${dash}/>
-        <text x="${x + 8}" y="${y + 18}" fill="#58a6ff" font-size="11" font-weight="600" font-family="ui-monospace,monospace">${esc(line1)}</text>
-        <text x="${x + 8}" y="${y + 38}" fill="#e6edf3" font-size="10.5" font-family="ui-monospace,monospace">${esc(line2)}</text>
-        <text x="${x + 8}" y="${y + 58}" fill="#8b949e" font-size="10.5" font-family="ui-monospace,monospace">${esc(line3)}</text>
-      </g>`;
-    }
-    $('cfg-svg-host').innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
-      <defs><marker id="cfg-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ffaa"/></marker></defs>
-      ${edgesSvg}${nodesSvg}</svg>`;
+    renderCfg();
 
     // Ownership timeline
     const oColor = { created: 'green', mutated: 'blue', cloned: 'purple', moved: 'amber', dropped: 'red' };
@@ -1200,10 +1833,80 @@
       const text = await getSource(f.file);
       if (!current() || state.flow !== f) return;
       renderSource($('flow-source-view'), text, f.start_line, f.end_line, state.slice,
-        (offset) => runSlice(f.file, offset), f.local_occurrences);
+        (offset) => runSlice(f.file, offset), f.local_occurrences, f.file);
     } catch (err) {
       if (current() && state.flow === f) $('flow-source-view').textContent = err.message;
     }
+  }
+
+  const CFG_STMTS = 4;
+  const CFG_W = 264;
+  const cfgClip = (text) => (text.length > 38 ? `${text.slice(0, 37)}…` : text);
+
+  /** The lines of a block's box: its statements (the first few unless it is expanded) and how it ends. */
+  function cfgBlockLines(b) {
+    const expanded = state.cfgExpanded.has(b.id);
+    const all = b.summary || [];
+    const shown = expanded || all.length <= CFG_STMTS ? all : all.slice(0, CFG_STMTS - 1);
+    return { shown, hidden: all.length - shown.length, expandable: all.length > CFG_STMTS, expanded };
+  }
+
+  /** The control-flow graph in rows that follow the flow: branches side by side, loops back up a lane. */
+  function renderCfg() {
+    const f = state.flow;
+    if (!f) return;
+    const sliceBlocks = new Set(state.slice?.blocks || []);
+    const lines = new Map(f.blocks.map((b) => [b.id, cfgBlockLines(b)]));
+    const boxH = (b) => 12 + 16 * (2 + lines.get(b.id).shown.length + (lines.get(b.id).hidden ? 1 : 0));
+    const layout = layeredLayout(f.blocks.map((b) => ({ id: b.id, w: CFG_W, h: boxH(b) })), f.edges, { gapX: 34, gapY: 40 });
+    state.cfgLayout = layout;
+
+    let edgesSvg = '';
+    for (const route of layout.routes) {
+      const e = route.edge;
+      const [lx, ly] = route.points[0];
+      const label = e.kind === 'branch_true' || e.kind === 'branch_false' || e.kind === 'switch_case' ? e.label : '';
+      edgesSvg += `<g class="cfg-edge ${esc(e.kind)}" data-from="${e.from}" data-to="${e.to}"><title>${esc(`bb${e.from} → bb${e.to}${e.label ? ` (${e.label})` : ''}`)}</title>`
+        + `<path d="${routePath(route.points)}" marker-end="url(#cfg-arrow-${esc(e.kind)})"/>`
+        + (label ? `<text class="cfg-edge-label" x="${lx + 4}" y="${ly + (route.up ? -4 : 12)}">${esc(label.slice(0, 14))}</text>` : '') + '</g>';
+    }
+    for (const e of layout.loops) {
+      edgesSvg += `<g class="cfg-edge ${esc(e.kind)}"><title>${esc(`bb${e.from} → bb${e.to}`)}</title><path d="${loopPath(layout.pos.get(e.from))}" marker-end="url(#cfg-arrow-${esc(e.kind)})"/></g>`;
+    }
+
+    let nodesSvg = '';
+    for (const b of f.blocks) {
+      const { x, y, h } = layout.pos.get(b.id);
+      const info = lines.get(b.id);
+      const dim = state.slice && !sliceBlocks.has(b.id) ? 'opacity="0.28"' : '';
+      const stroke = b.is_loop_header ? '#d29922' : b.is_diverging ? '#f85149' : b.is_cleanup ? '#8b949e' : '#30363d';
+      const dash = b.is_cleanup ? 'stroke-dasharray="4,3"' : '';
+      const head = `bb${b.id} · L${b.start_line}${b.end_line > b.start_line ? '-' + b.end_line : ''}${b.is_loop_header ? ' [loop]' : ''}${b.is_cleanup ? ' [drop]' : ''}`;
+      // every statement is in the tooltip, whatever the box shows
+      const full = [head, ...(b.summary || []).map((st) => `  ${st}`), `→ ${b.terminator}`].join('\n');
+      let row = 0;
+      const text = (content, cls) => `<text class="${cls}" x="${x + 8}" y="${y + 18 + 16 * row++}">${esc(content)}</text>`;
+      let body = text(head, 'cfg-head');
+      for (const st of info.shown) body += text(cfgClip(st), 'cfg-stmt');
+      if (info.hidden) body += text(`+${info.hidden} more statement${info.hidden === 1 ? '' : 's'} · click to show`, 'cfg-more');
+      body += text(cfgClip(b.terminator), 'cfg-term');
+      nodesSvg += `<g class="cfg-block${info.expandable ? ' expandable' : ''}" data-block="${b.id}" ${dim}><title>${esc(full)}</title>`
+        + `<rect x="${x}" y="${y}" width="${CFG_W}" height="${h}" rx="6" fill="#161b22" stroke="${stroke}" stroke-width="1.5" ${dash}/>${body}</g>`;
+    }
+    const kinds = ['fallthrough', 'branch_true', 'branch_false', 'switch_case', 'loop_back', 'drop_cleanup'];
+    const svgH = Math.max(240, layout.height);
+    $('cfg-svg-host').innerHTML = `<svg width="${layout.width}" height="${svgH}" viewBox="0 0 ${layout.width} ${svgH}">
+      <defs>${kinds.map((k) => `<marker id="cfg-arrow-${k}" class="cfg-arrow ${k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z"/></marker>`).join('')}</defs>
+      ${edgesSvg}${nodesSvg}</svg>`;
+    $('cfg-svg-host').querySelectorAll('.cfg-block.expandable').forEach((el) => {
+      activate(el, () => toggleCfgBlock(Number(el.dataset.block)), `Block ${el.dataset.block}: show or hide its statements`);
+    });
+  }
+
+  function toggleCfgBlock(id) {
+    if (state.cfgExpanded.has(id)) state.cfgExpanded.delete(id);
+    else state.cfgExpanded.add(id);
+    renderCfg();
   }
 
   async function runSlice(file, offset) {
@@ -1243,28 +1946,63 @@
       $('errors-table-wrap').innerHTML = '';
       return;
     }
-    const cols = 3, boxW = 200, boxH = 44, gapX = 40, gapY = 24;
-    const svgW = Math.max(660, cols * (boxW + gapX) + 40);
-    const svgH = Math.max(200, Math.ceil(ef.nodes.length / cols) * (boxH + gapY) + 40);
-    const pos = new Map();
-    ef.nodes.forEach((n, i) => pos.set(n.symbol_id, { x: 20 + (i % cols) * (boxW + gapX), y: 20 + Math.floor(i / cols) * (boxH + gapY), n }));
+    renderErrorFlow();
+  }
+
+  const ERROR_NODE_LIMIT = 40;
+  const ERROR_ROW_LIMIT = 400;
+  /** The functions an error passes through, each edge from the function that returns it to the one that receives it. */
+  function renderErrorFlow() {
+    const ef = state.errors;
+    if (!ef) return;
+    const boxW = 200, boxH = 44;
+    // functions that pass errors on first, so that the limit leaves out the ones nothing leads to
+    const between = ef.edges.filter((e) => e.from !== e.to);
+    const linked = new Set(between.flatMap((e) => [e.from, e.to]));
+    const shown = [...ef.nodes.filter((n) => linked.has(n.symbol_id)), ...ef.nodes.filter((n) => !linked.has(n.symbol_id))].slice(0, ERROR_NODE_LIMIT);
+    const ids = new Set(shown.map((n) => n.symbol_id));
+    const edges = [];
+    const byKey = new Map();
+    for (const e of between) {
+      if (!ids.has(e.from) || !ids.has(e.to)) continue;
+      const key = `${e.from}\u0000${e.to}\u0000${e.kind}`;
+      if (byKey.has(key)) { byKey.get(key).lines.push(e.line); continue; }
+      const edge = { from: e.from, to: e.to, kind: e.kind, error_type: e.error_type, into: e.into, lines: [e.line] };
+      byKey.set(key, edge);
+      edges.push(edge);
+    }
+    const layout = layeredLayout(shown.map((n) => ({ id: n.symbol_id, w: boxW, h: boxH })), edges, { maxRow: 6 });
+    state.errorsLayout = layout;
+    const name = new Map(ef.nodes.map((n) => [n.symbol_id, n.qualified]));
     let svg = '';
-    for (const e of ef.edges) {
-      if (e.from === e.to) continue;
-      const a = pos.get(e.from), b = pos.get(e.to);
-      if (!a || !b) continue;
-      const stroke = e.kind === 'propagates' ? '#f85149' : e.kind === 'handles' ? '#3fb950' : '#d29922';
-      svg += `<line x1="${a.x + boxW/2}" y1="${a.y + boxH/2}" x2="${b.x + boxW/2}" y2="${b.y + boxH/2}" stroke="${stroke}" stroke-width="1.6"/>`;
+    for (const route of layout.routes) {
+      const e = route.edge;
+      const tip = `${name.get(e.to)} ${e.kind} ${e.error_type} from ${name.get(e.from)}${e.into ? `, wrapped in ${e.into}` : ''} (line ${e.lines.join(', ')})`;
+      svg += `<g class="err-edge ${esc(e.kind)}" data-from="${esc(e.from)}" data-to="${esc(e.to)}"><title>${esc(tip)}</title>`
+        + `<path d="${routePath(route.points)}" marker-end="url(#err-arrow-${esc(e.kind)})"/></g>`;
     }
-    for (const { x, y, n } of pos.values()) {
-      svg += `<g class="node-box" data-sym="${esc(n.symbol_id)}">
+    for (const n of shown) {
+      const { x, y } = layout.pos.get(n.symbol_id);
+      svg += `<g class="node-box" data-sym="${esc(n.symbol_id)}"><title>${esc(`${n.qualified}\n${n.file}:${n.line}\n${n.error_type === 'handled' ? 'returns no error: what reaches it stops here' : `returns ${n.error_type}`}`)}</title>
         <rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="6" fill="#161b22" stroke="#bc8cff" stroke-width="1.4"/>
-        <text x="${x+8}" y="${y+18}" fill="#e6edf3" font-size="11" font-family="ui-monospace,monospace">${esc(n.qualified.slice(0, 24))}</text>
-        <text x="${x+8}" y="${y+34}" fill="#f85149" font-size="10">${esc(n.error_type.slice(0, 28))}</text></g>`;
+        <text x="${x+8}" y="${y+18}" fill="#e6edf3" font-size="11" font-family="ui-monospace,monospace">${esc(n.qualified.slice(0, 26))}</text>
+        ${n.error_type === 'handled'
+          ? `<text x="${x+8}" y="${y+34}" fill="#8b949e" font-size="10">returns no error</text>`
+          : `<text x="${x+8}" y="${y+34}" fill="#f85149" font-size="10">${esc(n.error_type.slice(0, 30))}</text>`}</g>`;
     }
-    $('errors-svg-host').innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">${svg}</svg>`;
-    $('errors-table-wrap').innerHTML = `<table><thead><tr><th>Kind</th><th>From</th><th>To</th><th>Error Type</th><th>Line</th></tr></thead><tbody>` +
-      ef.edges.map((e) => `<tr><td><span class="badge ${e.kind === 'propagates' ? 'red' : e.kind === 'handles' ? 'green' : 'amber'}">${esc(e.kind)}</span></td><td><code>${esc(e.from)}</code></td><td><code>${esc(e.to)}</code></td><td>${esc(e.error_type)}</td><td>L${e.line}</td></tr>`).join('') + `</tbody></table>`;
+    const kinds = ['propagates', 'handles', 'discards', 'unresolved', 'constructs'];
+    const svgH = Math.max(200, layout.height);
+    $('errors-limit').textContent = ef.nodes.length > shown.length
+      ? `Diagram shows ${shown.length} of ${ef.nodes.length} functions, those that pass errors on first; the table below lists the rest.` : '';
+    $('errors-svg-host').innerHTML = `<svg width="${layout.width}" height="${svgH}" viewBox="0 0 ${layout.width} ${svgH}">
+      <defs>${kinds.map((k) => `<marker id="err-arrow-${k}" class="err-arrow ${k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10z"/></marker>`).join('')}</defs>${svg}</svg>`;
+    $('errors-svg-host').querySelectorAll('[data-sym]').forEach((el) => {
+      if (symMap().has(el.dataset.sym)) activate(el, () => { selectCallSymbol(el.dataset.sym); switchTab('calls'); }, name.get(el.dataset.sym));
+    });
+    const rows = ef.edges.slice(0, ERROR_ROW_LIMIT);
+    $('errors-table-wrap').innerHTML = (ef.edges.length > rows.length ? `<p class="muted">Showing ${rows.length} of ${ef.edges.length} rows. Narrow the scope to see the rest.</p>` : '')
+      + `<table><thead><tr><th>Kind</th><th>From</th><th>To</th><th>Error Type</th><th>Line</th></tr></thead><tbody>` +
+      rows.map((e) => `<tr><td><span class="badge ${e.kind === 'propagates' ? 'red' : e.kind === 'handles' ? 'green' : 'amber'}">${esc(e.kind)}</span></td><td><code>${esc(e.from)}</code></td><td><code>${esc(e.to)}</code></td><td>${esc(e.error_type)}${e.into ? ` → ${esc(e.into)}` : ''}</td><td>L${e.line}</td></tr>`).join('') + `</tbody></table>`;
   }
 
   // --- 6. Runtime Trace & Coverage ----------------------------------------------------------
@@ -1639,7 +2377,23 @@
     if (state.coverageError) {
       $('coverage-summary').textContent = state.coverageError;
     } else if (cov && cov.total_lines) {
-      $('coverage-summary').innerHTML = `<p><strong>${cov.covered_lines}/${cov.total_lines}</strong> lines covered (${((cov.covered_lines*100)/cov.total_lines).toFixed(1)}%)</p>`;
+      // per file, with the lines that did not run, as `ebe test --coverage` prints them
+      const files = Object.entries(cov.file_lines || {}).map(([file, lines]) => {
+        const missed = Object.entries(lines).filter(([, hits]) => !hits).map(([line]) => Number(line)).sort((a, b) => a - b);
+        const ranges = [];
+        for (const line of missed) {
+          const last = ranges[ranges.length - 1];
+          if (last && last[1] === line - 1) last[1] = line;
+          else ranges.push([line, line]);
+        }
+        const total = Object.keys(lines).length;
+        return { file, c: { hit: total - missed.length, total }, missed: ranges.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(', ') };
+      }).filter((f) => f.c.total).sort((a, b) => a.c.hit / a.c.total - b.c.hit / b.c.total || cmp(a.file, b.file));
+      $('coverage-summary').innerHTML = `<p><strong>${cov.covered_lines}/${cov.total_lines}</strong> lines covered (${((cov.covered_lines*100)/cov.total_lines).toFixed(1)}%). `
+        + `Source panes mark each line, and the Architecture tab has coverage per package and function${$('coverage-toggle').checked ? '' : ' (tick Coverage in the header)'}.</p>`
+        + `<div class="table-wrap"><table><thead><tr><th>File</th><th>Cov</th><th>Lines</th><th>Missed lines</th></tr></thead><tbody>`
+        + files.map((f) => `<tr><td><code>${esc(f.file)}</code></td>${covCell(f.c)}<td>${f.c.hit}/${f.c.total}</td><td class="muted missed-lines" title="${esc(f.missed)}">${esc(f.missed.length > 60 ? `${f.missed.slice(0, 58)}…` : f.missed)}</td></tr>`).join('')
+        + '</tbody></table></div>';
     } else {
       $('coverage-summary').innerHTML = `<p class="muted">Pass <code>--coverage &lt;dir-or-lcov&gt;</code> to overlay test coverage.</p>`;
     }
@@ -1655,14 +2409,33 @@
     }
     $('sequence-wrap').innerHTML = `<table><thead><tr><th>From</th><th>To</th><th>Function</th><th>Count</th><th>Total</th></tr></thead><tbody>` +
       t.sequence.map((s) => `<tr><td><code>${esc(pkgLabel(s.from_package))}</code></td><td><code>${esc(pkgLabel(s.to_package))}</code></td><td><code>${esc(s.name)}</code></td><td>${fmtCount(s.count)}</td><td>${fmtNs(s.total_ns)}</td></tr>`).join('') + `</tbody></table>`;
-    $('dynamic-edges-wrap').innerHTML = `<p>Showing ${Math.min(40, t.dynamic_edges.length)} of ${t.dynamic_edges.length} dynamic edges</p><table><thead><tr><th>Caller</th><th>Callee</th><th>Calls</th><th>Time</th></tr></thead><tbody>` +
-      t.dynamic_edges.slice(0, 40).map((e) => `<tr><td><code>${esc(e.from)}</code></td><td><code>${esc(e.to)}</code></td><td>${fmtCount(e.calls)}</td><td>${fmtNs(e.total_ns)}</td></tr>`).join('') + `</tbody></table>`;
+    const TIME_TIP = 'Time inside the calls of the edge, summed over the threads. A call inside another call of the same edge (recursion) is counted once, in the outer one.';
+    $('dynamic-edges-wrap').innerHTML = `<p>Showing ${Math.min(40, t.dynamic_edges.length)} of ${t.dynamic_edges.length} dynamic edges</p><table><thead><tr><th>Caller</th><th>Callee</th><th>Calls</th><th title="${TIME_TIP}">Inclusive</th></tr></thead><tbody>` +
+      t.dynamic_edges.slice(0, 40).map((e) => `<tr><td><code title="${esc(e.from)}">${esc(traceName(e.from))}</code></td><td><code title="${esc(e.to)}">${esc(traceName(e.to))}</code></td><td>${fmtCount(e.calls)}</td><td>${fmtNs(e.total_ns)}</td></tr>`).join('') + `</tbody></table>`;
+  }
+
+  /**
+   * The name of the traced function with the linker symbol `symbol`: its package and its name
+   * as the trace's map has it. A symbol the map lacks is shown without its mangling.
+   */
+  function traceName(symbol) {
+    if (trace.fnBySymbolFor !== state.trace) {
+      trace.fnBySymbol = new Map((state.trace?.functions || []).map((f) => [f.symbol_id, f]));
+      trace.fnBySymbolFor = state.trace;
+    }
+    const f = trace.fnBySymbol.get(symbol);
+    if (f) return `${pkgPrefix(f.package)}${f.name}`;
+    const mangled = /^_E\d+_\d+_(.+?)(?:_[0-9a-f]{16})?$/.exec(symbol);
+    return mangled ? mangled[1] : symbol;
   }
 
   // Functions table
   const FN_COLUMNS = [
-    ['name', 'Function', false], ['package', 'Package', false], ['calls', 'Calls', true],
-    ['self_ns', 'Self', true], ['inclusive_ns', 'Inclusive', true], ['max_ns', 'Longest', true],
+    ['name', 'Function', false, 'A method has its type, and its trait when it is of an impl; a generic function its type arguments'],
+    ['package', 'Package', false, ''], ['calls', 'Calls', true, ''],
+    ['self_ns', 'Self', true, 'Time in the function and not in the traced functions it called, by the clock: a function that waits (a join, a sleep, a lock) is charged for the wait'],
+    ['inclusive_ns', 'Inclusive', true, 'Time between the function being entered and returning, a recursive call counted once'],
+    ['max_ns', 'Longest', true, 'The longest single call'],
   ];
   function renderFunctions() {
     const fns = state.trace?.functions || [];
@@ -1681,8 +2454,8 @@
     });
     const shown = rows.slice(0, 200);
     $('functions-status').textContent = `${shown.length} of ${rows.length}${q ? ' matching' : ''} functions`;
-    $('functions-wrap').innerHTML = `<table><thead><tr>${FN_COLUMNS.map(([k, label, num]) =>
-      `<th data-sort="${k}" class="${num ? 'num' : ''}${k === key ? ' sorted' : ''}" aria-sort="${k === key ? (desc ? 'descending' : 'ascending') : 'none'}">${label}${k === key ? (desc ? ' ▾' : ' ▴') : ''}</th>`).join('')}</tr></thead><tbody>` +
+    $('functions-wrap').innerHTML = `<table><thead><tr>${FN_COLUMNS.map(([k, label, num, tip]) =>
+      `<th data-sort="${k}" title="${esc(tip)}" class="${num ? 'num' : ''}${k === key ? ' sorted' : ''}" aria-sort="${k === key ? (desc ? 'descending' : 'ascending') : 'none'}">${label}${k === key ? (desc ? ' ▾' : ' ▴') : ''}</th>`).join('')}</tr></thead><tbody>` +
       shown.map((f) => `<tr data-index="${f.index}" tabindex="0"><td><code>${esc(f.name)}</code></td><td><code>${esc(pkgLabel(f.package))}</code></td><td class="num">${fmtCount(f.calls)}</td><td class="num">${fmtNs(f.self_ns)}</td><td class="num">${fmtNs(f.inclusive_ns)}</td><td class="num">${fmtNs(f.max_ns)}</td></tr>`).join('') +
       `</tbody></table>`;
   }
@@ -1787,7 +2560,12 @@
     };
     collect(roots, 0, 0);
     const path = trace.flameStack.map((s) => s.name).concat(trace.flameStack.length ? [roots[0].name] : []).filter((n) => n !== null);
-    $('flame-status').textContent = (path.length ? `Zoomed into ${path.join(' › ')} · ` : '') + `${fmtNs(total)} · ${fmtCount(count)} nodes shown; smaller calls are merged.`;
+    // the widths add the time of every thread, so the total can be more than the recording lasts
+    const threads = state.trace?.thread_info?.length || state.trace?.threads?.length || 1;
+    const whole = !trace.flameStack.length && state.trace
+      ? ` summed over ${threads} thread${threads === 1 ? '' : 's'} (the recording lasts ${fmtNs(state.trace.total_ns)})` : '';
+    $('flame-status').textContent = (path.length ? `Zoomed into ${path.join(' › ')} · ` : '')
+      + `${fmtNs(total)} in traced calls${whole} · ${fmtCount(count)} nodes shown; smaller calls are merged.`;
     const { ctx, width } = prepareCanvas(canvas, (maxDepth + 1) * FLAME_ROW + 2);
     const q = $('trace-search').value.trim().toLowerCase();
     const textColor = '#fff';
@@ -2210,73 +2988,114 @@
   }
 
   // --- Bootstrap & Live Reload --------------------------------------------------------------
-  async function loadGraph() {
-    epoch++;
+  function loadGraph() {
+    const startingEpoch = ++epoch;
     const current = ticket('graph');
+    diffRunId++;
     const flowSymbol = state.flow?.symbol_id || $('flow-symbol-input').dataset?.id || $('flow-symbol-input').value;
+    state.graphLoading = true;
+    state.graphError = null;
     state.graph = state.flow = state.diff = state.slice = state.errors = state.coverage = null;
     state.coverageError = '';
     state.sourceCache.clear();
-    clear(['arch-stats', 'analysis-status', 'arch-svg-host', 'arch-detail', 'hotspots-wrap',
+    clear(['arch-stats', 'analysis-status', 'arch-svg-host', 'arch-detail', 'hotspots-wrap', 'hotspots-more', 'arch-legend',
       'call-svg-host', 'call-limit', 'call-symbol-meta', 'call-editor-links', 'call-source-view', 'call-outline-host',
       'types-list', 'type-limit', 'types-svg-host', 'diff-stats', 'diff-changes-wrap',
       'diff-blast-wrap', 'diff-clusters', 'diff-source', 'cfg-svg-host', 'ownership-wrap',
-      'flow-source-view', 'flow-locals', 'errors-svg-host', 'errors-table-wrap', 'search-modal']);
+      'flow-source-view', 'flow-locals', 'errors-svg-host', 'errors-limit', 'errors-table-wrap', 'search-modal']);
+    // a zoom chosen for one scope's map does not fit another's
+    state.archZoom = null;
     $('rev-pill').textContent = 'Refreshing…';
     $('call-source-title').textContent = 'Source';
     $('flow-source-title').textContent = 'Source';
     $('slice-status').textContent = '';
-    $('diff-status').textContent = 'Compute a diff for the current saved revision and scope.';
+    if (state.diffRef) {
+      beginDiff(`Refreshing the workspace for diff against ${state.diffRef}…`);
+    } else {
+      state.diffLoading = false;
+      setDiffButton(false);
+      setDiffError('');
+      $('diff-status').textContent = 'Compute a diff for the current saved revision and scope.';
+    }
     renderCoverage();
-    try {
-      const before = await api('/api/revision');
-      const g = await api(`/api/graph?scope=${state.scope}`);
-      const after = await api('/api/revision');
-      if (!current()) return;
-      if (before.process_id !== after.process_id || after.revision !== g.revision) {
-        $('rev-pill').textContent = 'Workspace changed during refresh';
-        return;
-      }
-      state.graph = g;
-      state.revision = g.revision;
-      state.processId = after.process_id;
-      state.symbolIndex = buildSymbolIndex(g);
-      state.searchIndex = buildSymbolIndex(g, null);
-      state.callOutline = null;
-      renderArch();
-      renderTypes();
-      if (state.callSymbol) {
-        // Keep the focus across edits: the same id, else the same qualified name (an `#n`
-        // suffix can shift), else the entry point with a note.
-        let id = state.callSymbol;
-        if (!symMap().has(id)) {
-          const same = g.symbols.find((s) => s.qualified === state.callQualified && FN_KINDS.includes(s.kind));
-          if (same) id = same.id;
-          else {
-            state.callNotice = `${state.callQualified || id} is not in the saved revision any more, so this shows the entry point.`;
-            id = defaultCallSymbol(g);
+    const run = (async () => {
+      try {
+        const before = await api('/api/revision');
+        const g = await api(`/api/graph?scope=${state.scope}`);
+        const after = await api('/api/revision');
+        if (!current()) return;
+        if (before.process_id !== after.process_id || after.revision !== g.revision) {
+          $('rev-pill').textContent = 'Workspace changed during refresh';
+          return;
+        }
+        state.graph = g;
+        state.revision = g.revision;
+        state.processId = after.process_id;
+        state.symbolIndex = buildSymbolIndex(g);
+        state.searchIndex = buildSymbolIndex(g, null);
+        state.callOutline = null;
+        renderArch();
+        renderTypes();
+        if (state.callSymbol) {
+          // Keep the focus across edits: the same id, else the same qualified name (an `#n`
+          // suffix can shift), else the entry point with a note.
+          let id = state.callSymbol;
+          if (!symMap().has(id)) {
+            const same = g.symbols.find((s) => s.qualified === state.callQualified && FN_KINDS.includes(s.kind));
+            if (same) id = same.id;
+            else {
+              state.callNotice = `${state.callQualified || id} is not in the saved revision any more, so this shows the entry point.`;
+              id = defaultCallSymbol(g);
+            }
+          }
+          if (id) selectCallSymbol(id, { push: false });
+        }
+        if (flowSymbol && g.symbols.some((s) => s.id === flowSymbol)) loadFlow(flowSymbol);
+        if ($('flow-sub-errors').style.display !== 'none') loadErrorFlow();
+      } catch (err) {
+        if (current()) {
+          state.graphError = err.message;
+          $('rev-pill').textContent = `Graph unavailable: ${err.message}`;
+          if (state.diffRef) {
+            diffRunId++;
+            failDiff(`Cannot compute a diff: ${err.message}`);
           }
         }
-        if (id) selectCallSymbol(id, { push: false });
+        return;
       }
-      if (flowSymbol && g.symbols.some((s) => s.id === flowSymbol)) loadFlow(flowSymbol);
-      if ($('flow-sub-errors').style.display !== 'none') loadErrorFlow();
-    } catch (err) {
-      if (current()) $('rev-pill').textContent = `Graph unavailable: ${err.message}`;
-      return;
-    }
-    if (state.hasCoverage) {
-      try {
-        const coverage = await atRevision(`/api/coverage?scope=${state.scope}`);
-        if (!current()) return;
-        state.coverage = coverage;
-      } catch (err) {
-        if (!current()) return;
-        state.coverageError = err.message;
+      if (state.hasCoverage) {
+        try {
+          const coverage = await atRevision(`/api/coverage?scope=${state.scope}`);
+          if (!current()) return;
+          state.coverage = coverage;
+          // shown as soon as it is loaded; the header's toggle turns the marks off
+          if (!state.coverageShown) {
+            state.coverageShown = true;
+            $('coverage-toggle').checked = true;
+          }
+        } catch (err) {
+          if (!current()) return;
+          state.coverageError = err.message;
+        }
+        refreshCoverageViews();
       }
-      renderArch();
-      renderCoverage();
-    }
+      if (current() && state.graph && state.diffRef) loadDiff(state.diffRef);
+    })();
+    currentGraphLoad = run;
+    return run.finally(() => {
+      if (currentGraphLoad === run) currentGraphLoad = null;
+      if (epoch === startingEpoch) state.graphLoading = false;
+    });
+  }
+
+  /** Redraws what shows coverage: the map and its tables, the source panes, the summary. */
+  function refreshCoverageViews() {
+    if (state.graph) renderArch();
+    renderCoverage();
+    if (state.graph && state.callSymbol) selectCallSymbol(state.callSymbol, { push: false });
+    renderFlow();
+    const open = state.diff?.symbol_changes.find((change) => change.id === state.diffChange);
+    if (open && $('diff-source').innerHTML) openChange(open, state.diff);
   }
 
   async function init() {
@@ -2320,10 +3139,66 @@
   // --- Event wiring -------------------------------------------------------------------------
   document.querySelectorAll('.tab').forEach((btn) => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
   $('scope-select').addEventListener('change', (e) => { state.scope = e.target.value; loadGraph(); });
-  $('coverage-toggle').addEventListener('change', renderArch);
+  $('coverage-toggle').addEventListener('change', refreshCoverageViews);
+  // Package map: filter, zoom and pan
+  $('arch-filter').addEventListener('input', (e) => { state.archFilter = e.target.value; renderArch(); });
+  $('arch-filter').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !state.graph) return;
+    const first = state.graph.packages.find((p) => archMatches(state.graph)?.has(p.path));
+    if (first) { selectPackage(first.path); scrollToPackage(first.path); }
+  });
+  $('arch-zoom-in').addEventListener('click', () => setArchZoom(archScale() * 1.25));
+  $('arch-zoom-out').addEventListener('click', () => setArchZoom(archScale() / 1.25));
+  $('arch-zoom-fit').addEventListener('click', () => setArchZoom(null));
+  $('arch-zoom-full').addEventListener('click', () => setArchZoom(1));
+  {
+    const host = $('arch-svg-host');
+    // a pinch, or the wheel with Ctrl or Cmd, zooms at the pointer; a plain wheel scrolls
+    host.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const rect = host.getBoundingClientRect();
+      setArchZoom(archScale() * Math.pow(1.0025, -e.deltaY * (e.deltaMode === 1 ? 30 : 1)), e.clientX - rect.left, e.clientY - rect.top);
+    }, { passive: false });
+    let drag = null;
+    host.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      drag = { x: e.clientX, y: e.clientY, left: host.scrollLeft, top: host.scrollTop, moved: false };
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+      if (!drag.moved) return;
+      host.classList.add('dragging');
+      host.scrollLeft = drag.left - dx;
+      host.scrollTop = drag.top - dy;
+    });
+    window.addEventListener('mouseup', (e) => {
+      const moved = drag?.moved;
+      drag = null;
+      host.classList.remove('dragging');
+      // the click that ends a drag is not a click on a package
+      if (moved && e.target instanceof Node && host.contains(e.target)) host.addEventListener('click', (click) => click.stopPropagation(), { capture: true, once: true });
+    });
+  }
+  const hotAction = (e) => {
+    const th = e.target.closest('th[data-hot-sort]');
+    if (th) return sortHotspots(th.dataset.hotSort);
+    const row = e.target.closest('tr[data-sym]');
+    if (row) { selectCallSymbol(row.dataset.sym); switchTab('calls'); }
+  };
+  $('hotspots-wrap').addEventListener('click', hotAction);
+  $('hotspots-wrap').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); hotAction(e); }
+  });
+  $('hotspots-more').addEventListener('click', (e) => {
+    const more = e.target.closest('[data-hot-more]');
+    if (more) showMoreHotspots(more.dataset.hotMore);
+  });
   createSymbolPicker($('call-symbol-input'), $('call-symbol-list'), (id) => selectCallSymbol(id));
   createSymbolPicker($('flow-symbol-input'), $('flow-symbol-list'), (id) => loadFlow(id));
-  ['call-depth', 'filter-direct', 'filter-trait', 'filter-extern', 'filter-glue', 'filter-indirect', 'filter-hide-tests', 'filter-core'].forEach((id) =>
+  ['call-depth', ...Object.keys(KIND_FILTERS), 'filter-hide-tests', 'filter-core'].forEach((id) =>
     $(id).addEventListener('input', () => {
       renderCallGraph();
       if (state.callView === 'outline') renderOutline();
@@ -2344,6 +3219,11 @@
     $(id).addEventListener('input', renderTypes)
   );
   $('diff-run-btn').addEventListener('click', () => loadDiff($('diff-ref-input').value.trim() || 'HEAD~1'));
+  $('diff-ref-input').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    loadDiff($('diff-ref-input').value.trim() || 'HEAD~1');
+  });
   $('diff-show-cosmetic').addEventListener('change', renderDiff);
   $('flow-load-btn').addEventListener('click', () => loadFlow($('flow-symbol-input').dataset.id || $('flow-symbol-input').value.trim()));
   $('slice-clear-btn').addEventListener('click', () => { ticket('slice'); state.slice = null; $('slice-status').textContent = 'Slice cleared'; renderFlow(); });

@@ -15,7 +15,7 @@ use ebe_mir as mir;
 use ebe_mir::inspect::{body_error_events, cyclomatic_complexity, fallible_error_type, function_flow, slice_local};
 use ebe_mir::mono::needs_drop;
 use ebe_sema::Symbol;
-use ebe_sema::scope::{AdtKind, Env, HeadKey, PackageScope, head_key, is_core_package};
+use ebe_sema::scope::{AdtKind, Env, FnSig, HeadKey, PackageScope, head_key, is_core_package};
 use ebe_sema::ty::{DefId, FileId, Ty};
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,9 @@ pub struct InspectConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectRules {
-    /// Fail `ebe inspect check` if any cycle exists between packages.
+    /// Fail `ebe inspect check` if any cycle exists between packages. The compiler rejects
+    /// import cycles, and packages depend on each other through imports only, so this can
+    /// report nothing in a project that builds: it is read so that manifests with it load.
     #[serde(default)]
     pub no_package_cycles: bool,
     /// Fail `ebe inspect check` if any function exceeds this cyclomatic complexity.
@@ -42,11 +44,33 @@ pub struct InspectRules {
     /// Forbidden package dependency rules (`[[inspect.rules.deny]]`).
     #[serde(default)]
     pub deny: Vec<DenyRule>,
+    /// Fail `ebe inspect check` if a struct has more bytes of padding than this that another
+    /// order of its fields would not have. Structs whose order is fixed are left out.
+    #[serde(default)]
+    pub max_avoidable_padding: Option<u64>,
+    /// The most bytes a type may take (`[[inspect.rules.size]]`).
+    #[serde(default)]
+    pub size: Vec<SizeRule>,
+}
+
+/// `[[inspect.rules.size]]`: a budget for the size of a type.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeRule {
+    /// The type: a name (`Particle`), a path or a pattern of paths (`game::Particle`,
+    /// `game::*`), or a written type (`Option<Box<Node>>`).
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// The most bytes a value of it may take.
+    pub max: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DenyRule {
+    /// Patterns of package paths (`game/logic/**`, `render::*`); `root` is the root package.
     pub from: String,
     pub to: String,
     #[serde(default)]
@@ -66,6 +90,13 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p_segs: Vec<&str> = if pat.is_empty() { vec![""] } else { pat.split('/').collect() };
     let t_segs: Vec<&str> = if txt.is_empty() { vec![""] } else { txt.split('/').collect() };
     glob_segs(&p_segs, &t_segs)
+}
+
+/// Whether a pattern of a `deny` rule names the package at `path`. The root package, whose
+/// path is empty, is written `root`, as every message and diagram calls it (`""` names it
+/// too).
+pub fn names_package(pattern: &str, path: &str) -> bool {
+    glob_match(pattern, path) || (path.is_empty() && pattern.trim() == "root")
 }
 
 fn glob_segs(pat: &[&str], txt: &[&str]) -> bool {
@@ -105,13 +136,13 @@ fn glob_part(pat: &str, txt: &str) -> bool {
     pi == p.len()
 }
 
-struct LineIndex {
+pub(crate) struct LineIndex {
     starts: Vec<u32>,
     lines: usize,
 }
 
 impl LineIndex {
-    fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         let mut starts = vec![0u32];
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
@@ -122,7 +153,7 @@ impl LineIndex {
         LineIndex { starts, lines }
     }
 
-    fn line_of(&self, offset: u32) -> u32 {
+    pub(crate) fn line_of(&self, offset: u32) -> u32 {
         let idx = self.starts.partition_point(|&s| s <= offset);
         idx.max(1) as u32
     }
@@ -139,7 +170,7 @@ fn pkg_label(pkg: &str) -> &str {
     if pkg.is_empty() { "root" } else { pkg }
 }
 
-fn pkg_prefix(pkg: &str) -> String {
+pub(crate) fn pkg_prefix(pkg: &str) -> String {
     if pkg.is_empty() { "root".to_string() } else { pkg.replace('/', "::") }
 }
 
@@ -212,9 +243,46 @@ fn entry_points(
     entries
 }
 
+/// The name of the method `sig` of an impl of a trait, without its package: the type the
+/// impl is for, the trait and the method, as in `Circle::Shape::area`,
+/// `Vec<i32>::Total::total` and `Money::From<i64>::from`. `full` names a type and a trait
+/// of another package by that package, for the impls of one package that would otherwise
+/// share a name: `other::Money::Total::total`.
+fn impl_method_name(env: &Env, imp: &ebe_sema::scope::ImplDef, sig: &FnSig, full: bool) -> String {
+    let package = |path: &str| {
+        if full && path != imp.package { format!("{}::", pkg_prefix(path)) } else { String::new() }
+    };
+    let ty = match &imp.self_ty {
+        Ty::Adt(id, args) if env.closure_kind(&imp.self_ty).is_none() => match env.adt(*id) {
+            Some(adt) => {
+                // `impl<T> Shape for Wrapper<T>` is the impl for `Wrapper`, as its own methods are
+                let own_params = args.iter().enumerate().all(|(i, arg)| *arg == Ty::Param(i as u32));
+                if own_params {
+                    format!("{}{}", package(&adt.package), adt.name)
+                } else {
+                    format!("{}{}", package(&adt.package), env.display(&imp.self_ty, &imp.generics))
+                }
+            }
+            None => env.display(&imp.self_ty, &imp.generics),
+        },
+        other => env.display(other, &imp.generics),
+    };
+    let tr = match env.trait_def(imp.trait_ref.trait_id) {
+        Some(def) => format!("{}{}", package(&def.package), env.display_trait(&imp.trait_ref, &imp.generics)),
+        None => env.display_trait(&imp.trait_ref, &imp.generics),
+    };
+    format!("{ty}::{tr}::{}", sig.name)
+}
+
 /// Build deterministic, position-independent stable semantic IDs for all definitions in `env`.
+///
+/// A method of an impl of a trait is named by the type and the trait of its impl
+/// (`shapes::Circle::Shape::area`), so that it keeps its id when impls are added, removed or
+/// moved around it. Only definitions that still share a name after that are numbered (`#N`).
 pub(crate) fn build_symbol_ids(env: &Env) -> HashMap<DefId, (String, String)> {
     let mut raw: Vec<(DefId, String, String)> = Vec::new();
+    // the methods of trait impls, with the longer name each takes when its short one is shared
+    let mut impl_methods: HashMap<DefId, String> = HashMap::new();
     for scope in env.scopes() {
         let prefix = pkg_prefix(&scope.path);
         for (&id, adt) in &scope.adts {
@@ -237,6 +305,9 @@ pub(crate) fn build_symbol_ids(env: &Env) -> HashMap<DefId, (String, String)> {
                 }
             } else if let Some(prim) = &sig.prim_self {
                 format!("{prefix}::{}::{}", env.display(prim, &[]), sig.name)
+            } else if let Some(imp) = sig.trait_impl.and_then(|imp| scope.impls.get(&imp)) {
+                impl_methods.insert(id, format!("{prefix}::{}", impl_method_name(env, imp, sig, true)));
+                format!("{prefix}::{}", impl_method_name(env, imp, sig, false))
             } else if let Some(tr_id) = sig.trait_decl
                 && let Some(tr) = env.trait_def(tr_id)
             {
@@ -260,12 +331,26 @@ pub(crate) fn build_symbol_ids(env: &Env) -> HashMap<DefId, (String, String)> {
             raw.push((id, q.clone(), q));
         }
     }
+    let count = |raw: &[(DefId, String, String)]| {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, base, _) in raw {
+            *counts.entry(base.clone()).or_insert(0) += 1;
+        }
+        counts
+    };
+    // two impls of one package for types or traits of the same name in different packages
+    let counts = count(&raw);
+    for (id, base, qualified) in &mut raw {
+        if counts[base] > 1
+            && let Some(full) = impl_methods.remove(id)
+        {
+            *qualified = full.strip_prefix("root::").unwrap_or(&full).to_string();
+            *base = full;
+        }
+    }
     raw.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for (_, base, _) in &raw {
-        *counts.entry(base.clone()).or_insert(0) += 1;
-    }
+    let counts = count(&raw);
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut map = HashMap::with_capacity(raw.len());
     for (id, base, qualified) in raw {
@@ -456,6 +541,19 @@ impl Session<'_> {
         }
         scoped_pkgs.sort_by(|a, b| a.0.path.cmp(&b.0.path));
 
+        // The name a definition keeps when it is moved, for the hashes a diff compares.
+        let static_inits: HashMap<DefId, String> = env.scopes()
+            .flat_map(|pkg| pkg.statics.values())
+            .filter_map(|s| symbol_ids.get(&s.id).map(|(id, _)| (s.init.id, format!("{id}::<init>"))))
+            .collect();
+        let def_name = |def: DefId| -> Option<String> {
+            let named = |def: DefId| symbol_ids.get(&def).map(|(id, _)| id.clone()).or_else(|| static_inits.get(&def).cloned());
+            named(def).or_else(|| {
+                let owner = named(ebe_sema::hir::closure_owner(def)?)?;
+                Some(format!("{owner}::<closure {}>", def.index & 0x3ff))
+            })
+        };
+
         // 2. Read file texts, line indices, module docs, and MIR bodies.
         let mut line_indices: HashMap<FileId, LineIndex> = HashMap::new();
         let mut file_docs: HashMap<FileId, Option<String>> = HashMap::new();
@@ -464,6 +562,7 @@ impl Session<'_> {
         // The closures written in each function: their calls are the function's calls.
         let mut closures_by_owner: HashMap<DefId, Vec<(mir::Body, String)>> = HashMap::new();
         let mut file_regions: HashMap<FileId, Vec<crate::inspect_calls::Region>> = HashMap::new();
+        let mut file_decisions: HashMap<FileId, Vec<u32>> = HashMap::new();
         let mut file_nodes: Vec<FileNode> = Vec::new();
 
         for (pkg, files) in &scoped_pkgs {
@@ -475,6 +574,7 @@ impl Session<'_> {
                 file_docs.insert(*fid, doc);
                 if let Some(parse) = parse {
                     file_regions.insert(*fid, crate::inspect_calls::control_regions(&parse.parse.syntax(), &text));
+                    file_decisions.insert(*fid, crate::inspect_calls::decision_points(&parse.parse.syntax()));
                     unchecked_blocks.insert(*fid, parse.parse.syntax().descendants()
                         .filter(|node| node.kind() == ebe_syntax::SyntaxKind::UNCHECKED_EXPR)
                         .map(|node| node.text_range().start().into())
@@ -490,16 +590,8 @@ impl Session<'_> {
                 line_indices.insert(*fid, li);
 
                 if let Some((checked, _)) = self.checked(logical) {
-                    for (idx, body) in checked.mir.iter().enumerate() {
-                        let hash_hex = if body.locals.iter().any(|local| local.name.is_some()) {
-                            let mut normalized = body.clone();
-                            for local in &mut normalized.locals {
-                                local.name = None;
-                            }
-                            ebe_cache::hex(&crate::build::code_hash(&normalized))
-                        } else {
-                            ebe_cache::hex(&checked.code_hash(idx))
-                        };
+                    for body in &checked.mir {
+                        let hash_hex = crate::inspect_hash::behavior_hash(body, &def_name);
                         if let Some(owner) = ebe_sema::hir::closure_owner(body.def) {
                             closures_by_owner.entry(owner).or_default().push((body.clone(), hash_hex.clone()));
                         }
@@ -586,9 +678,25 @@ impl Session<'_> {
                 }).collect::<Vec<_>>().join(", ");
                 let members = match &adt.kind {
                     AdtKind::Struct(members) => fields(members),
-                    AdtKind::Enum(variants) => variants.iter().map(|variant| {
-                        format!("{} {:?} ({}) = {}", variant.name, variant.kind, fields(&variant.fields), variant.value)
-                    }).collect::<Vec<_>>().join(", "),
+                    // as the source writes them: `Parse(ParseError)`, `Moved { by: i32 }`, and
+                    // `= n` where the number is not the one counting gives
+                    AdtKind::Enum(variants) => {
+                        let mut next = 0;
+                        variants.iter().map(|variant| {
+                            let types = || variant.fields.iter().map(|field| env.display(&field.ty, &adt.generics)).collect::<Vec<_>>().join(", ");
+                            let named = || variant.fields.iter().map(|field| format!("{}: {}", field.name, env.display(&field.ty, &adt.generics))).collect::<Vec<_>>().join(", ");
+                            let mut text = match variant.kind {
+                                ebe_sema::item_tree::VariantKind::Unit => variant.name.clone(),
+                                ebe_sema::item_tree::VariantKind::Tuple => format!("{}({})", variant.name, types()),
+                                ebe_sema::item_tree::VariantKind::Record => format!("{} {{ {} }}", variant.name, named()),
+                            };
+                            if variant.value != next {
+                                text.push_str(&format!(" = {}", variant.value));
+                            }
+                            next = variant.value + 1;
+                            text
+                        }).collect::<Vec<_>>().join(", ")
+                    }
                 };
                 let signature = format!("{}{kw} {}{generics_s} {{ {members} }}", if adt.is_pub { "pub " } else { "" }, adt.name);
                 let adt_ty = Ty::Adt(def, (0..adt.generics.len() as u32).map(Ty::Param).collect());
@@ -747,7 +855,91 @@ impl Session<'_> {
                         label: env.display_trait(&imp.trait_ref, &imp.generics),
                     });
                 }
+                // A call of the trait's method for a type parameter or a `dyn` value ends at
+                // the method the trait declares, and may run the method of any impl.
+                if imp.negative {
+                    continue;
+                }
+                let Some(tr) = env.trait_def(imp.trait_ref.trait_id) else { continue };
+                for (name, &method) in &imp.methods {
+                    let Some(decl) = tr.methods.get(name) else { continue };
+                    let (Some((from_id, _)), Some((to_id, _))) = (symbol_ids.get(decl), symbol_ids.get(&method)) else {
+                        continue;
+                    };
+                    let span = mir_by_def.get(&method).map_or_else(|| span_of(method), |(b, _)| b.span);
+                    let (file, line, _) = lines_for(method, span);
+                    call_edges.push(CallEdge {
+                        from: from_id.clone(),
+                        to: to_id.clone(),
+                        kind: CallKind::TraitImpl,
+                        file,
+                        line,
+                        span,
+                        loop_depth: 0,
+                        conditional: false,
+                        in_closure: false,
+                    });
+                }
             }
+
+            // The call edges of a body and of the closures written in it, from the symbol `from`:
+            // a function, or a static for the body that makes its value.
+            let mut emit_calls = |from: &str, file: &str, def_file: FileId, is_test: bool, body: &mir::Body, closures: &[(mir::Body, String)]| {
+                let regions = file_regions.get(&def_file).map_or(&[][..], Vec::as_slice);
+                let bodies = std::iter::once((body, false)).chain(closures.iter().map(|(b, _)| (b, true)));
+                for (b, in_closure) in bodies {
+                    // a function passed where a closure is taken is compiled as a closure
+                    // that calls it: the function is used as a value, as one passed as a
+                    // function pointer is, and nothing is written in a closure
+                    let passed = in_closure && !crate::inspect_calls::written_closure(regions, b.span);
+                    let in_closure = in_closure && !passed;
+                    let mut edge = |to: String, kind: CallKind, span: (u32, u32)| {
+                        let (loop_depth, conditional) = crate::inspect_calls::site_context(regions, span.0);
+                        call_edges.push(CallEdge {
+                            from: from.to_string(),
+                            to,
+                            kind,
+                            file: file.to_string(),
+                            line: b.lines.line_of(span.0),
+                            span,
+                            loop_depth,
+                            conditional,
+                            in_closure,
+                        });
+                    };
+                    for (target, span) in crate::inspect_calls::body_calls(b, &env) {
+                        let (to, kind) = match target {
+                            crate::inspect_calls::CallTarget::Def(target_def, kind) => {
+                                let Some((to_id, _)) = symbol_ids.get(&target_def) else { continue };
+                                if matches!(kind, CallKind::Direct | CallKind::ExternC)
+                                    && !is_test
+                                    && let Some(target_sig) = env.fn_sig(target_def)
+                                    && target_sig.package != pkg.path
+                                    && pkg_set.contains(&target_sig.package)
+                                {
+                                    let key = (pkg.path.clone(), target_sig.package.clone());
+                                    package_edge_sites.entry(key.clone()).or_insert_with(|| (file.to_string(), b.lines.line_of(span.0)));
+                                    pkg_edge_stats.entry(key).or_default().1 += 1;
+                                }
+                                (to_id.clone(), if passed && kind == CallKind::Direct { CallKind::FnValue } else { kind })
+                            }
+                            crate::inspect_calls::CallTarget::Indirect => ("<indirect>".to_string(), CallKind::ClosureOrDyn),
+                            crate::inspect_calls::CallTarget::Glue(name) => (name, CallKind::DerivedGlue),
+                        };
+                        edge(to, kind, span);
+                    }
+                    for (target, kind, span) in crate::inspect_calls::body_uses(b, &env) {
+                        // every function drops strings and vectors: only the destructors a
+                        // reader of this graph can look at are worth an edge
+                        if kind == CallKind::ImplicitDrop && !file_to_logical.contains_key(&target.file) {
+                            continue;
+                        }
+                        if let Some((to_id, _)) = symbol_ids.get(&target) {
+                            edge(to_id.clone(), kind, span);
+                        }
+                    }
+                }
+            };
 
             // Functions, methods, extern fns
             for (&def, sig) in &pkg.fns {
@@ -760,14 +952,23 @@ impl Session<'_> {
                 let (file, start_line, end_line) = lines_for(def, span);
                 let kind = if sig.is_extern {
                     SymbolKind::ExternFn
-                } else if sig.parent.is_some() || sig.prim_self.is_some() || sig.trait_decl.is_some() {
+                } else if sig.parent.is_some()
+                    || sig.prim_self.is_some()
+                    || sig.trait_decl.is_some()
+                    || sig.trait_impl.is_some()
+                {
                     SymbolKind::Method
                 } else {
                     SymbolKind::Fn
                 };
                 let closures = closures_by_owner.get(&def).map_or(&[][..], Vec::as_slice);
+                // counted in the source, so that what the compiler adds to a body does not count
+                let complexity = |body: &mir::Body| match file_decisions.get(&def.file) {
+                    Some(decisions) => crate::inspect_calls::complexity(decisions, body.span),
+                    None => cyclomatic_complexity(body),
+                };
                 let (blocks, cyclomatic, mir_hash) = match body_info {
-                    Some((body, hash_hex)) if closures.is_empty() => (body.blocks.len(), cyclomatic_complexity(body), Some(hash_hex.clone())),
+                    Some((body, hash_hex)) if closures.is_empty() => (body.blocks.len(), complexity(body), Some(hash_hex.clone())),
                     // A change inside a closure is a change of the function it is written in.
                     Some((body, hash_hex)) => {
                         let mut all = hash_hex.clone();
@@ -777,7 +978,7 @@ impl Session<'_> {
                             all.push(':');
                             all.push_str(h);
                         }
-                        (body.blocks.len(), cyclomatic_complexity(body), Some(ebe_cache::hex(&ebe_cache::hash(all.as_bytes()))))
+                        (body.blocks.len(), complexity(body), Some(ebe_cache::hex(&ebe_cache::hash(all.as_bytes()))))
                     }
                     None => (0, if sig.has_body { 1 } else { 0 }, None),
                 };
@@ -789,7 +990,12 @@ impl Session<'_> {
                 let returns_result = fallible_error_type(&sig.ret, &sig.generics, &env).is_some();
                 let is_test = sig.test.is_some() || pkg.test_files.contains(&def.file);
                 // Entries are settled once every package is seen, from the manifest's programs.
-                if !is_test && sig.parent.is_none() && sig.prim_self.is_none() && sig.trait_decl.is_none() {
+                if !is_test
+                    && sig.parent.is_none()
+                    && sig.prim_self.is_none()
+                    && sig.trait_decl.is_none()
+                    && sig.trait_impl.is_none()
+                {
                     if sig.name == "main" {
                         mains.insert(pkg.path.clone(), id.clone());
                     }
@@ -866,43 +1072,7 @@ impl Session<'_> {
 
                 // MIR CallEdges: the function's own calls and those of its closures.
                 if let Some((body, _)) = body_info {
-                    let regions = file_regions.get(&def.file).map_or(&[][..], Vec::as_slice);
-                    let bodies = std::iter::once((body, false)).chain(closures.iter().map(|(b, _)| (b, true)));
-                    for (b, in_closure) in bodies {
-                        for (target, span) in crate::inspect_calls::body_calls(b, &env) {
-                            let call_line = b.lines.line_of(span.0);
-                            let (loop_depth, conditional) = crate::inspect_calls::site_context(regions, span.0);
-                            let (to, kind) = match target {
-                                crate::inspect_calls::CallTarget::Def(target_def, kind) => {
-                                    let Some((to_id, _)) = symbol_ids.get(&target_def) else { continue };
-                                    if matches!(kind, CallKind::Direct | CallKind::ExternC)
-                                        && !is_test
-                                        && let Some(target_sig) = env.fn_sig(target_def)
-                                        && target_sig.package != pkg.path
-                                        && pkg_set.contains(&target_sig.package)
-                                    {
-                                        let key = (pkg.path.clone(), target_sig.package.clone());
-                                        package_edge_sites.entry(key.clone()).or_insert_with(|| (file.clone(), call_line));
-                                        pkg_edge_stats.entry(key).or_default().1 += 1;
-                                    }
-                                    (to_id.clone(), kind)
-                                }
-                                crate::inspect_calls::CallTarget::Indirect => ("<indirect>".to_string(), CallKind::ClosureOrDyn),
-                                crate::inspect_calls::CallTarget::Glue(name) => (name, CallKind::DerivedGlue),
-                            };
-                            call_edges.push(CallEdge {
-                                from: id.clone(),
-                                to,
-                                kind,
-                                file: file.clone(),
-                                line: call_line,
-                                span,
-                                loop_depth,
-                                conditional,
-                                in_closure,
-                            });
-                        }
-                    }
+                    emit_calls(&id, &file, def.file, is_test, body, closures);
                 }
             }
 
@@ -952,7 +1122,7 @@ impl Session<'_> {
                     cyclomatic: 0,
                     fan_in: 0,
                     fan_out: 0,
-                    mir_hash: Some(ebe_cache::hex(&crate::build::serialized_hash(&(&c.value, &c.aggregate)))),
+                    mir_hash: Some(crate::inspect_hash::stable_hash(&(&c.value, &c.aggregate), &def_name)),
                     identifier_span: span_of(def),
                 });
             }
@@ -974,12 +1144,12 @@ impl Session<'_> {
                 def_to_symbol_idx.insert(def, idx);
                 symbol_id_to_idx.insert(id.clone(), idx);
                 symbols.push(SymbolNode {
-                    id,
+                    id: id.clone(),
                     name: s.name.clone(),
                     qualified,
                     kind: SymbolKind::Static,
                     package: pkg.path.clone(),
-                    file,
+                    file: file.clone(),
                     start_line,
                     end_line,
                     span,
@@ -1004,6 +1174,11 @@ impl Session<'_> {
                     mir_hash: mir_by_def.get(&s.init.id).map(|(_, hash)| hash.clone()),
                     identifier_span: span_of(def),
                 });
+                // what the code that makes the static's value calls, the static calls
+                if let Some((body, _)) = mir_by_def.get(&s.init.id) {
+                    let closures = closures_by_owner.get(&s.init.id).map_or(&[][..], Vec::as_slice);
+                    emit_calls(&id, &file, def.file, pkg.test_files.contains(&def.file), body, closures);
+                }
             }
             for (&def, a) in &pkg.aliases {
                 if !scoped_fids.contains(&def.file) {
@@ -1090,7 +1265,8 @@ impl Session<'_> {
         let mut fan_in_sets: HashMap<&str, HashSet<&str>> = HashMap::new();
         let mut fan_out_sets: HashMap<&str, HashSet<&str>> = HashMap::new();
         for edge in &call_edges {
-            if edge.kind == CallKind::DerivedGlue || edge.kind == CallKind::ClosureOrDyn {
+            // an impl is not a call site of the method its trait declares
+            if matches!(edge.kind, CallKind::DerivedGlue | CallKind::ClosureOrDyn | CallKind::TraitImpl) {
                 continue;
             }
             fan_out_sets.entry(edge.from.as_str()).or_default().insert(edge.to.as_str());
@@ -1143,7 +1319,7 @@ impl Session<'_> {
                 });
             }
             for deny in &rules.deny {
-                if glob_match(&deny.from, from) && glob_match(&deny.to, to) {
+                if names_package(&deny.from, from) && names_package(&deny.to, to) {
                     violates = true;
                     let reason = deny.reason.as_deref().unwrap_or("forbidden by [inspect.rules.deny]");
                     violations.push(RuleViolation {
@@ -1170,6 +1346,31 @@ impl Session<'_> {
             });
         }
 
+        // A pattern that names no package can never be violated: a rule with a misspelt
+        // name, or with `main` for the root package, would pass for ever. Packages outside
+        // the scope count, as a rule may be about a dependency.
+        for deny in &rules.deny {
+            for (side, pattern) in [("from", &deny.from), ("to", &deny.to)] {
+                // the packages of the core library are only all loaded for `--scope all`
+                let first = pattern.replace("::", "/");
+                let core = glob_match(first.trim_matches('/').split('/').next().unwrap_or(""), "core");
+                if !core && !env.scopes().any(|pkg| names_package(pattern, &pkg.path)) {
+                    violations.push(RuleViolation {
+                        rule: format!("deny({} -> {})", deny.from, deny.to),
+                        message: format!(
+                            "`{side} = \"{pattern}\"` matches no package, so the rule can never be violated \
+                             (the root package is written `root`)"
+                        ),
+                        from: pattern.clone(),
+                        to: None,
+                        file: Some("ebe.toml".to_string()),
+                        line: None,
+                    });
+                }
+            }
+        }
+
+        violations.extend(self.layout_violations(&rules, scope));
         if let Some(limit) = rules.max_function_complexity {
             for sym in &symbols {
                 if matches!(sym.kind, SymbolKind::Fn | SymbolKind::Method)
@@ -1233,7 +1434,7 @@ impl Session<'_> {
             .iter()
             .filter(|s| matches!(s.kind, SymbolKind::Fn | SymbolKind::Method) && !s.is_test)
             .map(|s| {
-                let score = s.cyclomatic.saturating_mul(s.fan_in + 1) + s.lines / 4;
+                let score = HotspotEntry::score_of(s.cyclomatic, s.fan_in, s.lines);
                 HotspotEntry {
                     symbol_id: s.id.clone(),
                     qualified: s.qualified.clone(),
@@ -1331,23 +1532,11 @@ impl Session<'_> {
             active_rules.push(format!("max_function_complexity({limit})"));
         }
         active_rules.extend(rules.deny.iter().map(|deny| format!("deny({} -> {})", deny.from, deny.to)));
-        let mut diagnostics = Vec::new();
-        for (path, problems) in self.manifest_diagnostics() {
-            let file = path.strip_prefix(self.engine.root()).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            diagnostics.extend(problems.into_iter().map(|problem| AnalysisDiagnostic {
-                file: file.clone(), line: 1, message: problem.message,
-            }));
+        if let Some(limit) = rules.max_avoidable_padding {
+            active_rules.push(format!("max_avoidable_padding({limit})"));
         }
-        for path in self.paths().into_iter().filter(|path| scope.wants(path)) {
-            let index = self.file_id(&path).and_then(|id| line_indices.get(&id));
-            diagnostics.extend(self.file_diagnostics(&path).into_iter()
-                .filter(|d| d.severity == crate::Severity::Error)
-                .map(|d| AnalysisDiagnostic {
-                    file: path.clone(),
-                    line: index.map_or(1, |index| index.line_of(d.span.0)),
-                    message: d.message,
-                }));
-        }
+        active_rules.extend(rules.size.iter().map(|size| format!("size({} <= {})", size.ty, size.max)));
+        let diagnostics = self.analysis_diagnostics(scope);
         let analysis = AnalysisStatus { scope, complete: diagnostics.is_empty(), active_rules, diagnostics };
         let graph = WorkspaceGraph {
             name: project_name,
@@ -1374,6 +1563,29 @@ impl Session<'_> {
             });
         }
         graph
+    }
+
+    /// The errors that make an answer about `scope` incomplete: those of the manifest and of
+    /// the files in scope. A function with an error has no body to take calls from.
+    fn analysis_diagnostics(&mut self, scope: InspectScope) -> Vec<AnalysisDiagnostic> {
+        let mut diagnostics = Vec::new();
+        for (path, problems) in self.manifest_diagnostics() {
+            let file = path.strip_prefix(self.engine.root()).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            diagnostics.extend(problems.into_iter().map(|problem| AnalysisDiagnostic {
+                file: file.clone(), line: 1, message: problem.message,
+            }));
+        }
+        for path in self.paths().into_iter().filter(|path| scope.wants(path)) {
+            let index = self.text(&path).map(|(text, _)| LineIndex::new(&text));
+            diagnostics.extend(self.file_diagnostics(&path).into_iter()
+                .filter(|d| d.severity == crate::Severity::Error)
+                .map(|d| AnalysisDiagnostic {
+                    file: path.clone(),
+                    line: index.as_ref().map_or(1, |index| index.line_of(d.span.0)),
+                    message: d.message,
+                }));
+        }
+        diagnostics
     }
 
     /// Resolve a user-provided symbol name/id to its `(DefId, stable_id, qualified, logical_file)`.
@@ -1492,6 +1704,7 @@ impl Session<'_> {
 
         let mut nodes_map: BTreeMap<String, ErrorFlowNode> = BTreeMap::new();
         let mut edges: Vec<ErrorFlowEdge> = Vec::new();
+        let mut fallible_functions = 0;
 
         let mut files: Vec<(FileId, String, String)> = Vec::new();
         for pkg in env.scopes() {
@@ -1506,17 +1719,21 @@ impl Session<'_> {
 
         for (_, logical, pkg_path) in files {
             let Some((checked, _)) = self.checked(&logical) else { continue };
-            let try_spans = self.parse(&logical).map_or_else(BTreeSet::new, |parse| {
-                parse.parse.syntax().descendants()
-                    .filter(|node| node.kind() == ebe_syntax::SyntaxKind::TRY_EXPR)
+            let parse = self.parse(&logical);
+            let spans_of = |kind: ebe_syntax::SyntaxKind| -> BTreeSet<(u32, u32)> {
+                parse.iter().flat_map(|parse| parse.parse.syntax().descendants())
+                    .filter(|node| node.kind() == kind)
                     .map(|node| {
                         let range = node.text_range();
                         (range.start().into(), range.end().into())
                     }).collect()
-            });
+            };
+            let try_spans = spans_of(ebe_syntax::SyntaxKind::TRY_EXPR);
+            let for_spans = spans_of(ebe_syntax::SyntaxKind::FOR_EXPR);
             for body in &checked.mir {
                 let Some((from_id, from_q)) = symbol_ids.get(&body.def).cloned() else { continue };
-                let summary = body_error_events(body, &env, &try_spans);
+                let summary = body_error_events(body, &env, &try_spans, &for_spans);
+                fallible_functions += usize::from(summary.return_error_type.is_some());
                 if summary.return_error_type.is_none()
                     && summary.constructs.is_empty()
                     && summary.propagates.is_empty()
@@ -1542,6 +1759,7 @@ impl Session<'_> {
                         kind: ErrorFlowKind::Constructs,
                         error_type: err_ty,
                         line: err_line,
+                        into: None,
                     });
                 }
                 for (callee_def, err_ty, call_line) in summary.propagates {
@@ -1560,6 +1778,7 @@ impl Session<'_> {
                             from: to_id,
                             to: from_id.clone(),
                             kind: ErrorFlowKind::Propagates,
+                            into: summary.return_error_type.clone().filter(|ty| *ty != err_ty),
                             error_type: err_ty,
                             line: call_line,
                         });
@@ -1587,6 +1806,7 @@ impl Session<'_> {
                             kind,
                             error_type: err_ty,
                             line: call_line,
+                            into: None,
                         });
                     }
                 }
@@ -1601,7 +1821,8 @@ impl Session<'_> {
         });
         edges.dedup();
 
-        ErrorFlowGraph { nodes: nodes_map.into_values().collect(), edges }
+        let diagnostics = self.analysis_diagnostics(scope);
+        ErrorFlowGraph { nodes: nodes_map.into_values().collect(), edges, fallible_functions, diagnostics }
     }
 
     /// Return the source text for a logical or absolute workspace file path.
@@ -1612,7 +1833,7 @@ impl Session<'_> {
             .ok_or_else(|| format!("source file `{logical}` not found"))
     }
 
-    fn normalize_logical(&self, file: &str) -> String {
+    pub(crate) fn normalize_logical(&self, file: &str) -> String {
         let p = Path::new(file);
         if p.is_absolute()
             && let Some(logical) = self.engine.logical(p)

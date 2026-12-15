@@ -11,7 +11,7 @@ pub use rowan::{GreenNode, GreenNodeData, NodeOrToken, TextRange, TextSize, Toke
 pub use crate::ast::AstNode;
 pub use crate::encode::{decode_green, encode_green};
 pub use crate::kind::{EbeLanguage, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
-pub use crate::lexer::{Token, lex};
+pub use crate::lexer::{BYTE_ORDER_MARK, Token, lex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxError {

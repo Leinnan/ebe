@@ -1,37 +1,65 @@
-//! iroh 1.0: QUIC connections between peers that dial each other by public key. iroh finds a
-//! way through: a direct path where hole punching works, a relay server where it does not.
-//! This is iroh's C library (`iroh-c-ffi` 0.101.0), built from its Rust source with the
-//! package, under an API shaped like the Rust crate's.
+//! Connects peers over QUIC, dialed by public key, with hole punching and relay servers.
+//!
+//! The package wraps iroh's C library, iroh-c-ffi 0.101.0 (n0-computer/iroh-c-ffi), under an
+//! API shaped like iroh's Rust crate. Its `Cargo.lock` pins iroh 1.6.0. Cargo builds the
+//! library from Rust source the first time a project that uses the package is built, which
+//! needs Rust (https://rustup.rs) and takes a minute or more. There is no browser build.
+//!
+//! iroh finds a path between two peers: a direct path where hole punching works, and a relay
+//! server where it does not.
+//!
+//! Start with these:
+//!
+//! - [Endpoint] is one peer. [Endpoint::builder] configures it and binds it.
+//! - [SecretKey] is the endpoint's identity. Its [PublicKey] (the endpoint's `id()`) is what
+//!   other peers dial.
+//! - [EndpointAddr] is a public key with the relay URLs and IP addresses where the endpoint
+//!   was seen. An [iroh::ticket::EndpointTicket] carries one as text.
+//! - [Endpoint::connect] returns a [Connection] for one ALPN (the name of the protocol that
+//!   the two sides speak), and [Endpoint::accept] returns the connections that others open.
+//! - A connection carries [SendStream]s and [RecvStream]s, which read and write with the
+//!   traits of `core::io`, and unreliable datagrams. `open_bi` opens a pair of streams and
+//!   `open_uni` opens one.
+//! - [iroh::protocol::Router] runs a handler for each ALPN.
+//!
+//! ```ebe
+//! use core::net::SocketAddr;
+//!
+//! let secret = SecretKey::generate();
+//! let id = secret.public();
+//! let saved = secret.to_hex();   // keep it to keep the same id across runs
+//! SecretKey::parse(saved.as_str())?.public().as_bytes() == id.as_bytes()   // => true
+//! let addr = EndpointAddr::new(id).with_ip_addr(SocketAddr::parse("192.0.2.7:4433").unwrap());
+//! addr.ip_addrs().len()          // => 1
+//! ```
 //!
 //! The example of [iroh::ticket] is a whole program: an endpoint that echoes what it is
 //! sent, and the peer that dials it with the ticket it printed.
 //!
-//! An [Endpoint] is one peer: its [SecretKey] is its identity, and the [PublicKey] of that key
-//! (its `id()`) is what others dial. An [EndpointAddr] is a public key with the relay URLs and
-//! IP addresses where the endpoint was seen; an [iroh::ticket::EndpointTicket] carries one as
-//! text. [Endpoint::connect] gives a [Connection] for one ALPN (the name of the protocol the
-//! two sides speak), and [Endpoint::accept] the connections others open. A connection carries
-//! streams, which read and write with the traits of `core::io`: [SendStream] and
-//! [RecvStream], opened two at a time with `open_bi` or one with `open_uni`, and unreliable
-//! datagrams. [iroh::protocol::Router] runs a handler for each ALPN on threads of its own.
+//! ## Blocking calls
 //!
-//! **Waiting.** Every call waits for what it does, as the calls of `core::net` do: a thread
-//! that accepts or reads is held until something comes, and serving many peers takes many
-//! threads (the router starts one for each connection). Timeouts are where the C library has
-//! them: [Endpoint::online_timeout], [Connection::read_datagram_timeout], and
-//! `set_timeout` on streams.
+//! Every call blocks until its work is done, as the calls of `core::net` do. A thread that
+//! accepts or reads waits until something arrives, so serving many peers takes many threads.
+//! The router starts one thread per connection. Timeouts exist where the C library has them:
+//! [Endpoint::online_timeout], [Connection::read_datagram_timeout], and `set_timeout` on
+//! streams.
 //!
-//! **What the C library leaves out.** iroh's C API is smaller than the Rust crate's. Missing
-//! here for that reason: close codes and reasons (a connection closes with code 0), the id of
-//! the peer of an accepted connection, connection types and path watchers, stopping and
-//! resetting streams, stream priorities, custom relay maps, changing the ALPNs after binding,
-//! refusing an incoming connection before its handshake, and the messages of errors: an
-//! [Error] says what was being done and what kind of failure it was, and the details only
-//! reach iroh's log (call [enable_tracing] and set `IROH_C_LOG=warn`).
+//! ## What the C library leaves out
 //!
-//! **Building.** The package is built from Rust source the first time a project that uses it
-//! is built, which needs Rust (https://rustup.rs) and takes a minute or more. There is no
-//! browser build. The C API itself is in [iroh::sys].
+//! iroh's C API is smaller than the Rust crate's, so the package does not have:
+//!
+//! - close codes and reasons (a connection closes with code 0)
+//! - the id of the peer of an accepted connection
+//! - connection types and path watchers
+//! - stopping and resetting streams, and stream priorities
+//! - custom relay maps
+//! - changing the ALPNs after binding
+//! - refusing an incoming connection before its handshake
+//! - the messages of errors
+//!
+//! An [Error] records what was being done and the kind of failure. The details reach only
+//! iroh's log: call [enable_tracing] and set `IROH_C_LOG=warn`. The C API itself is in
+//! [iroh::sys].
 
 use core::io;
 use core::io::ErrorKind;
@@ -40,8 +68,8 @@ use core::sync::Atomic;
 use core::time::Duration;
 use iroh::sys;
 
-/// Why an iroh operation failed. Each variant carries what was being done
-/// (`"connecting to 3f5a…"`); iroh's C library gives no more than the kind of failure.
+/// The reason an iroh operation failed. Each variant describes the operation
+/// (`"connecting to 3f5a…"`). iroh's C library reports only the kind of failure, without details.
 pub enum Error {
     /// The endpoint could not be bound.
     Bind(String),
@@ -131,7 +159,7 @@ impl Fmt for Error {
 
 static TRACING: Atomic<u32> = Atomic::new(0);
 
-/// Send iroh's log to standard error, at the level `IROH_C_LOG` names (`IROH_C_LOG=warn`,
+/// Sends iroh's log to standard error, at the level `IROH_C_LOG` names (`IROH_C_LOG=warn`,
 /// `IROH_C_LOG=iroh=debug`): where the reasons for failures are. Calls after the first do
 /// nothing.
 pub fn enable_tracing() {
@@ -142,7 +170,7 @@ pub fn enable_tracing() {
     }
 }
 
-/// What the C library waits for when there is no time limit: 30 years.
+/// The time limit passed to the C library when the caller sets none: 30 years, in milliseconds.
 const FOREVER_MS: u64 = 1000 * 60 * 60 * 24 * 365 * 30;
 
 /// A time limit in the milliseconds the C library takes: at least one, at most `FOREVER_MS`.
@@ -157,7 +185,7 @@ fn millis(limit: Duration) -> u64 {
     }
 }
 
-/// A string the C library made, copied, and given back to it.
+/// A string the C library made, copied, and then freed by the library.
 fn take_c_string(text: *u8) -> String {
     if text.is_null() {
         return String::new();
@@ -169,7 +197,8 @@ fn take_c_string(text: *u8) -> String {
     copy
 }
 
-/// `text` with a NUL at its end, for the C library; an error about `what` when it holds one.
+/// Returns `text` with a NUL at its end, for the C library. Fails with an error that names `what`
+/// when `text` contains a NUL byte.
 fn c_text(text: str, what: str) -> Result<String, Error> {
     match os::cstring(text) {
         Some(owned) => Ok(owned),
@@ -185,7 +214,7 @@ fn bytes_ref(bytes: [u8]) -> sys::slice_ref_uint8_t {
     sys::slice_ref_uint8_t { ptr: bytes.ptr(), len: bytes.len() }
 }
 
-/// The bytes of a buffer the C library filled, copied, and the buffer given back to it.
+/// The bytes of a buffer the C library filled, copied, and the buffer then freed by the library.
 fn take_buffer(buffer: sys::Vec_uint8_t) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(buffer.len);
     if buffer.len > 0 {

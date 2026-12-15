@@ -1,5 +1,5 @@
 //! Addresses: of a machine ([IpAddr], [Ipv4Addr], [Ipv6Addr]), and of a port on one
-//! ([SocketAddr]). And finding the addresses a host name stands for, with [resolve].
+//! ([SocketAddr]). And finding the addresses a host name resolves to, with [resolve].
 
 use core::io::{Error, ErrorKind};
 use core::os;
@@ -59,7 +59,7 @@ impl Ipv4Addr {
             if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) {
                 return None;
             }
-            let value = part.parse_uint().ok()?;
+            let value = part.parse_uint_radix(10).ok()?;
             if value > 255 {
                 return None;
             }
@@ -247,8 +247,8 @@ impl Ipv6Addr {
     }
 }
 
-/// Read the groups of `text`, separated by `:`, into `out`. The last may be an IPv4
-/// address, which counts for two, where `last` says `text` ends the address.
+/// Reads the groups of `text`, separated by `:`, into `out`. The last may be an IPv4
+/// address, which counts for two, where `last` is set because `text` ends the address.
 fn parse_groups(text: str, out: &mut Vec<u16>, last: bool) -> bool {
     if text.is_empty() {
         return true;
@@ -280,7 +280,7 @@ fn parse_groups(text: str, out: &mut Vec<u16>, last: bool) -> bool {
     true
 }
 
-/// As RFC 5952 says: lowercase, without leading zeros, and the longest run of two or more
+/// As RFC 5952 specifies: lowercase, without leading zeros, and the longest run of two or more
 /// zero groups written as `::`.
 impl Fmt for Ipv6Addr {
     fn fmt(&self, out: &mut String) {
@@ -422,14 +422,14 @@ impl SocketAddr {
     pub fn parse(text: str) -> Option<SocketAddr> {
         if text.starts_with("[") {
             let (inside, rest) = text.slice(1, text.len()).split_once("]")?;
-            let port = strip_colon(rest)?.parse_uint().ok()?;
+            let port = strip_colon(rest)?.parse_uint_radix(10).ok()?;
             if port > 65535 {
                 return None;
             }
             return Some(SocketAddr::v6(Ipv6Addr::parse(inside)?, port as u16));
         }
         let (host, port) = text.split_once(":")?;
-        let port = port.parse_uint().ok()?;
+        let port = port.parse_uint_radix(10).ok()?;
         if port > 65535 {
             return None;
         }
@@ -492,8 +492,8 @@ impl SocketAddr {
         raw
     }
 
-    /// The address the system filled in, if it is of either IP family. `::ffff:1.2.3.4`
-    /// comes back as the IPv4 address it is.
+    /// Returns the address that the system wrote, or `None` if it is neither IPv4 nor IPv6. An
+    /// IPv4-mapped IPv6 address such as `::ffff:1.2.3.4` is returned as an IPv4 address.
     fn from_raw(raw: &RawAddress) -> Option<SocketAddr> {
         let bytes = raw.bytes.as_slice();
         let port = ((bytes[2] as u16) << 8) | (bytes[3] as u16);
@@ -565,7 +565,7 @@ fn address_of(info: &AddrInfo) -> *u8 {
     info.first
 }
 
-/// The addresses a host name and a port stand for, as the system's resolver lists them,
+/// The addresses a host name and a port resolve to, as the system's resolver lists them,
 /// best first. A host that is an address already is that address.
 ///
 /// ```no_run
@@ -645,7 +645,7 @@ fn bind_addresses(host: str, port: u16) -> Result<Vec<SocketAddr>, Error> {
     resolve(host, port)
 }
 
-/// Try each address in turn with `attempt`, and give the first success or the last
+/// Tries each address in turn with `attempt`, and gives the first success or the last
 /// failure. The failure names `what`.
 fn first_working<T>(addresses: Vec<SocketAddr>, what: str, attempt: |SocketAddr| -> Result<T, Error>) -> Result<T, Error> {
     let mut last = Error::new(ErrorKind::NotResolved, what);

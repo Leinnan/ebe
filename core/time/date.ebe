@@ -190,13 +190,24 @@ impl Date {
         Some(Date { year, month: month as u8, day: day as u8 })
     }
 
-    /// The date `days` days after 1970-01-01, before it when negative.
+    /// Returns the date `days` days after 1970-01-01, or before it when negative. A year is
+    /// an `i32`, so a count outside its range returns the first or the last day: 1 January
+    /// of the year -2147483648, or 31 December of the year 2147483647.
     pub fn from_days(days: i64) -> Date {
+        let first = days_from_civil(i32::MIN as i64, 1, 1);
+        let last = days_from_civil(i32::MAX as i64, 12, 31);
+        let days = if days < first {
+            first
+        } else if days > last {
+            last
+        } else {
+            days
+        };
         let (year, month, day) = civil_from_days(days);
         Date { year: year as i32, month: month as u8, day: day as u8 }
     }
 
-    /// Read `2026-11-30`.
+    /// Reads `2026-11-30`.
     pub fn parse(text: str) -> Option<Date> {
         let bytes = text.bytes();
         if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -252,7 +263,7 @@ impl Date {
         Date::from_days(self.days_since_epoch() + days)
     }
 
-    /// How many days from this date to `other`; negative when `other` is earlier.
+    /// Returns the number of days from this date to `other`. Negative when `other` is earlier.
     pub fn days_until(&self, other: Date) -> i64 {
         other.days_since_epoch() - self.days_since_epoch()
     }
@@ -304,8 +315,8 @@ fn digits(bytes: [u8], at: usize, count: usize) -> Option<u32> {
     Some(value)
 }
 
-/// A date and time of day at an offset from UTC, such as a local time: `{}` prints it as
-/// RFC 3339 says, `2026-11-30T10:11:00.5+01:00` or `...Z` in UTC.
+/// A date and time of day at an offset from UTC, such as a local time: `{}` prints it as RFC 3339
+/// specifies, `2026-11-30T10:11:00.5+01:00` or `...Z` in UTC.
 ///
 /// ```
 /// use core::time;
@@ -318,7 +329,7 @@ fn digits(bytes: [u8], at: usize, count: usize) -> Option<u32> {
 /// parsed.format("%A %e %B %Y, %H:%M")     // => "Monday 30 November 2026, 10:11"
 /// ```
 ///
-/// Two `DateTime`s compare by the moment they stand for, whatever their offsets.
+/// Two `DateTime`s compare by the moment they represent, whatever their offsets.
 #[copy]
 pub struct DateTime {
     /// The day, at the offset.
@@ -351,7 +362,7 @@ impl DateTime {
         }
     }
 
-    /// The moment this stands for.
+    /// The moment this represents.
     pub fn to_system_time(&self) -> SystemTime {
         let seconds = self.date.days_since_epoch() * 86400 + self.hour as i64 * 3600 + self.minute as i64 * 60 + self.second as i64 - self.offset as i64;
         SystemTime { seconds, nanos: self.nanos }
@@ -377,7 +388,7 @@ impl DateTime {
         self.date.weekday()
     }
 
-    /// Read a timestamp as RFC 3339 writes it: `2026-11-30T10:11:00Z`,
+    /// Reads a timestamp as RFC 3339 writes it: `2026-11-30T10:11:00Z`,
     /// `2026-11-30 10:11:00.25+01:00`.
     pub fn parse_rfc3339(text: str) -> Option<DateTime> {
         let bytes = text.bytes();
@@ -423,6 +434,10 @@ impl DateTime {
             }
             let hours = digits(bytes, at + 1, 2)?;
             let minutes = digits(bytes, at + 4, 2)?;
+            // an offset is less than a day
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
             at += 6;
             let total = (hours * 3600 + minutes * 60) as i32;
             if sign == b'-' { 0 - total } else { total }
@@ -435,7 +450,7 @@ impl DateTime {
         Some(out)
     }
 
-    /// The date and time as `pattern` says, with these codes:
+    /// The date and time as `pattern` specifies, with these codes:
     ///
     /// | Code | Gives | Code | Gives |
     /// |---|---|---|---|
@@ -449,9 +464,14 @@ impl DateTime {
     /// | `%z` | `+0100` | `%:z` | `+01:00` |
     /// | `%Z` | `UTC`, or `+01:00` | `%s` | seconds since 1970 |
     /// | `%F` | `%Y-%m-%d` | `%T` | `%H:%M:%S` |
-    /// | `%%` | `%` | | |
+    /// | `%D` | `%m/%d/%y` | `%R` | `%H:%M` |
+    /// | `%u` | weekday, `1` (Monday) to `7` | `%w` | weekday, `0` (Sunday) to `6` |
+    /// | `%V`, `%G` | ISO 8601 week `01` to `53`, and its year | `%C` | century, `20` |
+    /// | `%U` | week of the year, from the first Sunday | `%W` | the same from the first Monday |
+    /// | `%n`, `%t` | a line break, a tab | `%%` | `%` |
     ///
-    /// Names are English; there are no locales.
+    /// These are all the codes. Any other code is copied as written, such as `%c` and `%x`,
+    /// which depend on a locale. Names are in English.
     pub fn format(&self, pattern: str) -> String {
         let mut out = String::new();
         let bytes = pattern.bytes();
@@ -523,6 +543,20 @@ impl DateTime {
                 b's' => push_padded(&mut out, self.to_system_time().seconds, 1),
                 b'F' => out.push_str(format("{}", self.date).as_str()),
                 b'T' => out.push_str(self.format("%H:%M:%S").as_str()),
+                b'D' => out.push_str(self.format("%m/%d/%y").as_str()),
+                b'R' => out.push_str(self.format("%H:%M").as_str()),
+                b'u' => push_padded(&mut out, self.weekday().number() as i64, 1),
+                b'w' => push_padded(&mut out, (self.weekday().number() % 7) as i64, 1),
+                b'V' => push_padded(&mut out, iso_week(self.date).1 as i64, 2),
+                b'G' => push_year(&mut out, iso_week(self.date).0),
+                b'C' => push_padded(&mut out, (self.date.year as i64).div_euclid(100), 2),
+                b'U' => {
+                    let sunday_first = self.weekday().number() % 7;
+                    push_padded(&mut out, ((self.date.ordinal() + 6 - sunday_first) / 7) as i64, 2);
+                }
+                b'W' => push_padded(&mut out, ((self.date.ordinal() + 7 - self.weekday().number()) / 7) as i64, 2),
+                b'n' => out.push_str("\n"),
+                b't' => out.push_str("\t"),
                 b'%' => out.push_str("%"),
                 _ => out.push_str(pattern.slice(i, i + used)),
             }
@@ -532,6 +566,30 @@ impl DateTime {
         out.push_str(pattern.slice(plain_from, bytes.len()));
         out
     }
+}
+
+/// The ISO 8601 week of a date, and the year that week belongs to. Weeks start on Monday,
+/// and week 1 is the one with the year's first Thursday. The first days of January can
+/// therefore be in week 52 or 53 of the previous year, and the last days of December in
+/// week 1 of the next.
+fn iso_week(date: Date) -> (i64, u32) {
+    let year = date.year as i64;
+    let ordinal = date.ordinal() as i64;
+    let weekday = date.weekday().number() as i64;
+    // the weekday of 1 January, and whether a year that starts on it has 53 weeks
+    let first = ((weekday - ordinal) % 7 + 7) % 7 + 1;
+    let long = |first: i64, leap: bool| first == 4 || (leap && first == 3);
+    let week = (ordinal - weekday + 10) / 7;
+    if week < 1 {
+        let before = is_leap_year(date.year - 1);
+        let days = if before { 366 } else { 365 };
+        let first_before = (first - 1 + 371 - days) % 7 + 1;
+        return (year - 1, if long(first_before, before) { 53 } else { 52 });
+    }
+    if week == 53 && !long(first, is_leap_year(date.year)) {
+        return (year + 1, 1);
+    }
+    (year, week as u32)
 }
 
 /// `+01:00` (with `colon`) or `+0100`.

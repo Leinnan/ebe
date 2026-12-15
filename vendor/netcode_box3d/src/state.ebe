@@ -3,14 +3,15 @@
 use box3d::{BodyState, Quat, Vec3};
 use netcode::{CodecError, Interpolate, Reader, Writer};
 
-/// How finely [write_state] writes velocities: within `±max_speed` metres a second and
-/// `±max_spin` radians a second, in `velocity_bits` bits each (8 to 32, rounded up to whole
+/// How finely [write_state] writes velocities: within `±max_speed` meters per second and
+/// `±max_spin` radians per second, in `velocity_bits` bits each (8 to 32, rounded up to whole
 /// bytes). Positions are written whole and rotations in 4 bytes, whatever the format.
 #[copy]
 pub struct StateFormat {
-    /// The fastest a body's center may move, in metres a second; faster is written as this.
+    /// The largest speed of a body's center that can be written, in meters per second. Higher
+    /// speeds are clamped to it.
     pub max_speed: f32,
-    /// The fastest a body may spin, in radians a second.
+    /// The fastest a body may spin, in radians per second.
     pub max_spin: f32,
     /// Bits for each component of a velocity.
     pub velocity_bits: u32,
@@ -24,7 +25,7 @@ impl StateFormat {
 const FLAG_AWAKE: u8 = 1;
 const FLAG_MOVING: u8 = 2;
 
-/// Write `state`: a flags byte, the position (12 bytes), the rotation (4), and unless the
+/// Writes `state`: a flags byte, the position (12 bytes), the rotation (4), and unless the
 /// body is still, its velocities.
 pub fn write_state(w: &mut Writer, state: &BodyState, format: &StateFormat) {
     let still = state.linear_velocity.length_squared() == 0.0 && state.angular_velocity.length_squared() == 0.0;
@@ -55,7 +56,7 @@ pub fn write_state(w: &mut Writer, state: &BodyState, format: &StateFormat) {
     }
 }
 
-/// Read a state [write_state] wrote in the same format.
+/// Reads a state [write_state] wrote in the same format.
 pub fn read_state(r: &mut Reader, format: &StateFormat) -> Result<BodyState, CodecError> {
     let flags = r.read_u8()?;
     if flags & !(FLAG_AWAKE | FLAG_MOVING) != 0 {
@@ -80,8 +81,9 @@ pub fn read_state(r: &mut Reader, format: &StateFormat) -> Result<BodyState, Cod
     Ok(state)
 }
 
-/// `state` as a client reads it after [write_state]. A server that gives its bodies these
-/// states after each snapshot keeps them exactly where clients think they are.
+/// Returns `state` with the precision it has after [write_state] and reading it back. A server that
+/// applies these states to its bodies after each snapshot keeps them exactly equal to the clients'
+/// states.
 pub fn quantize(state: &BodyState, format: &StateFormat) -> BodyState {
     let mut w = Writer::with_capacity(32);
     write_state(&mut w, state, format);
@@ -91,8 +93,8 @@ pub fn quantize(state: &BodyState, format: &StateFormat) -> BodyState {
     }
 }
 
-/// How far apart two states may be and still count as the same: in metres, radians, and
-/// metres (or radians) a second.
+/// How far apart two states may be and still count as the same: in meters, radians, and
+/// meters (or radians) a second.
 #[copy]
 pub struct Tolerance {
     /// Distance between positions.

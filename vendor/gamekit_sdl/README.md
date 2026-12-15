@@ -40,5 +40,5 @@ the browser each frame, so the same loop runs there.
 
 ```toml
 [dependencies]
-gamekit_sdl = { path = "../../vendor/gamekit_sdl" }
+gamekit_sdl = { vendor = true }
 ```

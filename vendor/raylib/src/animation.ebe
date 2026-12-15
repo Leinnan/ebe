@@ -1,18 +1,21 @@
 //! Skeletal animation: clips loaded from a file, the skeleton of a model, and poses written by
 //! Ebe code for procedural animation and inverse kinematics.
 //!
-//! A skinned model (glTF, IQM or M3D) has a skeleton: bones with names and parents, parents
-//! always before their children. A pose is a [Transform] for every bone, in model space. The
-//! model keeps three of them: the *bind pose* the mesh was modelled in, the *current pose*, and
-//! for each bone the matrix that moves a vertex from the bind pose to the current one (the
-//! *bone matrices*), which skinning reads.
+//! A skinned model (glTF, IQM or M3D) has a skeleton: bones with names and parents, in which a
+//! parent always comes before its children. A pose is a [Transform] for every bone, in model space.
+//! The model stores three arrays:
 //!
-//! There are two ways to pose a model. [update_model_animation] and
-//! [update_model_animation_blend] play clips as raylib does. For a pose made in Ebe, write the
-//! current pose ([Model::set_local_pose] works in each bone's parent space, which is where
-//! rotations are easy to think about, [Model::set_pose] in model space) and turn it into bone
-//! matrices with [Model::update_bone_matrices]. [Model::set_pose_from_animation] starts the pose
-//! from a clip, so a procedural layer can go on top of one:
+//! - The *bind pose* is the pose the mesh was modeled in.
+//! - The *current pose* is the one to draw.
+//! - The *bone matrices* move each vertex from the bind pose to the current pose. Skinning reads
+//!   them.
+//!
+//! There are two ways to pose a model. [update_model_animation] and [update_model_animation_blend]
+//! play clips. For a pose computed in Ebe, write the current pose and turn it into bone matrices
+//! with [Model::update_bone_matrices]. [Model::set_local_pose] works in each bone's parent space,
+//! where rotations are easier to reason about, and [Model::set_pose] works in model space.
+//! [Model::set_pose_from_animation] starts the pose from a clip, so that a procedural layer can
+//! modify it:
 //!
 //! ```no_run
 //! # fn pose_rider(mut model: Model, seated: ModelAnimation, frame: f32, head: usize, look: f32) {
@@ -24,12 +27,13 @@
 //! # }
 //! ```
 //!
-//! How the bone matrices reach the vertices depends on the model's shader. raylib's default
-//! shader knows nothing of bones, so the vertices are moved on the CPU: [update_model_animation]
-//! does that itself, and after a pose written in Ebe [Model::skin_on_cpu] does. A shader with
-//! the vertex attributes `vertexBoneIndices` and `vertexBoneWeights` and a
-//! `uniform mat4 boneMatrices[N]` skins on the GPU instead: [draw_model] uploads the bone
-//! matrices, and the CPU work is skipped (`skin_on_cpu` leaves such meshes alone):
+//! How the bone matrices reach the vertices depends on the model's shader. raylib's default shader
+//! does not support bones, so the vertices are skinned on the CPU. [update_model_animation] does
+//! that itself. After writing a pose in Ebe, call [Model::skin_on_cpu].
+//!
+//! A shader with the vertex attributes `vertexBoneIndices` and `vertexBoneWeights` and a
+//! `uniform mat4 boneMatrices[N]` skins on the GPU instead. [draw_model] uploads the bone matrices,
+//! and `skin_on_cpu` skips such meshes:
 //!
 //! ```glsl
 //! in vec3 vertexPosition;
@@ -50,9 +54,11 @@
 
 // clips
 
-/// The animation clips in a file (glTF, IQM, M3D), in the file's order: an error when the file
-/// is not there, and none when it has no animations. Each clip is a sequence of poses sampled
-/// at the file's frame rate; free them together with [unload_model_animations].
+/// Loads the animation clips of a file (glTF, IQM, M3D), in the file's order. Each clip is a
+/// sequence of poses sampled at the file's frame rate. Free the clips together with
+/// [unload_model_animations].
+///
+/// Returns an error when the file does not exist, and an empty list when it has no animations.
 pub fn load_model_animations(path: str) -> Result<Vec<ModelAnimation>, String> {
     let p = c_string(path);
     if !unchecked { FileExists(p.as_str().ptr()) } {
@@ -74,14 +80,14 @@ pub fn load_model_animations(path: str) -> Result<Vec<ModelAnimation>, String> {
     Ok(out)
 }
 
-/// Free animation clips: each one's poses. The clips cannot be used afterwards.
+/// Frees animation clips: each one's poses. The clips cannot be used afterwards.
 pub fn unload_model_animations(animations: Vec<ModelAnimation>) {
     for i in 0..animations.len() {
         unload_model_animation(animations[i]);
     }
 }
 
-/// Free one animation clip's poses.
+/// Frees one animation clip's poses.
 pub fn unload_model_animation(animation: ModelAnimation) {
     if unchecked { animation.keyframe_poses.is_null() } {
         return;
@@ -103,10 +109,11 @@ pub fn update_model_animation(model: Model, animation: ModelAnimation, frame: f3
     }
 }
 
-/// Pose `model` between two clips, each at its own frame: `blend` 0.0 is all of `a`, 1.0 all of
-/// `b`. Use it to cross-fade from one clip to the next or to mix two, such as walking and
-/// running by speed. Skins as [update_model_animation] does; nothing changes for a `blend`
-/// outside 0.0 to 1.0.
+/// Poses `model` between two clips, each at its own frame. A `blend` of 0.0 uses only `a`, and 1.0
+/// uses only `b`. Use it to cross-fade from one clip to the next, or to mix two clips, such as
+/// walking and running by speed.
+///
+/// Skins as [update_model_animation] does. A `blend` outside 0.0 to 1.0 has no effect on the model.
 pub fn update_model_animation_blend(model: Model, a: ModelAnimation, frame_a: f32, b: ModelAnimation, frame_b: f32, blend: f32) {
     unchecked {
         UpdateModelAnimationEx(model, a, frame_a, b, frame_b, blend);
@@ -173,14 +180,14 @@ impl Model {
         None
     }
 
-    /// Where a bone is in the bind pose, the pose the mesh was modelled in, in model space.
+    /// Where a bone is in the bind pose, the pose the mesh was modeled in, in model space.
     pub fn bind_pose(&self, bone: i32) -> Transform {
         self.check_bone(bone);
         unchecked { *self.skeleton.bind_pose.add(bone as usize) }
     }
 
     /// The bind pose with each bone relative to its parent: what [Model::set_local_pose] takes
-    /// to put the model back as it was modelled.
+    /// to put the model back as it was modeled.
     pub fn bind_local_pose(&self) -> Vec<Transform> {
         let mut out = Vec::with_capacity(self.bone_count() as usize);
         for bone in 0..self.bone_count() {
@@ -197,8 +204,8 @@ impl Model {
         unchecked { *self.current_pose.add(bone as usize) }
     }
 
-    /// Put one bone of the current pose in model space. Its children do not follow; call
-    /// [Model::update_bone_matrices] once the pose is done.
+    /// Sets one bone of the current pose, in model space. The bone's children do not follow it.
+    /// Call [Model::update_bone_matrices] when the pose is complete.
     pub fn set_pose(&mut self, bone: i32, transform: Transform) {
         self.check_bone(bone);
         unchecked {
@@ -206,8 +213,8 @@ impl Model {
         }
     }
 
-    /// The current pose with each bone relative to its parent (roots as they are), indexed by
-    /// bone.
+    /// Returns the current pose with each bone relative to its parent, indexed by bone. A root bone
+    /// stays in model space.
     pub fn local_pose(&self) -> Vec<Transform> {
         let mut out = Vec::with_capacity(self.bone_count() as usize);
         for bone in 0..self.bone_count() {
@@ -218,8 +225,8 @@ impl Model {
         out
     }
 
-    /// Set the whole current pose from transforms relative to each bone's parent, one a bone,
-    /// and update the bone matrices from it. A child follows its parent, so turning a shoulder
+    /// Sets the whole current pose from transforms relative to each bone's parent, one per bone,
+    /// and updates the bone matrices from it. A child follows its parent, so turning a shoulder
     /// moves the arm. It panics unless there is a transform for every bone.
     pub fn set_local_pose(&mut self, pose: [Transform]) {
         let count = self.bone_count();
@@ -237,7 +244,7 @@ impl Model {
         self.update_bone_matrices();
     }
 
-    /// Set the current pose from `frame` of a clip, interpolating between frames as
+    /// Sets the current pose from `frame` of a clip, interpolating between frames as
     /// [update_model_animation] does, without updating the bone matrices or skinning: a
     /// starting point for a procedural pose.
     pub fn set_pose_from_animation(&mut self, animation: ModelAnimation, frame: f32) {
@@ -254,7 +261,7 @@ impl Model {
         }
     }
 
-    /// Set the current pose between two clips, as [update_model_animation_blend] does, without
+    /// Sets the current pose between two clips, as [update_model_animation_blend] does, without
     /// updating the bone matrices or skinning.
     pub fn set_pose_from_animations(&mut self, a: ModelAnimation, frame_a: f32, b: ModelAnimation, frame_b: f32, blend: f32) {
         let count = min_i32(self.bone_count(), min_i32(a.bone_count as i32, b.bone_count as i32));
@@ -272,10 +279,9 @@ impl Model {
         }
     }
 
-    /// Recompute the bone matrices from the current pose, as raylib does after playing a clip:
-    /// each moves a vertex from where its bone is in the bind pose to where it is now. A
-    /// skinning shader gets them from [draw_model]; for the default shader, follow with
-    /// [Model::skin_on_cpu].
+    /// Recomputes the bone matrices from the current pose. Each matrix moves a vertex from its
+    /// bone's place in the bind pose to the bone's place in the current pose. [draw_model] uploads
+    /// them to a skinning shader. For the default shader, call [Model::skin_on_cpu] afterwards.
     pub fn update_bone_matrices(&mut self) {
         if unchecked { self.bone_matrices.is_null() } {
             return;
@@ -288,8 +294,8 @@ impl Model {
         }
     }
 
-    /// Move the vertices and normals of the model's skinned meshes by the bone matrices and
-    /// send them to the GPU, as [update_model_animation] does for raylib's default shader.
+    /// Moves the vertices and normals of the model's skinned meshes by the bone matrices and
+    /// sends them to the GPU, as [update_model_animation] does for raylib's default shader.
     /// Meshes whose material's shader skins on the GPU are left alone.
     pub fn skin_on_cpu(&mut self) {
         if unchecked { self.bone_matrices.is_null() } {

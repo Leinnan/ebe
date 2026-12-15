@@ -1,36 +1,38 @@
-//! Radiance pictures (`.hdr`): light as it was, brighter than a screen's white.
+//! High dynamic range images in the Radiance format (`.hdr`), whose colors can be brighter than
+//! white.
 //!
-//! A picture of the sky taken for lighting keeps the sun thousands of times brighter
-//! than the clouds, which eight bits a colour cannot. The Radiance format keeps three
-//! eight-bit parts and an exponent they share a texel, and is what such pictures mostly
-//! come as. [decode_hdr] reads one into floats; [HdrImage::texture] makes a texture of
-//! half floats of it, [EnvironmentFilter::of_hdr] an [Environment], and
-//! [HdrImage::lightmap] a texture of baked light.
+//! In an image of the sky for lighting, the sun is thousands of times brighter than the clouds.
+//! Eight bits per color cannot store this range. A texel in the Radiance format has three eight-bit
+//! colors and a shared exponent, and most such images use this format.
+//!
+//! [decode_hdr] decodes a file into floats. From the result, [HdrImage::texture] creates a texture
+//! of half floats, [EnvironmentFilter::of_hdr] an [Environment], and [HdrImage::lightmap] a
+//! lightmap texture.
 
 use core::math3d::Vec3;
 use ebegine::gpu;
 use ebegine::gpu::{Format, Gpu, Texture, TextureDesc};
 
-/// A picture in linear light: three floats a texel, red, green and blue, rows from the
+/// An image of linear colors, with three floats per texel (red, green and blue) and rows from the
 /// top.
 pub struct HdrImage {
-    /// Texels across.
+    /// The width, in texels.
     pub width: u32,
-    /// Rows.
+    /// The height, in texels.
     pub height: u32,
-    /// `width * height * 3` numbers.
+    /// The colors: `width * height * 3` values.
     pub pixels: Vec<f32>,
 }
 
 impl HdrImage {
-    /// The colour of the texel at `x`, `y`.
+    /// Returns the color of the texel at `x`, `y`.
     pub fn get(&self, x: u32, y: u32) -> Vec3 {
         let at = ((y * self.width + x) * 3) as usize;
         Vec3::new(self.pixels[at], self.pixels[at + 1], self.pixels[at + 2])
     }
 
-    /// The picture as a texture of half floats with every smaller level, for shaders to
-    /// read. What is brighter than a half float holds (65504) is as bright as that.
+    /// Creates a texture of half floats from the image, with a full mip chain. Values above the
+    /// largest half float (65504) are clamped to it.
     pub fn texture(&self, gpu: &Gpu, label: str) -> Texture {
         let count = (self.width * self.height) as usize;
         let mut bytes: Vec<u8> = Vec::with_capacity(count * 8);
@@ -46,10 +48,11 @@ impl HdrImage {
         texture
     }
 
-    /// The picture as a texture of three floats that share an exponent
-    /// (`Format::Rgb9e5`: four bytes a texel, on every GPU), without smaller levels: light
-    /// baked for a scene, for [MaterialDesc::with_lightmap]. Each colour is `scale` times
-    /// what the picture has.
+    /// Creates a lightmap texture from the image, for [MaterialDesc::with_lightmap].
+    ///
+    /// Its format is `Format::Rgb9e5`, which stores three values with a shared exponent in four
+    /// bytes per texel and works on every GPU. It has no mip levels. Each color is multiplied by
+    /// `scale`.
     pub fn lightmap(&self, gpu: &Gpu, label: str, scale: f32) -> Texture {
         let count = (self.width * self.height) as usize;
         let mut bytes: Vec<u8> = Vec::with_capacity(count * 4);
@@ -63,10 +66,11 @@ impl HdrImage {
     }
 }
 
-/// A colour in linear light as a texel of `Format::Rgb9e5`: nine bits each of red, green
-/// and blue from bit 0 up, and in the top five the exponent they share. What is less than
-/// nothing is nothing, and what is brighter than the format holds (65408) is as bright as
-/// that.
+/// Encodes a linear color as a texel of `Format::Rgb9e5`.
+///
+/// Bits 0 to 26 hold nine bits each of red, green and blue, and the top five bits hold the shared
+/// exponent. Negative values become 0, and values above the format's maximum (65408) are clamped to
+/// it.
 pub fn rgb9e5_bits(color: Vec3) -> u32 {
     let most = 65408.0f32;
     let (r, g, b) = (color.x.clamp(0.0, most), color.y.clamp(0.0, most), color.z.clamp(0.0, most));
@@ -85,7 +89,7 @@ pub fn rgb9e5_bits(color: Vec3) -> u32 {
     part(r) | (part(g) << 9) | (part(b) << 18) | ((exponent as u32) << 27)
 }
 
-/// The colour a texel of `Format::Rgb9e5` stands for: [rgb9e5_bits] the other way.
+/// Returns the linear color of a texel of `Format::Rgb9e5`, the inverse of [rgb9e5_bits].
 pub fn rgb9e5_color(bits: u32) -> Vec3 {
     let step = (2.0f32).powf(((bits >> 27) as i32 - 24) as f32);
     Vec3::new((bits & 0x1ff) as f32 * step, ((bits >> 9) & 0x1ff) as f32 * step, ((bits >> 18) & 0x1ff) as f32 * step)
@@ -135,8 +139,8 @@ fn hdr_light(out: &mut Vec<f32>, r: u8, g: u8, b: u8, e: u8) {
     }
 }
 
-/// A Radiance picture (`.hdr`, `.pic`) as floats: the `32-bit_rle_rgbe` kind, its rows
-/// packed in runs or not, from the top or from the bottom.
+/// Decodes a Radiance image (`.hdr`, `.pic`) of the type `32-bit_rle_rgbe`. Its rows may be
+/// run-length encoded or uncompressed, and stored from the top or from the bottom.
 pub fn decode_hdr(bytes: [u8]) -> Result<HdrImage, String> {
     if !hdr_has(bytes, 0, bytes.len(), "#?") {
         return Err(String::from("not a Radiance picture"));

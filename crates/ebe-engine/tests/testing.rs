@@ -672,3 +672,27 @@ fn tests_with_a_context_report_without_stopping_and_clean_up() {
     assert_eq!(only_x.len(), 1);
     assert_eq!(only_x[0].subtests.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["table/x"]);
 }
+
+/// A test that writes to memory it freed fails when it ends, with the report of the debug
+/// allocator: the block is still in the quarantine then.
+#[test]
+fn a_test_that_writes_after_free_fails() {
+    let ws = Workspace::new(&[(
+        "src/main.ebe",
+        "use core::{alloc, dealloc};\n\
+         fn main() {}\n\
+         #[test]\n\
+         fn writes_late() { unchecked { let p = alloc::<u8>(100); dealloc(p); p.add(50).write(7); } }\n\
+         #[test]\n\
+         fn behaves() { unchecked { let p = alloc::<u8>(100); p.add(50).write(7); dealloc(p); } }\n",
+    )]);
+    let result = ws.engine().build_tests(BuildOptions::default());
+    let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
+    assert_eq!(names(&result.tests), ["behaves", "writes_late"]);
+    let out = Command::new(&exe).arg("0").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(&exe).arg("1").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("ebe: a block of 100 bytes was written to after it was freed"), "{stderr}");
+}

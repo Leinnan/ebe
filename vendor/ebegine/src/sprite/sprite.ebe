@@ -1,6 +1,19 @@
-//! Many sprites in a 2D world, drawn as instances: thousands of actors, projectiles and
-//! effects a frame, each with its own place, depth, turn, size, part of a texture, colour,
-//! tag and four numbers of its own, in materials written in WGSL.
+//! Instanced 2D sprites: thousands of actors, projectiles and effects per frame in a 2D
+//! world, with custom materials written in WGSL.
+//!
+//! Each sprite has a position, a depth (`z`), a rotation, a size, a region of a texture, a
+//! color, a tag and four custom numbers. Start with these items:
+//!
+//! - [Scene2d]: the sprite renderer. [Scene2d::texture] registers a texture and returns a
+//!   [TextureId].
+//! - [Sprite]: one sprite, added with [Scene2d::add] between [Scene2d::begin] and
+//!   [Scene2d::draw].
+//! - [View2d]: the 2D camera that the world is seen through.
+//! - [Scene2d::kind] and [KindDesc]: a custom material kind, written in WGSL.
+//! - [VirtualViewport]: a virtual resolution with stretch modes and integer scaling, and
+//!   the mapping of mouse and touch positions into it.
+//! - [LightRenderer2d]: 2D point lights and spot lights with shadows cast by occluders
+//!   ([PointLight2d], [Occluder2d]).
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec2;
@@ -22,29 +35,36 @@
 //! }
 //! ```
 //!
-//! [ebegine::draw2d] builds four vertices of each quad on the CPU every frame; a scene
-//! sends one record of 96 bytes for each sprite and the GPU makes the quad. Sprites are
-//! drawn in the order of their `z`, those of one `z` in the order they were added, except
-//! that sprites of the same `z` are grouped by material and texture so that each group is
-//! one draw call; [Scene2d::set_y_sort] orders them by height instead, the lower in front.
-//! There is no depth buffer: what is drawn later covers what was drawn before.
+//! # Instancing and draw order
 //!
-//! The world is seen through a [View2d]: a point of the world at the middle of the target,
-//! how many units of the world the target is high, a turn, and which way `y` goes.
-//! [View2d::fixed_height] is Bevy's orthographic camera with a fixed vertical size (`y`
-//! up); [View2d::pixels] puts the world's units on the target's pixels, `y` down, as
-//! [ebegine::draw2d] does.
+//! [ebegine::draw2d] builds the four vertices of each quad on the CPU every frame. A scene
+//! instead sends one 96-byte instance record per sprite, and the GPU builds the quad.
 //!
-//! Beside sprites a scene draws [Shape2d]s and [Mesh2d]s (trails, beams, the ground) and
-//! text ([Scene2d::add_text]) in the same order of depth, and a [WorldTarget] draws the world
-//! at a fraction of the window's size, with several samples a pixel, under an interface at
+//! By default, sprites are drawn in order of their `z`, and sprites with the same `z` in
+//! the order they were added. Sprites with the same `z` are grouped by material and
+//! texture, so that each group is one draw call. [Scene2d::set_sort_mode] selects another
+//! order ([SortMode]), and [Scene2d::set_y_sort] sorts by height, with lower sprites in
+//! front. A scene has no depth buffer by default, so later sprites cover earlier ones.
+//! [Scene2d::with_desc] creates a scene for render passes with a depth or stencil target.
+//!
+//! # The view
+//!
+//! A [View2d] holds the world point at the center of the target, the height of the target
+//! in world units, a rotation, and the direction of `y`. [View2d::fixed_height] is an
+//! orthographic camera with a fixed vertical size and `y` pointing up. [View2d::pixels]
+//! maps one world unit to one pixel of the target, with `y` pointing down like
+//! [ebegine::draw2d].
+//!
+//! Besides sprites, a scene draws [Shape2d]s and [Mesh2d]s (trails, beams, the ground) and
+//! text ([Scene2d::add_text]), all in the same depth order. A [WorldTarget] renders the
+//! world at a fraction of the window's size with multisampling, under an interface drawn at
 //! full size.
 //!
 //! # Materials
 //!
-//! Without a material of its own a sprite is its texture multiplied by its colour, blended
-//! by alpha ([Scene2d::plain] gives the others). A kind of material is a module of a
-//! [shader::Library] with either or both of
+//! A sprite without a custom material draws its texture multiplied by its color, with alpha
+//! blending. [Scene2d::plain] creates plain materials with other blend modes. A material kind
+//! is a module of a [shader::Library] with one or both of these functions:
 //!
 //! ```wgsl
 //! fn vertex2d(v: SpriteVertex) -> SpriteVertex {
@@ -57,25 +77,32 @@
 //! }
 //! ```
 //!
-//! made with [Scene2d::kind] from a [KindDesc] that says which of them it has. The vertex
-//! stage changes a sprite's corners before they are placed in the world: `local` is the
-//! corner's place about the sprite's anchor in units of the world (`y` up in a view with
-//! `y` up), `corner` its place across the picture (0 to 1, from the top left), and it may
-//! change `uv`, `color`, `custom` and set `extra0` and `extra1`, which reach `fragment2d`.
-//! `Sprite2d` has `uv`, `corner`, `local`, `world` (the place in the world), `pixel` (on
-//! the target), `color`, `custom`, `tag`, `extra0`, `extra1` and `texel`, the sprite's
-//! texture at `uv`. `frame2d` has `time`, `size` (the target's, in pixels) and
-//! `world_per_pixel`; `sprite_texture` and `sprite_sampler` are the sprite's texture.
+//! [Scene2d::kind] creates the kind from a [KindDesc], which lists the functions the module
+//! has. The vertex function changes a sprite's corners before they are placed in the world:
 //!
-//! A kind may declare `@group(2) @binding(0) var<uniform>` of a struct of its own, and
-//! after it textures of its own with their samplers at bindings 1 and 2, 3 and 4 and so on
-//! (a `texture_2d_array<f32>` where its [KindDesc] says [gpu::TextureKind::Array]). Each
-//! material made of the kind ([Scene2d::material]) has its own copy of the struct
-//! ([Scene2d::set_params]) and its own textures ([Scene2d::set_material_texture]); a kind
-//! has one blend mode, which may be [gpu::Blend::Custom].
+//! - `local` is the corner's position relative to the sprite's anchor, in world units (`y`
+//!   up in a view with `y` up).
+//! - `corner` is the corner's position across the image, from 0 to 1, starting at the top
+//!   left.
+//! - The function may change `uv`, `color` and `custom`, and set `extra0` and `extra1`,
+//!   which are passed on to `fragment2d`.
 //!
-//! Colours are linear light: the target encodes them as sRGB when its format does, and the
-//! shader does when it does not, so a colour looks the same on either.
+//! `Sprite2d` has the fields `uv`, `corner`, `local`, `world` (the position in the world),
+//! `pixel` (the position on the target), `color`, `custom`, `tag`, `extra0`, `extra1`, and
+//! `texel`, the sprite's texture sampled at `uv`. `frame2d` has `time`, `size` (the
+//! target's size in pixels) and `world_per_pixel`. `sprite_texture` and `sprite_sampler`
+//! are the sprite's texture and sampler.
+//!
+//! A kind may declare a uniform struct as `@group(2) @binding(0) var<uniform>`, followed by
+//! textures and their samplers at bindings 1 and 2, 3 and 4, and so on. A texture is a
+//! `texture_2d_array<f32>` when its [KindDesc] sets [gpu::TextureKind::Array]. Each
+//! material of the kind ([Scene2d::material]) has its own copy of the struct
+//! ([Scene2d::set_params]) and its own textures ([Scene2d::set_material_texture]). A kind
+//! has one blend mode, which can be [gpu::Blend::Custom].
+//!
+//! Colors are in linear color space. The target encodes them as sRGB when its format is
+//! sRGB, and the shader encodes them otherwise, so a color looks the same on either kind of
+//! target.
 
 use core::math3d::{Mat4, Vec2, Vec4};
 use ebegine::gpu;
@@ -85,8 +112,8 @@ use ebegine::shader::Library;
 use gfx_core;
 use gfx_core::{Color, Rect};
 
-/// The scene's shader: the module `sprite2d` of a library, which a material's module may
-/// `#import` for the names it declares.
+/// The WGSL source of the scene's shader. It is the module `sprite2d` of a library, which a
+/// material's module can `#import` to use its declarations.
 pub const SPRITE2D_WGSL: str = "
 struct Frame2d {
     clip_from_world: mat4x4f,
@@ -273,16 +300,16 @@ fn place2d(vertex: SpriteVertex) -> Varyings2d {
 }
 ";
 
-/// What a scene could not make.
+/// An error from creating a scene or a material kind.
 pub enum Error {
-    /// The GPU refused a pipeline.
+    /// The GPU rejected a pipeline.
     Gpu(gpu::Error),
     /// A material's module is missing or does not compile.
     Shader(shader::Error),
 }
 
 impl Error {
-    /// What went wrong.
+    /// Returns the error message.
     pub fn message(&self) -> str {
         match self {
             Error::Gpu(error) => error.message(),
@@ -291,39 +318,43 @@ impl Error {
     }
 }
 
-/// How the world is seen: the point `center` of the world is at the middle of the target,
-/// which is `height` units of the world high, turned by `rotation` radians.
+/// The 2D camera. The world point `center` appears in the middle of the target, the target shows
+/// `height` world units vertically, and the camera is rotated by `rotation` radians.
 #[copy]
 pub struct View2d {
-    /// The point of the world at the middle of the target.
+    /// The world point in the middle of the target.
     pub center: Vec2,
-    /// How many units of the world the target is high; its width follows from its shape.
+    /// The height of the visible area in world units. The width follows from the target's aspect
+    /// ratio.
     pub height: f32,
-    /// The turn of the view: the world is seen turned the other way.
+    /// The rotation of the camera in radians. The world appears rotated in the opposite direction.
     pub rotation: f32,
-    /// Whether `y` goes down the target, as in pixels, rather than up, as in Bevy.
+    /// Whether `y` points down the target, like pixel coordinates. Otherwise it points up, like in
+    /// Bevy.
     pub y_down: bool,
 }
 
 impl View2d {
-    /// A view `height` units high about `center`, `y` up: Bevy's orthographic camera with
-    /// a fixed vertical size.
+    /// Creates a view of `height` world units around `center`, with `y` up. It corresponds to
+    /// Bevy's orthographic camera with a fixed vertical size.
     pub fn fixed_height(center: Vec2, height: f32) -> View2d {
         View2d { center, height, rotation: 0.0, y_down: false }
     }
 
-    /// The target's pixels as units, from its top left corner, `y` down.
+    /// Creates a view in which one world unit is one pixel of the target, with the origin at the
+    /// top left and `y` down.
     pub fn pixels(width: u32, height: u32) -> View2d {
         View2d { center: Vec2::new(width as f32 * 0.5, height as f32 * 0.5), height: height as f32, rotation: 0.0, y_down: true }
     }
 
-    /// How many units of the world a pixel of a target `height` pixels high is.
+    /// Returns the size of one pixel in world units, for a target `height` pixels high.
     pub fn world_per_pixel(self, height: u32) -> f32 {
         let h = if height > 0 { height as f32 } else { 1.0 };
         if self.height > 0.0 { self.height / h } else { 1.0 }
     }
 
-    /// The matrix that takes the world to the clip space of a target of this size.
+    /// Returns the matrix that transforms world coordinates to the clip space of a target of this
+    /// size.
     pub fn clip_from_world(self, width: u32, height: u32) -> Mat4 {
         let s = self.world_per_pixel(height);
         let w = if width > 0 { width as f32 } else { 1.0 };
@@ -335,7 +366,7 @@ impl View2d {
         Mat4::from_cols(Vec4::new(a * cos, -b * sin, 0.0, 0.0), Vec4::new(a * sin, b * cos, 0.0, 0.0), Vec4::new(0.0, 0.0, 1.0, 0.0), Vec4::new(-a * (cos * cx + sin * cy), -b * (cos * cy - sin * cx), 0.0, 1.0))
     }
 
-    /// Where a point of the world is on a target of this size, in pixels from its top left.
+    /// Converts a world point to pixels on a target of this size, from its top left.
     pub fn to_screen(self, world: Vec2, width: u32, height: u32) -> Vec2 {
         let s = self.world_per_pixel(height);
         let d = world - self.center;
@@ -345,8 +376,8 @@ impl View2d {
         Vec2::new(width as f32 * 0.5 + r.x / s, height as f32 * 0.5 + y)
     }
 
-    /// The point of the world at a place on a target of this size, in pixels from its top
-    /// left: where the pointer is in the world.
+    /// Converts a position on a target of this size, in pixels from its top left, to a world
+    /// point. Use it to find the pointer's position in the world.
     pub fn to_world(self, screen: Vec2, width: u32, height: u32) -> Vec2 {
         let s = self.world_per_pixel(height);
         let rx = (screen.x - width as f32 * 0.5) * s;
@@ -356,8 +387,8 @@ impl View2d {
         Vec2::new(self.center.x + cos * rx - sin * ry, self.center.y + sin * rx + cos * ry)
     }
 
-    /// The part of the world a target of this size shows, as its lowest and highest
-    /// corners (of the box about it when the view is turned).
+    /// Returns the lowest and the highest corner of the world area that a target of this size
+    /// shows. For a rotated view, it is the bounding box of that area.
     pub fn visible(self, width: u32, height: u32) -> (Vec2, Vec2) {
         let s = self.world_per_pixel(height);
         let half = Vec2::new(width as f32 * 0.5 * s, height as f32 * 0.5 * s);
@@ -367,58 +398,66 @@ impl View2d {
     }
 }
 
-/// A texture a scene draws sprites of ([Scene2d::texture]).
+/// The ID of a texture registered with a scene ([Scene2d::texture]).
 #[copy]
 pub struct TextureId {
     index: u32,
 }
 
 impl TextureId {
-    /// The texture of one white texel every scene has first ([Scene2d::white]).
+    /// Returns the ID of the texture with a single white texel, which every scene has
+    /// ([Scene2d::white]).
     pub fn white() -> TextureId {
         TextureId { index: 0 }
     }
 }
 
-/// A kind of material: its shader, pipeline and blend ([Scene2d::kind]).
+/// The ID of a material kind, which consists of a shader, its pipeline and a blend mode
+/// ([Scene2d::kind]).
 #[copy]
 pub struct KindId {
     index: u32,
 }
 
-/// A material: a kind with its own parameters and textures ([Scene2d::material]).
+/// The ID of a material, which is a kind with its own parameters and textures
+/// ([Scene2d::material]).
 #[copy]
 pub struct MaterialId {
     index: u32,
 }
 
 impl MaterialId {
-    /// The material every scene has first: the texture times the colour, blended by alpha.
+    /// Returns the ID of the plain material, which every scene has. It multiplies the texture by
+    /// the color and uses alpha blending.
     pub fn plain() -> MaterialId {
         MaterialId { index: 0 }
     }
 }
 
-/// How [Scene2d] orders sprites before drawing (MonoGame `SpriteSortMode` parity).
+/// The order in which a [Scene2d] draws its sprites. It corresponds to MonoGame's
+/// `SpriteSortMode`.
 #[copy]
 pub enum SortMode {
-    /// Ascending `z`, grouping equal `z` by material and texture (the default).
+    /// By ascending `z`. Sprites with the same `z` are grouped by material and texture (the
+    /// default).
     BackToFront,
-    /// Descending `z`, grouping equal `z` by material and texture (pairs with depth testing).
+    /// By descending `z`. Sprites with the same `z` are grouped by material and texture. Use it
+    /// with depth testing.
     FrontToBack,
-    /// Strict submission order with no sorting.
+    /// In the order the sprites were added, without sorting.
     Deferred,
-    /// Group primarily by material and texture to minimise draw calls, breaking ties by `z`.
+    /// By material and texture, to minimize draw calls, and then by `z`.
     Texture,
-    /// Ascending `z`, then by screen height so lower sprites stand in front of higher ones.
+    /// By ascending `z`, and then by height on the screen, so that lower sprites are in front of
+    /// higher ones.
     YSort,
 }
 
-/// What [Scene2d::with_desc] makes: colour format, multisampling and optional depth/stencil
-/// target format so 2D sprites can participate in depth or stencil passes.
+/// The settings of a scene for [Scene2d::with_desc]: the color format, multisampling, and an
+/// optional depth or depth-stencil format for use in passes with such a target.
 #[copy]
 pub struct Scene2dDesc {
-    /// Format of the colour target.
+    /// Format of the color target.
     pub format: Format,
     /// Samples per texel (1, or 4 for MSAA).
     pub samples: u32,
@@ -428,25 +467,26 @@ pub struct Scene2dDesc {
 }
 
 impl Scene2dDesc {
-    /// One sample per texel, no depth or stencil target.
+    /// Creates a description with one sample per texel and no depth or stencil target.
     pub fn new(format: Format) -> Scene2dDesc {
         Scene2dDesc { format, samples: 1, depth: None }
     }
 
-    /// With a depth or depth-stencil target format.
+    /// Returns the description with a depth or depth-stencil target format.
     pub fn with_depth(self, depth: Format) -> Scene2dDesc {
         Scene2dDesc { depth: Some(depth), ..self }
     }
 
-    /// With `samples` samples per texel.
+    /// Returns the description with `samples` samples per texel.
     pub fn with_samples(self, samples: u32) -> Scene2dDesc {
         Scene2dDesc { samples, ..self }
     }
 }
 
-/// What a kind of material is made of: see the package's notes.
+/// The description of a material kind for [Scene2d::kind]. The package overview describes the
+/// functions of its module.
 pub struct KindDesc {
-    /// The library module with `vertex2d` and/or `fragment2d`.
+    /// The library module with `vertex2d`, `fragment2d` or both.
     pub module: str,
     /// Whether the module has `fn vertex2d(v: SpriteVertex) -> SpriteVertex`.
     pub vertex: bool,
@@ -454,22 +494,22 @@ pub struct KindDesc {
     pub fragment: bool,
     /// The size in bytes of the module's uniform struct, 0 when it has none.
     pub params_size: u64,
-    /// The kinds of the module's own textures, in the order of their bindings.
+    /// The kinds of the module's textures, in the order of their bindings.
     pub textures: [TextureKind],
-    /// How what is drawn mixes with what is there.
+    /// The blend mode, which combines the drawn color with the target's color.
     pub blend: Blend,
     /// Optional depth/stencil state when the scene was made with a depth/stencil target.
     pub depth: Option<DepthState>,
     /// Stencil reference value bound for draws of this kind when stencil is active.
     pub stencil_ref: u32,
-    /// Optional colour write mask ([gpu::ColorMask::ALL] by default; use `ColorMask::NONE`
-    /// when writing a stencil mask without colouring the target).
+    /// The color channels that the kind writes, [gpu::ColorMask::ALL] by default. Use
+    /// `ColorMask::NONE` to write a stencil mask without changing the target's color.
     pub color_mask: u64,
 }
 
 impl KindDesc {
-    /// A kind of `module` with a fragment stage, no parameters, no textures of its own,
-    /// blended by alpha.
+    /// Creates a description of `module` with a fragment function, no parameters, no additional
+    /// textures and alpha blending.
     pub fn new(module: str) -> KindDesc {
         KindDesc {
             module,
@@ -494,52 +534,52 @@ impl KindDesc {
         KindDesc { stencil_ref: reference, ..self }
     }
 
-    /// Restricts which colour channels this kind writes ([gpu::ColorMask]).
+    /// Restricts which color channels this kind writes ([gpu::ColorMask]).
     pub fn with_color_mask(self, mask: u64) -> KindDesc {
         KindDesc { color_mask: mask, ..self }
     }
 }
 
-/// One sprite: where it is, how it is turned and sized, which part of which texture it
-/// shows and in what material. Made with [Sprite::new] and the methods that change one
-/// thing of it.
+/// One sprite: its position, rotation and size, the region of a texture that it shows, and its
+/// material. Create it with [Sprite::new], then change single properties with the other methods.
 #[copy]
 pub struct Sprite {
-    /// Which texture.
-    pub texture: TextureId,
-    /// Which material; the scene's plain material by alpha unless set.
-    pub material: MaterialId,
-    /// Where the anchor is in the world.
-    pub position: Vec2,
-    /// The depth: sprites of a higher `z` are drawn over those of a lower.
-    pub z: f32,
-    /// The size in units of the world, before `scale`.
-    pub size: Vec2,
-    /// The point of the picture at `position`: (0, 0) its top left corner, (1, 1) its
-    /// bottom right, (0.5, 1) its feet.
-    pub anchor: Vec2,
-    /// The turn about the anchor, in radians: anticlockwise when `y` is up, clockwise on
-    /// the screen when it is down.
-    pub rotation: f32,
-    /// How much bigger it is drawn than `size` each way; a negative one mirrors it.
-    pub scale: Vec2,
-    /// The part of the texture, from 0 to 1 across it.
-    pub uv: Rect,
-    /// Whether the picture is mirrored left to right.
-    pub flip_x: bool,
-    /// Whether the picture is mirrored top to bottom.
-    pub flip_y: bool,
-    /// The colour the texture is multiplied by, in linear light.
+    /// The color that multiplies the texture, in linear color space.
     pub color: Vec4,
-    /// Bits a material reads as it likes (`in.tag`): a hit flash, a status, a seed.
-    pub tag: u32,
-    /// Four numbers a material reads as it likes (`in.custom`).
+    /// Four numbers for a custom material (`in.custom`).
     pub custom: Vec4,
+    /// The texture.
+    pub texture: TextureId,
+    /// The material. The default is the scene's plain material with alpha blending.
+    pub material: MaterialId,
+    /// The position of the anchor in the world.
+    pub position: Vec2,
+    /// The depth. Sprites with a higher `z` are drawn over those with a lower one.
+    pub z: f32,
+    /// The size in world units, before `scale` is applied.
+    pub size: Vec2,
+    /// The point of the image that is placed at `position`: (0, 0) for the top left corner, (1, 1)
+    /// for the bottom right corner, (0.5, 1) for the middle of the bottom edge.
+    pub anchor: Vec2,
+    /// The rotation around the anchor in radians. On the screen it is counterclockwise when `y`
+    /// points up and clockwise when it points down.
+    pub rotation: f32,
+    /// The factors that multiply `size` on each axis. A negative factor mirrors the sprite.
+    pub scale: Vec2,
+    /// The region of the texture to show, in texture coordinates from 0 to 1.
+    pub uv: Rect,
+    /// 32 bits for a custom material (`in.tag`), for example a hit flash, a status or a random
+    /// seed.
+    pub tag: u32,
+    /// Whether the image is mirrored horizontally.
+    pub flip_x: bool,
+    /// Whether the image is mirrored vertically.
+    pub flip_y: bool,
 }
 
 impl Sprite {
-    /// The whole of `texture` over `size` units, its middle at `position`, at depth 0, in
-    /// white, in the plain material.
+    /// Creates a sprite that shows all of `texture` at a size of `size` units, centered at
+    /// `position`. It has depth 0, the color white and the plain material.
     pub fn new(texture: TextureId, position: Vec2, size: Vec2) -> Sprite {
         Sprite {
             texture,
@@ -559,91 +599,92 @@ impl Sprite {
         }
     }
 
-    /// A placement of a shape or mesh ([Scene2d::add_shape]): its points at `position` a
-    /// unit a unit, showing the whole of `texture`.
+    /// Creates a placement for a shape or a mesh ([Scene2d::add_shape]) at `position`, without
+    /// scaling and with all of `texture`.
     pub fn placing(texture: TextureId, position: Vec2) -> Sprite {
         Sprite::new(texture, position, Vec2::new(1.0, 1.0))
     }
 
-    /// The same sprite at depth `z`.
+    /// Returns the sprite at depth `z`.
     pub fn at_z(self, z: f32) -> Sprite {
         Sprite { z, ..self }
     }
 
-    /// The same sprite in another material.
+    /// Returns the sprite with another material.
     pub fn in_material(self, material: MaterialId) -> Sprite {
         Sprite { material, ..self }
     }
 
-    /// The same sprite with another point of the picture at its position.
+    /// Returns the sprite with another anchor.
     pub fn anchored(self, anchor: Vec2) -> Sprite {
         Sprite { anchor, ..self }
     }
 
-    /// The same sprite turned by `rotation` radians.
+    /// Returns the sprite rotated by `rotation` radians.
     pub fn turned(self, rotation: f32) -> Sprite {
         Sprite { rotation, ..self }
     }
 
-    /// The same sprite scaled.
+    /// Returns the sprite with the scale `scale`.
     pub fn scaled(self, scale: Vec2) -> Sprite {
         Sprite { scale, ..self }
     }
 
-    /// The same sprite showing another part of its texture, from 0 to 1 across it (what
-    /// [ebegine::kit::Atlas::uv] and [ebegine::kit::PackedAtlas::uv] give).
+    /// Returns the sprite with another region of its texture, in texture coordinates from 0 to 1.
+    /// [ebegine::kit::Atlas::uv] and [ebegine::kit::PackedAtlas::uv] return such regions.
     pub fn showing(self, uv: Rect) -> Sprite {
         Sprite { uv, ..self }
     }
 
-    /// A sprite showing the pixel rectangle `source` of `texture` at `position`, sized to
-    /// `source`'s pixel dimensions.
+    /// Creates a sprite that shows the pixel rectangle `source` of `texture` at `position`. Its
+    /// size in units is the size of `source` in pixels.
     pub fn from_pixels(scene: &Scene2d, texture: TextureId, position: Vec2, source: Rect) -> Sprite {
         Sprite::new(texture, position, Vec2::new(source.width.abs(), source.height.abs())).showing(scene.uv_of(texture, source))
     }
 
-    /// The same sprite showing the pixel rectangle `source` of its texture.
+    /// Returns the sprite with the pixel rectangle `source` of its texture.
     pub fn source_pixels(self, scene: &Scene2d, source: Rect) -> Sprite {
         Sprite { uv: scene.uv_of(self.texture, source), ..self }
     }
 
-    /// The same sprite, mirrored or not each way.
+    /// Returns the sprite with the given mirroring on each axis.
     pub fn flipped(self, flip_x: bool, flip_y: bool) -> Sprite {
         Sprite { flip_x, flip_y, ..self }
     }
 
-    /// The same sprite multiplied by a colour (sRGB bytes, turned into linear light).
+    /// Returns the sprite with a tint from an sRGB color, which is converted to linear color
+    /// space.
     pub fn tinted(self, color: Color) -> Sprite {
         Sprite { color: linear(color), ..self }
     }
 
-    /// The same sprite multiplied by a colour in linear light, which may be brighter than
-    /// white.
+    /// Returns the sprite with a tint in linear color space. Values above 1 make the sprite
+    /// brighter.
     pub fn tinted_linear(self, color: Vec4) -> Sprite {
         Sprite { color, ..self }
     }
 
-    /// The same sprite with other bits for its material.
+    /// Returns the sprite with another `tag` for its material.
     pub fn tagged(self, tag: u32) -> Sprite {
         Sprite { tag, ..self }
     }
 
-    /// The same sprite with other numbers for its material.
+    /// Returns the sprite with other `custom` numbers for its material.
     pub fn with_custom(self, custom: Vec4) -> Sprite {
         Sprite { custom, ..self }
     }
 }
 
-/// A colour of sRGB bytes in linear light, as sprites hold colours.
+/// Converts an sRGB color to linear color space, in which sprites store their colors.
 pub fn linear(color: Color) -> Vec4 {
     Vec4::new(gfx_core::decode_srgb(color.r as f32 / 255.0), gfx_core::decode_srgb(color.g as f32 / 255.0), gfx_core::decode_srgb(color.b as f32 / 255.0), color.a as f32 / 255.0)
 }
 
-/// How many words of four bytes a sprite's record is.
+/// The size of a sprite's instance record in 4-byte words.
 const WORDS: usize = 24;
 
-/// The attributes of a sprite's record; whoever makes a pipeline keeps them while it is
-/// made.
+/// Returns the vertex attributes of a sprite's instance record. The caller keeps them alive while
+/// it creates the pipeline.
 fn instance_attrs() -> [VertexAttr; 7] {
     [
         VertexAttr::new(0, VertexFormat::F32x3, 0),
@@ -656,23 +697,23 @@ fn instance_attrs() -> [VertexAttr; 7] {
     ]
 }
 
-/// How many floats a vertex of a mesh is: a place, texture coordinates, a colour and four
-/// numbers of its own.
+/// The number of floats per mesh vertex: a position, texture coordinates, a color and four custom
+/// numbers.
 const MESH_FLOATS: usize = 12;
 
-/// The attributes of a vertex of a mesh, after those of its record.
+/// Returns the vertex attributes of a mesh, which follow those of the instance record.
 fn mesh_attrs() -> [VertexAttr; 4] {
     [VertexAttr::new(7, VertexFormat::F32x2, 0), VertexAttr::new(8, VertexFormat::F32x2, 8), VertexAttr::new(9, VertexFormat::F32x4, 16), VertexAttr::new(10, VertexFormat::F32x4, 32)]
 }
 
-/// A texture of the scene with its sampler's bind group.
+/// A registered texture with the bind group for it and its sampler.
 struct Used {
     view: TextureView,
     sampler: usize,
     group: Option<BindGroup>,
 }
 
-/// A kind of material.
+/// A material kind.
 struct Kind {
     module: String,
     vertex: bool,
@@ -683,14 +724,15 @@ struct Kind {
     color_mask: u64,
     pipeline: Pipeline,
     mesh_pipeline: Pipeline,
-    /// The layout of group 2, when the kind reads anything of its own.
+    /// The layout of bind group 2, or `None` when the kind has no parameters and no additional
+    /// textures.
     layout: Option<BindLayout>,
     params_size: u64,
-    /// The kinds of its own textures.
+    /// The kinds of its additional textures.
     textures: Vec<TextureKind>,
 }
 
-/// A material: a kind and what it reads.
+/// A material: its kind, parameters and textures.
 struct Material {
     kind: usize,
     params: Option<Buffer>,
@@ -698,7 +740,7 @@ struct Material {
     group: Option<BindGroup>,
 }
 
-/// Where a sprite goes in the order of drawing, and which it is.
+/// A sprite's sort key and index.
 #[copy]
 struct Item {
     key: u64,
@@ -715,27 +757,28 @@ fn sprite_draw_order(a: &Item, b: &Item) -> core::Ordering {
     }
 }
 
-/// A run of sprites drawn with one call, or one mesh.
+/// A range of sprites, or one mesh, drawn with one draw call.
 struct Run {
     first: u32,
     count: u32,
     material: u32,
     texture: u32,
-    /// Which of the draw's meshes, or -1 for sprites.
+    /// The index of the mesh, or -1 for sprites.
     mesh: i32,
     scissor: Option<(u32, u32, u32, u32)>,
 }
 
-/// The triangles of a mesh drawn this frame.
+/// The triangles of a shape or a mesh drawn this frame.
 enum Triangles {
-    /// A [Mesh2d]'s buffers and how many indices.
+    /// The buffers of a [Mesh2d] and its number of indices.
     Kept(Buffer, Buffer, u32),
-    /// A [Shape2d] copied into the frame's buffers: its first vertex, first index and how
-    /// many indices.
+    /// A [Shape2d] copied into the frame's buffers: its first vertex, its first index and its
+    /// number of indices.
     Copied(u32, u32, u32),
 }
 
-/// Sprites in a 2D world drawn as instances. See the package's notes.
+/// A renderer for the sprites, shapes and text of a 2D world. The package overview describes how
+/// to use it.
 pub struct Scene2d {
     format: Format,
     samples: u32,
@@ -745,38 +788,40 @@ pub struct Scene2d {
     frame_buffer: Buffer,
     frame_group: BindGroup,
     white: Texture,
-    /// A white texel as an array of one layer, for a material's array texture not given.
+    /// A white texel as an array texture with one layer, for a material's array texture that is
+    /// not set.
     white_array: TextureView,
-    /// By filter and addressing: nearest, linear, nearest repeating, linear repeating, plus
-    /// any custom samplers added via [Scene2d::texture_with_sampler].
+    /// The samplers: nearest, linear, nearest with repeat and linear with repeat, followed by
+    /// those added with [Scene2d::texture_with_sampler].
     samplers: Vec<Sampler>,
     textures: Vec<Used>,
     kinds: Vec<Kind>,
     materials: Vec<Material>,
-    /// The plain material of each blend mode made so far, by [blend_slot].
+    /// The plain materials created so far, indexed by the [blend_slot] of their blend mode.
     plain: Vec<Option<MaterialId>>,
-    /// The material of glyphs, once text is drawn, and the textures of fonts' pages by
-    /// their views and filters.
+    /// The material for glyphs, created when text is first drawn, and the textures of font atlas
+    /// pages by view and filter.
     glyphs: Option<MaterialId>,
     glyph_pages: Vec<(u64, TextureId)>,
 
-    /// The records of the sprites added since the last draw, in the order they came.
+    /// The instance records of the sprites added since the last draw, in the order they were
+    /// added.
     words: Vec<u32>,
-    /// Each one's material and texture.
+    /// The material and the texture of each record.
     looks: Vec<(u32, u32)>,
-    /// Each one's scissor rectangle.
+    /// The scissor rectangle of each record.
     item_scissors: Vec<Option<(u32, u32, u32, u32)>>,
     items: Vec<Item>,
-    /// The records in the order they are drawn.
+    /// The instance records in drawing order.
     sorted: Vec<u32>,
     runs: Vec<Run>,
     instance_buffer: Option<Buffer>,
-    /// How many records the buffer holds of this frame's.
+    /// The number of this frame's records that are already in the buffer.
     sent: usize,
-    /// For each record, which of `meshes` it places, or -1 for a sprite.
+    /// For each record, the index in `meshes` of the mesh that it places, or -1 for a sprite.
     mesh_of: Vec<i32>,
     meshes: Vec<Triangles>,
-    /// The vertices and indices of the frame's shapes, and how many the buffers hold.
+    /// The vertices and indices of the frame's shapes, and how many of them are in the buffers.
     shape_vertices: Vec<f32>,
     shape_indices: Vec<u32>,
     shape_vertex_buffer: Option<Buffer>,
@@ -807,21 +852,21 @@ fn blend_slot(blend: Blend) -> usize {
     }
 }
 
-/// A depth as an unsigned number in the same order.
+/// Converts a depth to an unsigned integer with the same order.
 fn order_bits(value: f32) -> u32 {
     let bits = value.to_bits();
     if bits & 0x80000000 != 0 { !bits } else { bits | 0x80000000 }
 }
 
 impl Scene2d {
-    /// A scene for passes whose colour target has this format ([ebegine::app::App::format]
-    /// for the screen) and this many samples a texel (1, or 4 for a multisampled target).
+    /// Creates a scene for render passes with a color target of this format and number of samples
+    /// per texel (1, or 4 for multisampling). Use [ebegine::app::App::format] for the screen.
     pub fn new(gpu: &Gpu, format: Format, samples: u32) -> Result<Scene2d, Error> {
         Scene2d::with_desc(gpu, &Scene2dDesc { format, samples, depth: None })
     }
 
-    /// A scene configured by [Scene2dDesc], supporting an optional depth or depth-stencil
-    /// target for depth sorting or stencil masking.
+    /// Creates a scene from a [Scene2dDesc], which can add a depth or depth-stencil target for
+    /// depth testing or stencil masks.
     pub fn with_desc(gpu: &Gpu, desc: &Scene2dDesc) -> Result<Scene2d, Error> {
         let format = desc.format;
         let samples = desc.samples;
@@ -920,35 +965,39 @@ impl Scene2d {
         Ok(id)
     }
 
-    /// The plain material (texture times colour) of a blend mode: `Blend::Additive` for
-    /// glows, [Blend::Max] for masks of light. Ask for it before the frame loop, as for a
-    /// [Scene2d::kind]: in a browser a pipeline made in the middle of a frame costs the frame
-    /// its canvas.
+    /// Returns the plain material (texture multiplied by color) for a blend mode, and creates it
+    /// if necessary. Use `Blend::Additive` for glows and [Blend::Max] for light masks.
+    ///
+    /// Call it before the frame loop, like [Scene2d::kind]. In a browser, creating a pipeline
+    /// during a frame loses the frame's canvas.
     pub fn plain(&mut self, gpu: &Gpu, blend: Blend) -> Result<MaterialId, Error> {
         let mut library = Library::new();
         self.make_plain(gpu, &mut library, blend)
     }
 
-    /// The format of the targets the scene draws to.
+    /// Returns the format of the targets that the scene draws to.
     pub fn format(&self) -> Format {
         self.format
     }
 
-    /// How many samples a texel the scene's targets have.
+    /// Returns the number of samples per texel of the scene's targets.
     pub fn samples(&self) -> u32 {
         self.samples
     }
 
-    /// A texture to draw sprites of, read with a filter and, where texture coordinates go
-    /// past its edge, repeated or not. Keep the id: making it again makes another.
+    /// Registers a texture for sprites and returns its ID. `filter` sets the filtering, and
+    /// `repeat` sets whether the texture repeats past its edges.
+    ///
+    /// Keep the ID and reuse it, because each call registers the texture again.
     pub fn texture(&mut self, view: &TextureView, filter: Filter, repeat: bool) -> TextureId {
         let sampler = sampler_index(filter, repeat);
         self.textures.push(Used { view: view.clone(), sampler, group: None });
         TextureId { index: (self.textures.len() - 1) as u32 }
     }
 
-    /// A texture to draw sprites of, read through a custom [SamplerDesc] (split filters,
-    /// mirror/clamp-V repeat-U, anisotropy, LOD clamps).
+    /// Registers a texture for sprites with a custom [SamplerDesc] and returns its ID. Use it for
+    /// separate minification and magnification filters, other address modes per axis, anisotropic
+    /// filtering or limits of the level of detail.
     pub fn texture_with_sampler(&mut self, gpu: &Gpu, view: &TextureView, desc: &SamplerDesc) -> TextureId {
         let sampler = self.samplers.len();
         self.samplers.push(gpu.sampler(desc));
@@ -956,26 +1005,28 @@ impl Scene2d {
         TextureId { index: (self.textures.len() - 1) as u32 }
     }
 
-    /// Puts another texture in place of one, as when a target is made again at a new size.
+    /// Replaces the texture behind an ID, for example after a render target was recreated at a new
+    /// size.
     pub fn set_texture(&mut self, id: TextureId, view: &TextureView) {
         let used = &mut self.textures[id.index as usize];
         used.view = view.clone();
         used.group = None;
     }
 
-    /// A texture of one white texel: sprites of it are plain colour.
+    /// Returns the ID of the texture with one white texel. Sprites with it are drawn in a plain
+    /// color.
     pub fn white(&self) -> TextureId {
         TextureId { index: 0 }
     }
 
-    /// The width and height of a texture in texels.
+    /// Returns the width and height of a texture in texels.
     pub fn texture_size(&self, id: TextureId) -> (u32, u32) {
         let view = &self.textures[id.index as usize].view;
         (view.width(), view.height())
     }
 
-    /// The part `source` of a texture, in texels, from 0 to 1 across it, as [Sprite::uv]
-    /// holds it.
+    /// Converts the region `source` of a texture from texels to texture coordinates from 0 to 1,
+    /// for [Sprite::uv].
     pub fn uv_of(&self, id: TextureId, source: Rect) -> Rect {
         let (w, h) = self.texture_size(id);
         let (w, h) = (w as f32, h as f32);
@@ -1050,7 +1101,7 @@ impl Scene2d {
         Ok(KindId { index: (self.kinds.len() - 1) as u32 })
     }
 
-    /// The pipeline of a kind for sprites, or for meshes.
+    /// Creates the pipeline of a kind for sprites or for meshes.
     fn kind_pipeline(&self, gpu: &Gpu, shader: &gpu::Shader, layout: &Option<BindLayout>, label: str, blend: Blend, depth: Option<DepthState>, color_mask: u64, mesh: bool) -> Result<Pipeline, gpu::Error> {
         let attrs = instance_attrs();
         let corner_attrs = mesh_attrs();
@@ -1072,17 +1123,19 @@ impl Scene2d {
         }
     }
 
-    /// Makes a kind of material of a module of `library` (see the package's notes). Make
-    /// kinds before the frame loop: in a browser making one waits for the browser's
-    /// compiler by letting the page run, and the page takes back the canvas of a frame being
-    /// drawn.
+    /// Creates a material kind from a module of `library`. The package overview describes the
+    /// module's functions.
+    ///
+    /// Create kinds before the frame loop. In a browser this call waits for the shader compiler
+    /// while the page continues to run, and the page then discards the canvas of a frame that is
+    /// being drawn.
     pub fn kind(&mut self, gpu: &Gpu, library: &mut Library, desc: &KindDesc) -> Result<KindId, Error> {
         self.build_kind(gpu, library, desc.module, desc.vertex, desc.fragment, desc.params_size, desc.textures, desc.blend, desc.depth, desc.stencil_ref, desc.color_mask)
     }
 
-    /// Recompiles every custom material kind whose module lives in `library` (for
-    /// hot-reloading after [Library::changed] returns true). Returns how many kinds were
-    /// rebuilt; on any compile error every existing pipeline stays active.
+    /// Recompiles every custom material kind whose module is in `library`, and returns the number
+    /// of rebuilt kinds. Use it for hot reload after [Library::changed] returns `true`. If any
+    /// shader does not compile, all existing pipelines stay active.
     pub fn reload(&mut self, gpu: &Gpu, library: &mut Library) -> Result<usize, Error> {
         if !library.has("sprite2d") {
             library.add("sprite2d", SPRITE2D_WGSL);
@@ -1130,8 +1183,8 @@ impl Scene2d {
         Ok(count)
     }
 
-    /// A material of a kind, with its parameters zero and its textures white until they are
-    /// set.
+    /// Creates a material of a kind. Its parameters are zero and its textures are white until they
+    /// are set.
     pub fn material(&mut self, gpu: &Gpu, kind: KindId) -> MaterialId {
         let k = &self.kinds[kind.index as usize];
         let params = if k.params_size > 0 { Some(gpu.buffer("sprite material", BufferKind::Uniform, (k.params_size + 15) / 16 * 16)) } else { None };
@@ -1143,7 +1196,7 @@ impl Scene2d {
         MaterialId { index: (self.materials.len() - 1) as u32 }
     }
 
-    /// Writes a material's uniform struct: `bytes` as WGSL lays the struct out.
+    /// Writes the uniform struct of a material. `bytes` must have the struct's WGSL memory layout.
     pub fn set_params(&mut self, gpu: &Gpu, material: MaterialId, bytes: [u8]) {
         match &self.materials[material.index as usize].params {
             Some(buffer) => gpu.write_buffer(buffer, 0, bytes),
@@ -1151,7 +1204,7 @@ impl Scene2d {
         }
     }
 
-    /// Gives a material one of its own textures, by its place among them from 0.
+    /// Sets one of the additional textures of a material. `slot` is its index, starting at 0.
     pub fn set_material_texture(&mut self, material: MaterialId, slot: usize, view: &TextureView, filter: Filter, repeat: bool) {
         let m = &mut self.materials[material.index as usize];
         if slot < m.textures.len() {
@@ -1160,26 +1213,27 @@ impl Scene2d {
         }
     }
 
-    /// Orders sprites of one depth by height, the lower drawn over the higher (in a view
-    /// with `y` up; the other way in one with `y` down), rather than grouping them by
-    /// material. Shorthand for [Scene2d::set_sort_mode] with [SortMode::YSort] /
+    /// Sets whether sprites with the same depth are sorted by height, so that sprites lower on the
+    /// screen are drawn in front. Otherwise they are grouped by material.
+    ///
+    /// It is a shorthand for [Scene2d::set_sort_mode] with [SortMode::YSort] or
     /// [SortMode::BackToFront].
     pub fn set_y_sort(&mut self, on: bool) {
         self.sort_mode = if on { SortMode::YSort } else { SortMode::BackToFront };
     }
 
-    /// Chooses how sprites are ordered before drawing ([SortMode]).
+    /// Sets the order in which sprites are drawn.
     pub fn set_sort_mode(&mut self, mode: SortMode) {
         self.sort_mode = mode;
     }
 
-    /// The current [SortMode].
+    /// Returns the current [SortMode].
     pub fn sort_mode(&self) -> SortMode {
         self.sort_mode
     }
 
-    /// Clips sprites added from now on to `rect` (in target pixels, intersected with any
-    /// enclosing scissor) until [Scene2d::pop_scissor].
+    /// Clips the sprites added from now on to `rect`, until [Scene2d::pop_scissor]. The rectangle
+    /// is in target pixels and is intersected with the enclosing scissor rectangles.
     pub fn push_scissor(&mut self, rect: Rect) {
         let (mut x0, mut y0) = (rect.x.max(0.0), rect.y.max(0.0));
         let (mut x1, mut y1) = ((rect.x + rect.width).min(self.width as f32), (rect.y + rect.height).min(self.height as f32));
@@ -1195,13 +1249,13 @@ impl Scene2d {
         self.scissors.push((x0 as u32, y0 as u32, w as u32, h as u32));
     }
 
-    /// Ends the last [Scene2d::push_scissor].
+    /// Ends the clipping of the last [Scene2d::push_scissor].
     pub fn pop_scissor(&mut self) {
         let _ = self.scissors.pop();
     }
 
-    /// Starts a frame for a target of this size in pixels, seen through `view`: forgets the
-    /// sprites. `time` is what materials see as their time, in seconds.
+    /// Starts a frame for a target of this size in pixels, seen through `view`, and removes the
+    /// sprites of the previous frame. Materials read `time`, in seconds, as `frame2d.time`.
     pub fn begin(&mut self, gpu: &Gpu, width: u32, height: u32, view: View2d, time: f32) {
         let w = if width > 0 { width } else { 1 };
         let h = if height > 0 { height } else { 1 };
@@ -1209,9 +1263,8 @@ impl Scene2d {
         self.begin_with_matrix(gpu, w, h, view.clip_from_world(w, h), view.y_down, view.world_per_pixel(h), time);
     }
 
-    /// Starts a frame using an arbitrary clip-from-world matrix (MonoGame
-    /// `SpriteBatch.Begin(transformMatrix: ...)` parity for skew, isometric or custom 2D
-    /// projections).
+    /// Starts a frame with a custom clip-from-world matrix, for skewed, isometric or other 2D
+    /// projections. It corresponds to MonoGame's `SpriteBatch.Begin(transformMatrix: ...)`.
     pub fn begin_matrix(&mut self, gpu: &Gpu, width: u32, height: u32, clip_from_world: Mat4, y_down: bool, time: f32) {
         let w = if width > 0 { width } else { 1 };
         let h = if height > 0 { height } else { 1 };
@@ -1243,27 +1296,27 @@ impl Scene2d {
         self.drawn_calls = 0;
     }
 
-    /// The view the frame was begun with.
+    /// Returns the view with which the frame was started.
     pub fn view(&self) -> View2d {
         self.view
     }
 
-    /// The size of the target the frame was begun for, in pixels.
+    /// Returns the size of the frame's target in pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// How many sprites wait to be drawn.
+    /// Returns the number of sprites that have been added and not yet drawn.
     pub fn len(&self) -> usize {
         self.looks.len()
     }
 
-    /// How many sprites the frame has drawn so far.
+    /// Returns the number of sprites drawn so far in this frame.
     pub fn sprite_count(&self) -> usize {
         self.drawn_sprites
     }
 
-    /// How many draw calls the frame has made so far.
+    /// Returns the number of draw calls so far in this frame.
     pub fn call_count(&self) -> usize {
         self.drawn_calls
     }
@@ -1273,11 +1326,14 @@ impl Scene2d {
         self.record(sprite, -1);
     }
 
-    /// Adds a shape to the frame, placed as `placement` places a sprite: its points are
-    /// units about `placement.position`, times its size, turned and scaled; its texture
-    /// coordinates pick within `placement.uv` of its texture; its colours multiply
-    /// `placement.color`. [Sprite::placing] makes a placement. The shape is copied: change
-    /// it and add it again as often as it changes, for a trail or a beam.
+    /// Adds a shape to the frame. `placement` sets its position, size, rotation, scale and depth
+    /// like those of a sprite. Create it with [Sprite::placing].
+    ///
+    /// The shape's points are relative to `placement.position` and are multiplied by the
+    /// placement's size. Its texture coordinates refer to the region `placement.uv` of the
+    /// texture, and its colors are multiplied by `placement.color`.
+    ///
+    /// The shape is copied. For a trail or a beam, change the shape and add it again each frame.
     pub fn add_shape(&mut self, shape: &Shape2d, placement: Sprite) {
         if shape.indices.len() == 0 {
             return;
@@ -1290,8 +1346,9 @@ impl Scene2d {
         self.record(placement, (self.meshes.len() - 1) as i32);
     }
 
-    /// Adds a mesh kept on the GPU to the frame, placed as [Scene2d::add_shape] places a
-    /// shape. For what does not change from frame to frame: the ground, a level's walls.
+    /// Adds a mesh stored on the GPU to the frame, with a `placement` like that of
+    /// [Scene2d::add_shape]. Use it for geometry that does not change between frames, such as the
+    /// ground or a level's walls.
     pub fn add_mesh(&mut self, mesh: &Mesh2d, placement: Sprite) {
         match (&mesh.vertices, &mesh.indices) {
             (Some(vertices), Some(indices)) => {
@@ -1365,7 +1422,7 @@ impl Scene2d {
         self.mesh_of.push(mesh);
     }
 
-    /// Draws into a pass the sprites added since the last draw of the frame, in order.
+    /// Draws the sprites added since the last draw of the frame into a render pass, in order.
     pub fn draw(&mut self, gpu: &Gpu, pass: &RenderPass) {
         let count = self.looks.len();
         if count == 0 {
@@ -1528,8 +1585,8 @@ impl Scene2d {
         self.meshes.clear();
     }
 
-    /// Sends the shapes added since the last draw after those the buffers hold, or all of the
-    /// frame's into bigger buffers.
+    /// Uploads the shapes added since the last draw after those already in the buffers. When they
+    /// do not fit, it creates larger buffers and uploads all shapes of the frame.
     fn send_shapes(&mut self, gpu: &Gpu) {
         let (sent_vertices, sent_indices) = self.shape_sent;
         if self.shape_indices.len() == sent_indices {
@@ -1566,7 +1623,8 @@ impl Scene2d {
         self.shape_sent = (self.shape_vertices.len(), self.shape_indices.len());
     }
 
-    /// The bind groups of textures and materials made or changed since the last draw.
+    /// Creates the bind groups of textures and materials that were added or changed since the last
+    /// draw.
     fn make_groups(&mut self, gpu: &Gpu) {
         let mut i = 0;
         while i < self.textures.len() {

@@ -1,6 +1,54 @@
-//! Turnkey asset baker for [ebegine]: runs a [BakeManifest] with built-in [texenc]
-//! KTX2/BC7/BC5/ASTC texture compression alongside `copy`, `premultiply`, `shader_check`,
-//! `[[atlas]]` packing, and `.pak` archive output.
+//! Asset baking for ebegine with GPU texture compression: runs an `assets.toml` bake
+//! manifest with processors that encode KTX2 textures, convert FBX files and optimize glTF
+//! meshes.
+//!
+//! The manifest format, the built-in processors and the pak output belong to
+//! `ebegine::assets` (`BakeManifest`). This library adds processors on top of three
+//! libraries: `texenc` for BC7, BC5 and ASTC textures in KTX2 files, `ufbx` for FBX and OBJ
+//! files, and `meshopt` for glTF meshes. Start with these functions:
+//!
+//! - [bake]: runs a manifest's rules on the files under a root directory and returns a
+//!   report of what it baked, skipped and packed.
+//! - [bake_project]: reads an `assets.toml` file and runs [bake].
+//! - [bake_for_target] and [bake_project_for_target]: use only the rules for a target, such
+//!   as `desktop` or `web`.
+//! - [optimize_glb]: reorders the triangles of a GLB file for the GPU's vertex cache and
+//!   for less overdraw.
+//!
+//! ```ebe
+//! use core::fs;
+//! use ebegine::assets::BakeManifest;
+//! use gfx_core::{Color, Image};
+//!
+//! let scratch = fs::TempDir::new("bake-example-")?;
+//! let root = scratch.path().as_str();
+//! fs::create_dir_all(format("{}/raw", root).as_str())?;
+//! Image::filled(8, 8, Color::rgb(120, 180, 240)).save_png(format("{}/raw/brick.png", root).as_str())?;
+//! let manifest = BakeManifest::from_toml("out_dir = \"out\"\n[[rules]]\nglob = \"raw/*.png\"\nstrip_prefix = \"raw\"\nkind = \"ktx2_color\"\noutput_ext = \"ktx2\"\n")?;
+//! bake(root, &manifest)?.baked          // => 1
+//! bake(root, &manifest)?.skipped        // => 1
+//! ```
+//!
+//! The second run skips the file because neither the file's SHA-256 digest nor its rule
+//! changed.
+//!
+//! # Rule kinds
+//!
+//! The `kind` of a rule selects its processor. This library adds these kinds to the
+//! built-in `copy`, `premultiply`, `shader_check` and `skip`:
+//!
+//! | Kind | Output |
+//! | --- | --- |
+//! | `ktx2_color` | BC7 in sRGB, with mipmaps computed in linear color space |
+//! | `ktx2_data` | BC7 in linear color space, for masks, roughness and height maps |
+//! | `ktx2_normal` | BC5 of the red and green channels of a tangent-space normal map |
+//! | `ktx2_astc_color` | ASTC 4×4 in sRGB, for phone GPUs |
+//! | `ktx2_astc_data` | ASTC 4×4 in linear color space, for phone GPUs |
+//! | `fbx_to_glb` | a GLB file converted from an FBX or OBJ file |
+//! | `glb_optimize` | the GLB file with its triangles reordered ([optimize_glb]) |
+//!
+//! A rule's `quality` (`fastest`, `fast`, `default`, `slow` or `slowest`) sets the
+//! encoder's speed and quality for the KTX2 kinds.
 
 use core::fs;
 use ebegine::assets::{BakeManifest, BakeReport, BakeRule, bake_manifest_for_target};

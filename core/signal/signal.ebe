@@ -1,19 +1,39 @@
-//! Signals: what the system sends a program when the user presses Ctrl-C, closes the
-//! terminal, resizes it, or another program asks it to stop.
+//! Receives signals, which the system sends a program when the user presses Ctrl-C, closes
+//! or resizes the terminal, or another program asks it to stop.
 //!
-//! A signal can arrive at any moment, on any thread. Ebe never runs a program's code in the
-//! middle of something else to handle one: the system's handler only notes the signal, and
-//! the program reads the signals it asked for from a [Signals], when it is ready to, on a
-//! thread of its choosing, or through a [core::io::Poller] with its other sources.
+//! Start with these:
 //!
-//! [on_interrupt] covers the usual case, a clean stop on Ctrl-C, in one call. [ignore],
-//! [reset] and [raise] change what a [Signal] does or send one to this program; another
-//! program is sent one with [core::process::kill] or [core::process::Child::signal].
+//! * [on_interrupt] handles the usual case, a clean stop on Ctrl-C, in one call.
+//! * [Signals] collects the signals that a program asked for, to read when it is ready.
+//! * [Signal] names one signal, such as `Int` for Ctrl-C.
+//! * [ignore], [reset] and [raise] change what a signal does, or send one to this program.
 //!
-//! On Windows there are no signals, only the console's control events: Ctrl-C arrives as
-//! `Int`, Ctrl-Break as `Quit`, closing the console as `Hup`, and logging off or shutting
-//! down as `Term`. The other signals are seen only when this program raises them, and a
-//! `Signals` cannot be waited on with a `Poller` there.
+//! ```no_run
+//! use core::signal::{Signal, Signals};
+//!
+//! # fn reload_config() {}
+//! let mut signals = Signals::new([Signal::Hup, Signal::Term].as_slice())?;
+//! loop {
+//!     match signals.wait() {
+//!         Signal::Hup => reload_config(),
+//!         _ => break,
+//!     }
+//! }
+//! ```
+//!
+//! A signal can arrive at any moment, on any thread. Ebe never interrupts a program's code to
+//! handle one. The system's handler only records the signal. The program reads the signals
+//! it asked for from a [Signals] value when it is ready, on a thread of its choosing, or
+//! through a [core::io::Poller] together with its other sources.
+//!
+//! [core::process::kill] and [core::process::Child::signal] send a signal to another program.
+//!
+//! ## Windows
+//!
+//! Windows has no signals, only the console's control events. Ctrl-C arrives as `Int`,
+//! Ctrl-Break as `Quit`, closing the console as `Hup`, and logging off or shutting down as
+//! `Term`. The other signals are seen only when this program raises them. On Windows a
+//! `Signals` value cannot be waited on with a `Poller`.
 
 use core::io;
 use core::io::{AsFd, Error, ErrorKind};
@@ -38,29 +58,30 @@ extern "C" {
 /// A signal the system sends. `{}` prints its name, such as `SIGINT`.
 #[copy]
 pub enum Signal {
-    /// The terminal was closed; daemons take it as "read the configuration again".
+    /// The terminal was closed. Daemons commonly use this signal as a request to reload their
+    /// configuration.
     Hup,
     /// Ctrl-C.
     Int,
     /// Ctrl-\.
     Quit,
-    /// Ends the program at once; it cannot be caught.
+    /// Ends the program immediately. A program cannot catch it.
     Kill,
-    /// Left to programs to give a meaning of their own.
+    /// A signal without a predefined meaning, for programs to use as they choose.
     Usr1,
-    /// Left to programs to give a meaning of their own, like `Usr1`.
+    /// A second signal without a predefined meaning, like `Usr1`.
     Usr2,
-    /// Written to a pipe nobody reads any more.
+    /// The program wrote to a pipe that has no reader.
     Pipe,
     /// A timer set with C's `alarm` ran out.
     Alrm,
-    /// The polite request to end: what `kill` sends unless told otherwise.
+    /// A request to end, which the program can handle. The default signal of `kill`.
     Term,
     /// A child program ended or stopped.
     Chld,
-    /// A stopped program goes on.
+    /// A stopped program continues.
     Cont,
-    /// Stops the program; it cannot be caught.
+    /// Stops the program. A program cannot catch it.
     Stop,
     /// Ctrl-Z.
     Tstp,
@@ -250,12 +271,12 @@ struct Table {
 
 static TABLE: Table = Table { fds: [-1; SLOTS], masks: [0; SLOTS], active: 0 };
 
-/// Taken to change the table; the handler never takes it.
+/// The lock held while the table changes. The signal handler never takes it.
 static CHANGING: Mutex<i32> = Mutex::new(0);
 
-/// What the system calls when a signal that a `Signals` asked for arrives, on whichever
-/// thread it interrupted. It does as little as C allows a handler to: it writes the number
-/// to the pipe of each `Signals` that wants it, and puts back `errno`.
+/// The handler that the system calls when a signal requested by a `Signals` arrives, on whichever
+/// thread it interrupted. It does only what is safe in a signal handler: it writes the signal
+/// number to the pipe of each `Signals` that requested it, and restores `errno`.
 #[cfg(family = "unix")]
 fn on_signal(number: i32) {
     unchecked {
@@ -314,8 +335,8 @@ fn wanted(number: i32, except: usize) -> bool {
     false
 }
 
-/// The signals a program has asked for, as they arrive. Each one that arrives is kept until
-/// it is read; the same signal arriving twice before it is read may be kept once.
+/// A receiver for the signals a program has requested. Each signal that arrives is stored until you
+/// read it. If the same signal arrives twice before you read it, it may be stored only once.
 ///
 /// ```no_run
 /// use core::signal::{Signal, Signals};
@@ -325,10 +346,10 @@ fn wanted(number: i32, except: usize) -> bool {
 /// println("stopping on {}", signal);
 /// ```
 ///
-/// While a `Signals` for a signal is alive, the signal no longer does what it does by
-/// default (end the program, for most); when the last one is dropped, it does again.
-/// Several `Signals` may ask for the same signal, and each sees it. `Kill` and `Stop` cannot
-/// be asked for.
+/// While a `Signals` for a signal is alive, it replaces the default action of that signal, which
+/// for most signals is to end the program. The default action returns when the last `Signals` for
+/// it is dropped. Several `Signals` can request the same signal, and each one receives it. `Kill`
+/// and `Stop` cannot be requested.
 pub struct Signals {
     slot: usize,
     read: Fd,
@@ -433,7 +454,7 @@ impl Drop for Signals {
     }
 }
 
-/// Free a slot and give back the default action of each signal no one else asks for. The
+/// Frees a slot and restores the default action of each signal that no one else asks for. The
 /// caller holds `CHANGING`.
 fn release(slot: usize, mask: usize) {
     unchecked {
@@ -456,10 +477,12 @@ fn release(slot: usize, mask: usize) {
     }
 }
 
-/// Call `handler` on a thread of its own when the user presses Ctrl-C or the program is
-/// asked to stop (`SIGINT` or `SIGTERM`), typically to set a flag that makes the work stop
-/// cleanly. If the signal comes again, the program ends at once with status 130, as a
-/// program that does not wait for its cleanup is expected to.
+/// Calls `handler` on a new thread when the user presses Ctrl-C or another program asks this one to
+/// stop (`SIGINT` or `SIGTERM`). The handler typically sets a flag that makes the work stop
+/// cleanly.
+///
+/// If one of these signals arrives again, the program ends immediately with status 130. This lets
+/// the user end a program whose cleanup takes too long.
 ///
 /// ```no_run
 /// use core::signal;
@@ -487,18 +510,18 @@ pub fn on_interrupt(handler: send ||) -> Result<(), Error> {
     Ok(())
 }
 
-/// Make the system drop `signal` from now on, until `reset`. Use this for `Pipe` in a
+/// Makes the system drop `signal` from now on, until `reset`. Use this for `Pipe` in a
 /// program that wants a write to a closed pipe to be an error rather than the end of it.
 pub fn ignore(signal: Signal) -> Result<(), Error> {
     set_action(signal.number(), SIG_IGN)
 }
 
-/// Give `signal` back its default action.
+/// Gives `signal` back its default action.
 pub fn reset(signal: Signal) -> Result<(), Error> {
     set_action(signal.number(), SIG_DFL)
 }
 
-/// Send `signal` to this program, as another program could with `kill`.
+/// Sends `signal` to this program, as another program could with `kill`.
 #[cfg(family = "unix")]
 pub fn raise(signal: Signal) -> Result<(), Error> {
     if unchecked { c_raise(signal.number()) } != 0 {

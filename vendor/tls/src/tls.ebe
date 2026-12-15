@@ -1,27 +1,39 @@
-//! Encrypted connections (TLS) over OpenSSL 3, for clients and for servers.
+//! Encrypts network connections with TLS, for clients and for servers, and adds the `https:`
+//! and `wss:` URLs to `core::http`.
 //!
-//! ```no_run
-//! let tls = tls::Connector::new()?;
-//! let mut stream = tls.connect("example.com", 443)?;
-//! ```
+//! The package wraps OpenSSL 3, which must be installed on the system (see below).
+//! Neither side accepts a protocol version older than TLS 1.2.
 //!
-//! A [Connector] opens connections and checks that the server's certificate is valid for the
-//! host and signed by an authority the system trusts ([Connector::trusting] and
-//! [Connector::add_root_pem] trust others). An [Acceptor] encrypts the connections a server
-//! accepts, with a certificate chain and a private key from PEM files. Either gives a
-//! [TlsStream], which reads and writes with the traits of `core::io` over another stream, a
-//! `TcpStream` most often. Neither side accepts a version older than TLS 1.2.
+//! Start with these:
 //!
-//! [https] gives `core::http` and `core::http::ws` the `https:` and `wss:` URLs:
+//! - [Connector] opens connections and checks that the server's certificate is valid for the
+//!   host and signed by an authority that the system trusts. [Connector::trusting] and
+//!   [Connector::add_root_pem] trust other authorities.
+//! - [Acceptor] encrypts the connections that a server accepts, with a certificate chain and
+//!   a private key from PEM files.
+//! - [TlsStream] is an encrypted stream over another stream, usually a `TcpStream`. It reads
+//!   and writes with the traits of `core::io`.
+//! - [https] returns a connector for `core::http` and `core::http::ws`.
 //!
 //! ```no_run
 //! # use core::http;
+//! # use core::io::Write;
+//! let tls = tls::Connector::new()?;
+//! let mut stream = tls.connect("example.com", 443)?;
+//! stream.write_all("HEAD / HTTP/1.0\r\nHost: example.com\r\n\r\n".bytes())?;
+//!
 //! let client = http::Client::new().connector(tls::https()?);
 //! ```
 //!
-//! OpenSSL comes from the system and is found with pkg-config, so its development files have
-//! to be installed: `brew install openssl@3` on macOS, `libssl-dev` on Debian and Ubuntu,
-//! `openssl-devel` on Fedora, OpenSSL from vcpkg on Windows.
+//! ## Installing OpenSSL
+//!
+//! The package finds OpenSSL with pkg-config, so OpenSSL's development files must be
+//! installed:
+//!
+//! - macOS: `brew install openssl@3`.
+//! - Debian and Ubuntu: `libssl-dev`.
+//! - Fedora: `openssl-devel`.
+//! - Windows: OpenSSL from vcpkg.
 
 use core::http;
 use core::io;
@@ -73,7 +85,7 @@ const SSL_ERROR_ZERO_RETURN: i32 = 6;
 /// How much is read from the connection at a time: one TLS record at most.
 const CHUNK: usize = 16384;
 
-/// What OpenSSL last said went wrong, as an `io::Error` about `doing`.
+/// OpenSSL's last error, as an `io::Error` about `doing`.
 fn openssl_error(doing: str) -> io::Error {
     let mut text: [u8; 256] = [0; 256];
     unchecked {
@@ -144,7 +156,7 @@ impl Connector {
         self.wrap(stream, host)
     }
 
-    /// Encrypt a connection that is open already: the handshake happens here. `host` is
+    /// Encrypts a connection that is open already: the handshake happens here. `host` is
     /// what the certificate must be for.
     pub fn wrap<S: Read + Write>(&self, stream: S, host: str) -> Result<TlsStream<S>, io::Error> {
         self.wrap_with(stream, host, false)
@@ -215,7 +227,7 @@ impl Acceptor {
         Ok(acceptor)
     }
 
-    /// Encrypt a connection a client opened: the handshake happens here.
+    /// Encrypts a connection a client opened: the handshake happens here.
     pub fn accept<S: Read + Write>(&self, stream: S) -> Result<TlsStream<S>, io::Error> {
         let mut tls = TlsStream::start(stream, self.ctx)?;
         unchecked {
@@ -295,7 +307,8 @@ impl<S> TlsStream<S> {
 }
 
 impl<S: Read + Write> TlsStream<S> {
-    /// Send what OpenSSL wrote. What the connection cannot take now is kept for later.
+    /// Sends the encrypted data that OpenSSL produced. Data that the connection cannot accept now
+    /// is kept for the next call.
     fn flush_out(&mut self) -> Result<(), io::Error> {
         let mut chunk: [u8; 16384] = [0; 16384];
         loop {
@@ -328,7 +341,7 @@ impl<S: Read + Write> TlsStream<S> {
         self.outgoing = rest;
     }
 
-    /// Read encrypted bytes from the connection for OpenSSL. `false` when the connection
+    /// Reads encrypted bytes from the connection for OpenSSL. `false` when the connection
     /// has ended.
     fn fill_in(&mut self) -> Result<bool, io::Error> {
         let mut chunk: [u8; 16384] = [0; 16384];
@@ -363,7 +376,7 @@ impl<S: Read + Write> TlsStream<S> {
         }
     }
 
-    /// Say that nothing more will be sent (TLS's close_notify); the connection itself stays
+    /// Announces that no more data will be sent (TLS's close_notify). The connection itself stays
     /// open until it is dropped.
     pub fn shutdown(&mut self) -> Result<(), io::Error> {
         unchecked {

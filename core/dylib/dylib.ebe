@@ -1,26 +1,38 @@
-//! Libraries loaded while the program runs: shared libraries (`.so`, `.dylib`, `.dll`) and
-//! the functions and data in them, found by name.
+//! Loads shared libraries (`.so`, `.dylib`, `.dll`) while the program runs, and finds the
+//! functions and data in them by name.
 //!
-//! [Library::open] loads a library and [Library::symbol] finds a name in it, as an address.
-//! Turning the address into something to call is the caller's promise that the name is what
-//! it says, so it happens in an `unchecked` block:
+//! - [Library::open] loads a library.
+//! - [Library::symbol] returns the address of a name in it.
+//! - [Library::this_program] searches the program itself.
 //!
-//! ```no_run
+//! Converting an address to a function pointer is the caller's promise that the symbol has
+//! that type, so the conversion happens in an `unchecked` block:
+//!
+//! ```
 //! use core::dylib::Library;
+//! use core::env;
 //!
-//! let library = Library::open("libm.so.6").unwrap();
-//! let address = library.symbol("cos").unwrap();
-//! let cos = unchecked { address as fn(f64) -> f64 };
-//! println("{}", cos(0.0));
+//! // The C library: in the program itself on Unix, in the C runtime on Windows.
+//! let library = if env::OS == "windows" {
+//!     Library::open("ucrtbase.dll")?
+//! } else {
+//!     Library::this_program()
+//! };
+//! let address = library.symbol("strlen").unwrap();
+//! let strlen = unchecked { address as fn(*u8) -> usize };
+//! strlen("four\0".ptr())   // => 4
 //! ```
 //!
-//! [Library::this_program] looks in the program itself, which on Linux finds the program's
-//! own functions only when it is linked to export them (as Ebe programs are).
+//! ## Platform behavior
 //!
-//! A library stays loaded until the program ends: code and data from it may be in use
-//! anywhere, and nothing could tell when it no longer is. On Unix this is `dlopen` and
-//! `dlsym`; on Windows `LoadLibraryA` (the path in the system's code page) and
-//! `GetProcAddress`.
+//! On Linux, [Library::this_program] finds the program's own functions only when the program
+//! is linked to export them, as Ebe programs are. On Windows, it searches only the
+//! executable's exports, not the DLLs that the executable imports from.
+//!
+//! A library stays loaded until the program ends. Code and data from it may be in use
+//! anywhere, and the package cannot know when they no longer are. On Unix the package calls
+//! `dlopen` and `dlsym`. On Windows it calls `LoadLibraryA` (with the path in the system's code
+//! page) and `GetProcAddress`.
 
 use core::os;
 
@@ -73,8 +85,8 @@ fn last_error(what: str) -> String {
 }
 
 impl Library {
-    /// Load the library at `path` (or, for a bare name, where the system looks for
-    /// libraries), with everything it needs. The error says why it could not be loaded.
+    /// Loads the library at `path` (or, for a bare name, where the system looks for
+    /// libraries), with everything it needs. The error explains why it could not be loaded.
     #[cfg(family = "unix")]
     pub fn open(path: str) -> Result<Library, String> {
         let name = match os::cstring(path) {
@@ -88,8 +100,8 @@ impl Library {
         Ok(Library { handle })
     }
 
-    /// Load the library at `path` (or, for a bare name, where the system looks for
-    /// libraries), with everything it needs. The error says why it could not be loaded.
+    /// Loads the library at `path` (or, for a bare name, where the system looks for
+    /// libraries), with everything it needs. The error explains why it could not be loaded.
     #[cfg(os = "windows")]
     pub fn open(path: str) -> Result<Library, String> {
         let name = match os::cstring(path) {

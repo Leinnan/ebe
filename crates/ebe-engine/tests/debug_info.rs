@@ -264,6 +264,45 @@ fn a_panic_shows_where_it_happened() {
     assert!(lines[inner.unwrap()].trim_start().starts_with("0:"), "{traced}");
 }
 
+/// The functions a panic lists are the ones on the stack, whichever back end made the
+/// program. The call that panics is the last instruction of `inner` when LLVM lays it out,
+/// so the address it would return to is the start of another function.
+#[cfg(unix)]
+#[test]
+fn a_panic_lists_the_same_functions_on_every_back_end() {
+    use ebe_engine::{BuildOptions, BuildProfile};
+    let ws = Workspace::single(
+        "fn unrelated(x: i32) -> i32 { println(\"unrelated {}\", x); x + 1 }\n\
+         fn inner(v: &Vec<i32>, i: usize) -> i32 { v[i] }\n\
+         fn middle(v: &Vec<i32>) -> i32 { inner(v, 7) + 1 }\n\
+         fn main() {\n    unrelated(1);\n    let v: Vec<i32> = Vec::new();\n    println(\"{}\", middle(&v));\n}\n",
+    );
+    let engine = ws.engine();
+    let frames = |options: BuildOptions| -> Vec<String> {
+        let exe = engine.build_with(options).output.unwrap();
+        let out = Command::new(&exe).env("EBE_BACKTRACE", "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(text.contains("index out of bounds") && text.contains("stack backtrace:"), "{text}");
+        text.lines()
+            .skip_while(|line| *line != "stack backtrace:")
+            .skip(1)
+            .filter_map(|line| line.split_once(": ").map(|(_, name)| name.to_string()))
+            .collect()
+    };
+    let expected = ["inner", "middle", "main"];
+    assert_eq!(frames(BuildOptions::default()), expected);
+    assert_eq!(frames(BuildOptions { profile: BuildProfile::Release, ..BuildOptions::default() }), expected);
+    #[cfg(feature = "llvm")]
+    {
+        let llvm = BuildOptions { backend: ebe_engine::Backend::Llvm, ..BuildOptions::default() };
+        assert_eq!(frames(llvm), expected);
+        // a release build inlines: it lists fewer functions, and none that is not a caller
+        let listed = frames(BuildOptions { profile: BuildProfile::Release, ..llvm });
+        assert!(listed.iter().all(|name| expected.contains(&name.as_str())), "{listed:?}");
+        assert_eq!(listed.last().map(String::as_str), Some("main"), "{listed:?}");
+    }
+}
+
 /// gdb shows the values of locals of every kind of type.
 #[cfg(target_os = "linux")]
 #[test]

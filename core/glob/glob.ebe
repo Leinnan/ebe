@@ -1,16 +1,28 @@
 //! Wildcard patterns for paths, as shells write them: `*.ebe`, `src/**/test_?.ebe`,
 //! `{docs,examples}/*.md`.
 //!
-//! A [Pattern] is compiled once and says whether a path [Pattern::matches] it; the free
-//! function [matches] does the same for a pattern used once. [glob] finds the paths that
-//! exist and match, sorted, by walking the directories below the pattern's first wildcard
-//! with [core::fs::walk]. Matching itself works on the text of a path alone, part by part,
-//! as [core::path::Path::components] splits it, and never touches the disk.
+//! - [Pattern] is a compiled pattern. [Pattern::matches] returns whether a path matches it.
+//! - [matches] does the same for a pattern used once.
+//! - [glob] returns the existing paths that match, sorted. It walks the directories below the
+//!   pattern's first wildcard with [core::fs::walk].
 //!
-//! As in shells, a name that starts with `.` is matched only by a pattern part that starts
-//! with `.`: `*` does not match `.git` and `**` does not go into it. On Windows `\`
-//! separates parts as `/` does and is no escape, so a pattern can start with a path of the
-//! system's own; write `[*]` for a literal `*` there.
+//! ```
+//! use core::glob;
+//! use core::glob::Pattern;
+//!
+//! let sources = Pattern::new("src/**/*.{ebe,md}")?;
+//! sources.matches("src/net/tcp.ebe")     // => true
+//! sources.matches("src/.cache/x.ebe")    // => false
+//! glob::matches("*.ebe", "main.ebe")     // => true
+//! ```
+//!
+//! Matching works on the text of a path alone, part by part, as
+//! [core::path::Path::components] splits it. It never touches the disk.
+//!
+//! As in shells, a name that starts with `.` matches only a pattern part that starts with `.`.
+//! So `*` does not match `.git`, and `**` does not descend into it. On Windows, `\` separates
+//! parts as `/` does and is not an escape character, so a pattern can start with a Windows
+//! path. Write `[*]` for a literal `*` there.
 
 use core::fs;
 use core::io::{Error, ErrorKind};
@@ -68,7 +80,8 @@ struct Choice {
 }
 
 impl Pattern {
-    /// `ErrorKind::InvalidInput` for a `[` or `{` that is not closed.
+    /// Returns `ErrorKind::InvalidInput` for a `[` or `{` that is not closed, for `{`
+    /// nested more than 256 deep, and for braces that expand to more than 4,096 patterns.
     pub fn new(text: str) -> Result<Pattern, Error> {
         let mut choices: Vec<Choice> = Vec::new();
         let native = native_pattern(text);
@@ -90,14 +103,14 @@ impl Pattern {
             }
         }
         for choice in &self.choices {
-            if choice.absolute == rooted(path) && match_parts(choice.parts.as_slice(), 0, names.as_slice(), 0) {
+            if choice.absolute == rooted(path) && match_parts(choice.parts.as_slice(), names.as_slice()) {
                 return true;
             }
         }
         false
     }
 
-    /// Whether the pattern has wildcards at all; one without them names one path.
+    /// Whether the pattern has wildcards. A pattern without them names one path.
     pub fn is_literal(&self) -> bool {
         !has_wildcards(self.text.as_str())
     }
@@ -115,7 +128,7 @@ impl Fmt for Pattern {
     }
 }
 
-/// Whether `path` matches the pattern `pattern`; a pattern that is not valid matches
+/// Whether `path` matches the pattern `pattern`. A pattern that is not valid matches
 /// nothing.
 pub fn matches<P: AsPath>(pattern: str, path: P) -> bool {
     match Pattern::new(pattern) {
@@ -246,77 +259,105 @@ fn literal_base(pattern: str) -> (String, usize) {
     (base, if any { 0 } else { depth })
 }
 
-/// Every pattern `{a,b}` stands for: `x.{ebe,md}` is `x.ebe` and `x.md`.
+/// How deep `{` may be nested in a pattern, and how many patterns its braces may represent:
+/// `{a,b}` written twelve times in a row is 4,096 of them, and each one more doubles that.
+const MAX_BRACE_DEPTH: usize = 256;
+const MAX_ALTERNATIVES: usize = 4096;
+
+/// Every pattern `{a,b}` expands to: `x.{ebe,md}` is `x.ebe` and `x.md`.
+/// `ErrorKind::InvalidInput` for a `{` that is not closed, and for braces nested deeper or
+/// standing for more patterns than the limits above.
 fn expand_braces(text: str) -> Result<Vec<String>, Error> {
-    let chars = text.chars().collect::<Vec<_>>();
-    // the first `{` that is not escaped, and its `}`
-    let mut open = chars.len();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' {
-            i += 2;
-            continue;
-        }
-        if chars[i] == '{' {
-            open = i;
-            break;
-        }
-        i += 1;
-    }
-    if open == chars.len() {
-        return Ok(single(String::from(text)));
-    }
-    let mut depth = 0;
-    let mut close = chars.len();
-    let mut commas: Vec<usize> = Vec::new();
-    let mut j = open;
-    while j < chars.len() {
-        let c = chars[j];
-        if c == '\\' {
-            j += 2;
-            continue;
-        }
-        if c == '{' {
+    // how deep the braces go, before anything is copied
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '{' {
             depth += 1;
-        } else if c == '}' {
+            if depth > MAX_BRACE_DEPTH {
+                return Err(Error::new(ErrorKind::InvalidInput, format("the pattern nests `{{` more than {} deep", MAX_BRACE_DEPTH).as_str()));
+            }
+        } else if c == '}' && depth > 0 {
             depth -= 1;
-            if depth == 0 {
-                close = j;
+        }
+    }
+    // the patterns that may still have braces, the next one to look at last
+    let mut pending: Vec<String> = Vec::new();
+    pending.push(String::from(text));
+    let mut out: Vec<String> = Vec::new();
+    while let Some(next) = pending.pop() {
+        let chars = next.as_str().chars().collect::<Vec<_>>();
+        // the first `{` that is not escaped, and its `}`
+        let mut open = chars.len();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if chars[i] == '{' {
+                open = i;
                 break;
             }
-        } else if c == ',' && depth == 1 {
-            commas.push(j);
+            i += 1;
         }
-        j += 1;
-    }
-    if close == chars.len() {
-        return Err(Error::new(ErrorKind::InvalidInput, format("{}: a `{{` that is not closed", text).as_str()));
-    }
-    let prefix = collect(chars.as_slice(), 0, open);
-    let suffix = collect(chars.as_slice(), close + 1, chars.len());
-    let mut bounds: Vec<usize> = Vec::new();
-    bounds.push(open);
-    for comma in &commas {
-        bounds.push(*comma);
-    }
-    bounds.push(close);
-    let mut out: Vec<String> = Vec::new();
-    let mut k = 0;
-    while k + 1 < bounds.len() {
-        let middle = collect(chars.as_slice(), bounds[k] + 1, bounds[k + 1]);
-        let whole = format("{}{}{}", prefix, middle, suffix);
-        for expanded in &expand_braces(whole.as_str())? {
-            out.push(expanded.clone());
+        if open == chars.len() {
+            out.push(next);
+            if out.len() + pending.len() > MAX_ALTERNATIVES {
+                return Err(too_many_alternatives());
+            }
+            continue;
         }
-        k += 1;
+        let mut depth = 0;
+        let mut close = chars.len();
+        let mut bounds: Vec<usize> = Vec::new();
+        bounds.push(open);
+        let mut j = open;
+        while j < chars.len() {
+            let c = chars[j];
+            if c == '\\' {
+                j += 2;
+                continue;
+            }
+            if c == '{' {
+                depth += 1;
+            } else if c == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = j;
+                    break;
+                }
+            } else if c == ',' && depth == 1 {
+                bounds.push(j);
+            }
+            j += 1;
+        }
+        if close == chars.len() {
+            return Err(Error::new(ErrorKind::InvalidInput, format("{}: a `{{` that is not closed", text).as_str()));
+        }
+        bounds.push(close);
+        if out.len() + pending.len() + bounds.len() - 1 > MAX_ALTERNATIVES {
+            return Err(too_many_alternatives());
+        }
+        let prefix = collect(chars.as_slice(), 0, open);
+        let suffix = collect(chars.as_slice(), close + 1, chars.len());
+        // the last alternative first, so that the first one is looked at next
+        let mut k = bounds.len() - 1;
+        while k > 0 {
+            let middle = collect(chars.as_slice(), bounds[k - 1] + 1, bounds[k]);
+            pending.push(format("{}{}{}", prefix, middle, suffix));
+            k -= 1;
+        }
     }
     Ok(out)
 }
 
-fn single(text: String) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    out.push(text);
-    out
+fn too_many_alternatives() -> Error {
+    Error::new(ErrorKind::InvalidInput, format("the braces of the pattern stand for more than {} patterns", MAX_ALTERNATIVES).as_str())
 }
 
 fn collect(chars: [char], from: usize, to: usize) -> String {
@@ -330,7 +371,7 @@ fn collect(chars: [char], from: usize, to: usize) -> String {
 }
 
 /// Whether a path starts at a root: `/x`, and on Windows also `C:\x` and `\x`, which a
-/// pattern written with `/` stands for.
+/// pattern written with `/` represents.
 fn rooted(path: Path) -> bool {
     match path.components().next() {
         Some(Component::RootDir) => true,
@@ -423,68 +464,99 @@ fn tokens_of(piece: str, whole: str) -> Result<Vec<Token>, Error> {
     Ok(tokens)
 }
 
-/// Whether the pattern parts from `p` match the path's names from `n`.
-fn match_parts(parts: [Part], p: usize, names: [str], n: usize) -> bool {
-    if p == parts.len() {
-        return n == names.len();
+/// Whether the pattern parts match all of the path's names. It goes through the parts once
+/// and records, for each part, how many names the parts so far can have matched. The time
+/// therefore grows with the pattern times the path, not with the number of ways to split
+/// the path.
+fn match_parts(parts: [Part], names: [str]) -> bool {
+    // reached[n]: the parts so far can match exactly the first `n` names
+    let mut reached: Vec<bool> = Vec::new();
+    reached.push(true);
+    for _name in names {
+        reached.push(false);
     }
-    match &parts[p] {
-        Part::AnyParts => {
-            // zero or more names, none of them hidden
-            let mut skip = n;
-            loop {
-                if match_parts(parts, p + 1, names, skip) {
-                    return true;
+    for part in &parts {
+        let mut next: Vec<bool> = Vec::new();
+        let mut any = false;
+        match part {
+            Part::AnyParts => {
+                // zero or more names, none of them hidden
+                for n in 0..reached.len() {
+                    let grown = n > 0 && next[n - 1] && !names[n - 1].starts_with(".");
+                    next.push(reached[n] || grown);
+                    any = any || next[n];
                 }
-                if skip >= names.len() || names[skip].starts_with(".") {
-                    return false;
+            }
+            Part::Tokens(tokens, dotted) => {
+                next.push(false);
+                for n in 0..names.len() {
+                    let name = names[n];
+                    let fits = reached[n]
+                        && (*dotted || !name.starts_with("."))
+                        && match_tokens(tokens.as_slice(), name.chars().collect::<Vec<_>>().as_slice());
+                    next.push(fits);
+                    any = any || fits;
                 }
-                skip += 1;
             }
         }
-        Part::Tokens(tokens, dotted) => {
-            if n >= names.len() {
-                return false;
+        if !any {
+            return false;
+        }
+        reached = next;
+    }
+    reached[names.len()]
+}
+
+/// Returns whether the tokens of one path component match a whole name.
+///
+/// A `*` first matches no characters. When the tokens after it fail to match, the last `*` takes
+/// one more character and matching resumes from there. Backtracking to an earlier `*` is never
+/// needed, because the last `*` can match any characters that an earlier one would have taken.
+fn match_tokens(tokens: [Token], chars: [char]) -> bool {
+    let mut t = 0;
+    let mut c = 0;
+    // the token after the last `*`, and the character that `*` stops before
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        if t < tokens.len() {
+            if let Token::Star = &tokens[t] {
+                t += 1;
+                star = Some((t, c));
+                continue;
             }
-            let name = names[n];
-            if name.starts_with(".") && !*dotted {
-                return false;
+            if c < chars.len() && matches_one(&tokens[t], chars[c]) {
+                t += 1;
+                c += 1;
+                continue;
             }
-            match_tokens(tokens.as_slice(), 0, name.chars().collect::<Vec<_>>().as_slice(), 0) && match_parts(parts, p + 1, names, n + 1)
+        } else if c == chars.len() {
+            return true;
+        }
+        match star {
+            Some((after, taken)) if taken < chars.len() => {
+                star = Some((after, taken + 1));
+                t = after;
+                c = taken + 1;
+            }
+            _ => return false,
         }
     }
 }
 
-fn match_tokens(tokens: [Token], t: usize, chars: [char], c: usize) -> bool {
-    if t == tokens.len() {
-        return c == chars.len();
-    }
-    match &tokens[t] {
-        Token::Star => {
-            let mut at = c;
-            loop {
-                if match_tokens(tokens, t + 1, chars, at) {
-                    return true;
-                }
-                if at >= chars.len() {
-                    return false;
-                }
-                at += 1;
-            }
-        }
-        Token::One => c < chars.len() && match_tokens(tokens, t + 1, chars, c + 1),
-        Token::Literal(want) => c < chars.len() && chars[c] == *want && match_tokens(tokens, t + 1, chars, c + 1),
+/// Whether a token that represents one character represents `c`.
+fn matches_one(token: &Token, c: char) -> bool {
+    match token {
+        Token::Star => false,
+        Token::One => true,
+        Token::Literal(want) => c == *want,
         Token::Class(negated, ranges) => {
-            if c >= chars.len() {
-                return false;
-            }
             let mut inside = false;
             for (low, high) in ranges {
-                if chars[c] >= low && chars[c] <= high {
+                if c >= low && c <= high {
                     inside = true;
                 }
             }
-            inside != *negated && match_tokens(tokens, t + 1, chars, c + 1)
+            inside != *negated
         }
     }
 }

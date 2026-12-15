@@ -1,0 +1,101 @@
+// The ready humanoid on a real Box3D world: dropped and hit, it stays on the ground and in
+// its joints, then settles and is frozen. The repository's own suite checks the rest
+// (profiles, blueprints, powered and partial ragdolls, debug drawing).
+
+use box3d::{BodyDef, ShapeDef, Transform, Vec3, World, WorldDef};
+use core::sync::Arc;
+
+const DT: f32 = 1.0 / 60.0;
+
+fn world() -> World {
+    let mut def = WorldDef::new();
+    def.workers = 1;
+    let world = World::new(&def).unwrap();
+    let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+    ground.add_box(&ShapeDef::new(), Vec3::new(20.0, 0.5, 20.0));
+    world
+}
+
+/// The lowest point of the ragdoll's shapes.
+fn lowest(r: &Ragdoll) -> f32 {
+    let mut y = f32::MAX;
+    for (i, body) in r.blueprint().bodies.iter().enumerate() {
+        let t = r.bodies()[i].transform();
+        for s in &body.shapes {
+            y = y.min(s.geometry.lowest(t.p, t.q));
+        }
+    }
+    y
+}
+
+/// How far each joint's anchors are apart, at most.
+fn drift(r: &Ragdoll) -> f32 {
+    let mut most: f32 = 0.0;
+    for (i, body) in r.blueprint().bodies.iter().enumerate() {
+        if let (Some(p), Some(j)) = (body.parent, body.joint) {
+            let a = r.bodies()[p].transform().apply(j.anchor_a);
+            let b = r.bodies()[i].transform().apply(j.anchor_b);
+            most = most.max(a.distance(b));
+        }
+    }
+    most
+}
+
+#[test]
+fn the_humanoid_has_a_body_for_each_limb() {
+    let blueprint = humanoid_blueprint();
+    assert(blueprint.bodies.len() > 8);
+    assert(blueprint.bodies.len() <= blueprint.skeleton.len());
+    assert(blueprint.total_mass() > 40.0 && blueprint.total_mass() < 120.0);
+    // every body but the root is jointed to one made before it
+    for (i, body) in blueprint.bodies.iter().enumerate() {
+        match body.parent {
+            Some(parent) => assert(parent < i && body.joint.is_some()),
+            None => assert_eq(i, 0),
+        }
+    }
+}
+
+#[test]
+fn a_ragdoll_falls_settles_and_is_frozen() {
+    let blueprint = Arc::new(humanoid_blueprint());
+    let bind = blueprint.skeleton.bind_pose();
+    let world = world();
+    let mut set = RagdollSet::new(RagdollSettings::default());
+    let id = set.add(blueprint.clone());
+    let root = Transform::from_position(Vec3::new(0.0, 0.3, 0.0));
+    let push = Activation::new(root).with_impulse(Vec3::new(0.0, 0.0, -60.0), Vec3::new(0.0, 1.6, 0.0));
+    set.activate(world, id, bind.as_slice(), &push);
+    assert(set.get(id).is_active());
+    assert_eq(set.get(id).bodies().len(), blueprint.bodies.len());
+
+    let mut low = f32::MAX;
+    let mut most_drift: f32 = 0.0;
+    let mut settled = false;
+    let mut frames = 0;
+    while frames < 600 && !settled {
+        world.step(DT, 8);
+        set.step(DT);
+        frames += 1;
+        for e in set.take_events() {
+            if let RagdollEvent::Settled(_, _) = e {
+                settled = true;
+            }
+        }
+        let r = set.get(id);
+        if r.is_active() {
+            low = low.min(lowest(r));
+            most_drift = most_drift.max(drift(r));
+        }
+    }
+    assert(settled);
+    assert(low > -0.05);
+    assert(most_drift < 0.01);
+    let r = set.get(id);
+    // frozen: its bodies are gone from the world, its last pose is kept, and it lies down
+    assert(!r.is_active());
+    assert_eq(r.bodies().len(), 0);
+    assert_eq(r.world_pose(1.0).len(), blueprint.skeleton.len());
+    assert(r.world_pose(1.0)[2].p.y < 0.5);
+    world.destroy();
+}

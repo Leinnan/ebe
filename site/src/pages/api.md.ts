@@ -12,7 +12,7 @@ export const GET: APIRoute = () => {
   const lines = [
     '# API reference',
     '',
-    `Every package of Ebe's core library and of its vendored libraries, ${entries.size} in all, written from their doc comments by \`ebe doc\`. Documented for \`${data.manifest.target}\`. Each package and each type has a page of its own; a page's markdown is its URL without the trailing slash plus \`.md\`.`,
+    `Every package of Ebe's core library and of its vendored libraries, ${entries.size} in all, written from their doc comments by \`ebe doc\`. Documented for \`${data.manifest.target}\`. Each package and each type has its own page. A page's Markdown is at its URL without the trailing slash, followed by \`.md\`.`,
     '',
   ];
   for (const group of groups) {

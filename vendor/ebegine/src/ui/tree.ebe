@@ -5,15 +5,95 @@
 
 use core::math3d::{Vec2, Vec4};
 use core::sync::Arc;
+use ebegine::app::SafeAreaInsets;
 use ebegine::draw2d::{EffectId, Fill, Shape, ShapeStyle};
 use ebegine::gpu::Blend;
 use ebegine::input;
-use ebegine::input::{Input, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_LEFT, KEY_LEFT_CONTROL, KEY_LEFT_SHIFT, KEY_LEFT_SUPER, KEY_RIGHT, KEY_RIGHT_CONTROL, KEY_RIGHT_SHIFT, KEY_RIGHT_SUPER, KEY_SPACE, KEY_TAB, KEY_UP, KEY_V, KEY_X, MOUSE_BUTTON_LEFT};
+use ebegine::input::{Input, KEY_A, KEY_BACK, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_LEFT, KEY_LEFT_CONTROL, KEY_LEFT_SHIFT, KEY_LEFT_SUPER, KEY_RIGHT, KEY_RIGHT_CONTROL, KEY_RIGHT_SHIFT, KEY_RIGHT_SUPER, KEY_SPACE, KEY_TAB, KEY_UP, KEY_V, KEY_X, MOUSE_BUTTON_LEFT};
 use ebegine::kit::{Ease, PackedAtlas};
 use ebegine::layout::{Align, Display, Edges, FlexDirection, Justify, Layout, NodeId, Overflow, Position, Size, Space, Style, Val};
 use ebegine::text;
 use ebegine::text::{Font, Laid, Span, TextDecor};
 use gfx_core::{Color, Rect};
+
+/// Which edges of a UI node receive [SafeAreaInsets] padding or absolute inset offsets.
+#[copy]
+#[reflect]
+pub struct SafeAreaEdges {
+    /// Apply the top safe-area inset.
+    pub top: bool,
+    /// Apply the bottom safe-area inset.
+    pub bottom: bool,
+    /// Apply the left safe-area inset.
+    pub left: bool,
+    /// Apply the right safe-area inset.
+    pub right: bool,
+}
+
+impl SafeAreaEdges {
+    /// No edges affected.
+    pub fn none() -> SafeAreaEdges {
+        SafeAreaEdges { top: false, bottom: false, left: false, right: false }
+    }
+
+    /// Top edge only.
+    pub fn top() -> SafeAreaEdges {
+        SafeAreaEdges { top: true, bottom: false, left: false, right: false }
+    }
+
+    /// Bottom edge only.
+    pub fn bottom() -> SafeAreaEdges {
+        SafeAreaEdges { top: false, bottom: true, left: false, right: false }
+    }
+
+    /// Top and bottom edges.
+    pub fn top_bottom() -> SafeAreaEdges {
+        SafeAreaEdges { top: true, bottom: true, left: false, right: false }
+    }
+
+    /// All four edges.
+    pub fn all() -> SafeAreaEdges {
+        SafeAreaEdges { top: true, bottom: true, left: true, right: true }
+    }
+}
+
+#[copy]
+struct SafeAreaNode {
+    node: NodeId,
+    base: Edges,
+    edges: SafeAreaEdges,
+    offset: bool,
+}
+
+#[copy]
+struct ExitingNode {
+    node: NodeId,
+    remaining: f32,
+}
+
+fn safe_add_inset(val: Val, inset: f32) -> Val {
+    match val {
+        Val::Px(px) => Val::Px(px + inset),
+        other => other,
+    }
+}
+
+fn safe_apply_edges(now: Edges, base: Edges, edges: SafeAreaEdges, insets: SafeAreaInsets) -> Edges {
+    let mut out = now;
+    if edges.top {
+        out.top = safe_add_inset(base.top, insets.top);
+    }
+    if edges.bottom {
+        out.bottom = safe_add_inset(base.bottom, insets.bottom);
+    }
+    if edges.left {
+        out.left = safe_add_inset(base.left, insets.left);
+    }
+    if edges.right {
+        out.right = safe_add_inset(base.right, insets.right);
+    }
+    out
+}
 
 /// Which side of its box a line of text keeps to.
 #[copy]
@@ -21,7 +101,7 @@ use gfx_core::{Color, Rect};
 pub enum TextAlign {
     /// Kept to the left side.
     Left,
-    /// Centred.
+    /// Centered.
     Center,
     /// Kept to the right side.
     Right,
@@ -32,11 +112,11 @@ pub enum TextAlign {
 pub struct TextStyle {
     /// Its height, in units.
     pub size: f32,
-    /// Its colour as usual.
+    /// The color in the normal state.
     pub color: Color,
-    /// The colour while the widget it is part of is hovered or focused; `None` keeps `color`.
+    /// The color while the widget it is part of is hovered or focused; `None` keeps `color`.
     pub hover_color: Option<Color>,
-    /// The colour while that widget is disabled; `None` keeps `color`.
+    /// The color while that widget is disabled; `None` keeps `color`.
     pub disabled_color: Option<Color>,
     /// Which of the UI's font families draws it.
     pub family: Family,
@@ -54,7 +134,7 @@ impl TextStyle {
         TextStyle { size, color, hover_color: None, disabled_color: None, family: Family::new(0), align: TextAlign::Left, wrap: true, decor: TextDecor::none() }
     }
 
-    /// The style with each line centred.
+    /// The style with each line centered.
     pub fn centered(self) -> TextStyle {
         TextStyle { align: TextAlign::Center, ..self }
     }
@@ -86,12 +166,12 @@ impl TextStyle {
     }
 }
 
-/// How a node looks in each state it can be in: as usual, hovered or focused, held down,
-/// selected (a list's chosen line, the open tab), and disabled. A state with no look of its
-/// own looks as usual; the colours fade between the usual look and the hovered or held one.
+/// The looks of a node in each state: normal, hovered or focused, held down, selected (the chosen
+/// line of a list, the open tab), and disabled. A state without a look uses the normal look. The
+/// colors fade between the normal look and the hovered or held one.
 #[copy]
 pub struct Paint {
-    /// The look as usual; `None` draws nothing.
+    /// The normal look. `None` draws nothing.
     pub normal: Option<Look>,
     /// The look while hovered or focused; `None` keeps `normal`.
     pub hover: Option<Look>,
@@ -110,18 +190,18 @@ pub struct Paint {
     pub shadow: Option<BoxShadow>,
     /// A line round the box, outside it.
     pub outline: Option<Outline>,
-    /// A shape program that draws the box in place of a flat look, in the look's colour:
+    /// A shape program that draws the box in place of a flat style, in the style's color:
     /// the SDF skins of bevy_smud.
     pub skin: Option<Skin>,
-    /// A second colour a flat look runs to across the box.
+    /// A second color a flat look runs to across the box.
     pub gradient: Option<Gradient>,
 }
 
-/// What a flat look's colour runs to across a node's box: bevy_ui's `LinearGradient` of two
-/// stops. The look's own colour (in whichever state the node is) is where it starts.
+/// A linear gradient across a node's box, with two stops. It starts at the color of the node's
+/// current look and ends at `to`.
 #[copy]
 pub struct Gradient {
-    /// The colour at the far side.
+    /// The color at the far side.
     pub to: Color,
     /// The direction it runs in, in radians from left to right, clockwise on the screen:
     /// 0 runs left to right, `PI / 2.0` top to bottom.
@@ -132,7 +212,7 @@ pub struct Gradient {
 /// by `spread` on every side, its edge fading over `blur` units.
 #[copy]
 pub struct BoxShadow {
-    /// Its colour.
+    /// Its color.
     pub color: Color,
     /// How far it is moved from the box.
     pub offset: Vec2,
@@ -140,7 +220,7 @@ pub struct BoxShadow {
     pub blur: f32,
     /// How much bigger than the box it is on each side.
     pub spread: f32,
-    /// The colour while the node is hovered or focused, faded to as its look is.
+    /// The color while the node is hovered or focused, faded to as its style is.
     pub hover_color: Option<Color>,
 }
 
@@ -170,24 +250,24 @@ pub struct Outline {
     pub width: f32,
     /// How far outside the box it starts.
     pub offset: f32,
-    /// Its colour.
+    /// Its color.
     pub color: Color,
 }
 
-/// A shape program of the UI's batch ([ebegine::draw2d::Draw2d::shape_program]) drawing a
-/// node's box: its shape is [Shape::Custom] of `params`, filled with the node's look's
-/// colour, `aux` its second colour.
+/// A shape program ([ebegine::draw2d::Draw2d::shape_program]) that draws a node's box. The shape
+/// is [Shape::Custom] with `params`. It is filled with the color of the node's look, and `aux` is
+/// its second color.
 #[copy]
 pub struct Skin {
-    /// The shape program from `Draw2d::shape_program`.
-    pub program: EffectId,
     /// The numbers the program reads as `params`.
     pub params: Vec4,
-    /// Its second colour.
+    /// The shape program from `Draw2d::shape_program`.
+    pub program: EffectId,
+    /// Its second color.
     pub aux: Color,
 }
 
-/// What [Tree::animate] moves a node's look to.
+/// A property that [Tree::animate] can change, with its target value.
 #[copy]
 pub enum Prop {
     /// How opaque it and what is in it are, from 0 to 1.
@@ -199,11 +279,11 @@ pub enum Prop {
     /// How far it and what is in it are turned about its middle, in radians, clockwise on
     /// the screen.
     Rotation(f32),
-    /// The colour of its flat look as usual, in place of its paint's.
+    /// The color of its flat normal look, in place of the color in its paint.
     Background(Color),
-    /// The colour of its text, in place of its text style's.
+    /// The color of its text, in place of its text style's.
     TextColor(Color),
-    /// The colour of the shadow under its box, in place of its paint's: a glow that pulses.
+    /// The color of the shadow under its box, in place of its paint's: a glow that pulses.
     /// A node whose paint has no shadow shows none.
     ShadowColor(Color),
 }
@@ -211,11 +291,11 @@ pub enum Prop {
 /// A property of a node on its way to a value.
 #[copy]
 struct Anim {
-    /// Which property: 0 opacity, 1 offset, 2 scale, 3 rotation, 4 background, 5 text colour,
-    /// 6 shadow colour.
-    which: u32,
     from: Vec4,
     to: Vec4,
+    /// Which property: 0 opacity, 1 offset, 2 scale, 3 rotation, 4 background, 5 text color,
+    /// 6 shadow color.
+    which: u32,
     seconds: f32,
     delay: f32,
     elapsed: f32,
@@ -230,12 +310,12 @@ impl Paint {
         Paint { normal: None, hover: None, press: None, selected: None, disabled: None, radius: 0.0, radius_percent: 0.0, shadow: None, outline: None, skin: None, gradient: None }
     }
 
-    /// A flat colour in every state.
+    /// A flat color in every state.
     pub fn flat(color: Color) -> Paint {
         Paint { normal: Some(Look::flat(color)), ..Paint::none() }
     }
 
-    /// `look` as usual, and in every state with no look of its own.
+    /// Returns a paint with `look` as the normal look, which every other state uses too.
     pub fn of(look: Look) -> Paint {
         Paint { normal: Some(look), ..Paint::none() }
     }
@@ -275,7 +355,7 @@ impl Paint {
         Paint { outline: Some(Outline { width, offset, color }), ..self }
     }
 
-    /// The paint drawn by a shape program in its looks' colours (white unless they say).
+    /// The paint drawn by a shape program in its styles' colors (white unless they set one).
     pub fn skinned(self, program: EffectId, params: Vec4, aux: Color) -> Paint {
         let normal = match self.normal {
             Some(look) => Some(look),
@@ -290,7 +370,7 @@ impl Paint {
         Paint { gradient: Some(Gradient { to, angle }), ..self }
     }
 
-    /// The radius of the corners of a box of this size.
+    /// Returns the corner radius for a box with the size of `rect`.
     pub fn radius_for(self, rect: Rect) -> f32 {
         if self.radius_percent > 0.0 { rect.width.min(rect.height) * self.radius_percent / 100.0 } else { self.radius }
     }
@@ -301,10 +381,10 @@ impl Paint {
     }
 }
 
-/// What a [Tree]'s widgets look like unless told otherwise.
+/// The default look of a [Tree]'s widgets.
 #[copy]
 pub struct Theme {
-    /// How the text of checkboxes and list lines looks; its size sizes checkboxes too.
+    /// The text style of checkboxes and list lines. Its size also sets the size of the checkboxes.
     pub text: TextStyle,
     /// How buttons look.
     pub button: Paint,
@@ -312,7 +392,7 @@ pub struct Theme {
     pub button_text: TextStyle,
     /// How a checkbox's box looks.
     pub check_box: Paint,
-    /// The colour of the mark in a checkbox that is on.
+    /// The color of the mark in a checkbox that is on.
     pub check_mark: Color,
     /// How a slider's track looks.
     pub slider_track: Paint,
@@ -326,9 +406,9 @@ pub struct Theme {
     pub input: Paint,
     /// How the text typed into a text field looks.
     pub input_text: TextStyle,
-    /// The colour of a text field's placeholder, shown while it is empty.
+    /// The color of a text field's placeholder, shown while it is empty.
     pub placeholder: Color,
-    /// The colour of a text field's caret.
+    /// The color of a text field's caret.
     pub caret: Color,
     /// How a list's lines look; `selected` is the chosen one's look.
     pub list_item: Paint,
@@ -336,9 +416,9 @@ pub struct Theme {
     pub tab: Paint,
     /// How the name on a tab's header looks.
     pub tab_text: TextStyle,
-    /// The colour of a scroll view's scrollbar track.
+    /// The color of a scroll view's scrollbar track.
     pub scrollbar: Color,
-    /// The colour of the part of a scrollbar that stands for what is in view.
+    /// The color of the part of a scrollbar that represents what is in view.
     pub scrollbar_thumb: Color,
     /// How wide a scrollbar is, in units.
     pub scrollbar_width: f32,
@@ -348,14 +428,15 @@ pub struct Theme {
     pub tooltip_text: TextStyle,
     /// Seconds the pointer rests on a node before its tooltip shows.
     pub tooltip_delay: f32,
-    /// Seconds the colours of hover and press take to fade.
+    /// Seconds the colors of hover and press take to fade.
     pub fade: f32,
-    /// What fills a node chosen by holding it ([Tree::set_hold]) from the left as it is held.
+    /// The color that fills a node from the left while it is held, for nodes that are chosen by
+    /// holding ([Tree::set_hold]).
     pub hold_fill: Color,
 }
 
 impl Theme {
-    /// Light text on dark grey panels with a blue accent.
+    /// Light text on dark gray panels with a blue accent.
     pub fn dark() -> Theme {
         let text = Color::rgb(230, 230, 235);
         let accent = Color::rgb(70, 130, 220);
@@ -392,7 +473,7 @@ impl Theme {
     }
 }
 
-/// What happened to a node of a [Tree] during an update.
+/// An event that happened to a node of a [Tree] during an update.
 #[copy]
 pub enum Event {
     /// The pointer came onto it.
@@ -430,7 +511,7 @@ pub enum Event {
 pub struct UiEvent {
     /// The node it happened to.
     pub node: NodeId,
-    /// What happened.
+    /// The event.
     pub event: Event,
 }
 
@@ -443,19 +524,19 @@ pub struct LaidText {
     /// The height of its smallest letters, in units: its style's size, or the smallest
     /// among the spans of rich text that are not blank.
     pub size: f32,
-    /// The box of each glyph that has ink, and the colour it is drawn in.
+    /// The box of each glyph that has ink, and the color it is drawn in.
     pub glyphs: Vec<(Rect, Color)>,
 }
 
-/// What a node is to someone who cannot see it: what a screen reader calls it.
+/// The accessibility role of a node, which tells a screen reader what kind of element it is.
 #[copy]
 #[reflect]
 pub enum Role {
-    /// Nothing of its own: passed over unless it has a label.
+    /// No role. A screen reader skips the node unless it has a label.
     None,
     /// Text to be read.
     Label,
-    /// A picture.
+    /// An image.
     Image,
     /// Something to press.
     Button,
@@ -491,13 +572,13 @@ fn role_number(r: Role) -> i32 {
     }
 }
 
-/// A node as a screen reader would tell it: one entry of [Tree::accessible].
+/// A node as a screen reader would describe it: one entry of [Tree::accessible].
 pub struct Accessible {
     /// The node.
     pub node: NodeId,
-    /// What it is.
+    /// The node's accessibility role.
     pub role: Role,
-    /// What it is called: its label ([Tree::set_label]), or else its text.
+    /// The node's accessible name: its label ([Tree::set_label]), or else its text.
     pub label: String,
     /// Where it is drawn on the screen, in units.
     pub rect: Rect,
@@ -547,7 +628,7 @@ struct Item {
     paint: Paint,
     text: String,
     text_style: Option<TextStyle>,
-    /// The runs of a rich label; none for plain text.
+    /// The spans of a rich label. Empty for plain text.
     spans: Vec<Span>,
     image: Option<(Image, Rect, Color)>,
     blocks: bool,
@@ -732,7 +813,7 @@ struct Drag {
 }
 
 /// A press that may turn into scrolling: the scroll view under it, where the pointer and
-/// the view's scroll were when it went down, and how fast it scrolls, in units a second.
+/// the view's scroll were when it went down, and how fast it scrolls, in units per second.
 #[copy]
 struct Pan {
     node: NodeId,
@@ -745,32 +826,31 @@ struct Pan {
 /// How far a press moves along a scroll view before it scrolls it instead of pressing.
 const PAN_START: f32 = 8.0;
 
-/// What [Tree::draw] can leave out ([Tree::set_hidden]): one bit for each kind of paint.
-/// This bit is a node's fill colour.
+/// The flag for a node's fill color and border in [Tree::set_hidden]. Each `PAINT_*` constant is
+/// one bit for a kind of paint that [Tree::draw] can skip.
 pub const PAINT_FILL: u32 = 1;
-/// What [Tree::draw] can leave out: a node's skin, the shape program of [Paint::skinned].
+/// The flag for a node's skin, the shape program of [Paint::skinned], in [Tree::set_hidden].
 pub const PAINT_SKIN: u32 = 2;
-/// What [Tree::draw] can leave out: a node's gradient.
+/// The flag for a node's gradient in [Tree::set_hidden].
 pub const PAINT_GRADIENT: u32 = 4;
-/// What [Tree::draw] can leave out: a node's image.
+/// The flag for a node's image in [Tree::set_hidden].
 pub const PAINT_IMAGE: u32 = 8;
-/// What [Tree::draw] can leave out: a node's text.
+/// The flag for a node's text in [Tree::set_hidden].
 pub const PAINT_TEXT: u32 = 16;
-/// What [Tree::draw] can leave out: a node's shadow.
+/// The flag for a node's shadow in [Tree::set_hidden].
 pub const PAINT_SHADOW: u32 = 32;
-/// What [Tree::draw] can leave out: a node's outline.
+/// The flag for a node's outline in [Tree::set_hidden].
 pub const PAINT_OUTLINE: u32 = 64;
 
-/// A retained UI: a tree of nodes that stays from frame to frame, laid out by flexbox and
-/// grid ([ebegine::layout], as Bevy's UI is), drawn through a [Ui] and worked by the pointer
-/// and the keyboard.
+/// A retained UI: a tree of nodes that persists between frames. Flexbox and grid lay the nodes out
+/// ([ebegine::layout]), a [Ui] draws them, and the pointer and the keyboard operate them.
 ///
-/// Each node has a `layout::Style` for the layout and a [Paint] for its looks; text, a picture or a
-/// part to play make it a label, an image or a widget. The builders ([Tree::button],
+/// Each node has a `layout::Style` for the layout and a [Paint] for its colors. Text, an image or
+/// a behavior makes it a label, an image or a widget. Builder functions ([Tree::button],
 /// [Tree::checkbox], [Tree::slider], [Tree::text_input], [Tree::scroll_view], [Tree::list],
-/// [Tree::tabs]) put together the nodes of a widget from the [Theme]. Each frame
-/// [Tree::update] lays the tree out, works it with the input and gathers [UiEvent]s, which
-/// [Tree::take_events] hands over; [Tree::draw] draws it.
+/// [Tree::tabs]) create the nodes of a widget in the style of the [Theme]. Each frame,
+/// [Tree::update] computes the layout, handles the input and collects [UiEvent]s, which
+/// [Tree::take_events] returns. [Tree::draw] then draws the tree.
 ///
 /// ```ebe no_run
 /// # use ebegine::app::{App, AppDesc};
@@ -803,15 +883,15 @@ pub const PAINT_OUTLINE: u32 = 64;
 /// tree.draw(&mut ui);
 /// ```
 ///
-/// A widget's state lives in the tree ([Tree::is_on], [Tree::value], [Tree::text],
-/// [Tree::choice]); the game sets it with the same names' setters. Nodes under a modal scope
-/// ([Tree::push_modal]) are the only ones the pointer and the focus reach. A node made
-/// draggable is dragged by the pointer and reported dropped on the drop target under it, as
-/// an inventory moves items. A node with a tooltip shows it after the pointer rests on it.
+/// The tree stores the state of each widget ([Tree::is_on], [Tree::value], [Tree::text],
+/// [Tree::choice]), and the game sets it with the matching setters. Under a modal scope
+/// ([Tree::push_modal]), the pointer and the focus reach only the nodes inside it. The pointer can
+/// drag a draggable node onto a drop target, which the tree reports as an event, for example to
+/// move items in an inventory. A tooltip appears after the pointer rests on its node.
 pub struct Tree {
     /// The layout of the nodes: rectangles, scrolling and styles.
     pub layout: Layout,
-    /// What widgets look like when they are made.
+    /// The theme that styles widgets when they are created.
     pub theme: Theme,
     items: Vec<Item>,
     root: NodeId,
@@ -856,6 +936,9 @@ pub struct Tree {
     fling: Option<(NodeId, Vec2)>,
     // text is not drawn: a tool looks at the screen without it
     text_hidden: bool,
+    safe_insets: SafeAreaInsets,
+    safe_nodes: Vec<SafeAreaNode>,
+    exiting: Vec<ExitingNode>,
 }
 
 impl Tree {
@@ -904,6 +987,9 @@ impl Tree {
             pan: None,
             fling: None,
             text_hidden: false,
+            safe_insets: SafeAreaInsets::zero(),
+            safe_nodes: Vec::new(),
+            exiting: Vec::new(),
         };
         tree.item_mut(root);
         tree
@@ -949,7 +1035,8 @@ impl Tree {
 
     // building
 
-    /// The node that is the whole screen; [Tree::add_screen] hangs nodes under it.
+    /// Returns the root node, which covers the whole screen. [Tree::add_screen] adds nodes under
+    /// it.
     pub fn screen(&self) -> NodeId {
         self.root
     }
@@ -988,9 +1075,9 @@ impl Tree {
         id
     }
 
-    /// Rich text: `spans` in their own sizes, colours and families on shared baselines,
-    /// measured as [Tree::label] measures text. `text_style` gives only the alignment and
-    /// whether it wraps. [text::markup] makes spans of tagged text:
+    /// Adds rich text: `spans` with different sizes, colors and families on shared baselines,
+    /// measured like the text of [Tree::label]. From `text_style`, only the alignment and the
+    /// wrapping are used. [text::markup] makes spans from tagged text:
     ///
     /// ```ebe no_run
     /// # use ebegine::layout::Style;
@@ -1010,7 +1097,7 @@ impl Tree {
         id
     }
 
-    /// Change the runs of a rich label.
+    /// Changes the runs of a rich label.
     pub fn set_spans(&mut self, node: NodeId, spans: Vec<Span>) {
         let mut text = String::new();
         for span in spans.iter() {
@@ -1023,16 +1110,16 @@ impl Tree {
         self.measure_label(node);
     }
 
-    /// The part `source` (in texels) of `image` stretched over the node's content box,
-    /// tinted. A picture has no size of its own: give it one in `style`.
+    /// Adds an image node: the part `source` (in texels) of `image`, stretched over the node's
+    /// content box and multiplied by `tint`. An image has no default size, so set one in `style`.
     pub fn image(&mut self, parent: NodeId, style: Style, image: Image, source: Rect, tint: Color) -> NodeId {
         let id = self.add(parent, style);
         self.item_mut(id).image = Some((image, source, tint));
         id
     }
 
-    /// A button with `text` centred on it, in the theme's looks. Its content is laid out as
-    /// a flex row; more can go under it.
+    /// Adds a button with `text` centered on it, in the theme's looks. Its content is laid out as
+    /// a flex row, and more nodes can be added under it.
     pub fn button(&mut self, parent: NodeId, style: Style, text: str) -> NodeId {
         let id = self.button_with(parent, style, self.theme.button);
         let label_style = Style { flex_grow: 1.0, ..Style::new() };
@@ -1147,7 +1234,7 @@ impl Tree {
         id
     }
 
-    /// Another line at the end of a list; its node.
+    /// Adds a line with `text` at the end of a list and returns its node.
     pub fn list_add(&mut self, list: NodeId, text: str) -> NodeId {
         let line_style = Style { padding: Edges::new(Val::Px(8.0), Val::Px(8.0), Val::Px(4.0), Val::Px(4.0)), flex_shrink: 0.0, ..Style::new() };
         let line = self.button_with(list, line_style, self.theme.list_item);
@@ -1164,8 +1251,8 @@ impl Tree {
         line
     }
 
-    /// Tabs: a row of headers named `names` over pages, of which the chosen one is shown.
-    /// [Tree::tab_page] gives a page to fill.
+    /// Adds tabs: a row of headers named `names` above their pages, of which only the open one is
+    /// shown. [Tree::tab_page] returns a page to fill.
     pub fn tabs(&mut self, parent: NodeId, style: Style, names: [str]) -> NodeId {
         let s = Style { flex_direction: FlexDirection::Column, ..style };
         let id = self.add(parent, s);
@@ -1197,7 +1284,7 @@ impl Tree {
         self.item(tabs).pages[index]
     }
 
-    /// Remove `node` and everything under it.
+    /// Removes `node` and everything under it.
     pub fn remove(&mut self, node: NodeId) {
         if node == self.root {
             return;
@@ -1217,7 +1304,7 @@ impl Tree {
         self.item(target).text.as_str()
     }
 
-    /// Change the text of a label, a button, a checkbox or a text field.
+    /// Changes the text of a label, a button, a checkbox or a text field.
     pub fn set_text(&mut self, node: NodeId, text: str) {
         let target = self.text_node(node);
         {
@@ -1285,12 +1372,12 @@ impl Tree {
         self.layout.set_measure(node, Some(measure));
     }
 
-    /// Whether a checkbox (or a toggle) is on.
+    /// Returns whether a checkbox (or a toggle) is on.
     pub fn is_on(&self, node: NodeId) -> bool {
         self.item(node).on
     }
 
-    /// Turn a checkbox (or a toggle) on or off, without a `Changed` event.
+    /// Turns a checkbox (or a toggle) on or off, without a `Changed` event.
     pub fn set_on(&mut self, node: NodeId, on: bool) {
         self.item_mut(node).on = on;
     }
@@ -1300,7 +1387,7 @@ impl Tree {
         self.item(node).value
     }
 
-    /// Move a slider to `value`, kept in its range and on its steps.
+    /// Moves a slider to `value`, kept in its range and on its steps.
     pub fn set_value(&mut self, node: NodeId, value: f32) {
         let item = self.item_mut(node);
         let mut v = value.max(item.min.min(item.max)).min(item.max.max(item.min));
@@ -1330,7 +1417,7 @@ impl Tree {
         self.item(node).choice
     }
 
-    /// Choose line `index` of a list (`None` for none), or open tab `index`.
+    /// Chooses line `index` of a list (`None` for none), or opens tab `index`.
     pub fn set_choice(&mut self, node: NodeId, index: Option<usize>) {
         match self.item(node).kind {
             Kind::Tabs => self.select_tab(node, index.unwrap_or(0), false),
@@ -1338,7 +1425,7 @@ impl Tree {
         }
     }
 
-    /// Hide or show text typed into a text field, as for a password.
+    /// Sets whether the text typed into a text field is hidden, as for a password.
     pub fn set_secret(&mut self, node: NodeId, secret: bool) {
         self.item_mut(node).secret = secret;
     }
@@ -1348,7 +1435,8 @@ impl Tree {
         self.item_mut(node).max_chars = count;
     }
 
-    /// Whether a node takes no clicks and no focus, and looks so.
+    /// Sets whether a node is disabled. A disabled node takes no clicks and no focus, and uses its
+    /// disabled look.
     pub fn set_disabled(&mut self, node: NodeId, disabled: bool) {
         self.item_mut(node).disabled = disabled;
         if disabled && self.focused == Some(node) {
@@ -1356,17 +1444,17 @@ impl Tree {
         }
     }
 
-    /// Whether a node is disabled ([Tree::set_disabled]).
+    /// Returns whether a node is disabled ([Tree::set_disabled]).
     pub fn is_disabled(&self, node: NodeId) -> bool {
         self.item(node).disabled
     }
 
-    /// Whether a node looks selected, as a list's chosen line does.
+    /// Sets whether a node looks selected, as a list's chosen line does.
     pub fn set_selected(&mut self, node: NodeId, selected: bool) {
         self.item_mut(node).selected = selected;
     }
 
-    /// Show a node or hide it (`display: none`, taking no room).
+    /// Shows a node or hides it (`display: none`, taking no room).
     pub fn set_visible(&mut self, node: NodeId, visible: bool) {
         let want = if visible { Display::Flex } else { Display::None };
         if self.layout.style(node).display != want {
@@ -1374,7 +1462,8 @@ impl Tree {
         }
     }
 
-    /// Give a node `paint` to look by; one with a usual look also stops the pointer.
+    /// Sets the looks of a node. A node whose paint has a normal look also blocks the pointer from
+    /// reaching the nodes behind it.
     pub fn set_paint(&mut self, node: NodeId, paint: Paint) {
         let item = self.item_mut(node);
         item.paint = paint;
@@ -1383,12 +1472,12 @@ impl Tree {
         }
     }
 
-    /// Whether the pointer stops at a node (and what is under it gets no clicks).
+    /// Sets whether a node blocks the pointer, so that the nodes under it get no clicks.
     pub fn set_blocks(&mut self, node: NodeId, blocks: bool) {
         self.item_mut(node).blocks = blocks;
     }
 
-    /// Whether the focus can rest on a node.
+    /// Sets whether the focus can rest on a node.
     pub fn set_focusable(&mut self, node: NodeId, focusable: bool) {
         self.item_mut(node).focusable = focusable;
     }
@@ -1403,14 +1492,14 @@ impl Tree {
         item.blocks = true;
     }
 
-    /// Whether the pointer can drag the node: see [Event::DragStarted] and [Event::Dropped].
+    /// Sets whether the pointer can drag the node: see [Event::DragStarted] and [Event::Dropped].
     pub fn set_draggable(&mut self, node: NodeId, draggable: bool) {
         let item = self.item_mut(node);
         item.draggable = draggable;
         item.blocks = true;
     }
 
-    /// Whether a dragged node can be dropped on this one.
+    /// Sets whether a dragged node can be dropped on this one.
     pub fn set_drop_target(&mut self, node: NodeId, target: bool) {
         let item = self.item_mut(node);
         item.drop_target = target;
@@ -1427,22 +1516,22 @@ impl Tree {
         self.item(node).tag
     }
 
-    /// Fade a node and what is under it to `opacity` over `seconds`.
+    /// Fades a node and what is under it to `opacity` over `seconds`.
     pub fn fade_to(&mut self, node: NodeId, opacity: f32, seconds: f32) {
         self.animate(node, Prop::Opacity(opacity), seconds, Ease::CubicOut, 0.0);
     }
 
-    /// Slide a node and what is in it, as drawn, `offset` units from where the layout puts
+    /// Slides a node and what is in it, as drawn, `offset` units from where the layout puts
     /// it, over `seconds`.
     pub fn slide_to(&mut self, node: NodeId, offset: Vec2, seconds: f32) {
         self.animate(node, Prop::Offset(offset), seconds, Ease::CubicOut, 0.0);
     }
 
-    /// Moves a property of a node's look to a value over `seconds` along `ease`, starting
-    /// `delay` seconds from now, from what it is when it starts; an animation of the same
-    /// property before it stops. Scales, turns and offsets carry what is in the node with
-    /// it, and the pointer finds the node where it is drawn. With [Tree::set_reduce_motion]
-    /// the property takes its value at once.
+    /// Animates a property of a node's look to a new value over `seconds`, with the easing `ease`.
+    /// The animation starts after `delay` seconds, from the value the property has then, and
+    /// replaces any earlier animation of the same property. Scales, rotations and offsets also
+    /// apply to the node's children, and the pointer hits the node where it is drawn. With
+    /// [Tree::set_reduce_motion] the property takes its value at once.
     pub fn animate(&mut self, node: NodeId, prop: Prop, seconds: f32, ease: Ease, delay: f32) {
         let (which, to) = prop_parts(prop);
         let instant = self.reduce_motion || (seconds <= 0.0 && delay <= 0.0);
@@ -1487,7 +1576,7 @@ impl Tree {
         self.item(node).rotation
     }
 
-    /// Whether a property of a node is still on its way, or waiting to start.
+    /// Returns whether an animation of a node is running or waiting to start.
     pub fn is_animating(&self, node: NodeId) -> bool {
         self.item(node).anims.len() > 0
     }
@@ -1505,12 +1594,122 @@ impl Tree {
         }
     }
 
-    /// Whether animations take their values at once.
+    /// Returns whether animations are turned off, so that properties take their values at once.
     pub fn reduce_motion(&self) -> bool {
         self.reduce_motion
     }
 
-    /// How long a node's colours take to fade into their hovered and held looks, and along
+    /// Returns whether keyboard or gamepad navigation was used more recently than pointer input.
+    pub fn using_keyboard_or_pad(&self) -> bool {
+        self.focus_shown
+    }
+
+    /// Returns the current logical safe-area insets applied to bound nodes.
+    pub fn safe_area_insets(&self) -> SafeAreaInsets {
+        self.safe_insets
+    }
+
+    /// Updates the safe-area insets and reapplies them to every node registered with
+    /// [Tree::set_safe_area_padding] or [Tree::set_safe_area_offset].
+    pub fn set_safe_area_insets(&mut self, insets: SafeAreaInsets) {
+        if self.safe_insets.top == insets.top && self.safe_insets.bottom == insets.bottom && self.safe_insets.left == insets.left && self.safe_insets.right == insets.right {
+            return;
+        }
+        self.safe_insets = insets;
+        self.prune_safe_nodes();
+        let nodes = self.safe_nodes.clone();
+        for area in nodes.iter() {
+            self.apply_safe_node(*area);
+        }
+    }
+
+    /// Binds `node`'s padding on `edges` to its current base padding plus [Tree::safe_area_insets].
+    pub fn set_safe_area_padding(&mut self, node: NodeId, edges: SafeAreaEdges) {
+        if !self.layout.contains(node) {
+            return;
+        }
+        let base = self.layout.style(node).padding;
+        let area = SafeAreaNode { node, base, edges, offset: false };
+        self.prune_safe_nodes();
+        self.safe_nodes.push(area);
+        self.apply_safe_node(area);
+    }
+
+    /// Binds `node`'s absolute inset (`top`, `right`, `bottom`, `left`) on `edges` to its current
+    /// base inset plus [Tree::safe_area_insets].
+    pub fn set_safe_area_offset(&mut self, node: NodeId, edges: SafeAreaEdges) {
+        if !self.layout.contains(node) {
+            return;
+        }
+        let base = self.layout.style(node).inset;
+        let area = SafeAreaNode { node, base, edges, offset: true };
+        self.prune_safe_nodes();
+        self.safe_nodes.push(area);
+        self.apply_safe_node(area);
+    }
+
+    fn prune_safe_nodes(&mut self) {
+        let mut kept: Vec<SafeAreaNode> = Vec::new();
+        for area in self.safe_nodes.iter() {
+            if self.layout.contains(area.node) {
+                kept.push(*area);
+            }
+        }
+        self.safe_nodes = kept;
+    }
+
+    fn apply_safe_node(&mut self, area: SafeAreaNode) {
+        if !self.layout.contains(area.node) {
+            return;
+        }
+        let insets = self.safe_insets;
+        let style = self.layout.style_mut(area.node);
+        if area.offset {
+            style.inset = safe_apply_edges(style.inset, area.base, area.edges, insets);
+        } else {
+            style.padding = safe_apply_edges(style.padding, area.base, area.edges, insets);
+        }
+    }
+
+    /// Animates `node` entering from `from_scale` and `from_offset_y` over `ms` milliseconds after
+    /// `delay_ms`. Under Reduce Motion, fades in place without scaling or vertical travel.
+    pub fn entrance(&mut self, node: NodeId, ms: u32, delay_ms: u32, from_scale: f32, from_offset_y: f32) {
+        let secs = ms as f32 / 1000.0;
+        let delay = delay_ms as f32 / 1000.0;
+        if self.reduce_motion {
+            let cap = if secs < 0.16 { secs } else { 0.16 };
+            self.animate(node, Prop::Opacity(0.0), 0.0, Ease::Linear, 0.0);
+            self.animate(node, Prop::Opacity(1.0), cap, Ease::CubicOut, delay);
+            return;
+        }
+        self.animate(node, Prop::Opacity(0.0), 0.0, Ease::Linear, 0.0);
+        self.animate(node, Prop::Opacity(1.0), secs, Ease::CubicOut, delay);
+        if from_scale != 1.0 {
+            self.animate(node, Prop::Scale(Vec2::splat(from_scale)), 0.0, Ease::Linear, 0.0);
+            self.animate(node, Prop::Scale(Vec2::ONE), secs, Ease::CubicOut, delay);
+        }
+        if from_offset_y != 0.0 {
+            self.animate(node, Prop::Offset(Vec2::new(0.0, from_offset_y)), 0.0, Ease::Linear, 0.0);
+            self.animate(node, Prop::Offset(Vec2::ZERO), secs, Ease::CubicOut, delay);
+        }
+    }
+
+    /// Fades `node` out over `ms` milliseconds and removes it from the tree when complete.
+    /// Removes immediately when `reduce_motion` is enabled or `ms == 0`.
+    pub fn exit_and_remove(&mut self, node: NodeId, ms: u32) {
+        if !self.layout.contains(node) {
+            return;
+        }
+        if self.reduce_motion || ms == 0 {
+            self.remove(node);
+            return;
+        }
+        let secs = ms as f32 / 1000.0;
+        self.animate(node, Prop::Opacity(0.0), secs, Ease::QuadIn, 0.0);
+        self.exiting.push(ExitingNode { node, remaining: secs });
+    }
+
+    /// How long a node's colors take to fade into their hovered and held looks, and along
     /// which curve: bevy_hui's `delay` and `ease`. 0 seconds keeps the theme's.
     pub fn set_transition(&mut self, node: NodeId, seconds: f32, ease: Ease) {
         let item = self.item_mut(node);
@@ -1519,14 +1718,14 @@ impl Tree {
     }
 
     /// How long a node's held look takes to come, when that is not as long as
-    /// [Tree::set_transition] says for its hovered one: a press that answers at once under
+    /// [Tree::set_transition] SPECs for its hovered one: a press that answers at once under
     /// a slower hover. Letting go takes the transition's time, as the hover does. 0 seconds
     /// keeps the transition's for both.
     pub fn set_press_transition(&mut self, node: NodeId, seconds: f32) {
         self.item_mut(node).press_transition = seconds.max(0.0);
     }
 
-    /// Rounds the corners of a node's picture, `radius` units across: bevy_ui's
+    /// Rounds the corners of a node's image, `radius` units across: bevy_ui's
     /// `border_radius` on an image. 0 leaves them square.
     pub fn set_image_radius(&mut self, node: NodeId, radius: f32) {
         let item = self.item_mut(node);
@@ -1534,77 +1733,78 @@ impl Tree {
         item.image_radius_percent = 0.0;
     }
 
-    /// Rounds the corners of a node's picture by `percent` hundredths of its shorter side:
-    /// 50 makes a square picture a disc.
+    /// Rounds the corners of a node's image by `percent` hundredths of its shorter side:
+    /// 50 makes a square image a disc.
     pub fn set_image_radius_percent(&mut self, node: NodeId, percent: f32) {
         let item = self.item_mut(node);
         item.image_radius = 0.0;
         item.image_radius_percent = percent.max(0.0);
     }
 
-    /// How a node mixes with what is under it: [ebegine::gpu::Blend::Additive] for a glint
-    /// or a glow that lightens. Its children mix as usual; `None` is as usual again.
+    /// Sets the blend mode of a node, for example [ebegine::gpu::Blend::Additive] for a glint or a
+    /// glow that lightens what is under it. The children of the node keep normal blending. `None`
+    /// restores normal blending.
     pub fn set_blend(&mut self, node: NodeId, blend: Option<Blend>) {
         self.item_mut(node).blend = blend;
     }
 
-    /// How a node mixes with what is under it, when [Tree::set_blend] said: `None` as
-    /// usual.
+    /// How a node mixes with what is under it, when set with [Tree::set_blend]. `None` is the usual
+    /// way.
     pub fn blend(&self, node: NodeId) -> Option<Blend> {
         let i = node.index();
         if i < self.items.len() { self.items[i].blend } else { None }
     }
 
-    /// Whether box shadows are drawn: off for a slow GPU, where each is a blurred quad
-    /// bigger than its box.
+    /// Sets whether box shadows are drawn. Turn them off for a slow GPU, because each shadow is a
+    /// blurred quad bigger than its box.
     pub fn set_shadows(&mut self, on: bool) {
         self.shadows = on;
     }
 
-    /// Whether box shadows are drawn.
+    /// Returns whether box shadows are drawn.
     pub fn shadows(&self) -> bool {
         self.shadows
     }
 
-    /// Kinds of paint [Tree::draw] leaves out, as `PAINT_*` added together: for measuring
-    /// what a screen's interface costs on a GPU (Rust's `UI_HIDE` stripped the same kinds).
-    /// The tree keeps its paints: only what a frame draws changes.
+    /// Sets the kinds of paint that [Tree::draw] skips, as a sum of `PAINT_*` flags. Use it to
+    /// measure what each kind costs on a GPU. The nodes keep their paints, and only the drawing
+    /// changes.
     pub fn set_hidden(&mut self, kinds: u32) {
         self.hidden = kinds;
     }
 
-    /// What [Tree::draw] leaves out ([Tree::set_hidden]).
+    /// Returns the kinds of paint that [Tree::draw] skips ([Tree::set_hidden]).
     pub fn hidden(&self) -> u32 {
         self.hidden
     }
 
-    /// Whether `kind` is left out of a frame ([Tree::set_hidden]).
+    /// Returns whether [Tree::draw] skips `kind` ([Tree::set_hidden]).
     fn hides(&self, kind: u32) -> bool {
         self.hidden & kind != 0
     }
 
-    /// Whether the focused node looks hovered. The tree shows the focus once the keyboard or
-    /// a gamepad moves or uses it, and stops once the pointer presses: a button pressed by a
-    /// mouse or a finger does not stay lit. A text field being typed in always shows it. A
-    /// game played by touch starts with it off.
+    /// Sets whether the focused node looks hovered. The tree shows the focus once the keyboard or
+    /// a gamepad moves or uses it, and stops once the pointer presses: a button pressed by a mouse
+    /// or a finger does not stay lit. A text field being typed in always shows it. A game played
+    /// by touch starts with it off.
     pub fn set_focus_shown(&mut self, shown: bool) {
         self.focus_shown = shown;
     }
 
-    /// Whether the focused node looks hovered now.
+    /// Returns whether the focused node looks hovered now.
     pub fn focus_shown(&self) -> bool {
         self.focus_shown
     }
 
-    /// Whether dragging with the mouse scrolls the scroll view under it, as a finger always
-    /// does: a press that moves 8 units along the view scrolls it and presses
-    /// nothing, and the view glides on when let go. Sliders, text fields and draggable
-    /// nodes keep their own drags.
+    /// Sets whether dragging with the mouse scrolls the scroll view under it, as a finger always
+    /// does. A press that moves 8 units along the view scrolls it and does not click anything. The
+    /// view keeps gliding after the release. Sliders, text fields and draggable nodes handle their
+    /// own drags.
     pub fn set_drag_scroll(&mut self, on: bool) {
         self.drag_scroll = on;
     }
 
-    /// Whether a scroll view is being scrolled by a drag.
+    /// Returns whether a scroll view is being scrolled by a drag.
     pub fn is_panning(&self) -> bool {
         match self.pan {
             Some(p) => p.active,
@@ -1612,27 +1812,26 @@ impl Tree {
         }
     }
 
-    /// Whether text is drawn. With it off every node keeps its place and its box and draws
-    /// no text: for a tool that compares the screen with and without its words, as a
-    /// contrast check does.
+    /// Sets whether text is drawn. With it off, every node keeps its place and its box but draws
+    /// no text. A tool can use this to compare the screen with and without text, as a contrast
+    /// check does.
     pub fn set_text_shown(&mut self, shown: bool) {
         self.text_hidden = !shown;
     }
 
-    /// Whether text is drawn ([Tree::set_text_shown]).
+    /// Returns whether text is drawn ([Tree::set_text_shown]).
     pub fn text_shown(&self) -> bool {
         !self.text_hidden
     }
 
-    /// Whether the pointer stops at a node ([Tree::set_blocks]).
+    /// Returns whether a node blocks the pointer ([Tree::set_blocks]).
     pub fn blocks(&self, node: NodeId) -> bool {
         self.item(node).blocks
     }
 
-    /// Whether a node is something to work rather than to look at: a button, a toggle, a
-    /// slider, a text field, or a panel that is dragged, dropped on, focused or has a
-    /// tooltip. The pointer's events go to the nearest such node at or above the one it is
-    /// on.
+    /// Returns whether a node is interactive: a button, a toggle, a slider, a text field, or a
+    /// panel that is dragged, dropped on, focused or has a tooltip. The pointer's events go to the
+    /// nearest interactive node at or above the one under the pointer.
     pub fn is_interactive(&self, node: NodeId) -> bool {
         self.item(node).interactive()
     }
@@ -1644,7 +1843,7 @@ impl Tree {
         (item.hover_scale, item.press_scale)
     }
 
-    /// A node's picture and the part of it shown, in texels. `None` for a node without one.
+    /// A node's image and the part of it shown, in texels. `None` for a node without one.
     pub fn image_source(&self, node: NodeId) -> Option<(Image, Rect)> {
         match self.item(node).image {
             Some((image, source, _)) => Some((image, source)),
@@ -1652,10 +1851,11 @@ impl Tree {
         }
     }
 
-    /// Where a node's text is as it is drawn now: how big its lines are together, and the
-    /// box and colour of every glyph that has ink, in the layout's units before the node's
-    /// own scale, turn and offset (as [Layout::rect] is). `None` for a node without text.
-    /// A text field tells the text typed in it, or its placeholder.
+    /// The position of a node's text as drawn now: the size of its lines together, and the
+    /// box and color of every glyph that has ink. Positions are in the layout's units
+    /// before the node's own scale, turn and offset (as [Layout::rect] is). `None` for a
+    /// node without text. For a text field, this is the text typed in it, or its
+    /// placeholder.
     pub fn laid_text(&self, node: NodeId) -> Option<LaidText> {
         let item = self.item(node);
         let style = item.text_style?;
@@ -1734,9 +1934,8 @@ impl Tree {
         self.item(node).paint
     }
 
-    /// The colour of a node's flat look as usual, as it is drawn now: where an animation of
-    /// [Prop::Background] has brought it, or else its paint's. `None` for a node that draws
-    /// no box.
+    /// Returns the current color of a node's flat normal look: the value animated by
+    /// [Prop::Background], or else the color in its paint. `None` for a node that draws no box.
     pub fn background(&self, node: NodeId) -> Option<Color> {
         let item = self.item(node);
         match item.background {
@@ -1748,8 +1947,8 @@ impl Tree {
         }
     }
 
-    /// The colour of a node's text as usual, as it is drawn now ([Prop::TextColor] or its
-    /// style's). `None` for a node without text.
+    /// Returns the current normal color of a node's text: the value animated by [Prop::TextColor],
+    /// or else the color in its style. `None` for a node without text.
     pub fn text_color(&self, node: NodeId) -> Option<Color> {
         let item = self.item(node);
         match item.text_style {
@@ -1763,7 +1962,7 @@ impl Tree {
         self.item(node).text_style
     }
 
-    /// The tint of a node's picture as usual. `None` for a node without one.
+    /// Returns the normal tint of a node's image. `None` for a node without one.
     pub fn image_tint(&self, node: NodeId) -> Option<Color> {
         match self.item(node).image {
             Some((_, _, tint)) => Some(tint),
@@ -1771,8 +1970,8 @@ impl Tree {
         }
     }
 
-    /// The colour of the shadow under a node's box as usual, as it is drawn now
-    /// ([Prop::ShadowColor] or its paint's). `None` for a node without one.
+    /// Returns the current normal color of the shadow under a node's box: the value animated by
+    /// [Prop::ShadowColor], or else the color in its paint. `None` for a node without a shadow.
     pub fn shadow_color(&self, node: NodeId) -> Option<Color> {
         let item = self.item(node);
         match item.paint.shadow {
@@ -1781,8 +1980,8 @@ impl Tree {
         }
     }
 
-    /// What a screen reader calls a node, in place of its text: a button that is only a
-    /// picture, a slider. `None` goes back to its text.
+    /// Sets the accessible name of a node, which a screen reader announces in place of the node's
+    /// text. Use it for a button that is only an image, or a slider. `None` restores the text.
     pub fn set_label(&mut self, node: NodeId, label: Option<str>) {
         self.item_mut(node).label = match label {
             Some(text) => Some(String::from(text)),
@@ -1790,8 +1989,8 @@ impl Tree {
         };
     }
 
-    /// What a screen reader calls a node: its label, or else its text, or else the text of
-    /// its first part that has some (a button's label).
+    /// Returns the accessible name of a node: its label, or else its text, or else the text of its
+    /// first part that has some (a button's label).
     pub fn label_of(&self, node: NodeId) -> String {
         let item = self.item(node);
         match &item.label {
@@ -1810,15 +2009,15 @@ impl Tree {
         String::new()
     }
 
-    /// What a screen reader takes a node for, in place of what its kind says; `None` goes
-    /// back to that.
+    /// Sets the accessibility role of a node, in place of the default role of its kind. `None`
+    /// restores the default.
     pub fn set_role(&mut self, node: NodeId, role: Option<Role>) {
         self.item_mut(node).role = role;
     }
 
-    /// What a screen reader takes a node for: what [Tree::set_role] says, or by its kind (a
-    /// button, a checkbox, a slider, a text field, a list, a tab's header), a picture or
-    /// text for a node that is only that.
+    /// The role a screen reader uses for a node: the one from [Tree::set_role], or the one
+    /// of its kind (a button, a checkbox, a slider, a text field, a list, a tab's header).
+    /// A node that is only an image or text has that role.
     pub fn role(&self, node: NodeId) -> Role {
         let item = self.item(node);
         match item.role {
@@ -1854,7 +2053,7 @@ impl Tree {
         }
     }
 
-    /// The nodes a screen reader would tell, in the order they are drawn: those shown, in
+    /// The nodes a screen reader would read, in the order they are drawn: those shown, in
     /// the modal scope, that have a role, each with [Tree::label_of] it.
     pub fn accessible(&self) -> Vec<Accessible> {
         let mut out: Vec<Accessible> = Vec::new();
@@ -1880,22 +2079,22 @@ impl Tree {
     }
 
     /// How much bigger a node and what is in it are drawn while hovered or focused and
-    /// while held, about its middle, fading as its colours do: 1 for no change.
+    /// while held, about its middle, fading as its colors do: 1 for no change.
     pub fn set_state_scale(&mut self, node: NodeId, hover: f32, press: f32) {
         let item = self.item_mut(node);
         item.hover_scale = hover;
         item.press_scale = press;
     }
 
-    /// The tint of a node's picture while hovered or focused and while held, fading as its
-    /// colours do: bevy_hui's `hover:image_color` and `pressed:image_color`.
+    /// The tint of a node's image while hovered or focused and while held, fading as its
+    /// colors do: bevy_hui's `hover:image_color` and `pressed:image_color`.
     pub fn set_image_states(&mut self, node: NodeId, hover: Option<Color>, press: Option<Color>) {
         let item = self.item_mut(node);
         item.image_hover = hover;
         item.image_press = press;
     }
 
-    /// The tint of a node's picture as usual.
+    /// Sets the normal tint of a node's image.
     pub fn set_image_tint(&mut self, node: NodeId, tint: Color) {
         let item = self.item_mut(node);
         match item.image {
@@ -1904,7 +2103,7 @@ impl Tree {
         }
     }
 
-    /// Shows the frame `key` of a packed atlas on a node, its picture being the atlas's
+    /// Shows the frame `key` of a packed atlas on a node, its image being the atlas's
     /// texture as the UI holds it ([Ui::add_image]). False when the atlas has no such frame.
     pub fn set_image_named(&mut self, node: NodeId, image: Image, atlas: &PackedAtlas, key: str, tint: Color) -> bool {
         match atlas.source(key) {
@@ -1916,8 +2115,8 @@ impl Tree {
         }
     }
 
-    /// A node showing the frame `key` of a packed atlas ([Tree::set_image_named]); a node
-    /// without a picture when the atlas has no such frame.
+    /// Adds a node that shows the frame `key` of a packed atlas ([Tree::set_image_named]). When
+    /// the atlas has no such frame, the node has no image.
     pub fn image_named(&mut self, parent: NodeId, style: Style, image: Image, atlas: &PackedAtlas, key: str, tint: Color) -> NodeId {
         let node = self.add(parent, style);
         let _ = self.set_image_named(node, image, atlas, key, tint);
@@ -1963,12 +2162,13 @@ impl Tree {
         self.hovered
     }
 
-    /// Whether the node is the one under the pointer that takes it.
+    /// Returns whether the node is hovered: it is under the pointer and takes the pointer's
+    /// events.
     pub fn is_hovered(&self, node: NodeId) -> bool {
         self.hovered == Some(node)
     }
 
-    /// Whether the pointer is held down on the node.
+    /// Returns whether the pointer is held down on the node.
     pub fn is_pressed(&self, node: NodeId) -> bool {
         self.pressed == Some(node)
     }
@@ -1986,7 +2186,7 @@ impl Tree {
         self.focused
     }
 
-    /// Give `node` the focus (or take it from all with `None`).
+    /// Gives `node` the focus (or take it from all with `None`).
     pub fn focus(&mut self, node: Option<NodeId>) {
         self.set_focus(node);
     }
@@ -1999,18 +2199,19 @@ impl Tree {
         }
     }
 
-    /// Whether the pointer is on the UI (or dragging in it): the game leaves the clicks to
+    /// Returns whether the pointer is on the UI (or dragging in it): the game leaves the clicks to
     /// the UI then.
     pub fn wants_pointer(&self) -> bool {
         self.over || self.pressed.is_some() || self.dragged().is_some()
     }
 
-    /// Whether a text field is taking typing: the game leaves the keys to the UI then.
+    /// Returns whether a text field is being typed in. The game should then leave the keys to the
+    /// UI.
     pub fn wants_keyboard(&self) -> bool {
         self.editing
     }
 
-    /// Make `node` a modal scope: until it is popped, only it and what is under it take the
+    /// Makes `node` a modal scope: until it is popped, only it and what is under it take the
     /// pointer and the focus, and Escape sends it [Event::Cancelled]. The focus moves into
     /// it.
     pub fn push_modal(&mut self, node: NodeId) {
@@ -2023,7 +2224,7 @@ impl Tree {
         }
     }
 
-    /// End the top modal scope.
+    /// Ends the top modal scope.
     pub fn pop_modal(&mut self) -> Option<NodeId> {
         let top = self.modals.pop();
         self.set_focus(None);
@@ -2035,8 +2236,8 @@ impl Tree {
         if self.modals.len() > 0 { Some(self.modals[self.modals.len() - 1]) } else { None }
     }
 
-    /// What Escape does, for a gamepad's back button: sends the top modal scope
-    /// [Event::Cancelled], or takes the focus away.
+    /// Goes back, as the Escape key does: sends [Event::Cancelled] to the top modal scope, or
+    /// clears the focus when there is none. Call it for a gamepad's back button.
     pub fn cancel(&mut self) {
         match self.modal() {
             Some(m) => self.events.push(UiEvent { node: m, event: Event::Cancelled }),
@@ -2044,7 +2245,7 @@ impl Tree {
         }
     }
 
-    /// Activate the focused node, as Return does: for a gamepad's confirm button.
+    /// Activates the focused node, as Return does: for a gamepad's confirm button.
     pub fn activate_focused(&mut self) {
         match self.focused {
             Some(f) => self.activate(f),
@@ -2057,7 +2258,7 @@ impl Tree {
         core::replace(&mut self.events, Vec::new())
     }
 
-    /// Whether `event` happened to `node` among `events`.
+    /// Returns whether `event` happened to `node` among `events`.
     pub fn happened(events: [UiEvent], node: NodeId, event: Event) -> bool {
         for e in events {
             if e.node == node && same_event(e.event, event) {
@@ -2069,11 +2270,29 @@ impl Tree {
 
     // each frame
 
-    /// Lay the tree out in `screen` (in units, as [Ui::screen_rect] gives it), work it with
-    /// `input` (whose pointer is in pixels, `scale` to a unit) and step its animations by
-    /// `dt` seconds.
+    /// Lays the tree out in `screen`, handles `input`, and advances the animations by `dt`
+    /// seconds. `screen` is in units, from [Ui::screen_rect]. The pointer in `input` is in pixels,
+    /// and `scale` is the number of pixels per unit.
     pub fn update(&mut self, input: &Input, screen: Rect, scale: f32, dt: f32) {
         self.time += dt;
+        if !self.exiting.is_empty() {
+            let mut keep: Vec<ExitingNode> = Vec::new();
+            let mut expired: Vec<NodeId> = Vec::new();
+            for item in self.exiting.iter() {
+                let left = item.remaining - dt;
+                if left <= 0.0 {
+                    expired.push(item.node);
+                } else if self.layout.contains(item.node) {
+                    keep.push(ExitingNode { node: item.node, remaining: left });
+                }
+            }
+            self.exiting = keep;
+            for node in expired.iter() {
+                if self.layout.contains(*node) {
+                    self.remove(*node);
+                }
+            }
+        }
         self.screen = screen;
         self.relayout();
         let down = input.mouse_down(MOUSE_BUTTON_LEFT) && !input.mouse_taken();
@@ -2793,7 +3012,7 @@ impl Tree {
         }
     }
 
-    /// Scroll `scroller` so that `node` (under it) can be seen whole, as far as it fits.
+    /// Scrolls `scroller` so that `node` (under it) can be seen whole, as far as it fits.
     pub fn scroll_into_view(&mut self, scroller: NodeId, node: NodeId) {
         let pad = self.layout.padding_rect(scroller);
         let r = self.layout.rect(node);
@@ -2895,7 +3114,7 @@ impl Tree {
         }
     }
 
-    /// Move the focus to the next focusable node in the order of the tree (`forward`), or
+    /// Moves the focus to the next focusable node in the order of the tree (`forward`), or
     /// the one before, wrapping around.
     pub fn focus_next(&mut self, forward: bool) {
         let all = self.focusables();
@@ -2913,12 +3132,16 @@ impl Tree {
         self.set_focus(Some(all[next]));
     }
 
-    /// Move the focus a step left (`dx` -1), right, up (`dy` -1) or down, as the arrows and
-    /// a gamepad do: within a slider left and right change its value, within a list up and
-    /// down change its choice until its ends, and otherwise the focus goes to the nearest
-    /// focusable node that way in the modal scope, by its laid out box (a node beside it
-    /// before one further away across). With no focus it goes to the first node. Whether
-    /// anything changed.
+    /// Moves the focus one step and returns whether anything changed. `dx` is -1 for left and 1
+    /// for right, and `dy` is -1 for up and 1 for down.
+    ///
+    /// - In a slider, left and right change its value.
+    /// - In a list, up and down change the selected line until either end.
+    /// - Otherwise the focus moves to the nearest focusable node in that direction within the
+    ///   modal scope, measured between their layout boxes. Nodes that are level with the focused
+    ///   one are preferred.
+    ///
+    /// When nothing has the focus, the first node gets it.
     pub fn move_focus(&mut self, dx: i32, dy: i32) -> bool {
         let focused = match self.focused {
             Some(f) => f,
@@ -3009,12 +3232,14 @@ impl Tree {
         }
     }
 
-    /// Work the tree with what a gamepad asks for this frame ([Nav::pads]): the d-pad and the
-    /// stick (repeating while it is held over) move the focus as [Tree::move_focus] does,
-    /// choosing activates the focused node, going back is [Tree::cancel], the shoulder
-    /// buttons turn the page of the tabs the focus is in ([Tree::turn_page]), and holding
-    /// fills a node chosen by holding. Call it before [Tree::update], which reads the
-    /// keyboard and the pointer itself.
+    /// Operates the tree with this frame's gamepad input ([Nav::pads]). Call it before
+    /// [Tree::update], which reads the keyboard and the pointer itself.
+    ///
+    /// - The d-pad and the stick move the focus with [Tree::move_focus]. A held stick repeats.
+    /// - The choose button activates the focused node. Holding it fills a node that is chosen by
+    ///   holding.
+    /// - The back button calls [Tree::cancel].
+    /// - The shoulder buttons switch between the tabs that contain the focus ([Tree::turn_page]).
     pub fn navigate(&mut self, nav: &Nav, dt: f32) {
         let (mut dx, mut dy) = (nav.dx, nav.dy);
         let (sx, sy) = (nav.stick.x, nav.stick.y);
@@ -3053,7 +3278,7 @@ impl Tree {
         self.pad_hold = nav.hold;
     }
 
-    /// Open the tab before (`step` -1) or after (1) the open one, of the tabs the focus is
+    /// Opens the tab before (`step` -1) or after (1) the open one, of the tabs the focus is
     /// in, or else the first tabs shown in the modal scope. A focus left on the page that
     /// closed goes to the first focusable node of the new one, or its header. Whether a tab
     /// opened.
@@ -3150,11 +3375,11 @@ impl Tree {
         }
     }
 
-    /// Make `node` chosen only by holding it down for `seconds` (the pointer on it, Return
-    /// or Space while it has the focus, or a gamepad's choose button through
-    /// [Tree::navigate]): for what cannot be undone. It fills with [Theme::hold_fill] as it
-    /// is held, empties when let go of early, and sends [Event::Clicked] when full. 0 makes
-    /// it chosen at once again.
+    /// Requires `node` to be held for `seconds` before it is clicked, for actions that cannot be
+    /// undone. It can be held with the pointer, with Return or Space while it has the focus, or
+    /// with a gamepad's choose button ([Tree::navigate]). The node fills with [Theme::hold_fill]
+    /// while it is held and sends [Event::Clicked] when full. Releasing it early empties it. With
+    /// 0 seconds, the node is clicked at once again.
     pub fn set_hold(&mut self, node: NodeId, seconds: f32) {
         let item = self.item_mut(node);
         item.hold = seconds.max(0.0);
@@ -3188,12 +3413,25 @@ impl Tree {
             self.focus_next(!shift);
             return;
         }
-        if input.key_pressed(KEY_ESCAPE) {
+        if input.key_pressed(KEY_ESCAPE) || input.key_pressed(KEY_BACK) {
             self.cancel();
             return;
         }
         if hit(KEY_LEFT) || hit(KEY_RIGHT) || hit(KEY_UP) || hit(KEY_DOWN) || input.key_pressed(KEY_ENTER) || input.key_pressed(KEY_SPACE) {
             self.focus_shown = true;
+        }
+        if hit(KEY_LEFT) {
+            self.move_focus(-1, 0);
+            return;
+        } else if hit(KEY_RIGHT) {
+            self.move_focus(1, 0);
+            return;
+        } else if hit(KEY_UP) {
+            self.move_focus(0, -1);
+            return;
+        } else if hit(KEY_DOWN) {
+            self.move_focus(0, 1);
+            return;
         }
         let focused = match self.focused {
             Some(f) => f,
@@ -3205,15 +3443,6 @@ impl Tree {
             return;
         }
         let _ = kind;
-        if hit(KEY_LEFT) {
-            self.move_focus(-1, 0);
-        } else if hit(KEY_RIGHT) {
-            self.move_focus(1, 0);
-        } else if hit(KEY_UP) {
-            self.move_focus(0, -1);
-        } else if hit(KEY_DOWN) {
-            self.move_focus(0, 1);
-        }
     }
 
     fn edit(&mut self, node: NodeId, input: &Input, command: bool) {
@@ -3370,9 +3599,9 @@ impl Tree {
 
     // drawing
 
-    /// Draw the tree into `ui`'s batch, back to front, each node cut to what its ancestors
-    /// clip it to; then scroll bars, the dragged node and the tooltip. Call between
-    /// [Ui::begin] and the flush, after [Tree::update].
+    /// Draws the tree into `ui`'s batch, back to front, with each node clipped by its clipping
+    /// ancestors. The scroll bars, the dragged node and the tooltip are drawn last. Call it
+    /// between [Ui::begin] and the flush, after [Tree::update].
     pub fn draw(&self, ui: &mut Ui) {
         let fallback: Vec<NodeId>;
         let order: [NodeId] = match self.layout.paint_order_slice(self.root) {
@@ -3951,7 +4180,8 @@ fn apply(m: [f32; 6], p: Vec2) -> Vec2 {
     Vec2::new(m[0] * p.x + m[1] * p.y + m[2], m[3] * p.x + m[4] * p.y + m[5])
 }
 
-/// The matrix that undoes `m`; the identity for one that flattens everything.
+/// Returns the inverse of the affine matrix `m`. When `m` has no inverse, returns a matrix that
+/// maps every point far off the screen.
 fn invert(m: [f32; 6]) -> [f32; 6] {
     let det = m[0] * m[4] - m[1] * m[3];
     if det.abs() < 1.0e-12 {
@@ -4045,8 +4275,8 @@ fn set_prop(item: &mut Item, which: u32, v: Vec4) {
     }
 }
 
-/// Moves a node's animations on by `dt` seconds, setting what they move; those at their
-/// ends go.
+/// Advances a node's animations by `dt` seconds, sets the properties they animate, and removes the
+/// finished ones.
 fn step_anims(item: &mut Item, dt: f32) {
     let mut k = 0;
     while k < item.anims.len() {

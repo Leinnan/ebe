@@ -22,8 +22,8 @@ pub fn to_vec_named<T>(value: &T) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Append the value, structs as maps when `named`, else as arrays. An error leaves `out` as
-/// it was.
+/// Appends the encoded value to `out`. Structs are written as maps when `named` is `true`, and as
+/// arrays otherwise. On an error, `out` is unchanged.
 pub fn write(value: Ref, named: bool, out: &mut Vec<u8>) -> Result<(), Error> {
     let start = out.len();
     match put(value, named, out, 1) {
@@ -72,12 +72,9 @@ fn put(value: Ref, named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), E
             }
         }
         Kind::Array | Kind::List | Kind::Slice => {
-            let count = value.len();
-            write_array_len(out, count);
-            let mut i = 0;
-            while i < count {
-                put(value.at(i), named, out, next)?;
-                i += 1;
+            write_array_len(out, value.len());
+            for item in value.elements() {
+                put(item, named, out, next)?;
             }
         }
         Kind::Option => match value.some() {
@@ -143,7 +140,7 @@ fn put(value: Ref, named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), E
                 }
             }
         }
-        Kind::Ref => return put(value.deref(), named, out, next),
+        Kind::Ref | Kind::Box => return put(value.deref(), named, out, next),
         Kind::Pointer | Kind::Opaque => return fail(format("a `{}` cannot be written as MessagePack", info.name)),
     }
     Ok(())
@@ -203,7 +200,7 @@ fn is_empty(value: Ref) -> bool {
 
 // --- reading ------------------------------------------------------------------------------------
 
-/// Read a `T` from MessagePack that must be all of `bytes`: `rmp_serde::from_slice`. Structs
+/// Reads a `T` from MessagePack that must be all of `bytes`: `rmp_serde::from_slice`. Structs
 /// may be arrays or maps.
 pub fn from_slice<T>(bytes: [u8]) -> Result<T, Error> {
     let value = read(bytes, type_info::<T>())?;
@@ -213,7 +210,7 @@ pub fn from_slice<T>(bytes: [u8]) -> Result<T, Error> {
     }
 }
 
-/// Read a value of the described type from MessagePack that must be all of `bytes`.
+/// Reads a value of the described type from MessagePack that must be all of `bytes`.
 pub fn read(bytes: [u8], info: &TypeInfo) -> Result<reflect::Value, Error> {
     let mut reader = Reader::new(bytes);
     let value = read_from(&mut reader, info)?;
@@ -223,7 +220,7 @@ pub fn read(bytes: [u8], info: &TypeInfo) -> Result<reflect::Value, Error> {
     Ok(value)
 }
 
-/// Read the next value of a reader as a value of the described type.
+/// Reads the next value of a reader as a value of the described type.
 pub fn read_from(reader: &mut Reader, info: &TypeInfo) -> Result<reflect::Value, Error> {
     take(reader, info, "", 1)
 }
@@ -270,6 +267,10 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
                 return built(builder.finish(), path);
             }
         }
+        Kind::Box => {
+            let inner = take(r, info.args[0], path, next)?;
+            return built(reflect::Value::boxed(info, inner), path);
+        }
         _ => {}
     }
     let head = r.head()?;
@@ -315,6 +316,10 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
                 Head::Uint(n) => n as f64,
                 _ => return mismatch(path, info, &head),
             };
+            // a finite number too big for an `f32` would be read as infinity
+            if info.size == 4 && n.is_finite() && n.abs() > f32::MAX as f64 {
+                return at_path(path, format("{} does not fit in an `f32`", n));
+            }
             let stored = if info.size == 4 { (n as f32) as f64 } else { n };
             built(reflect::Value::from_f64(info, stored), path)
         }
@@ -405,15 +410,15 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
             Ok(map)
         }
         Kind::Enum => take_variant(r, head, info, path, next),
-        Kind::Option | Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
+        Kind::Option | Kind::Box | Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
             at_path(path, format("a `{}` cannot be read from MessagePack", info.name))
         }
     }
 }
 
-/// The fields of `builder` (the struct or record variant `name`, with the attributes
-/// `owner_attrs`) from an array of them in order or a map of their names. Fields the data
-/// leaves out get their defaults; what it has past them is skipped.
+/// Reads the fields of `builder` from an array of values in field order, or from a map keyed by
+/// field name. `builder` is the struct or record variant `name`, with the attributes `owner_attrs`.
+/// Fields missing from the data get their defaults. Extra data is skipped.
 fn take_fields(
     r: &mut Reader,
     head: Head,
@@ -502,7 +507,7 @@ fn field_default(field: Field, path: str) -> Result<Option<reflect::Value>, Erro
     }
 }
 
-/// Give the fields the data left out what their attributes or their type say: their
+/// Gives the fields the data left out what their attributes or their type specify: their
 /// `#[default]`, the field of `T::default()` for a struct marked `#[default]`, the default of
 /// a `skip` field's type, or `None`.
 fn fill_missing(builder: &mut Builder, owner: &TypeInfo, name: str, path: str) -> Result<(), Error> {

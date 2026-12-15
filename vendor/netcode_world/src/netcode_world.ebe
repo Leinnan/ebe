@@ -1,25 +1,86 @@
-//! Replication of a `world::World` over `netcode`: the server's world, or the part of it
-//! each client should see, mirrored in the clients' worlds.
+//! Replication of a `world::World` over `netcode`: the server's world, or the part of it that
+//! each client should see, mirrored in each client's world.
 //!
-//! - A [Protocol] lists the component and message types both sides know, in the same order
-//!   on each, and says which components clients predict or interpolate.
-//! - On the server, [Replicate] on an entity says which clients get it and how each treats
-//!   it. A [NetServer] sends each client what changed since what that client
-//!   acknowledged: a lost snapshot costs nothing, as the next one carries the same changes.
-//!   Spawns, despawns and removed components go the same way, and a value too large for a
-//!   snapshot goes reliably.
-//! - On a client, a [NetClient] gives each of the server's entities one of its own, with a
-//!   [Replicated] component, and puts values in as they come. An `Entity` inside a value is
-//!   changed to the client's entity for it. On [Role::Predicted] entities the server's
-//!   values check the client's predictions and roll it back; on [Role::Interpolated] ones
-//!   values are blended between snapshots a moment in the past.
-//! - Messages of the protocol are values in the receiving world: `world.read::<T>()` on a
-//!   client, `world.read::<FromClient<T>>()` on the server.
-//! - A listen-server's player is the host client ([NetServer::add_host], [HOST]): it shares
-//!   the server's world, so nothing is replicated to it, as with lightyear's host client.
+//! Replication copies the server's entities and their components to the clients, and sends
+//! only what changed since each client last acknowledged a snapshot.
 //!
-//! - [ViewHistory] keeps where things were on past ticks, so the server judges a client's
-//!   hit against what the client saw ([NetClient::view_tick] and `netcode::rewind_tick`).
+//! Start with these:
 //!
-//! The game keeps its own inputs ([NetClient::send_raw] with `netcode::InputSender`) and
-//! its own clock (`netcode::FixedTicks`, `netcode::TickSync`).
+//! - [Protocol]: the component and message types that both sides know, registered in the
+//!   same order on each. It also sets which components clients predict or interpolate.
+//! - [Replicate]: a component on a server entity that sets which clients receive it and how
+//!   each one treats it.
+//! - [NetServer]: wraps a `netcode::Server` and sends each client the changes to its
+//!   entities.
+//! - [NetClient]: wraps a `netcode::Client` and applies the changes to the client's world.
+//! - [ViewHistory]: keeps past values for lag compensation.
+//!
+//! ```ebe
+//! use netcode::{Client, Conditions, LoopbackNet, Server};
+//! use world::World;
+//!
+//! #[reflect]
+//! #[copy]
+//! struct Lives { count: i32 }
+//!
+//! fn protocol() -> Protocol {
+//!     Protocol::new("my-game/1").component::<Lives>()
+//! }
+//!
+//! let net = LoopbackNet::new(Conditions::PERFECT, 1);
+//! let server_end = net.endpoint();
+//! let server_peer = server_end.id();
+//! let config = protocol().config();
+//! let mut server = NetServer::new(Server::new(Box::new(server_end), config), protocol());
+//! let mut client = NetClient::new(Client::new(Box::new(net.endpoint()), server_peer, config, "Ada".bytes(), 0.0), protocol(), 1.0 / 60.0, 1.0 / 20.0);
+//!
+//! let mut server_world = World::new();
+//! let mut client_world = World::new();
+//! server_world.spawn_with((Lives { count: 3 }, Replicate::all()));
+//! let mut now = 0.0;
+//! for tick in 1..60u32 {
+//!     now += 1.0 / 60.0;
+//!     server.update(&mut server_world, now);
+//!     server.replicate(&mut server_world, tick);
+//!     server.flush(now);
+//!     client.update(&mut client_world, now);
+//!     client.flush(now);
+//! }
+//! let mirrored = client.entities();
+//! mirrored.len()                                               // => 1
+//! client_world.component::<Lives>(mirrored[0].0).unwrap().count  // => 3
+//! ```
+//!
+//! ## On the server
+//!
+//! A [NetServer] sends each client the changes since the last snapshot that the client
+//! acknowledged. So a lost snapshot loses nothing, because the next one carries the same
+//! changes. Spawns, despawns and removed components travel the same way. A value too large
+//! for a snapshot is sent as a reliable message.
+//!
+//! ## On a client
+//!
+//! A [NetClient] creates a client entity for each server entity it receives, with a
+//! [Replicated] component, and writes the values as they arrive. An `Entity` inside a value
+//! is changed to the client's entity for it. On [Role::Predicted] entities, the server's
+//! values check the client's predictions and roll the client back when they disagree. On
+//! [Role::Interpolated] entities, values are blended between snapshots slightly in the past.
+//!
+//! ## Messages
+//!
+//! The protocol's message types arrive as messages in the receiving world. A client reads
+//! them with `world.read::<T>()`, and the server with `world.read::<FromClient<T>>()`.
+//!
+//! ## Host client
+//!
+//! On a listen server, where one player runs the server, that player is the host client
+//! ([NetServer::add_host], [HOST]). The host client shares the server's world, so nothing is
+//! replicated to it.
+//!
+//! ## Lag compensation, inputs and time
+//!
+//! A [ViewHistory] keeps where entities were on past ticks. The server can then judge a
+//! client's hit against what that client saw ([NetClient::view_tick] and
+//! `netcode::rewind_tick`). The game sends its own inputs ([NetClient::send_raw] with
+//! `netcode::InputSender`) and keeps its own clock (`netcode::FixedTicks` and
+//! `netcode::TickSync`).

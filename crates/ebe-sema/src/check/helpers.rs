@@ -99,8 +99,64 @@ impl<'a> Checker<'a> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
 
+    pub(super) fn lookup_local_const(&self, name: &str) -> Option<&(Ty, Lit)> {
+        self.local_consts.iter().rev().find_map(|s| s.get(name))
+    }
+
+    pub(super) fn eval_local_const(
+        &self,
+        expr: &crate::consteval::ConstExpr,
+        expected_int: Option<IntTy>,
+    ) -> Result<Lit, String> {
+        let env = self.env;
+        let mut layouts = crate::layout::Layouts::new(env);
+        let self_ty = self.self_ty.as_ref();
+        let cx = TyCx {
+            generics: &self.sig.generics,
+            self_ty,
+            bounds: &self.assumed,
+            assoc: &self.self_assoc,
+            holes: false,
+        };
+        crate::consteval::eval_with(
+            expr,
+            expected_int,
+            &mut |path| match path {
+                [name] if self.lookup_local_const(name).is_some() => {
+                    Ok(self.lookup_local_const(name).unwrap().1.clone())
+                }
+                [first, name] if first == "Self" => {
+                    if let Some(Ty::Adt(adt, _)) = self_ty {
+                        let id = self
+                            .resolver
+                            .assoc_const_of(*adt, name)
+                            .ok_or_else(|| format!("cannot find constant `Self::{name}`"))?;
+                        env.const_sig(id)
+                            .map(|c| c.value.clone())
+                            .ok_or_else(|| format!("`Self::{name}` is not a constant"))
+                    } else {
+                        self.resolver.const_value(path)
+                    }
+                }
+                _ => self.resolver.const_value(path),
+            },
+            &mut |ty_ref, size| {
+                let mut diags = Vec::new();
+                let ty = self.resolver.resolve_type(ty_ref, &cx, &mut diags);
+                if !diags.is_empty() || matches!(ty, Ty::Error) || ty.has_param() {
+                    return Err("cannot determine the type layout for `size_of`/`align_of` in a constant".into());
+                }
+                let l = layouts.of(&ty);
+                Ok(if size { l.size } else { l.align })
+            },
+        )
+    }
+
     pub(super) fn ast_ty(&mut self, ty: Option<ast::Type>) -> Ty {
-        let tr = lower_type(ty);
+        let mut tr = lower_type(ty);
+        if !self.local_consts.is_empty() {
+            self.subst_local_consts_in_type(&mut tr);
+        }
         let cx = TyCx {
             generics: &self.sig.generics,
             self_ty: self.self_ty.as_ref(),
@@ -111,6 +167,68 @@ impl<'a> Checker<'a> {
         let ty = self.resolver.resolve_type(&tr, &cx, &mut self.diags);
         let ty = self.fill_holes(ty);
         self.norm(&ty)
+    }
+
+    fn subst_local_consts_in_type(&self, tr: &mut crate::item_tree::TypeRef) {
+        use crate::item_tree::TypeRef;
+        match tr {
+            TypeRef::Path { args, .. } => args.iter_mut().for_each(|a| self.subst_local_consts_in_type(a)),
+            TypeRef::Array(elem, len, _) => {
+                self.subst_local_consts_in_type(elem);
+                if let Some(ce) = len {
+                    self.subst_local_consts_in_expr(ce);
+                }
+            }
+            TypeRef::Ref(t, _) | TypeRef::Ptr(t) | TypeRef::Slice(t) | TypeRef::SliceMut(t) => {
+                self.subst_local_consts_in_type(t);
+            }
+            TypeRef::FnPtr(params, ret) | TypeRef::Closure(_, params, ret) => {
+                params.iter_mut().for_each(|p| self.subst_local_consts_in_type(p));
+                self.subst_local_consts_in_type(ret);
+            }
+            TypeRef::Tuple(items, _) => items.iter_mut().for_each(|t| self.subst_local_consts_in_type(t)),
+            TypeRef::Dyn(bound) => {
+                bound.args.iter_mut().for_each(|t| self.subst_local_consts_in_type(t));
+                bound.assoc.iter_mut().for_each(|(_, t)| self.subst_local_consts_in_type(t));
+            }
+            TypeRef::Unit | TypeRef::Never | TypeRef::Infer(_) | TypeRef::Error => {}
+        }
+    }
+
+    fn subst_local_consts_in_expr(&self, expr: &mut crate::consteval::ConstExpr) {
+        use crate::consteval::ConstExpr;
+        match expr {
+            ConstExpr::Path(path) if path.len() == 1 => {
+                if let Some((_, lit)) = self.lookup_local_const(&path[0]) {
+                    *expr = ConstExpr::Lit(lit.clone());
+                }
+            }
+            ConstExpr::Neg(e) | ConstExpr::Not(e) | ConstExpr::Cast(e, _) | ConstExpr::Field(e, _) => {
+                self.subst_local_consts_in_expr(e);
+            }
+            ConstExpr::Binary(_, a, b)
+            | ConstExpr::Logic { lhs: a, rhs: b, .. }
+            | ConstExpr::Repeat(a, b)
+            | ConstExpr::Index(a, b) => {
+                self.subst_local_consts_in_expr(a);
+                self.subst_local_consts_in_expr(b);
+            }
+            ConstExpr::If { cond, then_br, else_br } => {
+                self.subst_local_consts_in_expr(cond);
+                self.subst_local_consts_in_expr(then_br);
+                self.subst_local_consts_in_expr(else_br);
+            }
+            ConstExpr::Tuple(items) | ConstExpr::Array(items) | ConstExpr::Call { args: items, .. } => {
+                items.iter_mut().for_each(|e| self.subst_local_consts_in_expr(e));
+            }
+            ConstExpr::Struct { fields, base, .. } => {
+                fields.iter_mut().for_each(|(_, e)| self.subst_local_consts_in_expr(e));
+                if let Some(b) = base {
+                    self.subst_local_consts_in_expr(b);
+                }
+            }
+            ConstExpr::Lit(_) | ConstExpr::Path(_) | ConstExpr::SizeOf(_) | ConstExpr::AlignOf(_) => {}
+        }
     }
 
     /// A type with a fresh inference variable for each `_` in it.
@@ -391,7 +509,30 @@ impl<'a> Checker<'a> {
         }
         // Branches that are pointers to values of different types, where a pointer to a
         // `dyn` value is expected: each becomes one.
-        let (full_a, full_b) = (self.infer.resolve(&ta), self.infer.resolve(&tb));
+        let (mut full_a, mut full_b) = (self.infer.resolve(&ta), self.infer.resolve(&tb));
+        // A branch that points at a number whose type is still that of a literal
+        // (`let n = 8;` then `&n`): when the two branches cannot be of one type, the
+        // number is of the type it would be in the end.
+        if self.branch_target.is_some() && full_a != full_b && (full_a.has_infer() || full_b.has_infer()) {
+            let snapshot = self.infer.snapshot();
+            let meet = self.infer.unify(&ta, &tb);
+            self.infer.restore(snapshot);
+            if !meet {
+                for ty in [&ta, &tb] {
+                    let pointee = match ty {
+                        Ty::Ref(inner, _) | Ty::Ptr(inner) => Some(&**inner),
+                        Ty::Adt(id, args) if self.env.adt(*id).is_some_and(|def| def.is_owning_pointer()) => {
+                            args.first()
+                        }
+                        _ => None,
+                    };
+                    if let Some(pointee) = pointee {
+                        self.infer.default_literal(pointee);
+                    }
+                }
+                (full_a, full_b) = (self.infer.resolve(&ta), self.infer.resolve(&tb));
+            }
+        }
         if let Some(target) = self.branch_target.clone()
             && full_a != full_b
             && !full_a.has_infer()
@@ -463,7 +604,31 @@ impl<'a> Checker<'a> {
 
     pub(super) fn check_mutable(&mut self, id: ExprId, what: &str) {
         let mut cur = id;
+        // Past a `&mut` that is written through, what is left to check is how that reference
+        // is reached: it is only read, so its variable need not be `mut`, but a `&` on the
+        // way to it gives no leave to write: `**r = 1` for an `r: &&mut i32`.
+        let mut reading = false;
         loop {
+            if reading {
+                match &self.exprs[cur as usize].kind {
+                    ExprKind::Field { base, .. } => cur = *base,
+                    ExprKind::Deref(inner) if !self.index_calls.contains_key(&cur) && !self.pointer_derefs.contains_key(&cur) => {
+                        match self.shallow(&self.ty(*inner)) {
+                            Ty::Ref(_, false) if !matches!(self.exprs[*inner as usize].kind, ExprKind::Static(_)) => {
+                                self.error(
+                                    self.espan(id),
+                                    format!("cannot {what} data behind a `&` reference; use `&mut`"),
+                                );
+                                return;
+                            }
+                            Ty::Ref(_, true) => cur = *inner,
+                            _ => return,
+                        }
+                    }
+                    _ => return,
+                }
+                continue;
+            }
             match &self.exprs[cur as usize].kind {
                 ExprKind::ConstData(_) => {
                     self.error(self.espan(id), format!("cannot {what} a constant: it is read-only data; copy it into a `let mut` first"));
@@ -561,6 +726,10 @@ impl<'a> Checker<'a> {
                             self.espan(id),
                             format!("cannot {what} data behind a `&` reference; use `&mut`"),
                         );
+                    } else if let Ty::Ref(_, true) = self.shallow(&self.ty(*inner)) {
+                        cur = *inner;
+                        reading = true;
+                        continue;
                     }
                     return;
                 }

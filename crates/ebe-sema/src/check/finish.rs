@@ -20,15 +20,30 @@ impl<'a> Checker<'a> {
             spans.extend(list.params().filter_map(|p| p.name()).map(|n| sp(n.syntax())));
         }
         let sig = self.sig;
+        // `mut self`: a `self` taken by value is changed only when it says so, as any other
+        // parameter
+        let mut_self = f.param_list().and_then(|list| list.self_param()).is_some_and(|s| !s.is_ref() && s.is_mut());
         for (i, (name, ty)) in sig.params.iter().enumerate() {
             let span = spans.get(i).copied().unwrap_or(name_span);
             let mutable = sig.param_mut.get(i).copied().unwrap_or(false)
-                || (i == 0 && sig.self_kind == Some(SelfKind::Value));
+                || (i == 0 && sig.self_kind == Some(SelfKind::Value) && mut_self);
+            if name != "_" && sig.params[..i].iter().any(|(earlier, _)| earlier == name) {
+                self.error(span, format!("parameter `{name}` is declared more than once"));
+            }
             let id = self.declare(name, ty.clone(), mutable, span);
             self.params.push(id);
         }
         let ret = sig.ret.clone();
+        // the result is what the value of the body is expected to be: branches of
+        // different types meet in a pointer to a `dyn` value, and a constructor makes one
+        if ret.has_dyn() {
+            self.tail_hint = Some(ret.clone());
+            if ret.is_fat_pointer() || matches!(&ret, Ty::Adt(_, args) if matches!(args.as_slice(), [Ty::Dyn(_)])) {
+                self.branch_target = Some(ret.clone());
+            }
+        }
         let root = self.block(body);
+        self.branch_target = None;
         if self.shallow(&self.ty(root)) != Ty::Never {
             // Point the mismatch at the tail expression or the closing brace.
             let before = self.diags.len();
@@ -48,7 +63,7 @@ impl<'a> Checker<'a> {
     /// Check the value a static starts as, as the body of a function that returns it.
     pub(super) fn check_static(mut self, value: &ast::Expr, sig: &crate::scope::StaticSig, span: Span) -> (Vec<Body>, Vec<Diagnostic>, Vec<IdeRef>) {
         self.scopes.push(HashMap::new());
-        let root = self.expr(value);
+        let root = self.expr_expecting(value, Some(&sig.ty));
         if self.shallow(&self.ty(root)) != Ty::Never {
             self.coerce(&sig.ty, root);
         }
@@ -63,6 +78,21 @@ impl<'a> Checker<'a> {
                 sig.name
             ));
             self.obligations.push(Obligation::Bound { bound, span: sig.ty_span, origin });
+        }
+        self.finish(root, span)
+    }
+
+    pub(super) fn check_const(
+        mut self,
+        value: &ast::Expr,
+        ty: &Ty,
+        span: Span,
+    ) -> (Vec<Body>, Vec<Diagnostic>, Vec<IdeRef>) {
+        self.scopes.push(HashMap::new());
+        self.in_const += 1;
+        let root = self.expr_expecting(value, Some(ty));
+        if self.shallow(&self.ty(root)) != Ty::Never {
+            self.coerce(ty, root);
         }
         self.finish(root, span)
     }
@@ -320,6 +350,19 @@ impl<'a> Checker<'a> {
                         self.error(span, msg);
                     }
                 }
+                Obligation::Schema(t, span) => {
+                    let t = self.infer.resolve(&t);
+                    if let Some(blocker) = env.reflect_blocker(&t) {
+                        let msg = format!(
+                            "cannot build an OpenAPI schema for `{}`: {}",
+                            self.show(&t),
+                            crate::scope::reflect_blocker_reason(env, blocker)
+                        );
+                        self.error(span, msg);
+                    } else if let Some(reason) = crate::schema_check::schema_blocker(&t, env, &std::collections::BTreeMap::new()) {
+                        self.error(span, format!("cannot build an OpenAPI schema for `{}`: {reason}", self.show(&t)));
+                    }
+                }
                 Obligation::Bound { bound, span, origin } => {
                     let ty = self.infer.resolve(&bound.ty);
                     let tr = TraitRef {
@@ -380,9 +423,14 @@ impl<'a> Checker<'a> {
                             span,
                             format!(
                                 "the extra arguments of a C function must be integers of 32 bits or \
-                                 more, or pointers: {problem}"
+                                 more, floats, or pointers: {problem}"
                             ),
                         );
+                    }
+                }
+                Obligation::FloatRange(t, span) => {
+                    if let Ty::Float(FloatTy::F32) = self.infer.resolve(&t) {
+                        self.error(span, "literal out of range for `f32`");
                     }
                 }
                 Obligation::LitRange(value, t, span) => {
@@ -490,6 +538,7 @@ impl<'a> Checker<'a> {
             match &mut e.kind {
                 ExprKind::Call { callee: Callee::Fn(_, targs) | Callee::Builtin(_, targs), .. }
                 | ExprKind::FnRef(_, targs)
+                | ExprKind::GenericConst(_, targs)
                 | ExprKind::VariantCtor { targs, .. }
                 | ExprKind::Adt { targs, .. }
                 | ExprKind::AdtUpdate { targs, .. }
@@ -569,13 +618,14 @@ impl<'a> Checker<'a> {
                     // has to hold as well
                     if let Some(failed) = traits::unmet(env, &assumed, Some(viewer), &targs[0], &tr) {
                         let needs = env.display_trait(&failed.trait_ref, &self.sig.generics);
+                        let gave_up = traits::gave_up();
                         self.diags.push(Diagnostic::error(
                             e.span,
-                            format!(
+                            if gave_up { traits::gave_up_message(&shown, trait_name) } else { format!(
                                 "`{shown}` does not implement `{trait_name}`: `{}` does not \
                                  implement `{needs}`",
                                 env.display(&failed.ty, &self.sig.generics)
-                            ),
+                            ) },
                         ));
                     }
                     *id = method;
@@ -802,7 +852,9 @@ impl<'a> Checker<'a> {
                         let detail = format!(
                             "{}{}{}: {}",
                             if param { "" } else { "let " },
-                            if local.mutable { "mut " } else { "" },
+                            // a `self` taken by value can be changed without being
+                            // written `mut`, and is shown as it is written
+                            if local.mutable && !(param && local.name == "self") { "mut " } else { "" },
                             local.name,
                             env.display(&local.ty, generics)
                         );
@@ -836,8 +888,24 @@ impl<'a> Checker<'a> {
         // Every closure becomes a body of its own, compacted to only the expressions,
         // patterns and locals reachable from that closure (avoiding O(N * C) cloning).
         let mut bodies = Vec::with_capacity(1 + lifted.len());
-        for (index, (closure, ret)) in lifted.into_iter().enumerate() {
-            bodies.push(super::closure::extract_closure_body(&body, closure, ret, index));
+        let mut next_index = 0usize;
+        for (closure, ret) in lifted {
+            bodies.push(super::closure::extract_closure_body(&body, closure, ret, next_index));
+            next_index += 1;
+        }
+        // Extract every `const { ... }` block into its own zero-argument `Body` so MIR
+        // monomorphisation can evaluate it with `const_eval`.
+        let mut const_blocks = Vec::new();
+        for (eid, expr) in body.exprs.iter().enumerate() {
+            if let ExprKind::ConstBlock(inner) = expr.kind {
+                const_blocks.push((eid, inner));
+            }
+        }
+        for (eid, inner) in const_blocks {
+            let def = closure_def(body.def, next_index as u32);
+            bodies.push(super::closure::extract_const_block_body(&body, inner, def, next_index));
+            body.exprs[eid].kind = ExprKind::ConstBlockRef(def);
+            next_index += 1;
         }
         bodies.insert(0, body);
         (bodies, self.diags, refs)

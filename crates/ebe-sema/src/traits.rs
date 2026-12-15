@@ -65,11 +65,35 @@ pub fn select_impl<'e>(
     None
 }
 
+/// How many impls deep a bound is followed: `W<W<W<i32>>>: Depth` takes three and one for
+/// `i32`. Well above what a chain of iterator adapters or generated code comes to.
+pub const MAX_IMPL_DEPTH: u32 = 256;
+
+thread_local! {
+    /// Whether the last [unmet] on this thread gave up at [MAX_IMPL_DEPTH].
+    static TOO_DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the bound the last [unmet] returned is where it gave up, and not one it found
+/// to fail: the type may well implement the trait.
+pub fn gave_up() -> bool {
+    TOO_DEEP.with(|deep| deep.get())
+}
+
+/// What to say when [gave_up] is true.
+pub fn gave_up_message(ty: &str, tr: &str) -> String {
+    format!(
+        "cannot tell whether `{ty}` implements `{tr}`: the impls that say so are nested more than \
+         {MAX_IMPL_DEPTH} levels deep"
+    )
+}
+
 /// Why a type does not implement a trait: the bound that fails, which is the one asked
 /// about or one that the impl for the type asks in turn. `None` when the type implements
 /// the trait: a bound in `assumed` says so, or an impl is for the type and what that impl
 /// asks of its own type parameters holds as well.
 pub fn unmet(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty, tr: &TraitRef) -> Option<Bound> {
+    TOO_DEEP.with(|deep| deep.set(false));
     fn go(
         env: &Env,
         assumed: &[Bound],
@@ -100,7 +124,8 @@ pub fn unmet(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty, tr: &T
         }
         let failed = || Some(Bound { ty: ty.clone(), trait_ref: tr.clone(), assoc_eq: Vec::new() });
         // `impl<T: Shape> Shape for Vec<T>` asked about ever deeper types has no end
-        if depth > 32 {
+        if depth > MAX_IMPL_DEPTH {
+            TOO_DEEP.with(|deep| deep.set(true));
             return failed();
         }
         let Some((imp, args)) = select_impl(env, viewer, tr, ty) else {

@@ -1,81 +1,350 @@
 # The core library
 
-| Item | Summary |
-|---|---|
-| `Vec<T>` | `new`, `with_capacity`, `len`, `is_empty`, `capacity`, `reserve`, `push`, `pop`, `insert`, `remove`, `swap_remove`, `dedup`, `Vec::concat(parts)`, `truncate`, `clear`, `resize`, `resize_with`, `extend` (from an iterator), `extend_from_slice`, `append`, `split_off`, `drain(range)`, `as_slice`, `as_mut_slice`, `retain`, `into_iter`; the methods of `[T]` and `[mut T]`; indexing, slicing and `for`. `drain` takes `a..b` or `a..=b` and removes those elements at once. |
-| `String` | `new`, `from`, `from_utf8`, `from_utf8_lossy`, `with_capacity`, `capacity`, `reserve`, `push_str`, `push_char`, `push_byte`, `insert`, `insert_str`, `pop`, `remove`, `retain`, `as_str`, `into_bytes`, `len`, `is_empty`, `truncate`, `clear`, and the methods of `str`. |
-| `[T]` | `len`, `is_empty`, indexing, slicing, `for`; `iter`, `get`, `first`, `last`, `contains`, `index_of`, `starts_with`, `ends_with`, `split_at`, `split_first`, `split_last`, `to_vec`, `is_sorted`, `binary_search`, `binary_search_by`, `binary_search_by_key`, `chunks`, `windows`. An array and a `Vec` have them too. |
-| `[mut T]` | The methods of `[T]`, and `iter_mut`, `get_mut`, `first_mut`, `last_mut`, `swap`, `reverse`, `fill`, `sort`, `sort_by`, `sort_by_key`. A mutable array and a `Vec` have them too. |
-| `str` | `from_utf8`, `is_empty`, `is_char_boundary`, `slice(start, end)`, `get_slice`, `find`, `rfind`, `contains`, `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix`, `trim`, `trim_start`, `trim_end`, `trim_matches`, `trim_start_matches`, `trim_end_matches`, `split_once`, `rsplit_once`, `join`, `replace`, `repeat`, `to_upper`, `to_lower`, `eq_ignore_ascii_case`, `to_string`, `parse_int`, `parse_uint`, `parse_uint_radix`, `parse_float` (a `Result` whose error, `core::ParseIntError` with its `kind()` or `core::ParseFloatError`, says why); iterators: `split`, `splitn`, `rsplit`, `lines`, `split_whitespace`, `chars` (with `rev` and `rest`), `char_indices`. What is searched for is a `str` or a `char` (`core::Pattern`). Offsets count bytes. Case conversion is ASCII. |
-| `char` | `is_digit`, `is_alphabetic`, `is_alphanumeric`, `is_whitespace`, `is_uppercase`, `is_lowercase`, `to_upper`, `to_lower`, `to_digit` (ASCII); `core::char_from(code)`. |
-| `Map<K, V>` | Hash map: `new`, `with_capacity`, `reserve`, `from_iter` (and `collect`), `len`, `is_empty`, `insert`, `get`, `get_mut`, `get_or_insert`, `get_or_insert_with`, `contains_key`, `remove`, `retain`, `extend`, `clear`; iterators: `iter`, `iter_mut`, `keys`, `values`, `values_mut` (by reference), `into_iter`, `into_keys`, `into_values` (giving the map up). Keys are hashed with a seed chosen at random for each run, so the order of iteration differs between runs (and a program cannot be sent keys that all collide); `EBE_HASH_SEED=<number>` fixes the seed. |
-| `Set<T>` | Hash set: `new`, `with_capacity`, `reserve`, `from_iter`, `from_slice`, `len`, `is_empty`, `insert`, `remove`, `contains`, `clear`, `extend`, `retain`, `iter`, `into_iter`, `to_vec`, `union`, `intersection`, `difference`, `is_subset`. |
-| `SortedMap<K, V>` | A map that keeps its keys in order by `<`, in sorted vectors (a binary search to find a key; inserting moves the ones after it): `new`, `with_capacity`, `len`, `is_empty`, `insert`, `get`, `get_mut`, `get_or_insert_with`, `contains_key`, `remove`, `first`, `last`, `pop_first`, `pop_last`, `range(start, end)` (keys at least `start` and below `end`), `iter` (with `rev`), `keys`, `values`, `values_mut`, `into_iter`, `retain`, `extend`, `clear`, `collect`. `{}` prints it in order. |
-| `SortedSet<T>` | A set kept in order the same way: `new`, `with_capacity`, `len`, `is_empty`, `insert`, `remove`, `contains`, `first`, `last`, `pop_first`, `pop_last`, `range(start, end)`, `iter`, `into_vec`, `union`, `intersection`, `difference`, `is_subset`, `retain`, `extend`, `clear`, `collect`; indexing, `for`, and the methods of `[T]`. |
-| `Deque<T>` | Double-ended queue (a ring buffer): `new`, `with_capacity`, `from_iter`, `len`, `is_empty`, `push_back`, `push_front`, `pop_back`, `pop_front`, `front`, `back`, `get`, `get_mut`, `contains`, `append`, `clear`, `iter`, `into_vec`. |
-| `Heap<T>` | Priority queue, greatest first by `<`: `new`, `from_iter`, `len`, `is_empty`, `push`, `pop`, `peek`, `clear`, `iter`, `into_sorted_vec`. `Reverse::new(value)` turns the order around, so a `Heap<Reverse<T>>` hands out the least first. |
-| `Box<T>` | A value on the heap: `new`, `into_inner`, `as_ref`, `as_mut`, and what it holds through it. See [*Box*](generics-and-traits.md#box). |
-| `Deref`, `DerefMut` | `deref`, `deref_mut`: what `*value` is, and where methods and fields are looked for next. See [*Deref*](generics-and-traits.md#deref-a-value-that-stands-for-another). |
-| `Iterator` | `next`; `map`, `filter`, `filter_map`, `enumerate`, `zip`, `take`, `skip`, `step_by`, `chain`, `flat_map`, `flatten`, `take_while`, `skip_while`, `map_while`, `scan`, `inspect`, `cycle`, `peekable`; `fold`, `each`, `find`, `position`, `any`, `all`, `count`, `collect`, `partition`, `last`, `nth`, `min`, `max`, `min_by_key`, `max_by_key`, `min_by`, `max_by`, `sum`, `sum_from`, `product`: see [*Iterators*](generics-and-traits.md#iterators). `rev` on ranges and on `iter()` of a `Vec` or view. `core::unzip(pairs)`. |
-| `FromIterator<A>` | `from_iter(items)`: what `collect` makes. `Vec`, `Set`, `Map` (of pairs), `Deque`, `Heap` and `String` (of `char`s or `str`s) implement it, so `Set::from_iter(items)` works as well. |
-| `Default`, `One` | `T::default()`: zero, `false`, `""`, `'\0'`, `None` and empty collections; `core::default_of::<T>()` says the type. `T::one()` and `core::one_of::<T>()` for numbers, which `product` starts from. Neither is derived. |
-| `core::Range`, `core::RangeInclusive` | What `a..b` and `a..=b` are outside a `for` header or an index: iterators over integers, with `len`, `is_empty`, `contains` and `rev`. |
-| `Option<T>` | `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `ok_or`, `ok_or_else`, `take`, `as_ref`, `as_mut`, `get_or_insert_with`, `map`, `map_or`, `map_or_else`, `and_then`, `or`, `or_else`, `xor`, `filter`, `zip`, `is_some_and`, `is_none_or`. |
-| `Result<T, E>` | `is_ok`, `is_err`, `unwrap`, `expect`, `unwrap_err`, `expect_err`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `ok`, `err`, `as_ref`, `map`, `map_err`, `map_or`, `map_or_else`, `and`, `and_then`, `or`, `or_else`, `is_ok_and`, `is_err_and`. |
-| `core::io` | `stdin`, `stdout`, `stderr` (`Stdin`, `Stdout`, `Stderr`), `read_line`; the traits `Read`, `Write`, `BufRead`, `Seek` (`seek`, `rewind`, `stream_position`, with `SeekFrom`), `AsFd`; `BufReader`, `BufWriter`, `Cursor`, `copy`; `io::Error` (`kind`, `code`, `detail`, `new`, `from_code`, `last`, `is`) and `ErrorKind`; `Poller` (`new`, `add`, `modify`, `delete`, `add_fd`, `modify_fd`, `delete_fd`, `wait`, `waker`), `Interest`, `Event`, `Waker` (`wake`, `clone`). See *Text, bytes, and I/O* and *Many connections on one thread*. |
-| `core::net` | `Ipv4Addr`, `Ipv6Addr`, `IpAddr`, `SocketAddr` (`parse`, `{}`), `resolve`; `TcpListener` (`bind`, `bind_addr`, `local_addr`, `port`, `accept`, `incoming`, `set_nonblocking`, `try_clone`), `TcpStream` (`connect`, `connect_timeout`, `connect_addr`, `connect_addr_timeout`, `shutdown`, `set_read_timeout`, `set_write_timeout`, `set_timeout`, `set_nodelay`, `set_keepalive`, `set_ttl`, `set_nonblocking`, `peek`, `try_clone`, `take_error`, `peer_addr`, `local_addr`, and `Read`/`Write`), `UdpSocket` (`bind`, `bind_addr`, `send_to`, `send_to_host`, `recv_from`, `connect`, `send`, `recv`, timeouts, `set_broadcast`, `set_ttl`, multicast), `UnixListener`, `UnixStream` (`connect`, `pair`), `Shutdown`; `interfaces()` and `Interface` (`prefix_len`): see *Networking*. |
-| `core::url` | `Url` (`parse`, `join`, `scheme`, `username`, `password`, `host`, `port`, `port_or_default`, `path`, `query`, `fragment`, `query_pairs`, `query_value`, `add_query_pair`, `set_query`, `set_path`, `set_fragment`, `request_target`, `host_header`, `{}`), `ParseError`, `default_port`: see *URLs and HTTP*. |
-| `core::app` | `name`, `id`, `version`, `icon_png`: what `[metadata]` in `ebe.toml` says about the running program; `resource_dir`: where its resources are, bundled or not (see [*Packages, Dependencies & Native C*](../packages-and-native.md)). |
-| `core::encoding` | `base64_encode`, `base64_decode`, `base64url_encode`, `hex_encode`, `hex_decode`, `percent_encode`, `percent_encode_except`, `percent_decode`, `form_encode`, `form_decode`, `is_unreserved`. |
-| `core::http` | `get`, `Client` (`new`, `get`, `send`, `open`, `timeout`, `connect_timeout`, `max_redirects`, `limits`, `user_agent`, `connector`), `Request`, `Response`, `Streaming`, `Method`, `Headers`, `Server` (`bind`, `serve`, `port`, `limits`, `timeout`), `serve_connection`, `Limits`, the traits `Stream` and `Connector`, `TcpConnector`, `Connection`, `connect_tcp`, the parsers and `BodyReader`, `format_date`, `reason_phrase`, `http::Error`: see *URLs and HTTP*. |
-| `core::http::ws` | `connect`, `connect_with`, `accept`, `accept_head`, `handshake`, `accept_key`, `is_upgrade`, `WebSocket` (`send`, `send_text`, `send_binary`, `ping`, `recv`, `close`, `is_closed`, `set_max_message`), `Message`, close codes: see *WebSocket*. |
-| `core::digest` | `sha1`, `sha256`, `Sha1`, `Sha256`, `hmac_sha256`, `equal_in_constant_time`. |
-| `core::compress` | `inflate` (raw DEFLATE), `inflate_prefix`, `zlib_decompress`, `gzip_decompress` (checked with their checksums); `deflate(data, level)`, `zlib_compress`, `gzip_compress`, `DEFAULT_LEVEL` (levels 0 to 9 as zlib's, about zlib's sizes); `crc32`, `Crc32`, `adler32`, `compress::Error`. |
-| `core::zip` | `Archive::open(path)`, `Archive::new(bytes)`, `entries`, `len`, `find`, `read(index)`, `read_file(name)`, `read_text(name)`; `Entry` (`name`, `method`, `size`, `compressed_size`, `crc32`, `is_dir`), `Method`, `zip::Error`; `Writer` (`new`, `set_level`, `add(name, bytes, method)`, `add_dir`, `finish`), `xor(bytes, key)`. Stored and DEFLATE entries, CRC-checked; written archives are the same bytes for the same entries; no zip64 or encryption. |
-| `core::fs` | `read`, `read_to_string`, `write`, `write_str`, `append`, `write_atomic`; `File` (`open`, `create`, `create_new`, `append`, `options`, `from_fd`, `path`, `metadata`, `set_len`, `sync_all`, `set_permissions`, `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, `try_clone`, `close`, `into_raw`, `into_fd`; `Read`, `Write`, `Seek`), `OpenOptions` (`read`, `write`, `append`, `truncate`, `create`, `create_new`, `mode`, `open`); `metadata`, `symlink_metadata`, `Metadata` (`file_type`, `is_file`, `is_dir`, `is_symlink`, `len`, `permissions`, `modified`, `accessed`, `changed`, `created`, `uid`, `gid`, `links`, `inode`, `device`, `blocks`), `FileType`, `Permissions` (`from_mode`, `mode`, `set_mode`, `readonly`, `set_readonly`, `{}` as `rw-r--r--`); `exists`, `try_exists`, `is_file`, `is_dir`, `set_permissions`, `set_times`, `set_modified`, `remove_file`, `rename`, `copy`, `hard_link`, `symlink`, `read_link`, `canonicalize`; `create_dir`, `create_dir_all`, `remove_dir`, `remove_dir_all`, `read_dir` (`ReadDir`, `DirEntry`: `path`, `into_path`, `file_name`, `file_type`, `metadata`), `list_dir`; `walk` (`Walk`: `max_depth`, `min_depth`, `follow_links`, `skip_hidden`, `sorted`, `prune`; `WalkEntry`: `path`, `into_path`, `file_name`, `depth`, `file_type`, `is_symlink`, `metadata`); `TempDir` (`new`, `new_in`, `path`, `join`, `keep`, `close`), `TempFile` (`new`, `new_in`, `with_prefix`, `path`, `file`, `persist`, `keep`). See *Files and directories*. |
-| `core::path` | `Path` (`new`, `as_str`, `is_absolute`, `is_relative`, `is_empty`, `components`, `file_name`, `file_stem`, `extension`, `parent`, `ancestors`, `join`, `with_extension`, `with_file_name`, `starts_with`, `ends_with`, `strip_prefix`, `normalize`, `to_path_buf`), `PathBuf` (`new`, `from`, `from_string`, `push`, `pop`, `set_file_name`, `set_extension`, `as_path`, `into_string`, and the methods of `Path`), `Component`, `AsPath`: see *Paths*. |
-| `core::env` | `var`, `has_var`, `vars`, `set_var` and `remove_var` (unchecked), `current_dir`, `set_current_dir`, `temp_dir`, `home_dir`, `cache_dir`, `config_dir`, `config_local_dir`, `data_dir`, `data_local_dir`, `executable_dir`, `preference_dir`, `runtime_dir`, `state_dir`, `audio_dir`, `desktop_dir`, `document_dir`, `download_dir`, `font_dir`, `picture_dir`, `public_dir`, `template_dir`, `video_dir`, `ProjectDirs` (`from`, `from_path`, `project_path`, `cache_dir`, `config_dir`, `config_local_dir`, `data_dir`, `data_local_dir`, `preference_dir`, `runtime_dir`, `state_dir`), `current_exe`, `hostname`, `username`, `locale`, `OS`, `ARCH`: see *The environment*. Arguments are a parameter of `main`. |
-| `core::time` | `unix_seconds`, `unix_millis`, `unix_nanos`, `sleep(duration)`; `Duration` (`from_secs`, `from_millis`, `from_micros`, `from_nanos`, `from_secs_f64`, `zero`, `max`, `as_secs`, `as_millis`, `as_micros`, `as_nanos`, `as_secs_f64`, `subsec_nanos`, `is_zero`, `times`, `divided`, `+`, `-`, comparison, `{}` as `1.5s`); `Instant` (`now`, `elapsed`, `since`, `remaining`, `Instant + Duration`, `Instant - Instant`); `SystemTime` (`now`, `unix_epoch`, `from_unix`, `unix_seconds`, `subsec_nanos`, `duration_since`, `elapsed`, `to_utc`, `to_local`, `+` and `-` with a `Duration`, comparison, `{}` as RFC 3339 in UTC); `Date` (`new`, `from_days`, `parse`, `year`, `month`, `day`, `ordinal`, `weekday`, `days_since_epoch`, `add_days`, `days_until`, `at`), `DateTime` (`date`, `hour`, `minute`, `second`, `nanos`, `offset`; `from_system_time`, `to_system_time`, `to_offset`, `to_utc`, `to_local`, `weekday`, `parse_rfc3339`, `format`, `+`/`-` with a `Duration`), `Month`, `Weekday`, `now_utc`, `now_local`, `today`, `local_offset`, `is_leap_year`, `days_in_month`: see *Dates and times*. Every time limit in `core` is a `Duration`; arithmetic stops at zero. |
-| `core::thread` | `spawn`, `spawn_with`, `Builder` (`new`, `name`, `stack_size`, `spawn` giving a `Result`), `JoinHandle` (`join`, `detach`, `is_finished`), `yield_now`, `current_id`, `current_name`, `available_parallelism`; `Pool` (`new`, `for_all_processors`, `run`, `run_with`, `submit`, `threads`, `for_each`, `chunks_mut`), `Task` (`wait`, `is_done`); `par_map`, `par_for_each`, `par_chunks_mut`: see [*Threads*](threads.md). |
-| `core::sync` | `Atomic<T>`: `new`, `load`, `store`, `swap`, `compare_exchange`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `into_inner`. `Arc<T>`: `new`, `clone`, `share`, `strong_count`, `ptr_eq`, `as_ref`. `Mutex<T>`: `new`, `lock`, `try_lock`, `with`, `into_inner`. `RwLock<T>`: `new`, `read`, `write`, `into_inner`. `Condvar`: `new`, `wait`, `wait_timeout`, `notify_one`, `notify_all`. `Once`: `new`, `call`, `is_done`. `channel::<T>()`, `bounded::<T>(n)`, `Sender<T>`: `send`, `clone`; `Receiver<T>`: `recv`, `try_recv`, `recv_timeout`, `is_closed`, and `for`. See [*Threads*](threads.md). |
-| `Cell<T>` | `core::Cell`: `new`, `get`, `set`, `replace`, `into_inner`; a value changed through `&`, on one thread. |
-| `core::rand` | `Rng`: `new(seed)`, `from_time`, `from_entropy`, `next_u64`, `below`, `range`, `range_inclusive`, `index`, `float`, `range_f32`, `range_f64`, `next_bool`, `chance(p)`, `shuffle(view)`, `choose(view)`, `weighted_index(weights)`; `fill_entropy(buffer)` and `entropy_u64()`, bytes from the operating system that are fit for keys, as a `Result` (`from_entropy` panics without them). `ChaCha`, the numbers of Rust's `rand` 0.9 bit for bit: `std_rng(seed)` (`StdRng::seed_from_u64`), `chacha8`, `chacha20`, `seed_from_u64(seed, rounds)`, `from_seed(bytes, rounds)`, `next_u32`, `next_u64`, `fill_bytes`, and `rand`'s sampling: `range_i32`, `range_u32`, `range_i64`, `range_u64`, `range_usize` (each also `_inclusive`), `range_f32`, `range_f64`, `random_f32`, `random_f64`, `random_bool(p)`, `random_ratio(n, d)`, `index(len)`, `choose(view)`, `shuffle(view)`. |
-| `core::cli` | `Command` (`new`, `about`, `version`, `after_help`, `arg`, `subcommand`, `subcommand_required`, `name`, `parse`, `parse_or_exit`, `usage`, `help`), `Arg` (`flag`, `count`, `option`, `positional`; `short`, `long`, `help`, `value_name`, `required`, `many`, `default`, `env`, `choices`, `hide`), `Matches` (`flag`, `count`, `value`, `values`, `is_given`, `int`, `uint`, `float`, `subcommand`), `Error` (`kind`, `message`, `new`, `exit_code`, `exit`), `ErrorKind`, `USAGE`; `parse::<T>`, `parse_or_exit::<T>`, `command_of::<T>` for a `#[reflect]` struct: see *Command-line arguments*. |
-| `core::term` | `is_terminal`, `stdin_is_terminal`, `stdout_is_terminal`, `stderr_is_terminal`, `size`, `size_of_fd`, `width`, `Size`; `Style` (`new`, `fg`, `bg`, `bold`, `dim`, `italic`, `underline`, `reverse`, `paint`, `paint_for`, `prefix`), `Color` (16 named, `Ansi256`, `Rgb`; `paint`), `Painted`, `Stream`, `colors_enabled`; `RESET`, `CLEAR_SCREEN`, `CLEAR_LINE`, `CLEAR_BELOW`, `HIDE_CURSOR`, `SHOW_CURSOR`, `ENTER_ALT_SCREEN`, `LEAVE_ALT_SCREEN`, `LINE_START`, `move_to`, `move_up`; `display_width`, `char_width`, `wrap`, `pad`; `RawMode` (`enable`, `enable_fd`, `disable`), `Keys` (`new`, `from_fd`, `next`, `next_timeout`), `Key`, `decode_key`; `prompt`, `confirm`, `read_password`; `Pty` (`open`, `name`, `open_terminal`, `set_size`; `Read`, `Write`): see *Terminals*. |
-| `core::signal` | `Signal` (`number`, `from_number`, `name`), `Signals` (`new`, `wait`, `try_next`, `wait_timeout`; `AsFd`), `on_interrupt`, `ignore`, `reset`, `raise`: see *Signals*. |
-| `core::glob` | `Pattern` (`new`, `matches`, `is_literal`, `as_str`), `matches(pattern, path)`, `glob(pattern)`: see *Patterns and shell words*. |
-| `core::shell` | `split(line)`, `quote(arg)`, `join(args)`: see *Patterns and shell words*. |
-| `core::process` | `Command` (`new`, `from_line`, `arg`, `args`, `args_owned`, `push_arg`, `env`, `env_remove`, `env_clear`, `dir`, `stdin`, `stdout`, `stderr`, `process_group`, `timeout`, `spawn`, `status`, `output`, `run`, `read`), `Stdio` (`Inherit`, `Pipe`, `Null`, `File`, `Fd`, `from_child`), `Child` (`id`, `stdin`, `stdout`, `stderr`, `wait`, `try_wait`, `wait_timeout`, `kill`, `signal`, `wait_with_output`), `ChildStdin`, `ChildStdout`, `ChildStderr`, `ExitStatus` (`success`, `code`, `signal`, `check`), `Output` (`status`, `stdout`, `stderr`, `stdout_text`, `stderr_text`), `Pipeline` (`new`, `then`, `status`, `output`, `run`), `pipe()`, `id()`, `parent_id()`, `kill(pid, signal)`; `ExitCode` (`new`, `success`, `failure`, `code`, `is_success`), `exit(code)`, `abort()`: see *Running programs*. |
-| `core::os` | `errno`, `set_errno`, the error codes (`ENOENT`, `EAGAIN`, `ECONNREFUSED`, …), `cstring(text)`, `c_bytes(ptr)` (unchecked), `Fd` (`from_raw`, `raw`, `into_raw`, `try_clone`, `read`, `write`, `write_all`, `close`): for code that calls the system itself. |
-| `core::simd` | `F32x4`, `I32x4`, `U32x4`: four lanes worked on with one vector instruction (NEON, SSE, simd128): `new`, `splat`, `ZERO`, `ONE`, `from_array`, `to_array`, `lane`, `with_lane`, `+`, `-`, `*`, `/` and `-x` lane by lane (and by an `f32`), `min`, `max`, `clamp`, `abs`, `cmp_eq`, `cmp_ne`, `cmp_lt`, `cmp_le`, `cmp_gt`, `cmp_ge`, `select`, `reduce_sum`, `reduce_min`, `reduce_max`; for `F32x4` also `sqrt`, `recip`, `floor`, `ceil`, `trunc`, `round_even`, `fract`, `mul_add`, `lerp`, `dot`, `permute`, `is_nan`, `from_slice`, `write_to`, `to_i32x4` and `to_u32x4` (saturating), `to_bits`, `from_bits`; for the integer ones `and`, `or`, `xor`, `not` and conversions. `Mask32x4`, what comparisons give: `new`, `test`, `all`, `any`, `none`, `bitmask`, `and`, `or`, `xor`, `not`, `ALL`, `NONE`. The lanes are the fields `x`, `y`, `z`, `w`; a value is 16 bytes aligned to 16, and integer lanes wrap. |
-| `core::math` | `sqrt`, `pow`, `exp`, `ln`, `log10`, `sin`, `cos`, `tan`, `atan2`, `floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `clamp`, `PI`. |
-| numbers | Methods of `f32` and `f64`: `sqrt`, `cbrt`, `powf`, `powi`, `exp`, `ln`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sin_cos`, `hypot`, `floor`, `ceil`, `round`, `trunc`, `fract`, `abs`, `signum`, `min`, `max`, `clamp`, `lerp`, `rem_euclid`, `to_radians`, `to_degrees`, `is_nan`, `is_finite`, `is_infinite`, `to_bits`, `from_bits`; the `f32` ones compute in `f32`. Constants of both: `MIN`, `MAX`, `EPSILON`, `MIN_POSITIVE`, `INFINITY`, `NEG_INFINITY`, `NAN`, `PI`, `TAU`, `E`, `FRAC_PI_2`, `FRAC_PI_3`, `FRAC_PI_4`, `SQRT_2`, `LN_2`, `LN_10` (`f32::PI`). Methods of the integer types: `min`, `max`, `clamp`, `pow`, and for the signed ones `abs`, `signum`, `rem_euclid`, `div_euclid`. Arithmetic that says when it overflows: `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_neg`, `checked_pow` (`None` when it does not fit), `overflowing_add`, `overflowing_sub`, `overflowing_mul` (the wrapped result and whether it wrapped), `saturating_add`, `saturating_sub`, `saturating_mul` (stopping at `MIN` or `MAX`), and `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg` for code that means to wrap. Bits: `leading_zeros`, `trailing_zeros`, `count_ones`, `count_zeros`, `leading_ones`, `trailing_ones`, `rotate_left`, `rotate_right`, `swap_bytes`; byte order: `to_be`, `to_le`, `from_be`, `from_le`; bytes: `to_le_bytes`, `to_be_bytes`, `to_ne_bytes`, `from_le_bytes`, `from_be_bytes`, `from_ne_bytes` (arrays of `u8`, for every type but `isize` and `usize`). For the unsigned ones also `is_power_of_two`, `next_power_of_two` and `widening_mul` (the whole product as low and high halves). |
-| `core::reflect` | `TypeInfo`, `Ref`, `Mut`, `Value`, `Builder`: see [*Reflection*](reflection.md). |
-| `core::math3d` | 3D math in `f32` with glam's names, right-handed, Y up, column-major: `Vec2`, `Vec3` (12 bytes, as raylib's `Vector3` and Box3D's `Vec3`), `Vec4`, `Vec3A` (a `Vec3` in four SIMD lanes), `IVec2`, `IVec3`, `UVec2`, `DVec2`, `DVec3`; `Quat`; `Mat3`, `Mat3A`, `Mat4`, `Affine3A`; `EulerRot`; Bevy's `Transform` (translation, rotation, scale, forward is -Z); `Plane`, `Ray3`, `Aabb3`, `Frustum`. Vectors have `ZERO`, `ONE`, `X`, `NEG_Z` and the like, operators with each other and with `f32` on either side, `dot`, `cross`, `length`, `normalize`, `normalize_or_zero`, `try_normalize`, `lerp`, `distance`, `project_onto`, `reject_from`, `clamp_length`, `angle_between`, swizzles such as `xz`, `abs_diff_eq`. Quaternions have `from_axis_angle`, `from_rotation_x`/`y`/`z`, `from_euler`/`to_euler`, `from_rotation_arc`, `from_mat3`, `look_to_rh`, `slerp`, `inverse`, `* Vec3`; matrices `from_scale_rotation_translation`, `look_at_rh`, `perspective_rh`, `perspective_rh_gl`, `orthographic_rh_gl`, `inverse`, `determinant`, `transform_point3`, `to_scale_rotation_translation`. `Vec4`, `Vec3A`, `Quat`, `Mat4`, `Mat3A` and `Affine3A` work on `core::simd` lanes. raylib and Box3D convert their types with `from_math3d` and `to_math3d`. |
-| `core::json` | `to_string(&value)`, `from_str::<T>(text)`, `write(ref, &mut out)`, `read(text, info)`, `read_into(text, mut_ref)`, `json::Error`: see [*JSON*](reflection.md#json). |
-| `core::ron` | `to_string(&value)`, `to_string_pretty(&value)`, `from_str::<T>(text)`, `write(ref, &mut out)`, `write_pretty`, `read(text, info)`, `read_into(text, mut_ref)`, `ron::Error` (with the `line` and `column`): RON as Rust's `ron` crate writes it, with `#[ron(rename)]`, `#[ron(skip)]` and `#[default]`; see [*RON*](reflection.md#ron). |
-| `core::toml` | `parse(text)`, `write_table(&table, &style)`, `Table`, `Value`, `Style`, `to_string(&value)`, `to_string_styled`, `from_str::<T>(text)`, `to_value`, `from_value`, `write(ref, &style, &mut out)`, `read(text, info)`, `read_into(text, mut_ref)`, `toml::Error` (with the `line` and `column`): TOML 1.1 as Rust's `toml` crate reads and writes it, with `#[toml(rename, rename_all, skip, skip_empty, flatten, deny_unknown_fields, transparent, tag, untagged)]` and `#[default]`; see [*TOML*](reflection.md#toml). |
-| `core::csv` | `Reader` (`new`, `with_options`, `headers`, an iterator of records), `records(text)`, `records_with(text, options)`, `Record`, `Options`, `Trim`, `Writer` (`write_record`, `write_field`, `end_record`, `finish`), `QuoteStyle`, `from_str::<T>(text)`, `from_str_with`, `to_string(rows)`, `write_rows`, `write_row`, `csv::Error` (with the `line`): CSV as Rust's `csv` crate reads and writes it, records into `#[reflect]` structs by column name with `#[csv(rename, rename_all, skip, transparent)]` and `#[default]`; see [*CSV*](reflection.md#csv). |
-| `core::msgpack` | `to_vec(&value)`, `to_vec_named`, `write(ref, named, &mut out)`, `from_slice::<T>(bytes)`, `read(bytes, info)`, `read_from(&mut reader, info)`, `Value` (`parse(bytes)`, `get`, `at`, `as_*`, `write`, `to_bytes`), `Reader` (`head`, `skip`, `value`), `Head`, `write_nil`/`bool`/`int`/`uint`/`f32`/`f64`/`str`/`bin`/`array_len`/`map_len`/`ext`, `msgpack::Error`: MessagePack as Rust's `rmp-serde` writes `serde` types, structs as arrays (or maps), fields at the end defaulted when missing, with `#[msgpack(rename, rename_all, skip, skip_empty, transparent)]`; see [*MessagePack*](reflection.md#messagepack). |
-| `core::dylib` | `Library` (`open(path)`, `this_program()`, `symbol(name)`): shared libraries loaded while the program runs, and the addresses of the names in them (`dlopen`/`dlsym`, `LoadLibraryA`/`GetProcAddress`). A library stays loaded until the program ends; an Ebe library is made with `[lib]` and `#[export]`. |
-| `core::hot` | `keep(name, &mut value)`, `restore(name, &mut value)`, `active()`: values that live through the restarts of `ebe watch`; see [*Watching*](../getting-started.md#watching). |
-| ordering | `core::min`, `core::max`, `core::clamp` for any type. |
-| memory | `core::swap`, `core::replace`; `core::alloc`, `core::grow`, `core::dealloc` (unchecked); `core::SendPtr<T>`, a raw pointer that crosses between threads on your word; `core::trim_heap()`, which gives memory freed in bulk back to the system. |
+This chapter is a tour of `core`, the library that every Ebe program can use without
+declaring a dependency. It lists the packages, then describes the collections, numbers,
+text and I/O, files, time, processes, terminals and networking. The
+[API reference](/api/core/) lists every type and function.
 
-`Vec::sort` puts the elements in ascending order and keeps equal ones in their order.
-`sort_by(compare)` takes a closure `|&T, &T| -> Ordering` that says which of its arguments
-comes first, as `cmp` does: `items.sort_by(|a, b| a.price.cmp(&b.price))`, and
-`.then(..)` and `.reverse()` combine and turn such orders around. `Ordering` is `Less`,
-`Equal` or `Greater`, with `is_lt`, `is_le`, `is_gt`, `is_ge`, `is_eq`, `is_ne`.
+The sources are in `core/` and are written in plain Ebe. Go-to-definition in an editor opens
+them.
+
+## Packages
+
+| Package | What it is for |
+|---|---|
+| [`core`](/api/core/) | Collections, `Option`, `Result`, `Box`, iterators, `Cell` and the methods of numbers and strings. |
+| [`core::io`](/api/core/io/) | Reading and writing streams, buffering, I/O errors, and waiting on many connections at once. |
+| [`core::path`](/api/core/path/) | Working with file paths as text. |
+| [`core::fs`](/api/core/fs/) | Files, directories, metadata and temporary files. |
+| [`core::time`](/api/core/time/) | Durations, clocks, dates and times. |
+| [`core::env`](/api/core/env/) | Environment variables, standard directories, and facts about the system. |
+| [`core::app`](/api/core/app/) | The running program's metadata and resource directory. |
+| [`core::process`](/api/core/process/) | Starting other programs, pipes and exit codes. |
+| [`core::cli`](/api/core/cli/) | Parsing command-line arguments. |
+| [`core::term`](/api/core/term/) | Terminal colors, sizes, raw keyboard input and pseudo-terminals. |
+| [`core::glob`](/api/core/glob/) | Matching paths against wildcard patterns. |
+| [`core::shell`](/api/core/shell/) | Splitting and quoting command lines. |
+| [`core::signal`](/api/core/signal/) | Receiving signals such as Ctrl-C. |
+| [`core::net`](/api/core/net/) | TCP, UDP and Unix sockets, IP addresses and network interfaces. |
+| [`core::url`](/api/core/url/) | Parsing and building URLs. |
+| [`core::http`](/api/core/http/) | HTTP/1.1 clients and servers. |
+| [`core::http::ws`](/api/core/http/ws/) | WebSocket clients and servers. |
+| [`core::encoding`](/api/core/encoding/) | Base64, hex, percent and form encoding. |
+| [`core::digest`](/api/core/digest/) | SHA-1, SHA-256 and HMAC. |
+| [`core::compress`](/api/core/compress/) | DEFLATE, zlib and gzip compression, and checksums. |
+| [`core::zip`](/api/core/zip/) | Reading and writing ZIP archives. |
+| [`core::math`](/api/core/math/) | Math functions on `f64`. |
+| [`core::simd`](/api/core/simd/) | Four-lane SIMD vectors. |
+| [`core::math3d`](/api/core/math3d/) | Vectors, quaternions, matrices and transforms for 3D graphics. |
+| [`core::rand`](/api/core/rand/) | Random numbers. |
+| [`core::thread`](/api/core/thread/) | Threads, thread pools and parallel loops. |
+| [`core::sync`](/api/core/sync/) | Atomics, `Arc`, locks and channels. |
+| [`core::reflect`](/api/core/reflect/) | Descriptions of types, read while the program runs. |
+| [`core::json`](/api/core/json/), [`core::ron`](/api/core/ron/), [`core::toml`](/api/core/toml/), [`core::csv`](/api/core/csv/), [`core::msgpack`](/api/core/msgpack/) | Data formats for `#[reflect]` types. |
+| [`core::os`](/api/core/os/) | `errno`, C strings and file descriptors, for code that calls the system directly. |
+| [`core::dylib`](/api/core/dylib/) | Loading shared libraries while the program runs. |
+| [`core::hot`](/api/core/hot/) | Keeping values across the restarts of `ebe watch`. |
+
+## Collections
+
+The collection types are in the root package `core`, and a program can name them without a
+`use` line.
+
+| Type | What it is |
+|---|---|
+| `Vec<T>` | A growable array stored on the heap. |
+| `[T]`, `[mut T]` | A slice: a read-only or writable view of elements stored in an array or a `Vec`. |
+| `Map<K, V>` | A hash map. |
+| `Set<T>` | A hash set. |
+| `SortedMap<K, V>` | A map that keeps its keys sorted by `<`. |
+| `SortedSet<T>` | A set that keeps its elements sorted by `<`. |
+| `Deque<T>` | A double-ended queue, stored as a ring buffer. |
+| `Heap<T>` | A priority queue that returns the greatest element first. |
+
+### `Vec` and slices
+
+A `Vec<T>` has the methods of `[T]` and `[mut T]`, and supports indexing, slicing and
+`for`. Its own methods:
+
+* Creating and sizing: `new`, `with_capacity`, `len`, `is_empty`, `capacity`, `reserve`,
+  `truncate`, `clear`, `resize` and `resize_with`.
+* Adding and removing: `push`, `pop`, `insert`, `remove`, `swap_remove`, `dedup`, `retain`,
+  `extend` (from an iterator), `extend_from_slice`, `append`, `split_off` and
+  `drain(range)`. `drain` takes `a..b` or `a..=b` and removes those elements at once.
+* Converting: `Vec::concat(parts)`, `as_slice`, `as_mut_slice` and `into_iter`.
+
+A slice `[T]` supports `len`, `is_empty`, indexing, slicing and `for`. Its methods are
+`iter`, `get`, `first`, `last`, `contains`, `index_of`, `starts_with`, `ends_with`,
+`split_at`, `split_first`, `split_last`, `to_vec`, `is_sorted`, `binary_search`,
+`binary_search_by`, `binary_search_by_key`, `chunks` and `windows`. Arrays and `Vec`s have
+these methods too.
+
+A writable slice `[mut T]` has the methods of `[T]`, and also `iter_mut`, `get_mut`,
+`first_mut`, `last_mut`, `swap`, `reverse`, `fill`, `sort`, `sort_by` and `sort_by_key`.
+Mutable arrays and `Vec`s have these methods too.
+
+### Sorting
+
+`sort` puts the elements in ascending order, and keeps equal elements in their original
+order (it is a stable sort). `sort_by(compare)` takes a closure `|&T, &T| -> Ordering` that
+returns which of its two arguments comes first, as `cmp` does:
+
+```ebe
+items.sort_by(|a, b| a.price.cmp(&b.price))
+```
+
+`.then(..)` combines two orderings, and `.reverse()` reverses one. An `Ordering` is `Less`,
+`Equal` or `Greater`, and has the methods `is_lt`, `is_le`, `is_gt`, `is_ge`, `is_eq` and
+`is_ne`.
+
 `sort_unstable`, `sort_unstable_by` and `sort_unstable_by_key` sort in place without
 allocating, and may change the order of equal elements.
 
-The sources are in `core/` and are readable Ebe; go-to-definition in an editor opens them.
+### Maps and sets
+
+`Map<K, V>` is a hash map. It hashes keys with a seed chosen at random for each run, so the
+order of iteration differs between runs, and an attacker cannot send keys that all collide.
+Setting the environment variable `EBE_HASH_SEED=<number>` fixes the seed.
+
+* Creating: `new`, `with_capacity`, `reserve`, and `from_iter` (or `collect`).
+* Reading and changing: `len`, `is_empty`, `insert`, `get`, `get_mut`, `get_or_insert`,
+  `get_or_insert_with`, `contains_key`, `remove`, `retain`, `extend` and `clear`.
+* Iterating by reference: `iter`, `iter_mut`, `keys`, `values` and `values_mut`.
+* Iterating by value, which consumes the map: `into_iter`, `into_keys` and `into_values`.
+
+`Set<T>` is a hash set, with `new`, `with_capacity`, `reserve`, `from_iter`, `from_slice`,
+`len`, `is_empty`, `insert`, `remove`, `contains`, `clear`, `extend`, `retain`, `iter`,
+`into_iter`, `to_vec`, `union`, `intersection`, `difference` and `is_subset`.
+
+`SortedMap<K, V>` keeps its keys in order by `<`, in sorted vectors. Finding a key is a
+binary search, and inserting a key moves the keys after it. `{}` prints the map in order.
+Its methods are `new`, `with_capacity`, `len`, `is_empty`, `insert`, `get`, `get_mut`,
+`get_or_insert_with`, `contains_key`, `remove`, `first`, `last`, `pop_first`, `pop_last`,
+`range(start, end)` (the keys at least `start` and below `end`), `iter` (with `rev`),
+`keys`, `values`, `values_mut`, `into_iter`, `retain`, `extend`, `clear` and `collect`.
+
+`SortedSet<T>` is a set kept in order the same way. It supports indexing, `for` and the
+methods of `[T]`, and also has `new`, `with_capacity`, `len`, `is_empty`, `insert`,
+`remove`, `contains`, `first`, `last`, `pop_first`, `pop_last`, `range(start, end)`,
+`iter`, `into_vec`, `union`, `intersection`, `difference`, `is_subset`, `retain`, `extend`,
+`clear` and `collect`.
+
+### Queues
+
+`Deque<T>` is a double-ended queue, stored as a ring buffer. Its methods are `new`,
+`with_capacity`, `from_iter`, `len`, `is_empty`, `push_back`, `push_front`, `pop_back`,
+`pop_front`, `front`, `back`, `get`, `get_mut`, `contains`, `append`, `clear`, `iter` and
+`into_vec`.
+
+`Heap<T>` is a priority queue that returns the greatest element first, by `<`. Its methods
+are `new`, `from_iter`, `len`, `is_empty`, `push`, `pop`, `peek`, `clear`, `iter` and
+`into_sorted_vec`. `Reverse::new(value)` reverses the order, so a `Heap<Reverse<T>>`
+returns the least element first.
+
+## Core types and traits
+
+These types and traits are also in the root package `core`.
+
+| Item | What it is |
+|---|---|
+| `Option<T>` | An optional value: `Some(value)` or `None`. |
+| `Result<T, E>` | A value or an error: `Ok(value)` or `Err(error)`. |
+| `Box<T>` | A value on the heap (see [`Box`](generics-and-traits.md#box)). |
+| `Deref`, `DerefMut` | The traits behind `*value`, and behind finding methods and fields through a wrapper (see [`Deref`](generics-and-traits.md#deref-a-value-that-stands-for-another)). |
+| `Iterator` | The trait of iterators, which yield values one at a time (see [Iterators](generics-and-traits.md#iterators)). |
+| `FromIterator<A>` | The trait behind `collect`. |
+| `Default`, `One` | Traits for a type's default value and its value one. |
+| `core::Range`, `core::RangeInclusive` | The types of `a..b` and `a..=b`. |
+| `core::Cell<T>` | A value changed through a `&` reference, on one thread. |
+
+`Option<T>` has `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `unwrap_or_else`,
+`unwrap_or_default`, `ok_or`, `ok_or_else`, `take`, `as_ref`, `as_mut`,
+`get_or_insert_with`, `map`, `map_or`, `map_or_else`, `and_then`, `or`, `or_else`, `xor`,
+`filter`, `zip`, `is_some_and` and `is_none_or`.
+
+`Result<T, E>` has `is_ok`, `is_err`, `unwrap`, `expect`, `unwrap_err`, `expect_err`,
+`unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `ok`, `err`, `as_ref`, `map`,
+`map_err`, `map_or`, `map_or_else`, `and`, `and_then`, `or`, `or_else`, `is_ok_and` and
+`is_err_and`.
+
+`Box<T>` has `new`, `into_inner`, `as_ref` and `as_mut`, and the value it holds can be used
+through it. `Deref` and `DerefMut` have the methods `deref` and `deref_mut`.
+
+### Iterators
+
+`Iterator` has one required method, `next`. The adapters, which return new iterators, are
+`map`, `filter`, `filter_map`, `enumerate`, `zip`, `take`, `skip`, `step_by`, `chain`,
+`flat_map`, `flatten`, `take_while`, `skip_while`, `map_while`, `scan`, `inspect`, `cycle`
+and `peekable`. The methods that consume an iterator are `fold`, `each`, `find`,
+`position`, `any`, `all`, `count`, `collect`, `partition`, `last`, `nth`, `min`, `max`,
+`min_by_key`, `max_by_key`, `min_by`, `max_by`, `sum`, `sum_from` and `product`.
+
+`rev` works on ranges and on the `iter()` of a `Vec` or a slice. `core::unzip(pairs)` splits
+an iterator of pairs into two collections.
+
+`FromIterator<A>` has one method, `from_iter(items)`, which builds the value that `collect`
+returns. `Vec`, `Set`, `Map` (of pairs), `Deque`, `Heap` and `String` (of `char`s or
+`str`s) implement it, so `Set::from_iter(items)` also works.
+
+### Defaults, ranges and cells
+
+`T::default()` returns zero, `false`, `""`, `'\0'`, `None` or an empty collection.
+`core::default_of::<T>()` does the same with the type written as a type argument. `T::one()`
+and `core::one_of::<T>()` return the value one for numbers, which `product` starts from.
+Neither `Default` nor `One` is derived automatically.
+
+`core::Range` and `core::RangeInclusive` are the types of `a..b` and `a..=b` outside a `for`
+header or an index. They are iterators over integers, with `len`, `is_empty`, `contains`
+and `rev`.
+
+`core::Cell<T>` holds a value that is changed through a `&` reference, on one thread only
+(see [Locks](threads.md#locks)). Its methods are `new`, `get`, `set`, `replace` and
+`into_inner`. Unlike the collections, it must be named `core::Cell` or imported with
+`use core::Cell`.
+
+### Ordering and memory functions
+
+* `core::min`, `core::max` and `core::clamp` work for any type that `<` orders.
+* `core::swap(a, b)` exchanges two values. `core::replace(dest, value)` puts `value` in
+  `dest` and returns the old value.
+* `core::alloc`, `core::grow` and `core::dealloc` allocate, grow and free memory. They are
+  unchecked.
+* `core::SendPtr<T>` is a raw pointer that may cross between threads, on the programmer's
+  promise that this is safe.
+* `core::trim_heap()` releases memory that was freed in bulk back to the system.
+
+## Numbers
+
+Methods of `f32` and `f64`:
+
+| Group | Methods |
+|---|---|
+| Roots and powers | `sqrt`, `cbrt`, `powf`, `powi`, `exp`, `ln`, `log10`, `log2` |
+| Trigonometry | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sin_cos`, `hypot`, `to_radians`, `to_degrees` |
+| Rounding | `floor`, `ceil`, `round`, `trunc`, `fract` |
+| Other | `abs`, `signum`, `min`, `max`, `clamp`, `lerp`, `rem_euclid`, `is_nan`, `is_finite`, `is_infinite`, `to_bits`, `from_bits` |
+| Constants | `MIN`, `MAX`, `EPSILON`, `MIN_POSITIVE`, `INFINITY`, `NEG_INFINITY`, `NAN`, `PI`, `TAU`, `E`, `FRAC_PI_2`, `FRAC_PI_3`, `FRAC_PI_4`, `SQRT_2`, `LN_2`, `LN_10`, written as `f32::PI` |
+
+The `f32` methods compute in `f32` precision.
+
+Methods of the integer types:
+
+| Group | Methods |
+|---|---|
+| All integers | `min`, `max`, `clamp`, `pow` |
+| Signed integers | `abs`, `signum`, `rem_euclid`, `div_euclid` |
+| Checked arithmetic, returning `None` when the result does not fit | `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_neg`, `checked_pow` |
+| Overflowing arithmetic, returning the wrapped result and whether it wrapped | `overflowing_add`, `overflowing_sub`, `overflowing_mul` |
+| Saturating arithmetic, stopping at `MIN` or `MAX` | `saturating_add`, `saturating_sub`, `saturating_mul` |
+| Wrapping arithmetic, for code that intends to wrap | `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg` |
+| Bits | `leading_zeros`, `trailing_zeros`, `count_ones`, `count_zeros`, `leading_ones`, `trailing_ones`, `rotate_left`, `rotate_right`, `swap_bytes` |
+| Byte order | `to_be`, `to_le`, `from_be`, `from_le` |
+| Bytes, as arrays of `u8` (every type except `isize` and `usize`) | `to_le_bytes`, `to_be_bytes`, `to_ne_bytes`, `from_le_bytes`, `from_be_bytes`, `from_ne_bytes` |
+| Unsigned integers | `is_power_of_two`, `next_power_of_two`, `widening_mul` (the whole product as low and high halves) |
+
+`core::math` has the same operations as free functions on `f64`, for code that reads better
+with the function form: `sqrt`, `pow`, `exp`, `ln`, `log10`, `sin`, `cos`, `tan`, `atan2`,
+`floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `clamp` and the constant `PI`.
+
+### SIMD vectors
+
+`core::simd` has `F32x4`, `I32x4` and `U32x4`: four lanes that one vector instruction works
+on (NEON, SSE or WebAssembly's simd128). The lanes are the fields `x`, `y`, `z` and `w`. A
+value is 16 bytes, aligned to 16, and integer lanes wrap on overflow.
+
+* All three types have `new`, `splat`, `ZERO`, `ONE`, `from_array`, `to_array`, `lane` and
+  `with_lane`. They support `+`, `-`, `*`, `/` and `-x` lane by lane, also with an `f32`.
+  They have `min`, `max`, `clamp`, `abs`, `cmp_eq`, `cmp_ne`, `cmp_lt`, `cmp_le`, `cmp_gt`,
+  `cmp_ge`, `select`, `reduce_sum`, `reduce_min` and `reduce_max`.
+* `F32x4` also has `sqrt`, `recip`, `floor`, `ceil`, `trunc`, `round_even`, `fract`,
+  `mul_add`, `lerp`, `dot`, `permute`, `is_nan`, `from_slice`, `write_to`, `to_bits`,
+  `from_bits`, and `to_i32x4` and `to_u32x4`, which saturate.
+* The integer types also have `and`, `or`, `xor`, `not` and conversions.
+* Comparisons return a `Mask32x4`, which has `new`, `test`, `all`, `any`, `none`,
+  `bitmask`, `and`, `or`, `xor`, `not`, `ALL` and `NONE`.
+
+### 3D math
+
+`core::math3d` is 3D math in `f32`, right-handed, with Y up and column-major matrices. Its
+types and functions use the names of the Rust library glam, so code ported from Rust keeps
+its names.
+
+* Vectors: `Vec2`, `Vec3`, `Vec4`, `Vec3A` (a `Vec3` stored in four SIMD lanes), `IVec2`,
+  `IVec3`, `UVec2`, `DVec2` and `DVec3`. A `Vec3` is 12 bytes, the same layout as raylib's
+  `Vector3` and Box3D's `Vec3`.
+* Rotations and matrices: `Quat`, `Mat3`, `Mat3A`, `Mat4`, `Affine3A` and `EulerRot`.
+* `Transform` holds a translation, a rotation and a scale, with forward along -Z, as Bevy's
+  `Transform` does.
+* Geometry: `Plane`, `Ray3`, `Aabb3` and `Frustum`.
+
+Vectors have constants such as `ZERO`, `ONE`, `X` and `NEG_Z`, and operators with each other
+and with an `f32` on either side. Their methods include `dot`, `cross`, `length`,
+`normalize`, `normalize_or_zero`, `try_normalize`, `lerp`, `distance`, `project_onto`,
+`reject_from`, `clamp_length`, `angle_between`, `abs_diff_eq`, and swizzles such as `xz`.
+
+Quaternions have `from_axis_angle`, `from_rotation_x`, `from_rotation_y`,
+`from_rotation_z`, `from_euler`, `to_euler`, `from_rotation_arc`, `from_mat3`,
+`look_to_rh`, `slerp`, `inverse` and `* Vec3`. Matrices have
+`from_scale_rotation_translation`, `look_at_rh`, `perspective_rh`, `perspective_rh_gl`,
+`orthographic_rh_gl`, `inverse`, `determinant`, `transform_point3` and
+`to_scale_rotation_translation`.
+
+`Vec4`, `Vec3A`, `Quat`, `Mat4`, `Mat3A` and `Affine3A` are computed with `core::simd` lanes.
+The raylib and Box3D packages convert their own types with `from_math3d` and `to_math3d`.
+
+### Random numbers
+
+`core::rand::Rng` is a random number generator. Create one with `new(seed)`, `from_time` or
+`from_entropy`. It has `next_u64`, `below`, `range`, `range_inclusive`, `index`, `float`,
+`range_f32`, `range_f64`, `next_bool`, `chance(p)`, `shuffle(slice)`, `choose(slice)` and
+`weighted_index(weights)`.
+
+`fill_entropy(buffer)` and `entropy_u64()` return bytes from the operating system that are
+suitable for keys, as a `Result`. `Rng::from_entropy` panics when the system provides none.
+
+`core::rand::ChaCha` produces the same numbers as version 0.9 of the Rust crate `rand`, bit
+for bit, so a seeded simulation ported from Rust gives the same results:
+
+* Creating: `std_rng(seed)` (which matches `StdRng::seed_from_u64`), `chacha8`,
+  `chacha20`, `seed_from_u64(seed, rounds)` and `from_seed(bytes, rounds)`.
+* Raw output: `next_u32`, `next_u64` and `fill_bytes`.
+* Sampling, as `rand` samples: `range_i32`, `range_u32`, `range_i64`, `range_u64` and
+  `range_usize` (each also with `_inclusive`), `range_f32`, `range_f64`, `random_f32`,
+  `random_f64`, `random_bool(p)`, `random_ratio(n, d)`, `index(len)`, `choose(slice)` and
+  `shuffle(slice)`.
 
 ## Text, bytes, and I/O
 
-The methods that search a `str` take a `str` or a `char`, and the ones that take it apart
-give an iterator, which does the work as it is asked for the next piece; `collect` keeps
+### Strings and characters
+
+`String` is a growable, owned UTF-8 string. It has the methods of `str`, and also `new`,
+`from`, `from_utf8`, `from_utf8_lossy`, `with_capacity`, `capacity`, `reserve`,
+`push_str`, `push_char`, `push_byte`, `insert`, `insert_str`, `pop`, `remove`, `retain`,
+`as_str`, `into_bytes`, `len`, `is_empty`, `truncate` and `clear`.
+
+`str` is borrowed UTF-8 text. Offsets into it count bytes. Its methods:
+
+* Checking and slicing: `from_utf8`, `is_empty`, `is_char_boundary`, `slice(start, end)`
+  and `get_slice`.
+* Searching: `find`, `rfind`, `contains`, `starts_with`, `ends_with`, `strip_prefix` and
+  `strip_suffix`. The pattern is a `str` or a `char` (the trait `core::Pattern`).
+* Trimming: `trim`, `trim_start`, `trim_end`, `trim_matches`, `trim_start_matches` and
+  `trim_end_matches`.
+* Splitting and joining: `split_once`, `rsplit_once`, `join`, `replace` and `repeat`.
+* Case: `to_upper`, `to_lower` and `eq_ignore_ascii_case`. Case conversion handles ASCII
+  letters only.
+* Converting: `to_string`, `parse_int`, `parse_uint`, `parse_uint_radix` and `parse_float`.
+  The parsers return a `Result` whose error says why parsing failed: a
+  `core::ParseIntError`, with its `kind()`, or a `core::ParseFloatError`.
+* Iterators: `split`, `splitn`, `rsplit`, `lines`, `split_whitespace`, `chars` (with `rev`
+  and `rest`) and `char_indices`.
+
+`char` has `is_digit`, `is_alphabetic`, `is_alphanumeric`, `is_whitespace`,
+`is_uppercase`, `is_lowercase`, `to_upper`, `to_lower` and `to_digit`, which handle ASCII
+only. `core::char_from(code)` converts a number to a `char`.
+
+The methods that search a `str` take a `str` or a `char`. The methods that split it return
+an iterator, which finds each piece only when the next piece is requested. `collect` keeps
 the pieces:
 
 ```ebe
@@ -86,38 +355,51 @@ let name = file.strip_suffix(".ebe").unwrap_or(file);
 let initials: String = full.split_whitespace().filter_map(|w| w.chars().next()).collect();
 ```
 
-The pieces are views of the text, so they are only good while it is; a loop over
-`read_to_string(path)?.as_str().lines()` keeps the string until the loop ends.
+The pieces are slices of the original text, so they are valid only while the text is. A
+loop over `read_to_string(path)?.as_str().lines()` keeps the string alive until the loop
+ends.
+
+### Bytes and UTF-8
 
 Use `Vec<u8>` or a byte array to build binary data. Use `str::from_utf8` to borrow checked
-text and `String::from_utf8` to copy it. A `core::Utf8Error` gives the byte offset of the first
-malformed sequence. `String::from_utf8_lossy` replaces malformed sequences with U+FFFD.
-Arguments to `main` and values from `env::var` use this replacement behavior.
+text and `String::from_utf8` to copy it. A `core::Utf8Error` returns the byte offset of the
+first malformed sequence. `String::from_utf8_lossy` replaces malformed sequences with
+U+FFFD. Arguments to `main` and values from `env::var` use this replacement behavior.
 
 `String::push_byte` accepts ASCII. Use `push_char` for other characters. String ranges and
 `String::truncate` require UTF-8 character boundaries. Use `get_slice` when the offsets
 might be invalid, or slice `text.bytes()` when the result should be bytes.
 
-Reading and writing go through three traits of `core::io`, which files, standard streams,
-sockets and memory share, so code written for one works with all of them:
+### Readers and writers
 
-* `Read`: `read(buffer)`, and with it `read_exact`, `read_to_end(&mut bytes)` and
-  `read_to_string()`.
-* `Write`: `write(bytes)` and `flush()`, and with them `write_all` and `write_str`.
-* `BufRead`, a reader with a buffer: `fill_buf` and `consume`, and with them
-  `read_until(byte, &mut bytes)` and `read_line()`.
+Reading and writing go through three traits of `core::io`. Files, standard streams,
+sockets and memory buffers all implement them, so code written for one works with all of
+them:
 
-Their methods are called where the traits are imported: `use core::io::{BufRead, Read,
-Write};`. A `fs::File` reads and writes straight to the system; `BufReader::new(file)` reads
-ahead in large pieces and gives `read_line`, and `BufWriter::new(file)` gathers small
-writes and hands them on when it is flushed or dropped. `io::stdin()` comes wrapped that
-way; `io::stdout()` writes through the buffer of `println`, and `io::stderr()` straight
-to the system. `io::copy(&mut from, &mut to)` moves
-everything from a reader to a writer, `Cursor` reads and writes bytes in memory, and a
-`Vec<u8>` is a writer.
+| Trait | Required methods | Methods built on them |
+|---|---|---|
+| `Read` | `read(buffer)` | `read_exact`, `read_to_end(&mut bytes)`, `read_to_string()` |
+| `Write` | `write(bytes)`, `flush()` | `write_all`, `write_str` |
+| `BufRead` (a reader with a buffer) | `fill_buf`, `consume` | `read_until(byte, &mut bytes)`, `read_line()` |
 
-`read_line` returns `Result<Option<String>, io::Error>`. Use `?` for errors and handle
-`None` as the end. An empty line is `Some` with an empty string.
+A trait's methods can be called only where the trait is imported:
+`use core::io::{BufRead, Read, Write};`. `core::io` also has the trait `Seek`, with `seek`,
+`rewind` and `stream_position` (using `SeekFrom`), and `AsFd`, for types that have a file
+descriptor.
+
+* A `fs::File` reads and writes directly through the system.
+* `BufReader::new(file)` reads ahead in large blocks, and provides `read_line`.
+* `BufWriter::new(file)` collects small writes and passes them on when it is flushed or
+  dropped.
+* `io::stdin()` returns standard input, already buffered this way. `io::stdout()` writes
+  through the same buffer as `println`, and `io::stderr()` writes directly to the system.
+  `io::read_line` reads one line from standard input without keeping a buffer between
+  calls, so it takes nothing after the line from the input.
+* `io::copy(&mut from, &mut to)` moves everything from a reader to a writer.
+* `Cursor` reads and writes bytes in memory, and a `Vec<u8>` is a writer.
+
+`read_line` returns `Result<Option<String>, io::Error>`. Use `?` for errors, and treat
+`None` as the end of the input. An empty line is `Some` with an empty string.
 
 ```ebe
 use core::{fs, io};
@@ -135,13 +417,21 @@ fn main() -> Result<(), io::Error> {
 }
 ```
 
-`fs::read_to_string`, `Read::read_to_string`, and the line readers reject malformed UTF-8
-with an error of kind `InvalidData`. Keep one buffered stdin reader while input is in use.
+`fs::read_to_string`, `Read::read_to_string` and the line readers reject malformed UTF-8
+with an error of kind `InvalidData`. Keep one buffered stdin reader for as long as input is
+read.
 
-Every failure is an `io::Error`, for files and sockets alike. It has a `kind`, an
-`ErrorKind` such as `NotFound`, `PermissionDenied`, `TimedOut` or `ConnectionRefused`; the
-error `code` of the system when there was one; and a `detail`, the path or address it is
-about. `{}` prints it as `notes.txt: not found`:
+### I/O errors
+
+Every I/O failure is an `io::Error`, for files and sockets alike. It has these fields:
+
+* `kind`, an `ErrorKind` such as `NotFound`, `PermissionDenied`, `TimedOut` or
+  `ConnectionRefused`
+* `code`, the system's error code, when there was one
+* `detail`, the path or address the error is about
+
+`io::Error` also has `new`, `from_code`, `last` and `is`. `{}` prints an error as
+`notes.txt: not found`:
 
 ```ebe
 match File::open("notes.txt") {
@@ -155,10 +445,74 @@ match File::open("notes.txt") {
 }
 ```
 
+## Paths
+
+`core::path` works on paths as text, in the form the system writes them. On Unix, parts are
+separated by `/`, and a path that starts with `/` begins at the root. A `Path` borrows text
+that belongs to another value, as `str` does. A `PathBuf` owns its text and can grow one
+part at a time:
+
+```ebe
+use core::path::{Path, PathBuf};
+
+fn main() {
+    let source = Path::new("src/net/tcp.ebe");
+    println("{} {} {}", source.file_name(), source.extension(), source.parent());
+    // Some(tcp.ebe) Some(ebe) Some(src/net)
+
+    let mut log = PathBuf::from("/var/log");
+    log.push("app");
+    log.push("today.log");
+    log.set_extension("old");                    // /var/log/app/today.old
+    println("{}", log.strip_prefix("/var"));     // Some(log/app/today.old)
+    println("{}", Path::new("a/./b/../c").normalize());   // a/c
+}
+```
+
+* `Path` has `new`, `as_str`, `is_absolute`, `is_relative`, `is_empty`, `components`,
+  `file_name`, `file_stem`, `extension`, `parent`, `ancestors`, `join`, `with_extension`,
+  `with_file_name`, `starts_with`, `ends_with`, `strip_prefix`, `normalize` and
+  `to_path_buf`.
+* `PathBuf` has every method of `Path`, and also `new`, `from`, `from_string`, `push`,
+  `pop`, `set_file_name`, `set_extension`, `as_path` and `into_string`.
+* Paths compare, order and hash **part by part**, so `a//b/` and `a/./b` are the same path
+  as `a/b`. `starts_with("/usr")` is true for `/usr/lib` and false for `/usrx`.
+* `components()` returns the parts as `Component`s: `RootDir`, `CurDir` (a `.` at the start
+  of the path), `ParentDir` and `Normal(name)`.
+* `file_name()` is `None` for `/` and for a path that ends in `..`. The parent of a single
+  relative name is the empty path.
+* `extension()` returns the text after the last `.`, such as `gz` for `archive.tar.gz`.
+  `.bashrc` has no extension. `with_extension("")` removes the extension.
+* `normalize()` removes each `.`, and each `..` together with the name before it, working on
+  the text alone. When a part may be a link, use `fs::canonicalize`, which asks the file
+  system instead.
+* A `Path` also has the methods of `str`, such as `path.as_str()` and `path.contains("x")`.
+  Its own methods take precedence.
+* Functions that take a path accept any type that implements `AsPath`: a `str`, `String`,
+  `Path` or `PathBuf`. Pass a `PathBuf` that you keep as `p.as_path()`, as you pass a
+  `String` as `as_str()`.
+* Paths are UTF-8, as all text in Ebe is.
+
+### Paths on Windows
+
+On Windows, `\` separates parts as well as `/`, and `push`, `join` and `normalize` put `\`
+between parts (the constant `path::SEPARATOR`).
+
+* A path can start with a prefix, which `components()` returns first as `Prefix`. A prefix
+  is a drive (`C:`), a share (`\\server\share`), or a verbatim or device path (`\\?\C:`,
+  `\\.\pipe`).
+* `C:\x` and `\\server\share\x` are absolute. `\x` (the root of the current drive) and
+  `C:x` (relative to that drive's working directory) are not.
+* Joining a path that starts at the root keeps only the prefix: `C:\a` joined with `\b` is
+  `C:\b`.
+* Names are compared as they are written. `Path` does not fold case, even though the file
+  system does.
+
 ## Files and directories
 
-`core::fs` is the file system. Every function that takes a path takes a `str`, `String`,
-`Path` or `PathBuf` (see *Paths*), and fails with an `io::Error` that names the path.
+`core::fs` works with the file system. Every function that takes a path accepts a `str`,
+`String`, `Path` or `PathBuf` (see [Paths](#paths)). Every failure is an `io::Error` that
+names the path.
 
 ```ebe
 use core::{fs, io};
@@ -182,55 +536,98 @@ fn main() -> Result<(), io::Error> {
 }
 ```
 
-* **Whole files:** `read`, `read_to_string`, `write(path, bytes)`, `write_str(path,
-  text)`, `append(path, bytes)`. `write_atomic(path, bytes)` writes a temporary file next
-  to the target and renames it over the target, so a reader sees the old contents or the
-  new, never a mix of them.
-* **Opening:** `File::open` reads, `create` replaces, `create_new` fails when the file
-  exists, `append` adds at the end. `OpenOptions` combines `read`, `write`, `append`,
-  `truncate`, `create`, `create_new` and the `mode` of a new file. A `File` is `Read`,
-  `Write` and `Seek`; `set_len` cuts or extends it, `sync_all` makes sure it is on the
-  disk, and `lock`, `lock_shared`, `try_lock` and `unlock` take advisory locks that
-  other programs see.
-* **What a path is:** `metadata(path)` follows links and `symlink_metadata(path)` does not.
-  A `Metadata` has the `file_type()`, `len()`, `permissions()`, the times `modified()`,
-  `accessed()`, `changed()` and `created()` (which Linux does not record), the owner and
-  the inode. `exists`, `is_file` and `is_dir` answer the common questions;
-  `try_exists` tells "not there" from "cannot tell".
-* **Changing a file:** `set_permissions(path, Permissions::from_mode(0o640))`,
-  `set_modified(path, time)`, `set_times`, `rename`, `copy` (contents and permissions),
-  `remove_file`, `hard_link`, `symlink(target, link)`, `read_link`, and
-  `canonicalize`, which follows every link to an absolute path.
-* **Directories:** `create_dir`, `create_dir_all`, `remove_dir` (empty) and
-  `remove_dir_all`. `remove_dir_all` removes a link inside the tree and never what it points
-  at, even when a link is put in place of a directory while it runs. `read_dir(path)` lists
-  `DirEntry`s with `file_name()`, `path()` and `file_type()`; `list_dir(path)` gives the
-  sorted names.
-* **Walking:** `fs::walk(root)` hands out `root` and everything under it, a directory before
-  its contents:
+### Reading and writing whole files
 
-  ```ebe
-  for entry in fs::walk("src").sorted().skip_hidden().prune(|e| e.file_name() == "target") {
-      let entry = entry?;
-      if entry.path().extension() == Some("ebe") {
-          println("{} {}", entry.depth(), entry.path());
-      }
-  }
-  ```
+`read`, `read_to_string`, `write(path, bytes)`, `write_str(path, text)` and
+`append(path, bytes)` read or write a whole file in one call. `write_atomic(path, bytes)`
+writes a temporary file next to the target, and renames it over the target once the data is
+on the disk. A reader sees either the old contents or the new, never a mix. An existing file
+keeps its permissions. When the path is a symbolic link, the link stays and the file it
+points to is replaced.
 
-  `max_depth` and `min_depth` limit the levels. Links are not followed unless
-  `follow_links()` is called, and then a link back to a directory the walk is already in
-  is reported as an error item rather than walked again. A directory that cannot be read is
-  an error item too, and the walk goes on.
-* **Temporary files:** `TempDir::new("prefix-")` makes a directory with a name no one else
-  has, in `env::temp_dir()`, and removes it with its contents when it is dropped (`keep()`
-  stops that). `TempFile::new_in(dir)` is an open file that is removed when dropped
-  unless `persist(path)` renames it into place.
+### Opening files
+
+* `File::open` opens a file for reading. `File::create` creates or replaces a file,
+  `File::create_new` fails when the file exists, and `File::append` adds to the end.
+* `OpenOptions` combines `read`, `write`, `append`, `truncate`, `create`, `create_new` and
+  the `mode` of a new file, then `open` opens the file.
+* A `File` implements `Read`, `Write` and `Seek`. `set_len` truncates or extends it, and
+  `sync_all` makes sure its data is on the disk.
+* `lock`, `lock_shared`, `try_lock`, `try_lock_shared` and `unlock` take and release
+  advisory locks that other programs see.
+* A `File` also has `options`, `from_fd`, `path`, `metadata`, `set_permissions`,
+  `try_clone`, `close`, `into_raw` and `into_fd`.
+
+### Metadata
+
+`metadata(path)` follows symbolic links, and `symlink_metadata(path)` does not. A `Metadata`
+has `file_type()`, `is_file()`, `is_dir()`, `is_symlink()`, `len()` and `permissions()`. It
+has the times `modified()`, `accessed()`, `changed()` and `created()`. Linux does not
+record the creation time. It also has the owner (`uid`, `gid`) and `links`, `inode`,
+`device` and `blocks`.
+
+`Permissions` has `from_mode`, `mode`, `set_mode`, `readonly` and `set_readonly`, and `{}`
+prints it as `rw-r--r--`.
+
+`exists`, `is_file` and `is_dir` answer the common questions directly. `try_exists`
+distinguishes a path that does not exist from one whose existence cannot be checked.
+
+### Changing files
+
+* `set_permissions(path, Permissions::from_mode(0o640))`, `set_modified(path, time)` and
+  `set_times` change a file's attributes.
+* `rename`, `copy` (which copies the contents and the permissions) and `remove_file` move,
+  copy and delete files. Copying a file onto itself, under any of its names, is an
+  `InvalidInput` error and leaves the file unchanged.
+* `hard_link`, `symlink(target, link)` and `read_link` create and read links.
+* `canonicalize` follows every link and returns an absolute path.
+
+### Directories
+
+* `create_dir`, `create_dir_all`, `remove_dir` (for an empty directory) and `remove_dir_all`
+  create and remove directories.
+* `remove_dir_all` removes a link inside the tree, and never what the link points to. This
+  holds even when a link replaces a directory while `remove_dir_all` runs.
+* `read_dir(path)` returns an iterator of `DirEntry`s, each with `file_name()`, `path()`,
+  `into_path()`, `file_type()` and `metadata()`.
+* `list_dir(path)` returns the sorted names of the entries.
+
+### Walking a directory tree
+
+`fs::walk(root)` yields `root` and everything under it, each directory before its
+contents:
+
+```ebe
+for entry in fs::walk("src").sorted().skip_hidden().prune(|e| e.file_name() == "target") {
+    let entry = entry?;
+    if entry.path().extension() == Some("ebe") {
+        println("{} {}", entry.depth(), entry.path());
+    }
+}
+```
+
+* `max_depth` and `min_depth` limit the levels.
+* Links are not followed unless `follow_links()` is called. With it, a link back to a
+  directory that the walk is already inside is reported as an error item and not walked
+  again.
+* A directory that cannot be read is also reported as an error item, and the walk
+  continues.
+* Each `WalkEntry` has `path`, `into_path`, `file_name`, `depth`, `file_type`, `is_symlink`
+  and `metadata`.
+
+### Temporary files
+
+* `TempDir::new("prefix-")` creates a directory with a unique name in `env::temp_dir()`, and
+  removes it with its contents when it is dropped. `keep()` prevents the removal.
+  `TempDir` also has `new_in`, `path`, `join` and `close`.
+* `TempFile::new_in(dir)` creates an open file that is removed when it is dropped, unless
+  `persist(path)` renames it into place. `TempFile` also has `new`, `with_prefix`, `path`,
+  `file` and `keep`.
 
 ## Dates and times
 
-`time::SystemTime` is a moment by the wall clock. As a calendar date and a time of day it is
-a `DateTime`, in UTC or at the offset of the system's time zone:
+`time::SystemTime` is a moment measured by the wall clock. As a calendar date and a time of
+day, a moment is a `DateTime`, in UTC or at the offset of the system's time zone:
 
 ```ebe
 use core::time;
@@ -247,21 +644,40 @@ fn main() {
 }
 ```
 
-* `{}` prints a `DateTime` as RFC 3339 says (`...Z` in UTC), and `parse_rfc3339` reads it
-  back. `format` takes strftime's codes (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%3f`, `%z`,
-  `%A`, `%B`, `%j`, `%F`, `%T` and more), always in English.
-* Two `DateTime`s compare by the moment they stand for, whatever their offsets.
-  `to_offset(seconds)` shows the same moment elsewhere. Adding a `Duration` keeps the
-  offset.
-* UTC is worked out by arithmetic, for any year. Local time asks the system for the offset
-  its time zone (`TZ`, or the system's setting) had at that moment, summer time included.
-  Other named time zones are not supported.
-* A `Date` is a day without a time: `new` checks that it exists, and it has `weekday`,
-  `ordinal` (the day of the year), `add_days` and `days_until`.
+* `{}` prints a `DateTime` in the RFC 3339 format (ending in `Z` in UTC), and
+  `parse_rfc3339` reads it back.
+* `format` takes strftime's codes (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%3f`, `%z`, `%A`,
+  `%B`, `%j`, `%F`, `%T`, the weekday numbers `%u` and `%w`, the ISO week `%V` and its year
+  `%G`, and more), and always writes names in English. Its documentation lists them all. A
+  code that it does not support, such as the locale's `%c`, is copied as written.
+* Two `DateTime`s compare by the moment they represent, whatever their offsets.
+  `to_offset(seconds)` shows the same moment at another offset. Adding a `Duration` keeps
+  the offset.
+* UTC is computed by arithmetic, for any year. For local time, Ebe asks the system for the
+  offset that its time zone (`TZ`, or the system's setting) had at that moment, including
+  daylight saving time. Other named time zones are not supported.
+* A `Date` is a day without a time. `Date::new` checks that the day exists. A `Date` has
+  `weekday`, `ordinal` (the day of the year), `add_days` and `days_until`.
+* `Date::from_days` stops at the first and the last day that a year of type `i32` can have.
+  `parse_rfc3339` accepts offsets up to `23:59`.
+
+### Time types and functions
+
+| Item | Methods and notes |
+|---|---|
+| free functions | `unix_seconds`, `unix_millis`, `unix_nanos`, `sleep(duration)`, `now_utc`, `now_local`, `today`, `local_offset`, `is_leap_year`, `days_in_month` |
+| `Duration` | `from_secs`, `from_millis`, `from_micros`, `from_nanos`, `from_secs_f64`, `zero`, `max`, `as_secs`, `as_millis`, `as_micros`, `as_nanos`, `as_secs_f64`, `subsec_nanos`, `is_zero`, `times`, `divided`, `+`, `-` and comparison. `{}` prints `1.5s`. Holds at most 18,446,744,073 seconds, about 584 years. Arithmetic and constructors stop at `Duration::max()` and at zero instead of overflowing. |
+| `Instant` | A point on a monotonic clock: `now`, `elapsed`, `since`, `remaining`, `Instant + Duration` and `Instant - Instant`. |
+| `SystemTime` | `now`, `unix_epoch`, `from_unix`, `unix_seconds`, `subsec_nanos`, `duration_since`, `elapsed`, `to_utc`, `to_local`, `+` and `-` with a `Duration`, and comparison. `{}` prints RFC 3339 in UTC. |
+| `Date` | `new`, `from_days`, `parse`, `year`, `month`, `day`, `ordinal`, `weekday`, `days_since_epoch`, `add_days`, `days_until`, `at` |
+| `DateTime` | `date`, `hour`, `minute`, `second`, `nanos`, `offset`, `from_system_time`, `to_system_time`, `to_offset`, `to_utc`, `to_local`, `weekday`, `parse_rfc3339`, `format`, and `+` and `-` with a `Duration` |
+| `Month`, `Weekday` | The months and the days of the week. |
+
+Every time limit in `core` is a `Duration`.
 
 ## The environment
 
-`core::env` is what a program finds around it when it starts:
+`core::env` describes the environment that a program finds when it starts:
 
 ```ebe
 use core::{app, env, fs, io};
@@ -275,52 +691,81 @@ fn main() -> Result<(), io::Error> {
 }
 ```
 
-* `var(name)` and `has_var(name)` read one variable, `vars()` all of them.
-* `set_var` and `remove_var` change the environment of the program and of the programs it
-  starts later. They are `unchecked`: a C library on another thread may be reading the
-  environment at the same moment (the system's name lookup does), which can crash. Change
-  variables at the start of `main`, before any thread starts, or give a started program
-  variables of its own through `process::Command`.
-* `current_dir()` and `set_current_dir(path)`: where relative paths start, for every
-  thread at once.
-* `home_dir()`, `temp_dir()`, and the places the system's conventions name, after the Rust
-  crate `directories`. Each is an `Option<PathBuf>`, `None` where the system has no such
-  place:
+Command-line arguments are not in `core::env`. They are a parameter of `main` (see
+[Command-line arguments](#command-line-arguments)).
 
-  | function | macOS | Linux | Windows |
-  |---|---|---|---|
-  | `cache_dir` | `~/Library/Caches` | `$XDG_CACHE_HOME` or `~/.cache` | local app data |
-  | `config_dir` | `~/Library/Application Support` | `$XDG_CONFIG_HOME` or `~/.config` | roaming app data |
-  | `config_local_dir` | as `config_dir` | as `config_dir` | local app data |
-  | `data_dir` | `~/Library/Application Support` | `$XDG_DATA_HOME` or `~/.local/share` | roaming app data |
-  | `data_local_dir` | as `data_dir` | as `data_dir` | local app data |
-  | `executable_dir` | – | `$XDG_BIN_HOME` or `~/.local/bin` | – |
-  | `preference_dir` | `~/Library/Preferences` | as `config_dir` | roaming app data |
-  | `runtime_dir` | – | `$XDG_RUNTIME_DIR` | – |
-  | `state_dir` | – | `$XDG_STATE_HOME` or `~/.local/state` | – |
-  | `audio_dir`, `desktop_dir`, `document_dir`, `download_dir`, `picture_dir`, `public_dir`, `video_dir` | `~/Music`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Public`, `~/Movies` | from `user-dirs.dirs` in the config directory | the known folders |
-  | `template_dir` | – | from `user-dirs.dirs` | Templates |
-  | `font_dir` | `~/Library/Fonts` | `fonts` in `data_dir` | – |
+### Environment variables
 
-  An XDG variable counts only when it holds an absolute path. On Windows the paths come
-  from `SHGetKnownFolderPath`, so folders the user moved are found. In the browser the
-  answers are Linux's, inside Emscripten's file system.
-* `ProjectDirs` is one program's own place in each of these: `ProjectDirs::from("com",
-  "Foo Corp", "Bar App")` is `com.Foo-Corp.Bar-App` on macOS, `barapp` on Linux and
-  `Foo Corp\Bar App` (with `cache`, `config` and `data` inside) on Windows;
-  `ProjectDirs::from_path` takes the name as it is. `core::app::project_dirs()` names it
-  from `[metadata]`. Nothing is made on disk.
-* `current_exe()`, `hostname()`, `username()`, and the constants `OS` (`"macos"` or
-  `"linux"`) and `ARCH` (`"aarch64"` or `"x86_64"`).
-* `locale()` is the language the user chose for the system, as a tag such as `pl-PL`, for
-  picking a translation: the first preferred language on macOS, the user's locale on
-  Windows, `navigator.language` in the browser, and on Linux `LC_ALL`, `LC_MESSAGES` or
-  `LANG` without the encoding (`None` for `C`).
+* `var(name)` and `has_var(name)` read one variable, and `vars()` returns all of them.
+* `set_var` and `remove_var` change the environment of the program, and of the programs it
+  starts later. They are `unchecked`, because a C library on another thread may be reading
+  the environment at the same moment, which can crash the program. The system's host name
+  lookup is one such reader. Change variables at the start of `main`, before any thread
+  starts, or give a started program its own variables through `process::Command`.
+* `current_dir()` returns the directory where relative paths start, and
+  `set_current_dir(path)` changes it for every thread at once.
+
+### Standard directories
+
+`home_dir()` and `temp_dir()` return the user's home directory and the directory for
+temporary files. The functions below return the directories that the system's conventions
+name, following the Rust crate `directories`. Each returns an `Option<PathBuf>`, which is
+`None` where the system has no such directory:
+
+| Function | macOS | Linux | Windows |
+|---|---|---|---|
+| `cache_dir` | `~/Library/Caches` | `$XDG_CACHE_HOME` or `~/.cache` | local app data |
+| `config_dir` | `~/Library/Application Support` | `$XDG_CONFIG_HOME` or `~/.config` | roaming app data |
+| `config_local_dir` | as `config_dir` | as `config_dir` | local app data |
+| `data_dir` | `~/Library/Application Support` | `$XDG_DATA_HOME` or `~/.local/share` | roaming app data |
+| `data_local_dir` | as `data_dir` | as `data_dir` | local app data |
+| `executable_dir` | none | `$XDG_BIN_HOME` or `~/.local/bin` | none |
+| `preference_dir` | `~/Library/Preferences` | as `config_dir` | roaming app data |
+| `runtime_dir` | none | `$XDG_RUNTIME_DIR` | none |
+| `state_dir` | none | `$XDG_STATE_HOME` or `~/.local/state` | none |
+| `audio_dir`, `desktop_dir`, `document_dir`, `download_dir`, `picture_dir`, `public_dir`, `video_dir` | `~/Music`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Public`, `~/Movies` | from `user-dirs.dirs` in the config directory | the known folders |
+| `template_dir` | none | from `user-dirs.dirs` | Templates |
+| `font_dir` | `~/Library/Fonts` | `fonts` in `data_dir` | none |
+
+* An XDG variable counts only when it holds an absolute path.
+* On Windows, the paths come from `SHGetKnownFolderPath`, so folders that the user moved
+  are found.
+* In the browser, the functions return Linux's answers, inside Emscripten's file system.
+
+A `ProjectDirs` holds one program's own directory inside each of these:
+
+* `ProjectDirs::from("com", "Foo Corp", "Bar App")` names the directory
+  `com.Foo-Corp.Bar-App` on macOS, `barapp` on Linux, and `Foo Corp\Bar App` on Windows
+  (with `cache`, `config` and `data` inside).
+* `ProjectDirs::from_path` takes the directory name unchanged.
+* `core::app::project_dirs()` builds the name from `[metadata]` in `ebe.toml`.
+* A `ProjectDirs` has `project_path`, `cache_dir`, `config_dir`, `config_local_dir`,
+  `data_dir`, `data_local_dir`, `preference_dir`, `runtime_dir` and `state_dir`.
+* Creating a `ProjectDirs` creates nothing on disk.
+
+### The system and the program
+
+* `current_exe()`, `hostname()` and `username()` return the program's path, the machine's
+  name and the user's name.
+* `env::OS` is the system the program was built for: `"macos"`, `"linux"`, `"windows"`,
+  `"ios"` or `"android"`. A program built for the browser has `OS` set to `"linux"` (see
+  [`#[cfg]`](calling-c.md#conditional-compilation-with-cfg)).
+* `env::ARCH` is the processor the program was built for: `"aarch64"` or `"x86_64"`. A
+  program built for the browser has no `ARCH` constant.
+* `locale()` returns the language the user chose for the system, as a tag such as `pl-PL`,
+  for picking a translation. It is the first preferred language on macOS, the user's locale
+  on Windows, and `navigator.language` in the browser. On Linux it is `LC_ALL`,
+  `LC_MESSAGES` or `LANG` without the encoding, and `None` for `C`.
+
+`core::app` describes the running program from `[metadata]` in `ebe.toml`: `name`, `id`,
+`version`, `organization` and `icon_png`. `resource_dir` returns the directory of the
+program's resources, whether the program is bundled or not (see
+[Reading metadata at run time](../packages-and-native/shipping.md#reading-metadata-at-run-time)).
 
 ## Running programs
 
-`process::Command` starts another program. It is built a step at a time, then run one of
-several ways:
+`process::Command` starts another program. A `Command` is built one step at a time, then
+run in one of several ways:
 
 ```ebe
 use core::io;
@@ -350,40 +795,68 @@ fn main() -> Result<(), io::Error> {
 }
 ```
 
-* **The ways to run it:** `status()` runs the program with this program's streams and
-  waits; `run()` does the same and makes failure an error (`` `make -j8`: exit status 2
-  ``); `output()` gathers standard output and error (reading both at once, so a program
-  that writes much to both is never held up); `read()` gives standard output as text
-  without its last newline, as `$(...)` does in a shell. `spawn()` starts the program and
-  goes on, giving a `Child`.
-* **Arguments reach the program as they are**: no shell splits or expands them.
-  `Command::from_line("git log -n 3 --format='%h %s'")` splits a line into words as a shell
-  would (see *Patterns and shell words*), still without a shell. A program
-  without a `/` in its name is looked for in `PATH`, the child's own when `env` sets one;
-  one that is not found is an error of kind `NotFound`.
-* **What it gets:** `env(name, value)`, `env_remove`, `env_clear`, `dir(path)`, and
-  `stdin`, `stdout`, `stderr` set to `Stdio::Inherit`, `Pipe`, `Null`, `File(file)` or
-  `Fd(fd)`. The child gets only these three streams, never other files this program has
-  open, and signals this program ignores are not ignored in the child.
-* **A `Child`** has `stdin`, `stdout` and `stderr` (`Option`s, for the streams that are
-  pipes: `child.stdin.take()`), `wait`, `try_wait`, `wait_timeout(limit)`, `kill`,
-  `signal(Signal::Term)` and `wait_with_output`. Wait for every child: until something
-  waits, a program that ended stays in the system's table.
-* **`ExitStatus`** says how a program ended: `success()`, `code()` (`None` when a
-  signal ended it) and `signal()`. `{}` prints `exit status 2` or `killed by SIGTERM`.
-* `timeout(limit)` gives the program a time limit for `status`, `output`, `run` and `read`:
-  then it gets `SIGTERM`, then `SIGKILL`, and the result is an error of kind `TimedOut`.
-* A `Pipeline` runs commands as `a | b | c` does; its status is that of the first that
-  failed. `process::pipe()` makes a pipe whose ends can be given to children with
+### Ways to run a command
+
+| Method | Effect |
+|---|---|
+| `status()` | Runs the program with this program's standard streams, waits, and returns its `ExitStatus`. |
+| `run()` | Does the same, and returns an error when the program fails: ``` `make -j8`: exit status 2 ```. |
+| `output()` | Collects standard output and standard error. It reads both at once, so a program that writes a lot to both never blocks. |
+| `read()` | Returns standard output as text without its last newline, as `$(...)` does in a shell. |
+| `spawn()` | Starts the program and returns a `Child` without waiting. |
+
+### Arguments and environment
+
+* Arguments reach the program unchanged. No shell splits or expands them.
+* `Command::from_line("git log -n 3 --format='%h %s'")` splits a line into words as a shell
+  would (see [Patterns and shell words](#patterns-and-shell-words)), still without running
+  a shell.
+* A program name without a `/` is looked up in `PATH`, using the child's own `PATH` when
+  `env` sets one. A program that is not found is an error of kind `NotFound`.
+* `arg`, `args`, `args_owned` and `push_arg` add arguments.
+* `env(name, value)`, `env_remove` and `env_clear` set the child's environment, and
+  `dir(path)` sets its working directory.
+* `stdin`, `stdout` and `stderr` each take `Stdio::Inherit`, `Pipe`, `Null`, `File(file)` or
+  `Fd(fd)`.
+* The child receives only these three streams, never other files this program has open.
+  Signals that this program ignores are not ignored in the child.
+* `process_group(group)` puts the child in a process group, or in a new group for 0. Then a
+  terminal's Ctrl-C does not reach it, and `process::kill(-pid, ..)` reaches it and the
+  programs it starts.
+
+### Children and exit status
+
+* A `Child` has `id`, and `stdin`, `stdout` and `stderr`, which are `Option`s holding the
+  streams that are pipes: `child.stdin.take()`. Its methods are `wait`, `try_wait`,
+  `wait_timeout(limit)`, `kill`, `signal(Signal::Term)` and `wait_with_output`. The pipe
+  ends are of the types `ChildStdin`, `ChildStdout` and `ChildStderr`.
+* Wait for every child. Until a program waits for it, a child that ended stays in the
+  system's process table.
+* An `ExitStatus` describes how a program ended: `success()`, `code()` (`None` when a signal
+  ended it), `signal()` and `check()`. `{}` prints `exit status 2` or `killed by SIGTERM`.
+* An `Output` has `status`, `stdout`, `stderr`, `stdout_text` and `stderr_text`.
+* `timeout(limit)` sets a time limit on the program for `status`, `output`, `run` and `read`.
+  When the limit passes, the program gets `SIGTERM`, then `SIGKILL`, and the result is an
+  error of kind `TimedOut`.
+
+### Pipelines and other functions
+
+* A `Pipeline` runs commands connected as `a | b | c`. Its status is that of the first
+  command that failed. It has `new`, `then`, `status`, `output` and `run`.
+* `process::pipe()` creates a pipe whose ends can be given to children with
   `Stdio::from_child`, as a child's `stdout` can.
-* Before a child starts, what `println` gathered is written out, so the two keep their
-  order. `process::id()`, `parent_id()` and `kill(pid, signal)` round it off.
+* Before a child starts, the output that `println` buffered is written out, so the outputs
+  of the two programs stay in order.
+* `process::id()`, `parent_id()` and `kill(pid, signal)` return this program's id and its
+  parent's id, and send a signal to a process.
+* `ExitCode` (`new`, `success`, `failure`, `code`, `is_success`) is a status for `main` to
+  return. `exit(code)` ends the program with a status, and `abort()` ends it at once.
 
 ## Command-line arguments
 
-`core::cli` turns `main`'s `args` into what a program was asked to do, and makes `--help`,
-`--version` and the error messages from the same description. The quickest way is a
-`#[reflect]` struct:
+`core::cli` turns the `args` of `main` into what the user asked the program to do. It
+generates `--help`, `--version` and the error messages from the same description. The
+quickest way is a `#[reflect]` struct:
 
 ```ebe
 use core::cli;
@@ -404,7 +877,7 @@ struct Args {
     #[short("m")]
     #[default("100")]
     max_count: u64,
-    /// When to use colours
+    /// When to use colors
     color: Option<When>,
     /// What to look for
     #[positional]
@@ -436,30 +909,36 @@ Options:
   -i, --ignore-case            Match without regard to case
   -v, --verbose...             Say more; twice for even more
   -m, --max-count <MAX_COUNT>  Stop after this many matches [default: 100]
-      --color <COLOR>          When to use colours [possible values: always, never, auto]
+      --color <COLOR>          When to use colors [possible values: always, never, auto]
   -h, --help                   Print help
   -V, --version                Print version
 ```
 
-* Each field is an argument named after it in kebab-case, with its `///` comment as help.
-  A `bool` is a flag; an integer marked `#[count]` counts (`-vvv` is 3); a field marked
-  `#[positional]` is given by its place. An `Option` may be left out, a `Vec` given many
-  times (a positional `Vec` takes the rest), and anything else must be given unless it has
-  a `#[default("..")]` or `#[env("VAR")]`. An enum of unit variants takes one of their
-  names. Numbers, `char`, `String`, `PathBuf` and such enums can be arguments.
+* Each field is an argument named after the field in kebab-case, with its `///` comment as
+  the help text.
+* A `bool` field is a flag. An integer field marked `#[count]` counts how often the flag is
+  given (`-vvv` is 3). A field marked `#[positional]` is given by its position.
+* An `Option` field may be left out. A `Vec` field may be given many times, and a positional
+  `Vec` takes the remaining arguments. Any other field must be given, unless it has a
+  `#[default("..")]` or an `#[env("VAR")]`.
+* A field can have a number, `char`, `String` or `PathBuf` type, or an enum of unit
+  variants, which takes one of the variants' names.
 * `#[short("x")]`, `#[long("name")]`, `#[help("..")]` and `#[value_name("N")]` adjust an
-  argument; on the struct, `#[name("..")]`, `#[about("..")]` (or the `///` comment) and
+  argument. On the struct, `#[name("..")]`, `#[about("..")]` (or the `///` comment) and
   `#[version("..")]` describe the program.
-* A field marked `#[subcommand]` whose type is an enum (or an `Option` of one) makes each
-  variant a subcommand (`pm add`, `pm remove`): its record fields, or the fields of the one
-  struct it holds, are the subcommand's arguments.
-* The rules are those of most programs: `-abc` is `-a -b -c`; `-n5`, `-n 5`, `--count 5`
-  and `--count=5` are the same; `--` ends the options; `-5` is a value when no `-5` option
-  exists. A mistake ends the program with status 2 (`cli::USAGE`) and a message that says
-  what was wrong, with a "did you mean" for a misspelt option, and the usage.
+* A field marked `#[subcommand]` whose type is an enum, or an `Option` of one, makes each
+  variant a subcommand, as in `pm add` and `pm remove`. The variant's record fields, or the
+  fields of the one struct it holds, are the subcommand's arguments.
+* The syntax follows the conventions of most programs. `-abc` is `-a -b -c`. `-n5`, `-n 5`,
+  `--count 5` and `--count=5` are the same. `--` ends the options. `-5` is a value when no
+  `-5` option exists.
+* An error in the arguments ends the program with status 2 (`cli::USAGE`). The message describes the error,
+  suggests the closest option for a misspelled one, and shows the usage.
+* `cli::parse::<T>`, `cli::parse_or_exit::<T>` and `cli::command_of::<T>` work with any
+  `#[reflect]` struct.
 
-The same can be built by hand when the arguments are only known when the program runs, or
-to keep reflection out:
+The same description can be built by hand, when the arguments are known only while the
+program runs, or to avoid reflection:
 
 ```ebe
 let cli = cli::Command::new("seek")
@@ -474,12 +953,28 @@ if found.flag("ignore-case") { ... }
 if let Some((name, sub)) = found.subcommand() { ... }
 ```
 
-`parse` returns the `cli::Error` instead of ending the program; `{}` prints it as it would
-be shown, and `exit()` shows it and ends the program.
+| Type | Methods |
+|---|---|
+| `Command` | `new`, `about`, `version`, `after_help`, `arg`, `subcommand`, `subcommand_required`, `name`, `parse`, `parse_or_exit`, `usage`, `help` |
+| `Arg` | `flag`, `count`, `option` and `positional` create one. `short`, `long`, `help`, `value_name`, `required`, `many`, `default`, `env`, `choices` and `hide` adjust it. |
+| `Matches` | `flag`, `count`, `value`, `values`, `is_given`, `int`, `uint`, `float`, `subcommand` |
+| `Error` | `kind` (an `ErrorKind`), `message`, `new`, `exit_code`, `exit` |
+
+A command that has both positional arguments and subcommands takes one or the other, and
+its usage shows both forms (`seek [OPTIONS] <PATTERN>` and `seek [OPTIONS] <COMMAND>`).
+`seek index` runs the subcommand without requiring the pattern, `seek todo` searches for
+"todo", and `seek -- index` searches for "index".
+
+So in a `#[reflect]` struct with a `#[subcommand]` field, the `#[positional]` fields must be
+optional, and the subcommand must be an `Option`. A struct or a command that no command line
+could satisfy panics the first time it is parsed.
+
+`parse` returns the `cli::Error` instead of ending the program. `{}` prints the error as it
+would be shown, and `exit()` shows it and ends the program.
 
 ## Terminals
 
-`core::term` is for programs that talk to a person at a terminal.
+`core::term` is for programs that interact with a person at a terminal.
 
 ```ebe
 use core::io;
@@ -508,32 +1003,61 @@ fn main() -> Result<(), io::Error> {
 }
 ```
 
-* **Is it a terminal?** `stdout_is_terminal()` and the like, `is_terminal(&stream)`, and
-  `size()` in columns and rows. `width()` is what to lay text out in: `COLUMNS`, the
-  terminal's width, or 80.
-* **Colours and styles:** a `Style` is built from `fg`, `bg`, `bold`, `dim`, `italic`,
-  `underline` and `reverse`. `paint(text)` gives text that prints with the style when
-  `colors_enabled(Stream::Stdout)` and plainly otherwise, so output into a file or a pipe has
-  no escape sequences. `NO_COLOR` turns colours off, `CLICOLOR_FORCE` on, and `TERM=dumb`
-  off. `Color` has the terminal's sixteen, `Ansi256(n)` and `Rgb(r, g, b)`.
-* **The cursor and the screen:** constants such as `CLEAR_SCREEN`, `HIDE_CURSOR` and
-  `ENTER_ALT_SCREEN`, and `move_to(row, col)`, to `print`.
-* **Width:** `display_width(text)` counts wide East Asian characters and emoji as two
-  columns and combining marks as none; `wrap(text, width)` and `pad(text, width)` lay text
-  out by it.
-* **Raw mode:** while a `RawMode` is alive, keys reach the program one at a time as they
-  are pressed, without being shown, and Ctrl-C is a key rather than a signal. Dropping it
-  puts the terminal back. `Keys` turns what arrives into `Key`s: `Char`, `Ctrl`, `Alt`,
-  `Enter`, `Tab`, `Backspace`, the arrows, `Home`, `End`, `PageUp`, `PageDown`, `F(n)` and
-  `Esc` (a lone Esc is told from the start of a sequence by a 25 ms wait). Resizing comes
-  as `Signal::Winch` (see *Signals*).
-* **Questions:** `prompt`, `confirm` (`[Y/n]`) and `read_password`, which does not show
-  what is typed.
-* **`Pty`** makes a pseudo-terminal: a program started with `open_terminal()` as its streams
-  sees a terminal, and this program reads what it shows and types to it. It is how such
-  programs are tested.
+### Detecting a terminal
 
-`examples/pick` is a full-screen picker in the manner of fzf: `ls | ebe run`.
+`stdin_is_terminal()`, `stdout_is_terminal()`, `stderr_is_terminal()` and
+`is_terminal(&stream)` return whether a stream is a terminal. `size()` returns the
+terminal's `Size` in columns and rows, and `size_of_fd` does the same for a descriptor.
+`width()` returns the width to lay text out in: `COLUMNS`, the terminal's width, or 80.
+
+### Colors and styles
+
+A `Style` is built from `fg`, `bg`, `bold`, `dim`, `italic`, `underline` and `reverse`.
+`paint(text)` returns a `Painted` value that prints with the style when
+`colors_enabled(Stream::Stdout)` is true, and plainly otherwise. So output into a file or a
+pipe has no escape sequences. `paint_for` does the same for another `Stream`, and `prefix`
+returns the escape sequence alone.
+
+* `NO_COLOR` turns colors off, `CLICOLOR_FORCE` turns them on, and `TERM=dumb` turns them
+  off.
+* `Color` has the terminal's sixteen named colors, `Ansi256(n)` and `Rgb(r, g, b)`, and its
+  own `paint`.
+
+### The cursor, the screen and text width
+
+* Constants such as `RESET`, `CLEAR_SCREEN`, `CLEAR_LINE`, `CLEAR_BELOW`, `HIDE_CURSOR`,
+  `SHOW_CURSOR`, `ENTER_ALT_SCREEN`, `LEAVE_ALT_SCREEN` and `LINE_START`, and the functions
+  `move_to(row, col)` and `move_up`, return escape sequences to `print`.
+* `display_width(text)` counts wide East Asian characters and emoji as two columns, and
+  combining marks as zero. `char_width` does the same for one character. `wrap(text, width)`
+  and `pad(text, width)` lay text out by this width.
+
+### Raw mode and keys
+
+While a `RawMode` value is alive, keys reach the program one at a time as they are pressed,
+without being echoed, and Ctrl-C is a key rather than a signal. Dropping the `RawMode` puts
+the terminal back, and so does a panic or `process::exit` while it is alive. These restore
+only the settings. A hidden cursor or the alternate screen stays as the program left it.
+`RawMode` has `enable`, `enable_fd` and `disable`.
+
+`Keys` (with `new`, `from_fd`, `next` and `next_timeout`) turns the incoming bytes into
+`Key`s: `Char`, `Ctrl`, `Alt`, `Enter`, `Tab`, `Backspace`, the arrows, `Home`, `End`,
+`PageUp`, `PageDown`, `F(n)` and `Esc`. A lone Esc is told apart from the start of an escape
+sequence by waiting 25 ms. `decode_key` decodes a key from bytes. A terminal resize arrives
+as `Signal::Winch` (see [Signals](#signals)).
+
+### Prompts and pseudo-terminals
+
+`prompt`, `confirm` (`[Y/n]`) and `read_password` ask the user a question.
+`read_password` does not show what is typed.
+
+`Pty` creates a pseudo-terminal. A program started with `open_terminal()` as its streams
+sees a terminal, and this program reads what it shows and types into it. This is how
+terminal programs are tested. `Pty` also has `open`, `name` and `set_size`, and implements
+`Read` and `Write`.
+
+`examples/pick` is a full-screen fuzzy picker built with `core::term`: run it as
+`ls | ebe run`.
 
 ## Patterns and shell words
 
@@ -548,13 +1072,21 @@ println("{}", sources.matches("src/net/tcp.ebe"));     // true
 for path in &glob::glob("tests/**/*.ebe")? { println("{}", path); }
 ```
 
-* `*` is any characters within one part of a path, `?` one character, `[a-z]` and `[!0-9]`
-  one character from a set or not from it, `{a,b}` either of two patterns, and `**` as a
-  whole part any number of directories. `\*` is a `*` itself.
-* A name that starts with `.` is matched only by a part of the pattern that starts with
-  `.`, as shells do: `*` does not match `.git`, and `**` does not go into it.
-* `glob(pattern)` walks from the part of the pattern before its first wildcard, and gives
-  the paths that exist, sorted.
+| Pattern | Matches |
+|---|---|
+| `*` | any characters within one part of a path |
+| `?` | one character |
+| `[a-z]`, `[!0-9]` | one character from a set, or not from it |
+| `{a,b}` | either of two patterns |
+| `**` (as a whole part) | any number of directories |
+| `\*` | a literal `*` |
+
+* A name that starts with `.` is matched only by a pattern part that starts with `.`, as in
+  shells. So `*` does not match `.git`, and `**` does not descend into it.
+* `glob(pattern)` walks from the part of the pattern before its first wildcard, and returns
+  the existing paths that match, sorted.
+* A `Pattern` has `new`, `matches`, `is_literal` and `as_str`, and `glob::matches(pattern,
+  path)` matches without creating one.
 
 `core::shell` reads and writes command lines as a POSIX shell does, without running one:
 
@@ -566,23 +1098,23 @@ shell::quote("it's here");                                   // 'it'\''s here'
 shell::join(["rm", "my file.txt"].as_slice());              // rm 'my file.txt'
 ```
 
-`split` handles single and double quotes, backslashes and comments, and expands nothing
-(`$HOME` and `*` stay as they are). `quote` and `join` write arguments so that a shell, or
-`split`, reads them back unchanged, which is what a program that prints commands for a person
-to paste needs.
+`split` handles single and double quotes, backslashes and comments, and expands nothing:
+`$HOME` and `*` stay unchanged. `quote` and `join` write arguments so that a shell, or
+`split`, reads them back unchanged. A program that prints commands for a person to paste
+needs this.
 
-`examples/seek` is a grep-like tool built from these pieces (a derived `cli`, `fs::walk`
-with glob filters, `thread::par_map`, colours on a terminal), and `examples/tasks` a task
-runner (`Command::from_line`, process groups, time limits, Ctrl-C passed on through
-`Signals`, timestamps).
+`examples/seek` is a grep-like tool built from these pieces: a `#[reflect]` argument
+struct, `fs::walk` with glob filters, `thread::par_map` and colors on a terminal.
+`examples/tasks` is a task runner that uses `Command::from_line`, process groups, time
+limits, Ctrl-C passed on through `Signals`, and timestamps.
 
 ## Signals
 
 The system sends a program a signal when the user presses Ctrl-C (`Int`), closes the
-terminal (`Hup`) or resizes it (`Winch`), or another program asks it to stop (`Term`).
-Most signals end the program unless it asks for them. Ebe never runs a program's code in
-the middle of something else to handle a signal: the program asks for the signals it wants
-with a `Signals`, and reads them when it is ready.
+terminal (`Hup`) or resizes it (`Winch`), or when another program asks it to stop (`Term`).
+Most signals end the program unless it asks to receive them. Ebe never interrupts a
+program's code to run a signal handler. Instead, the program requests the signals it wants
+with a `Signals` value, and reads them when it is ready.
 
 ```ebe
 use core::io;
@@ -603,78 +1135,42 @@ fn main() -> Result<(), io::Error> {
 ```
 
 * `wait()` waits for the next signal, `try_next()` does not wait, and `wait_timeout(d)`
-  waits at most `d`. A `Signals` has a descriptor (`AsFd`), so a `Poller` waits on it
+  waits at most `d`.
+* A `Signals` has a file descriptor (it implements `AsFd`), so a `Poller` can wait on it
   together with sockets and pipes.
-* Several `Signals` may ask for the same signal, and each one sees it. While any asks for a
-  signal, the signal does not do what it does by default; when the last one is dropped, it
-  does again. `Kill` and `Stop` cannot be asked for.
-* `signal::on_interrupt(|| STOP.store(true))` calls a closure on a thread of its own at
-  the first Ctrl-C or `Term`, typically to set an `Atomic` flag that makes the work stop
-  cleanly. A second one ends the program at once with status 130.
+* Several `Signals` values may request the same signal, and each one receives it. While any
+  of them requests a signal, the signal's default action is suspended. When the last one is
+  dropped, the default action applies again. `Kill` and `Stop` cannot be requested.
+* `signal::on_interrupt(|| STOP.store(true))` calls a closure on a separate thread at the
+  first Ctrl-C or `Term`. Typically the closure sets an `Atomic` flag that makes the work
+  stop cleanly. A second Ctrl-C or `Term` ends the program at once with status 130.
 * `signal::ignore(Signal::Pipe)` makes a write to a closed pipe an error of kind
-  `BrokenPipe` rather than the end of the program; `reset` gives a signal its default back,
-  and `raise` sends one to the program itself.
-* Windows has no signals, only the console's events, which arrive as signals: Ctrl-C is
-  `Int`, Ctrl-Break `Quit`, closing the console window `Hup`, and logging off or shutting
-  down `Term`. The other signals reach a `Signals` only from `raise`. A `Signals` cannot be
-  waited on with a `Poller` there, `ignore` has an effect on `Int` alone, and a program
-  started by this one can only be ended (`Child::kill`, or `signal(Signal::Term)`), not
-  signalled.
+  `BrokenPipe`, instead of ending the program. `reset` restores a signal's default action,
+  and `raise` sends a signal to the program itself.
+* A `Signal` has `number`, `from_number` and `name`.
 
-## Paths
+### Signals on Windows
 
-`core::path` works on paths as text, as the system writes them: on Unix parts are
-separated by `/`, and a path that starts with `/` begins at the root. `Path` is a view of
-text that belongs to something else, as `str` is, and `PathBuf` owns its text and grows a
-part at a time:
+Windows has no signals, only console events, which arrive as signals:
 
-```ebe
-use core::path::{Path, PathBuf};
+| Console event | Signal |
+|---|---|
+| Ctrl-C | `Int` |
+| Ctrl-Break | `Quit` |
+| closing the console window | `Hup` |
+| logging off or shutting down | `Term` |
 
-fn main() {
-    let source = Path::new("src/net/tcp.ebe");
-    println("{} {} {}", source.file_name(), source.extension(), source.parent());
-    // Some(tcp.ebe) Some(ebe) Some(src/net)
-
-    let mut log = PathBuf::from("/var/log");
-    log.push("app");
-    log.push("today.log");
-    log.set_extension("old");                    // /var/log/app/today.old
-    println("{}", log.strip_prefix("/var"));     // Some(log/app/today.old)
-    println("{}", Path::new("a/./b/../c").normalize());   // a/c
-}
-```
-
-* Paths compare, order and hash **part by part**: `a//b/` and `a/./b` are the same path as
-  `a/b`. `starts_with("/usr")` is true for `/usr/lib` and false for `/usrx`.
-* `components()` gives the parts: `RootDir`, `CurDir` (a `.` that starts the path),
-  `ParentDir` and `Normal(name)`. `file_name()` is `None` for `/` and for a path that ends
-  in `..`. The parent of a single relative name is the empty path.
-* `extension()` is what follows the last `.`: `gz` for `archive.tar.gz`; `.bashrc` has
-  none. `with_extension("")` takes it away.
-* `normalize()` takes out `.` and each `..` with the name before it, from the text alone.
-  When a part is a link, `fs::canonicalize` asks the file system instead.
-* A `Path` has the methods of `str` too (`path.as_str()`, `path.contains("x")`); its own
-  methods come first. A `PathBuf` has every method of `Path`.
-* Functions that take a path take anything with `AsPath`: a `str`, `String`, `Path` or
-  `PathBuf`. A `PathBuf` you keep is passed as `p.as_path()`, as a `String` is passed as
-  `as_str()`.
-* Paths are UTF-8, as all text in Ebe is.
-* On Windows `\` separates parts as well as `/`, and what `push`, `join` and `normalize`
-  put between parts is `\` (`path::SEPARATOR`). A path can start with a prefix, which
-  `components()` gives first as `Prefix`: a drive (`C:`), a share (`\\server\share`), or a
-  verbatim or device path (`\\?\C:`, `\\.\pipe`). `C:\x` and `\\server\share\x` are
-  absolute; `\x` (the root of the current drive) and `C:x` (relative to that drive's
-  working directory) are not. Joining a path that starts at the root keeps only the prefix:
-  `C:\a` with `\b` is `C:\b`. Names are compared as they are written: `Path` does not fold
-  case, though the file system does.
+Other signals reach a `Signals` only from `raise`. On Windows, a `Poller` cannot wait on a
+`Signals`, and `ignore` affects only `Int`. A program started by this one can only be ended
+(with `Child::kill` or `signal(Signal::Term)`), not sent a signal.
 
 ## Networking
 
-`core::net` has TCP, UDP and Unix sockets through the sockets of the operating system.
-Connections read and write with the traits of `core::io`, so everything said above about
-readers and writers holds for them. Every call waits until it is done unless the socket is
-set not to; a server gives each connection a thread, or hands it to a pool:
+`core::net` provides TCP, UDP and Unix sockets through the sockets of the operating system.
+Connections read and write with the traits of `core::io`, so everything in
+[Readers and writers](#readers-and-writers) applies to them. Every call waits until it is
+done, unless the socket is set to non-blocking mode. A server gives each connection a
+thread, or passes it to a pool:
 
 ```ebe
 use core::io;
@@ -700,51 +1196,71 @@ fn main() -> Result<(), io::Error> {
 }
 ```
 
-* **Addresses.** `Ipv4Addr`, `Ipv6Addr` and `IpAddr` are the address of a machine, and
-  `SocketAddr` a port on one. Each has `parse` (`"10.0.0.1"`, `"::1"`, `"[::1]:8080"`) and
-  prints in the usual way, IPv6 in its short form. `net::resolve(host, port)` lists the
-  addresses a host name stands for.
-* **Listening.** `TcpListener::bind(host, port)`: `"127.0.0.1"` for programs on this machine
-  only, `""` for every address of the machine, IPv4 and IPv6. Port 0 lets the system pick,
-  and `port()` or `local_addr()` tells which. `accept()` waits for the next connection, and
-  `incoming()` gives them to a `for` loop. `bind_addr(address)` takes a `SocketAddr`.
-* **Connecting.** `TcpStream::connect(host, port)` takes a name or a number and tries each
-  address the name stands for. `connect_timeout(host, port, duration)` gives up in time;
+### Addresses
+
+`Ipv4Addr`, `Ipv6Addr` and `IpAddr` are the addresses of machines, and a `SocketAddr` is a
+port on a machine. Each has `parse` (for `"10.0.0.1"`, `"::1"` or `"[::1]:8080"`) and prints
+in the usual form, IPv6 in its short form. `net::resolve(host, port)` lists the addresses
+that a host name resolves to.
+
+### TCP
+
+* `TcpListener::bind(host, port)` listens for connections. `"127.0.0.1"` accepts programs on
+  this machine only, and `""` accepts every address of the machine, IPv4 and IPv6. Port 0
+  lets the system pick a port, and `port()` or `local_addr()` returns it.
+* `accept()` waits for the next connection, and `incoming()` yields connections to a `for`
+  loop. `bind_addr(address)` takes a `SocketAddr`. A listener also has `set_nonblocking` and
+  `try_clone`.
+* `TcpStream::connect(host, port)` takes a name or a number, and tries each address the name
+  resolves to. `connect_timeout(host, port, duration)` fails after the duration.
   `connect_addr` and `connect_addr_timeout` take a `SocketAddr`.
-* **A connection** is a `Read` and a `Write`. `shutdown(Shutdown::Write)` says that nothing
-  more will be sent while the answer is still read. `set_read_timeout`, `set_write_timeout`
-  and `set_timeout` take an `Option<Duration>`; a read or write that takes longer is an error
-  of kind `TimedOut`. `try_clone()` gives a second handle, so that one thread reads while
-  another writes. `set_nodelay`, `set_keepalive`, `set_ttl`, `peek`, `peer_addr` and
-  `local_addr` do what their names say.
-* **UDP.** `UdpSocket::bind(host, port)`; `send_to(bytes, address)` and `recv_from(buffer)`,
-  which says how long the message was and where it came from. `send_to_host(bytes, host,
-  port)` takes a name. After `connect(address)`, `send` and `recv` need no address.
-  `set_broadcast`, `join_multicast_v4`, `join_multicast_v6` and their `leave_` partners, and
-  the timeouts of a stream.
-* **Interfaces.** `interfaces()` lists the addresses of this machine's network
-  interfaces: each `Interface` has a `name`, `index`, `ip`, `netmask` (and `prefix_len()`),
-  an IPv4 `broadcast` address where the interface has one, and whether it is `up` or
-  `loopback`. A game finds the local networks to announce itself on this way. In the
-  browser the list is empty.
-* **Unix sockets** connect programs on this machine through a path: `UnixListener::bind(path)`
-  and `accept()`, `UnixStream::connect(path)`, and `UnixStream::pair()` for two connected
-  ends. The path stays when the listener is gone.
-* **Failures** are an `io::Error` with a kind: `ConnectionRefused`, `AddressInUse`,
-  `NotResolved`, `TimedOut`, `BrokenPipe` and others, and the address they are about as its
-  detail (`127.0.0.1:8080: connection refused`). Writing to a connection the other side has
-  closed is such an error; it does not end the program.
-* Sockets are `Send`: a connection is handed to a thread with `spawn_with`, or to a pool
-  with `run_with`, which give it to the closure as an argument.
+* A connection implements `Read` and `Write`. `shutdown(Shutdown::Write)` signals that
+  nothing more will be sent, while the reply can still be read.
+* `set_read_timeout`, `set_write_timeout` and `set_timeout` take an `Option<Duration>`. A
+  read or write that takes longer fails with an error of kind `TimedOut`.
+* `try_clone()` returns a second handle, so one thread can read while another writes.
+* `set_nodelay`, `set_keepalive`, `set_ttl`, `set_nonblocking`, `peek`, `take_error`,
+  `peer_addr` and `local_addr` do what their names say.
+
+### UDP
+
+* `UdpSocket::bind(host, port)` creates a socket. `bind_addr` takes a `SocketAddr`.
+* `send_to(bytes, address)` sends a message. `recv_from(buffer)` receives one, and returns
+  its length and its sender. `send_to_host(bytes, host, port)` takes a host name.
+* After `connect(address)`, `send` and `recv` need no address.
+* `set_broadcast`, `set_ttl`, `join_multicast_v4`, `join_multicast_v6` and their `leave_`
+  counterparts set socket options. A UDP socket has the same timeouts as a stream.
+
+### Interfaces and Unix sockets
+
+* `interfaces()` lists the addresses of this machine's network interfaces. Each `Interface`
+  has a `name`, `index`, `ip` and `netmask` (and `prefix_len()`), an IPv4 `broadcast`
+  address where the interface has one, and whether it is `up` or `loopback`. A game can
+  find the local networks to announce itself on this way. In the browser, the list is
+  empty.
+* Unix sockets connect programs on this machine through a path. `UnixListener::bind(path)`
+  and `accept()` accept connections, `UnixStream::connect(path)` connects, and
+  `UnixStream::pair()` creates two connected ends. The path remains after the listener is
+  gone.
+
+### Network errors
+
+Failures are an `io::Error` with a kind, such as `ConnectionRefused`, `AddressInUse`,
+`NotResolved`, `TimedOut` or `BrokenPipe`. The error's detail is the address it is about
+(`127.0.0.1:8080: connection refused`). Writing to a connection that the other side has
+closed returns such an error, and does not end the program.
+
+Sockets are `Send`. Pass a connection to a thread with `spawn_with`, or to a pool with
+`run_with`, which give it to the closure as an argument.
 
 `examples/server` is a small server built this way.
 
 ### Many connections on one thread
 
-A `core::io::Poller` waits until one of many descriptors is ready, so that one thread can
-serve any number of connections. Each source is added with a key and the interest it is
-watched for; `wait` fills a list of events, each with the key of a source that is ready and
-what it is ready for:
+A `core::io::Poller` waits until one of many file descriptors is ready, so that one thread
+can serve any number of connections. Each source is added with a key and the readiness it
+is watched for, its `Interest`. `wait` fills a list of events, each with the key of a source
+that is ready and what it is ready for:
 
 ```ebe
 use core::io;
@@ -780,28 +1296,31 @@ fn main() -> Result<(), io::Error> {
 }
 ```
 
-* The poller tells whenever a source is ready, until it is not: what is not read stays
-  readable. Set sources not to wait with `set_nonblocking(true)`, and read or write until
-  an error of kind `WouldBlock` says there is no more for now.
-* `Interest::readable()`, `writable()` and `both()`. An `Event` has `key`, `readable`,
-  `writable`, `hangup` (the other side has closed) and `error`; a source ready both ways
-  may come as two events.
-* `modify(&source, key, interest)` changes what a source is watched for, `delete(&source)`
-  stops watching it. Anything with a descriptor can be watched: sockets, files, standard
-  input; `add_fd` takes the number itself.
-* `wait(&mut events, Some(duration))` gives up after a while and gives zero events.
-* `poller.waker(key)` gives a `Waker`, which other threads use to end a wait early: the
-  wait gives an event with that key. It can be cloned, and a wake before the wait is kept
-  for it.
+* The poller reports a source whenever it is ready, until it is no longer ready. Data that
+  is not read stays readable. Set sources to non-blocking with `set_nonblocking(true)`, and
+  read or write until an error of kind `WouldBlock` signals that there is no more for now.
+* `Interest::readable()`, `writable()` and `both()` set what a source is watched for.
+* An `Event` has `key`, `readable`, `writable`, `hangup` (the other side has closed) and
+  `error`. A source that is ready both ways may produce two events.
+* `modify(&source, key, interest)` changes what a source is watched for, and
+  `delete(&source)` stops watching it.
+* Anything with a file descriptor can be watched: sockets, files and standard input.
+  `add_fd`, `modify_fd` and `delete_fd` take the descriptor number itself.
+* `wait(&mut events, Some(duration))` stops waiting after the duration and returns zero
+  events.
+* `poller.waker(key)` returns a `Waker`, which other threads use to end a wait early. The
+  wait then returns an event with that key. A `Waker` can be cloned, and a `wake` that comes
+  before the wait is kept for that wait.
 
-`examples/chat` is a chat room served this way, which also keeps what a slow reader cannot
-take yet until the poller says there is room.
+`examples/chat` is a chat room served this way. It also holds the data that a slow reader
+cannot take yet, until the poller reports room.
 
 ## URLs and HTTP
 
-`core::url::Url` reads and writes URLs as RFC 3986 says. `Url::parse(text)` takes an
-absolute URL and fails with a `url::ParseError` that says what is wrong; `join(reference)`
-reads a link relative to it, as a browser does. Its parts keep their `%XX` escapes:
+`core::url::Url` reads and writes URLs as RFC 3986 defines them. `Url::parse(text)` takes
+an absolute URL and fails with a `url::ParseError` that describes the problem.
+`join(reference)` resolves a link relative to the URL, as a browser does. The parts keep
+their `%XX` escapes:
 
 ```ebe
 let url = Url::parse("https://example.com/docs/intro?lang=en#start")?;
@@ -813,13 +1332,18 @@ url.query_value("lang");       // Some("en"), decoded; query_pairs() gives them 
 url.join("../faq")?;           // https://example.com/faq
 ```
 
-`core::encoding` has `base64_encode`/`base64_decode` (and `base64url_` for URLs and file
-names), `hex_encode`/`hex_decode`, `percent_encode`/`percent_decode` and
-`form_encode`/`form_decode`, where `+` stands for a space.
+A `Url` also has `username`, `password`, `port`, `query`, `fragment`, `add_query_pair`,
+`set_query`, `set_path`, `set_fragment`, `request_target`, `host_header` and `{}`.
+`url::default_port` returns the default port of a scheme.
 
-`core::http` speaks HTTP/1.1 over the connections of `core::net`. `http::get(url)` asks
-once; a `Client` keeps a connection to each server for the next request, follows up to five
-redirects, and has time limits for connecting and for each read:
+`core::encoding` encodes text for URLs and other uses (see
+[Encoding, digests and compression](#encoding-digests-and-compression)).
+
+### HTTP clients
+
+`core::http` implements HTTP/1.1 over the connections of `core::net`. `http::get(url)` makes
+one request. A `Client` keeps a connection to each server open for the next request,
+follows up to five redirects, and has time limits for connecting and for each read:
 
 ```ebe
 use core::http;
@@ -838,21 +1362,31 @@ fn main() -> Result<(), http::Error> {
 }
 ```
 
-* A `Request` has a `method`, a `url`, `headers` and a `body`; `Request::get`, `post`, `put`,
-  `delete` and `head` start one, and `header`, `body_str`, `body_bytes` and `form` add to it.
-  A `Response` has a `status`, a `reason`, `headers` and a `body`; `text_body()` reads the
+* A `Request` has a `method`, a `url`, `headers` and a `body`. `Request::get`, `post`,
+  `put`, `delete` and `head` start one, and `header`, `body_str`, `body_bytes` and `form` add
+  to it.
+* A `Response` has a `status`, a `reason`, `headers` and a `body`. `text_body()` reads the
   body as text.
-* `client.open(request)` gives a `Streaming` response, whose body is still to be read: it is
-  a `Read`, so `io::copy(&mut response, &mut file)` saves a download of any size.
-* `Headers` compare names without their case: `get`, `get_all`, `set`, `add`, `remove`,
-  `has_token("Connection", "close")`.
-* `Client::new()` builders: `timeout`, `connect_timeout`, `max_redirects`, `limits`,
-  `user_agent`, and `connector`, which opens the connections. The client's own connects
-  over TCP and knows `http` and `ws`; `https` needs one that speaks TLS, from `vendor/tls`
-  (see *Encrypted connections*).
-* Failures are an `http::Error`: `Io(io::Error)` for the connection, so `?` turns an
-  `io::Error` into one, and `BadUrl`, `Malformed`, `TooLarge`, `TooManyRedirects` and
+* `client.open(request)` returns a `Streaming` response, whose body has not been read yet.
+  It implements `Read`, so `io::copy(&mut response, &mut file)` saves a download of any
+  size.
+* `Headers` compare names without regard to case. They have `get`, `get_all`, `set`, `add`,
+  `remove` and `has_token("Connection", "close")`.
+* `Client::new()` returns a client whose settings are changed with `timeout`,
+  `connect_timeout`, `max_redirects`, `limits`, `user_agent` and `connector`. A client also
+  has `get` and `send`.
+* The connector opens the connections. The client's own connector connects over TCP and
+  supports `http` and `ws` URLs. `https` needs a connector that speaks TLS (see
+  [Encrypted connections](#encrypted-connections-tls-and-https)).
+* Failures are an `http::Error`: `Io(io::Error)` for the connection (so `?` converts an
+  `io::Error` into one), and `BadUrl`, `Malformed`, `TooLarge`, `TooManyRedirects` and
   `Unsupported`.
+* A header is never sent when its value contains a line break or a NUL byte, or when its name
+  is not a token. So text from outside the program cannot add headers. The client fails with
+  `Malformed` before it sends anything, and a server answers 500 instead of sending the
+  handler's response.
+
+### HTTP servers
 
 A `Server` answers requests with a handler, a `sync` closure from a `&Request` to a
 `Response`, on a pool of threads:
@@ -872,26 +1406,48 @@ fn main() {
 }
 ```
 
-* A connection carries one request after another (keep-alive) until the client closes it
-  or asks to; HTTP/1.0 clients get one answer each.
-* `Response::text`, `html`, `json`, `bytes(status, content_type, body)` and `redirect`, with
-  `header` to add more. The server adds `Date`, `Content-Length` and `Connection: close`.
-* Requests that break the protocol, or are larger than the server's `Limits` allow, are
-  answered with 400, 413 or 431 and the connection is closed. `timeout` closes a connection
-  that sends nothing for a while.
+* A connection carries one request after another (keep-alive) until the client closes it or
+  asks to close it. HTTP/1.0 clients get one response per connection.
+* `Response::text`, `html`, `json`, `bytes(status, content_type, body)` and `redirect`
+  create responses, and `header` adds headers. The server adds `Date`, `Content-Length` and
+  `Connection: close`.
+* A request that breaks the protocol, or is larger than the server's `Limits` allow, is
+  answered with 400, 413 or 431, and the connection is closed. A head that contains a NUL
+  byte, or a carriage return that does not end a line, breaks the protocol. The client
+  applies the same rule to responses.
+* `Server::from_listener` uses an existing listener. `port` and `local_addr` return where
+  the server listens.
+* `server.handle()` returns a `ServerHandle` for another thread. After `stop()`, `serve`
+  finishes the requests it is answering and returns `Ok(())`, as in
+  `signal::on_interrupt(|| handle.stop())`. `is_stopped()` returns whether it was stopped.
 * For other ways of accepting connections, `http::serve_connection(stream, limits,
-  &handler)` answers the requests of one connection, and `parse_request_head`,
-  `parse_response_head`, `BodyReader`, `write_response` and `write_chunk` are the parts it
-  is made of.
+  &handler)` answers the requests of one connection. It is built from
+  `parse_request_head`, `parse_response_head`, `BodyReader`, `write_response` and
+  `write_chunk`, which are public too.
+* `core::http` also has the traits `Stream` and `Connector`, `TcpConnector`, `Connection`,
+  `connect_tcp`, `Method`, `format_date` and `reason_phrase`.
 
-`vendor/tls/examples/fetch` is a small command-line client in the manner of curl.
+#### Connections and time limits
+
+A thread of the pool is busy with a connection only while it reads and answers a request.
+The thread that calls `serve` holds the waiting connections, and passes one to the pool when
+the whole head of a request has arrived. So connections that send nothing, or send slowly,
+do not keep a thread from the others. A body that arrives slowly, or a slow handler, does
+keep its thread for that time.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `idle_timeout` | 60 s | Closes a connection that waits this long between requests. |
+| `head_timeout` | 10 s | Answers 408 when a head is not complete this long after its first byte. |
+| `timeout` | 30 s | Limits each read of a body and each write of a response. |
+| `max_connections` | 1024 | Limits the open connections. One more closes the connection that has waited longest between requests, or is answered with 503 when none is waiting. |
 
 ### WebSocket
 
-`core::http::ws` speaks WebSocket (RFC 6455): messages in both directions over one
-connection, after an HTTP handshake. `ws::connect(url)` connects to a `ws:` URL;
-`ws::accept(stream)` answers the handshake on a connection a server accepted, and
-`ws::accept_head` does it when the head of the request was read already:
+`core::http::ws` implements WebSocket (RFC 6455): messages in both directions over one
+connection, after an HTTP handshake. `ws::connect(url)` connects to a `ws:` URL.
+`ws::accept(stream)` answers the handshake on a connection that a server accepted, and
+`ws::accept_head` does the same when the head of the request was already read:
 
 ```ebe
 use core::http;
@@ -918,24 +1474,29 @@ fn main() -> Result<(), http::Error> {
 }
 ```
 
-* `recv()` gives the next `Message` (`Text`, `Binary` or `Close(code, reason)`), and `None`
-  once the socket is closed. Messages in pieces are put together, pings are answered, and
-  pongs passed over.
-* `send_text`, `send_binary`, `send(message)`, `ping(payload)`, and `close(code, reason)`,
-  which waits for the other side to close too. `ws::NORMAL`, `GOING_AWAY`, `PROTOCOL_ERROR`,
-  `TOO_BIG` and the other codes are constants.
-* A side that breaks the protocol (an unmasked frame from a client, text that is not UTF-8,
-  a message above `set_max_message`, 16 MiB at first) gets the socket closed with the code
-  for it, and `recv` an error of kind `InvalidData`.
-* `ws::connect_with(url, &connector)` takes a `Connector`, such as one of `vendor/tls` for
-  `wss:` URLs.
+* `recv()` returns the next `Message` (`Text`, `Binary` or `Close(code, reason)`), and
+  `None` once the socket is closed. It joins messages that arrive in pieces, answers pings,
+  and ignores pongs.
+* `send_text`, `send_binary`, `send(message)` and `ping(payload)` send messages.
+  `close(code, reason)` closes the socket and waits for the other side to close too.
+  `is_closed` returns whether the socket is closed.
+* `ws::NORMAL`, `GOING_AWAY`, `PROTOCOL_ERROR`, `TOO_BIG` and the other close codes are
+  constants.
+* When the other side breaks the protocol, the socket is closed with the matching code and
+  `recv` returns an error of kind `InvalidData`. Examples are an unmasked frame from a
+  client, text that is not UTF-8, and a message larger than `set_max_message` allows
+  (16 MiB by default).
+* `ws::connect_with(url, &connector)` takes a `Connector`, such as the one from the `tls`
+  package for `wss:` URLs.
+* `ws` also has `handshake`, `accept_key` and `is_upgrade`, for handling the handshake by
+  hand.
 
 ### Encrypted connections: TLS and HTTPS
 
-`vendor/tls` encrypts connections with OpenSSL 3, which it finds with `pkg-config`: install
-it with `brew install openssl@3` on macOS (Homebrew's place is searched without any setup),
-`dnf install openssl-devel` on Fedora, or `apt install libssl-dev` on Debian and Ubuntu. A
-project depends on it as on any vendor package:
+`core` has no TLS. HTTPS and `wss:` URLs need the vendor package `tls`, which encrypts
+connections with OpenSSL 3 and provides a `Connector` for `http::Client` and
+`ws::connect_with`. A project depends on it as on any
+[vendor package](../packages-and-native/dependencies.md#vendor-packages):
 
 ```toml
 [dependencies]
@@ -955,26 +1516,80 @@ fn main() -> Result<(), http::Error> {
 }
 ```
 
-* `tls::https()` is a `Connector` for `http::Client` and `ws::connect_with`: `https:` and
-  `wss:` URLs are encrypted, `http:` and `ws:` are not. It trusts the certificate
-  authorities of the system.
-* `tls::Connector::new()` trusts the system's authorities, `Connector::trusting(pem)` only
-  those in a file (a private network, tests), and `add_root_pem` adds more.
-  `connect(host, port)` opens an encrypted TCP connection; `wrap(stream, host)` encrypts one
-  that is open already, of any kind. The server's certificate must be valid for `host` and
-  signed by a trusted authority, or connecting fails and says why.
-* `tls::Acceptor::from_pem(certificates, private_key)` is the server's side:
-  `accept(stream)` encrypts a connection a listener accepted. An HTTPS server accepts, calls
-  `accept`, and hands the result to `http::serve_connection`.
-* A `TlsStream` is a `Read` and a `Write` and has an `fd()`, so it goes in a `BufReader`, in
-  a `Poller`, and through `io::copy`. `version()` says what the two sides settled on
-  (`TLSv1.3`); `shutdown()` sends TLS's close notice. TLS 1.2 is the oldest it speaks.
-* `HttpsConnector::with(connector)` makes an `https()` that trusts what `connector` trusts.
+The [`tls` API reference](/api/tls/) describes the connector, the server-side `Acceptor`
+and how to install OpenSSL. `vendor/tls/examples/fetch` is a small command-line HTTP client.
 
-### Digests
+## Encoding, digests and compression
 
-`core::digest` has `sha256(bytes)`, `sha1(bytes)` (broken for security, here for the
-protocols that still name it), the incremental `Sha256` and `Sha1` (`new`, `update`,
-`finish`), `hmac_sha256(key, message)` to sign tokens and messages, and
-`equal_in_constant_time` to compare digests without telling an attacker anything by how
-long it takes.
+`core::encoding` has `base64_encode` and `base64_decode` (and `base64url_encode` for URLs
+and file names), `hex_encode` and `hex_decode`, `percent_encode`, `percent_encode_except`
+and `percent_decode`, and `form_encode` and `form_decode`, in which `+` stands for a space.
+`is_unreserved` returns whether a byte stands for itself anywhere in a URL: a letter, a
+digit, `-`, `.`, `_` or `~`.
+
+`core::digest` has these functions:
+
+* `sha256(bytes)`, and `sha1(bytes)`, which is broken for security and is provided for the
+  protocols that still require it
+* the incremental `Sha256` and `Sha1`, with `new`, `update` and `finish`
+* `hmac_sha256(key, message)`, for signing tokens and messages
+* `equal_in_constant_time`, which compares digests without revealing anything to an
+  attacker through how long the comparison takes
+
+`core::compress` has these functions:
+
+* `inflate` (raw DEFLATE), `inflate_prefix`, `zlib_decompress` and `gzip_decompress`, which
+  verify the data with its checksum
+* `deflate(data, level)`, `zlib_compress` and `gzip_compress`, with levels 0 to 9 as in zlib
+  and output about the size zlib produces, and the constant `DEFAULT_LEVEL`
+* the checksums `crc32`, `Crc32` and `adler32`
+* the error type `compress::Error`
+
+`core::zip` reads and writes ZIP archives with stored and DEFLATE entries, checked with
+CRC-32:
+
+* `Archive::open(path)` and `Archive::new(bytes)` open an archive. An `Archive` has
+  `entries`, `len`, `find`, `read(index)`, `read_file(name)` and `read_text(name)`.
+* An `Entry` has `name`, `method` (a `Method`), `size`, `compressed_size`, `crc32` and
+  `is_dir`.
+* A `Writer` has `new`, `set_level`, `add(name, bytes, method)`, `add_dir` and `finish`. The
+  same entries always produce the same bytes.
+* `zip::xor(bytes, key)` XORs every byte with a one-byte key, in place. Some games do this
+  to their archives so that they do not open as ZIP files at a glance. Applying it twice
+  restores the bytes.
+* Failures are a `zip::Error`.
+* zip64 and encryption are not supported.
+
+## Threads and synchronization
+
+[Threads](threads.md) describes `core::thread` and `core::sync`. Their main items:
+
+* `core::thread`: `spawn`, `spawn_with`, `Builder` (`new`, `name`, `stack_size`, and
+  `spawn`, which returns a `Result`), `JoinHandle` (`join`, `detach`, `is_finished`),
+  `yield_now`, `current_id`, `current_name` and `available_parallelism`.
+* Pools: `Pool` (`new`, `for_all_processors`, `run`, `run_with`, `submit`, `threads`,
+  `for_each`, `chunks_mut`) and `Task` (`wait`, `is_done`). The parallel loops are
+  `par_map`, `par_for_each` and `par_chunks_mut`.
+* `Atomic<T>`: `new`, `load`, `store`, `swap`, `compare_exchange`, `fetch_add`, `fetch_sub`,
+  `fetch_and`, `fetch_or`, `fetch_xor` and `into_inner`.
+* `Arc<T>`: `new`, `clone`, `share`, `strong_count`, `ptr_eq` and `as_ref`.
+* Locks: `Mutex<T>` (`new`, `lock`, `try_lock`, `with`, `into_inner`), `RwLock<T>` (`new`,
+  `read`, `write`, `into_inner`), `Condvar` (`new`, `wait`, `wait_timeout`, `notify_one`,
+  `notify_all`) and `Once` (`new`, `call`, `is_done`).
+* Channels: `channel::<T>()` and `bounded::<T>(n)`, `Sender<T>` (`send`, `clone`) and
+  `Receiver<T>` (`recv`, `try_recv`, `recv_timeout`, `is_closed`, and `for`).
+
+## Calling the system
+
+* `core::os` is for code that calls the system directly. It has `errno` and `set_errno`,
+  the error codes (`ENOENT`, `EAGAIN`, `ECONNREFUSED` and others), `cstring(text)`, the
+  unchecked `c_bytes(ptr)`, and `Fd` (`from_raw`, `raw`, `into_raw`, `try_clone`, `read`,
+  `write`, `write_all`, `close`).
+* `core::dylib::Library` loads a shared library while the program runs and finds the
+  addresses of the names in it, with `open(path)`, `this_program()` and `symbol(name)`. It
+  uses `dlopen` and `dlsym`, or `LoadLibraryA` and `GetProcAddress` on Windows. A library
+  stays loaded until the program ends. An Ebe library is built with `[lib]` and `#[export]`
+  (see [Exporting a function by name](calling-c.md#exporting-a-function-by-name)).
+* `core::hot` keeps values alive across the restarts of `ebe watch`, with
+  `keep(name, &mut value)`, `restore(name, &mut value)` and `active()` (see
+  [Watching](../getting-started.md#watching)).

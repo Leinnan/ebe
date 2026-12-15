@@ -2,47 +2,50 @@
 // frame, and which button of a column or a grid the focus is on.
 
 use core::math3d::Vec2;
-use ebegine::input::{Input, KEY_A, KEY_BACKSPACE, KEY_D, KEY_DOWN, KEY_ENTER, KEY_ESCAPE, KEY_KP_ENTER, KEY_LEFT, KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W, PAD_AXIS_LEFT_X, PAD_AXIS_LEFT_Y, PAD_BUTTON_LEFT_FACE_DOWN, PAD_BUTTON_LEFT_FACE_LEFT, PAD_BUTTON_LEFT_FACE_RIGHT, PAD_BUTTON_LEFT_FACE_UP, PAD_BUTTON_LEFT_TRIGGER_1, PAD_BUTTON_RIGHT_FACE_DOWN, PAD_BUTTON_RIGHT_FACE_RIGHT, PAD_BUTTON_RIGHT_TRIGGER_1, PadSnapshot};
+use ebegine::input::{Input, KEY_A, KEY_BACK, KEY_BACKSPACE, KEY_D, KEY_DOWN, KEY_ENTER, KEY_ESCAPE, KEY_KP_ENTER, KEY_LEFT, KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W, PAD_AXIS_LEFT_X, PAD_AXIS_LEFT_Y, PAD_BUTTON_LEFT_FACE_DOWN, PAD_BUTTON_LEFT_FACE_LEFT, PAD_BUTTON_LEFT_FACE_RIGHT, PAD_BUTTON_LEFT_FACE_UP, PAD_BUTTON_LEFT_TRIGGER_1, PAD_BUTTON_MIDDLE_RIGHT, PAD_BUTTON_RIGHT_FACE_DOWN, PAD_BUTTON_RIGHT_FACE_RIGHT, PAD_BUTTON_RIGHT_TRIGGER_1, PadSnapshot};
 
-/// What steers a menu in one frame. The UI reads no keyboard and no gamepad itself: the
-/// game makes a `Nav` each frame, with [Nav::read] or from its own actions, and gives it
-/// to [Focus::update].
+/// The menu navigation input of one frame. The UI does not read the keyboard or the gamepads
+/// itself. The game makes a `Nav` each frame, with [Nav::read] or from its own actions, and passes
+/// it to [Focus::update].
 #[copy]
 #[reflect]
 pub struct Nav {
-    /// Left (-1) or right (1) asked for this frame, by a key or a d-pad that went down;
-    /// 0 for neither.
+    /// The horizontal step requested this frame by a key or a d-pad: -1 for left, 1 for right, or
+    /// 0.
     pub dx: i32,
-    /// Up (-1) or down (1) asked for this frame; 0 for neither.
+    /// The vertical step requested this frame: -1 for up, 1 for down, or 0.
     pub dy: i32,
     /// Where a stick is held, each axis from -1 to 1, `y` down. Held past half way it
     /// moves the focus at once and then again and again ([Focus::update] keeps the time).
     pub stick: Vec2,
     /// Whether the button the focus is on was chosen this frame.
     pub choose: bool,
-    /// Whether going back was asked for this frame.
+    /// Whether the player asked to go back this frame.
     pub back: bool,
     /// Whether what chooses is held down (a key or a button), for what is chosen by holding
     /// it ([Tree::set_hold]).
     pub hold: bool,
-    /// The page before (-1) or after (1) asked for this frame, by a shoulder button: the
-    /// tab beside the open one; 0 for neither.
+    /// The page step requested this frame by a shoulder button: -1 for the previous tab, 1 for the
+    /// next, or 0.
     pub page: i32,
 }
 
 impl Nav {
-    /// Nothing asked for.
+    /// Returns an empty input: no movement and no buttons.
     pub fn none() -> Nav {
         Nav { dx: 0, dy: 0, stick: Vec2::ZERO, choose: false, back: false, hold: false, page: 0 }
     }
 
-    /// What the keyboard and every gamepad ask for this frame: the arrows, WASD and a
-    /// d-pad move, Enter, Space and a gamepad's bottom face button choose (and hold while
-    /// down), Escape, Backspace and the right face button go back, the shoulder buttons
-    /// turn the page, and the left stick pushed furthest of all the pads' is the stick. It
-    /// reads the keys whether or not something took the keyboard
-    /// ([Input::keyboard_taken]): a game with a text field open gives its menu [Nav::none]
-    /// instead.
+    /// Reads this frame's menu navigation from the keyboard and every gamepad.
+    ///
+    /// - The arrows, WASD and a d-pad move the focus.
+    /// - Enter, Space and a gamepad's bottom face button choose, and set `hold` while down.
+    /// - Escape, Backspace and the right face button go back.
+    /// - The shoulder buttons turn the page.
+    /// - `stick` is the left stick that is pushed furthest among all gamepads.
+    ///
+    /// It reads the keys even when something else took the keyboard ([Input::keyboard_taken]). A
+    /// game with an open text field passes [Nav::none] to its menu instead.
     pub fn read(input: &Input, pads: [PadSnapshot]) -> Nav {
         let key = |k: i32| -> bool { input.key_pressed(k) };
         let mut nav = Nav::none();
@@ -59,7 +62,7 @@ impl Nav {
             nav.dx += 1;
         }
         nav.choose = key(KEY_ENTER) || key(KEY_SPACE) || key(KEY_KP_ENTER);
-        nav.back = key(KEY_ESCAPE) || key(KEY_BACKSPACE);
+        nav.back = key(KEY_ESCAPE) || key(KEY_BACKSPACE) || key(KEY_BACK);
         nav.hold = input.key_down(KEY_ENTER) || input.key_down(KEY_SPACE) || input.key_down(KEY_KP_ENTER);
         let pad = Nav::pads(pads);
         nav.dx += pad.dx;
@@ -75,8 +78,8 @@ impl Nav {
         nav
     }
 
-    /// What the gamepads alone ask for this frame, as [Nav::read] reads them: for a
-    /// [Tree], which reads the keyboard itself.
+    /// Reads this frame's menu navigation from the gamepads alone, with the same buttons as
+    /// [Nav::read]. Use it for a [Tree], which reads the keyboard itself.
     pub fn pads(pads: [PadSnapshot]) -> Nav {
         let mut nav = Nav::none();
         for pad in pads.iter() {
@@ -93,7 +96,7 @@ impl Nav {
                 nav.dx += 1;
             }
             nav.choose = nav.choose || pad.pressed[PAD_BUTTON_RIGHT_FACE_DOWN as usize];
-            nav.back = nav.back || pad.pressed[PAD_BUTTON_RIGHT_FACE_RIGHT as usize];
+            nav.back = nav.back || pad.pressed[PAD_BUTTON_RIGHT_FACE_RIGHT as usize] || pad.pressed[PAD_BUTTON_MIDDLE_RIGHT as usize];
             nav.hold = nav.hold || pad.down[PAD_BUTTON_RIGHT_FACE_DOWN as usize];
             if pad.pressed[PAD_BUTTON_LEFT_TRIGGER_1 as usize] {
                 nav.page -= 1;
@@ -128,7 +131,7 @@ pub struct Focus {
     pub count: i32,
     /// The index chosen with the keyboard or a gamepad this frame, or -1.
     pub chosen: i32,
-    /// Whether going back was asked for this frame.
+    /// Whether the player asked to go back this frame.
     pub back: bool,
     /// Seconds since the focus last moved, for a nudge of what it moved to.
     pub moved: f32,
@@ -196,7 +199,7 @@ impl Focus {
         (dx.clamp(-1, 1), dy.clamp(-1, 1))
     }
 
-    /// Put the focus on `index`.
+    /// Puts the focus on `index`.
     pub fn set(&mut self, index: i32) {
         if index != self.index {
             self.index = index;
@@ -204,7 +207,7 @@ impl Focus {
         }
     }
 
-    /// Whether the focus is on button `index`.
+    /// Returns whether the focus is on button `index`.
     pub fn is(&self, index: i32) -> bool {
         self.index == index
     }

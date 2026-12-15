@@ -7,7 +7,7 @@ use core::time::Instant;
 
 /// Where in a frame a system runs, after Bevy's schedules. A [Runner] runs the startup
 /// stages once, before the first frame, and then each frame: `First`, `PreUpdate`, the
-/// state transitions, the fixed stages as many times as the fixed clock says
+/// state transitions, the fixed stages as many times as the fixed clock specifies
 /// (`FixedFirst` to `FixedLast`), `Update`, `PostUpdate` and `Last`.
 #[copy]
 #[reflect]
@@ -16,7 +16,7 @@ pub enum Stage {
     PreStartup,
     /// Once, before the first frame.
     Startup,
-    /// Once, after [Stage::Startup]; the first states are entered after it.
+    /// Runs once, after [Stage::Startup]. The initial states are entered after this stage.
     PostStartup,
     /// First in each frame.
     First,
@@ -113,7 +113,7 @@ impl Time {
         self.ticks
     }
 
-    /// Seconds a fixed tick stands for.
+    /// Seconds a fixed tick represents.
     pub fn fixed_step(&self) -> f32 {
         self.step
     }
@@ -130,10 +130,11 @@ impl Time {
     }
 }
 
-/// A [World] and the schedules of a frame, after Bevy's `App`: systems go in at a [Stage]
-/// with [Runner::add], states in with [Runner::add_state], and each [Runner::update] runs a
-/// frame. A game calls it once a frame; a server or a test as often as it likes, with
-/// [Runner::update_by] to say how much time passed.
+/// A [World] and the schedules that run in each frame. Add systems to a [Stage] with [Runner::add]
+/// and states with [Runner::add_state]. [Runner::update] runs one frame.
+///
+/// A game calls [Runner::update] once per frame. A server or a test can use [Runner::update_by] to
+/// set how much time passes in each frame.
 ///
 /// ```
 /// use world::{Runner, Stage, State, in_state};
@@ -168,7 +169,7 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// An empty world, no systems, and a fixed clock of 64 ticks a second.
+    /// An empty world, no systems, and a fixed clock of 64 ticks per second.
     pub fn new() -> Runner {
         let mut schedules: Vec<Schedule> = Vec::new();
         let mut i = 0;
@@ -181,18 +182,18 @@ impl Runner {
         Runner { world, schedules, machines: Vec::new(), machine_types: Vec::new(), started: false, clock: None, ticked: true }
     }
 
-    /// Run the fixed stages `hz` times a second of game time.
+    /// Runs the fixed stages `hz` times per second of game time.
     pub fn set_fixed_hz(&mut self, hz: f32) {
         self.world.resource_mut::<Time>().step = 1.0 / hz;
     }
 
-    /// Run at most `steps` fixed ticks a frame; time beyond them is dropped, so a slow
-    /// machine runs the game slower instead of falling ever further behind. 8 at first.
+    /// Sets the largest number of fixed ticks per frame. Time beyond that is dropped, so the game
+    /// runs slower on a slow machine instead of falling further behind. The default is 8.
     pub fn set_max_fixed_steps(&mut self, steps: u32) {
         self.world.resource_mut::<Time>().max_steps = steps.max(1);
     }
 
-    /// Run the parallel systems of the stages ([Schedule::add_par]) on a pool of `threads`
+    /// Runs the parallel systems of the stages ([Schedule::add_par]) on a pool of `threads`
     /// threads and the calling one; 0 runs them on the calling thread only.
     pub fn set_threads(&mut self, threads: usize) {
         let pool = if threads == 0 { None } else { Some(Arc::new(Pool::new(threads))) };
@@ -206,12 +207,12 @@ impl Runner {
         &mut self.schedules[stage.index()]
     }
 
-    /// Add a system to a stage.
+    /// Adds a system to a stage.
     pub fn add(&mut self, stage: Stage, name: str, system: System) -> &mut SystemConfig {
         self.schedules[stage.index()].add(name, system)
     }
 
-    /// Keep a state of type `S`, starting in `initial`, which is entered after the startup
+    /// Keeps a state of type `S`, starting in `initial`, which is entered after the startup
     /// stages. Its [State] is a resource of the world.
     pub fn add_state<S>(&mut self, initial: S) {
         if self.machine_types.contains(&type_id::<S>()) {
@@ -223,12 +224,13 @@ impl Runner {
         self.machine_types.push(type_id::<S>());
     }
 
-    /// Add a sub-state of type `S`: it exists only while the state of type `P` is
-    /// `parent`, starting at `initial` each time the parent enters `parent` (Bevy's
-    /// `SubStates`, such as a gameplay state under the gameplay screen). `on_enter` and
-    /// `on_exit` systems work for it as for any state; while it does not exist,
-    /// `in_state` of any of its values is no. The parent's transition runs first, both on
-    /// the way in and on the way out.
+    /// Adds a sub-state of type `S`, a state that exists only while the state of type `P` is
+    /// `parent`. An example is a gameplay state such as paused or running, which exists only on the
+    /// gameplay screen. The sub-state starts at `initial` each time the parent enters `parent`.
+    ///
+    /// [Runner::on_enter] and [Runner::on_exit] systems work for it as for any state. While it does
+    /// not exist, [in_state] returns `false` for every value. The parent's transition runs before
+    /// the sub-state's, both when it is created and when it is removed.
     pub fn add_sub_state<S, P>(&mut self, parent: P, initial: S) {
         if self.machine_types.contains(&type_id::<S>()) {
             panic("the runner has a state of type `{}` already", type_name::<S>());
@@ -250,13 +252,13 @@ impl Runner {
         panic("the runner has no state of type `{}`: add it with `add_state`", type_name::<S>())
     }
 
-    /// Run a system each time `state` is entered.
+    /// Runs a system each time `state` is entered.
     pub fn on_enter<S>(&mut self, state: S, name: str, system: System) -> &mut SystemConfig {
         let machine = self.machine::<S>();
         Machine::schedule(&mut machine.enter, state).add(name, system)
     }
 
-    /// Run a system each time `state` is left.
+    /// Runs a system each time `state` is left.
     pub fn on_exit<S>(&mut self, state: S, name: str, system: System) -> &mut SystemConfig {
         let machine = self.machine::<S>();
         Machine::schedule(&mut machine.exit, state).add(name, system)
@@ -266,7 +268,7 @@ impl Runner {
         self.schedules[stage.index()].run(&mut self.world);
     }
 
-    /// Enter the states asked for, as long as entering one asks for another, up to a
+    /// Enters the states asked for, as long as entering one asks for another, up to a
     /// limit.
     fn transitions(&mut self, settle: bool) {
         let mut i = 0;
@@ -291,7 +293,7 @@ impl Runner {
         }
     }
 
-    /// Run the startup stages and enter the first states, if that has not happened yet.
+    /// Runs the startup stages and enters the first states, if that has not happened yet.
     pub fn startup(&mut self) {
         if self.started {
             return;
@@ -303,7 +305,7 @@ impl Runner {
         self.transitions(false);
     }
 
-    /// Run a frame, with the time since the last one measured.
+    /// Runs a frame, with the time since the last one measured.
     pub fn update(&mut self) {
         let now = Instant::now();
         let dt = match self.clock {
@@ -314,7 +316,7 @@ impl Runner {
         self.update_by(dt);
     }
 
-    /// Run a frame that stands for `dt` seconds.
+    /// Runs a frame that represents `dt` seconds.
     pub fn update_by(&mut self, dt: f32) {
         // the first states entered at startup count as just entered in the first frame
         let first = !self.started;

@@ -23,9 +23,9 @@ lightyear gives Bevy games:
 
 ```toml
 [dependencies]
-netcode = { path = "../../vendor/netcode" }
-netcode_box3d = { path = "../../vendor/netcode_box3d" }   # with Box3D
-netcode_iroh = { path = "../../vendor/netcode_iroh" }     # over iroh
+netcode = { vendor = true }
+netcode_box3d = { vendor = true }   # with Box3D
+netcode_iroh = { vendor = true }     # over iroh
 ```
 
 ## Connections
@@ -84,7 +84,7 @@ one machine each answer. A `Browser` broadcasts the query to `255.255.255.255`, 
 machine, and to each interface's own broadcast address, and collects the answers.
 `LobbyInfo` is a common shape for what a server says about itself (name, port, players,
 password, protocol, lobby, session, players away), as JSON; `new_session_id()` gives each
-hosted run a number a returning player can recognise.
+hosted run a number a returning player can recognize.
 
 ```rust
 let mut responder = Responder::bind(5001, "MYGAME?")?;

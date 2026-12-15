@@ -11,7 +11,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{Workspace, run_workspace};
+use common::{Workspace, run_workspace, run_workspace_with};
 
 fn repo(path: &str) -> PathBuf {
     dunce::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)).unwrap()
@@ -508,4 +508,20 @@ fn main() -> Result<(), Error> {
     let out = run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, "relays: true\nthrough the relay\n");
+}
+
+/// `vendor/netcode_box3d/examples/sleds`, a server and two clients in one process: it ends
+/// with every Box3D world given back, so nothing is reported on standard error.
+#[test]
+#[ignore = "builds iroh with cargo"]
+fn the_sleds_example_ends_with_nothing_left_allocated() {
+    let mut manifest = String::from("[package]\nname = \"sleds\"\n\n[dependencies]\n");
+    for package in ["box3d", "iroh", "netcode", "netcode_box3d", "netcode_iroh"] {
+        manifest.push_str(&format!("{package} = {{ path = '{}' }}\n", repo(&format!("vendor/{package}")).display()));
+    }
+    let ws = Workspace::with_manifest(&manifest, &[("src/main.ebe", &read("vendor/netcode_box3d/examples/sleds/main.ebe"))]);
+    let out = run_workspace_with(&ws, &["2"], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stderr, "");
+    assert!(out.stdout.contains("datagrams sent"), "{}", out.stdout);
 }

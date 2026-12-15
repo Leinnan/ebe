@@ -15,7 +15,10 @@ pub mod ice;
 mod include;
 pub mod inspect;
 mod inspect_calls;
+pub mod inspect_layout;
 pub mod inspect_diff;
+mod inspect_hash;
+pub mod openapi_provider;
 mod par;
 pub mod profile;
 pub mod progress;
@@ -612,6 +615,8 @@ pub(crate) struct State {
     all_core_required: bool,
     /// Lazily computed IDE tables (`IdeRef` + expression types) by logical path.
     ide_cache: HashMap<String, Vec<(Hash, Arc<IdeRecord>)>>,
+    /// Source-map origin of synthesized virtual OpenAPI files, for LSP go-to-definition.
+    pub(crate) openapi_origins: HashMap<FileId, openapi_provider::OpenApiOrigin>,
     pub overlays: HashMap<String, Arc<str>>,
     mem: [HashMap<String, Vec<(Hash, MemValue)>>; Stage::COUNT],
     /// Access tick for `Stage::Objects` and `Stage::Instances` entries kept in `mem`, used
@@ -628,6 +633,11 @@ pub(crate) struct State {
     pub(crate) memos: HashMap<String, ((u64, Vec<Option<FileStamp>>), Arc<build::BuildMemo>)>,
     /// What the last link plan's `mono::collect` worked out, for the next one.
     pub(crate) mono_cache: ebe_mir::mono::MonoCache,
+    /// The same for a check, which starts from all of the project's code rather than from
+    /// one program, and what the last check found by it, with the fingerprint of everything
+    /// it was worked out from.
+    pub(crate) check_mono_cache: ebe_mir::mono::MonoCache,
+    pub(crate) check_instances: Option<(Hash, BTreeMap<String, Vec<FileDiagnostic>>)>,
     /// Links of programs whose own code calls frameworks that a C package's dev shared
     /// library carries, which therefore link the frameworks too.
     pub(crate) framework_links: std::collections::HashSet<String>,
@@ -658,6 +668,8 @@ impl State {
         self.object_files.clear();
         self.loaded_object_dirs.clear();
         self.mono_cache = Default::default();
+        self.check_mono_cache = Default::default();
+        self.check_instances = None;
         self.memos.clear();
         self.pending.clear();
         self.links.clear();
@@ -909,16 +921,23 @@ impl Engine {
     /// the core library, which the project's engine leaves out, and builds them. It keeps a
     /// cache of its own, as it sees other files.
     pub fn open_scoped(root: &Path, build_id: &str, scope: TestScope) -> Result<Engine, String> {
-        Self::open_instance_scoped(root, build_id, build_id, scope, None)
+        Self::open_instance_scoped(root, build_id, build_id, scope, None, false)
     }
 
     /// Open a project engine with private state for this daemon instance.
     pub fn open_instance(root: &Path, build_id: &str, instance: &str, build_context: Option<String>) -> Result<Engine, String> {
-        Self::open_instance_scoped(root, build_id, instance, TestScope::Project, build_context)
+        Self::open_instance_scoped(root, build_id, instance, TestScope::Project, build_context, false)
+    }
+
+    /// [`Engine::open_instance`] for a daemon an editor starts: a project whose manifest
+    /// cannot be read is opened all the same, with what is wrong with the manifest among
+    /// its diagnostics (see [`Workspace::load_tolerant`]).
+    pub fn open_instance_tolerant(root: &Path, build_id: &str, instance: &str, build_context: Option<String>) -> Result<Engine, String> {
+        Self::open_instance_scoped(root, build_id, instance, TestScope::Project, build_context, true)
     }
 
     fn open_instance_scoped(
-        root: &Path, build_id: &str, instance: &str, scope: TestScope, build_context: Option<String>,
+        root: &Path, build_id: &str, instance: &str, scope: TestScope, build_context: Option<String>, tolerant: bool,
     ) -> Result<Engine, String> {
         ice::install_hook();
         let root = dunce::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -935,7 +954,8 @@ impl Engine {
                 Some(store) => store.dir().join(store.compiler(build_id, "core")),
                 None => state.join("core"),
             };
-            let workspace = Workspace::load(&root)?.with_core(core);
+            let loaded = if tolerant { Workspace::load_tolerant(&root) } else { Workspace::load(&root) };
+            let workspace = loaded?.with_core(core);
             // one process writes it out at a time
             let _lock = shared.and_then(|store| store.lock(&store.compiler(build_id, "core-lock"), &[0; 32]));
             workspace::materialise_core(&workspace.core)?;
@@ -991,6 +1011,7 @@ impl Engine {
                 required_core: BTreeSet::new(),
                 all_core_required: false,
                 ide_cache: HashMap::new(),
+                openapi_origins: HashMap::new(),
                 overlays: HashMap::new(),
                 mem: std::array::from_fn(|_| HashMap::new()),
                 mem_lru: HashMap::new(),
@@ -998,6 +1019,8 @@ impl Engine {
                 loaded_object_dirs: std::collections::HashSet::new(),
                 framework_links: Default::default(),
                 mono_cache: Default::default(),
+                check_mono_cache: Default::default(),
+                check_instances: None,
                 memos: HashMap::new(),
                 mem_tick: 0,
                 pending: Vec::new(),
@@ -1112,9 +1135,12 @@ impl Engine {
         self.workspace().absolute(&self.root, logical)
     }
 
-    /// Replace the contents of a file with an unsaved editor buffer.
+    /// Replace the contents of a file with an unsaved editor buffer. Not those of a file of
+    /// the core library, which is the compiler's own: the copy an editor opens by going to a
+    /// definition is there to be read, and a keystroke in it would otherwise change what
+    /// every file of the project is checked against for as long as the buffer is open.
     pub fn set_overlay(&self, abs: &Path, text: String) {
-        if let Some(logical) = self.logical(abs) {
+        if let Some(logical) = self.logical(abs).filter(|logical| !logical.starts_with("core/")) {
             self.lock().overlays.insert(logical, Arc::from(text));
         }
     }
@@ -1400,7 +1426,9 @@ impl Session<'_> {
     pub fn manifest_diagnostics(&self) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
         let mut out: BTreeMap<PathBuf, Vec<FileDiagnostic>> = BTreeMap::new();
         for (path, message) in self.ws.problems(&self.engine.root, self.st.files.keys()) {
-            out.entry(path).or_default().push(FileDiagnostic::new((0, 0), Severity::Error, message));
+            // at the entry or the line it is about, when that can be told; else at the top
+            let (span, message) = workspace::place_in_manifest(&path, &message).unwrap_or(((0, 0), message));
+            out.entry(path).or_default().push(FileDiagnostic::new(span, Severity::Error, message));
         }
         for (path, message) in &self.st.scan_errors {
             out.entry(path.clone()).or_default().push(FileDiagnostic::new((0, 0), Severity::Error, message));
@@ -1485,7 +1513,23 @@ impl Session<'_> {
         self.text(&logical).map(|t| t.0)
     }
 
+    /// Diagnostics for every file and for the manifests, with what a build could not
+    /// instantiate when nothing else is wrong.
     pub fn diagnostics(&mut self) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
+        let mut out = self.checked_diagnostics();
+        if !out.values().flatten().any(|d| d.severity == Severity::Error) {
+            let found = self.timed(|t| &mut t.mono, |s| s.instantiation_errors());
+            for (logical, diagnostics) in found {
+                let list = out.entry(self.absolute(&logical)).or_default();
+                list.extend(diagnostics);
+                list.sort_by_key(|d| (d.span, d.message.clone()));
+            }
+        }
+        out
+    }
+
+    /// Diagnostics for every file and for the manifests, as checking each file gives them.
+    pub(crate) fn checked_diagnostics(&mut self) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
         let files = self.all_diagnostics();
         let mut out = self.manifest_diagnostics();
         for (logical, diagnostics) in files {
@@ -1553,7 +1597,7 @@ impl Session<'_> {
                     Stage::Packages => self.timed(|t| &mut t.packages, compute),
                     Stage::Checked => self.timed(|t| &mut t.check, compute),
                     // object code is compiled outside the session; see `LinkPlan::run`
-                    Stage::Objects | Stage::Instances | Stage::Links => compute(self),
+                    Stage::Objects | Stage::Instances | Stage::Links | Stage::OpenApi => compute(self),
                 });
                 let v = v?;
                 self.count(stage);
@@ -1636,6 +1680,7 @@ impl Session<'_> {
             Stage::Objects => c.objects += 1,
             Stage::Instances => c.instances += 1,
             Stage::Links => c.links += 1,
+            Stage::OpenApi => {}
         }
     }
 
@@ -2066,14 +2111,28 @@ impl Session<'_> {
             self.st.disk_packages_stale = false;
             self.st.disk_packages_dirty.clear();
         }
+        // Load manifest-level `[openapi]` specs as virtual packages (`src/<alias>/api.ebe`).
+        let manifest_openapi: Vec<(String, PathBuf)> = self
+            .ws
+            .manifest
+            .openapi
+            .iter()
+            .map(|(alias, cfg)| {
+                (alias.clone(), openapi_provider::resolve_spec_path(&self.engine.root, &cfg.path.to_string_lossy(), true))
+            })
+            .collect();
+        for (alias, spec_path) in manifest_openapi {
+            let logical = format!("src/{alias}/api.ebe");
+            let _ = self.load_openapi_virtual(&logical, &spec_path, "Api");
+        }
         let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in self.paths() {
             members.entry(self.st.groups.package_of(&path)).or_default().push(path);
         }
-        let names: BTreeSet<String> = members.keys().cloned().collect();
+        let mut names: BTreeSet<String> = members.keys().cloned().collect();
         // Which import roots each package may name: its own, `core`, and what the manifest
         // that owns it declares.
-        let own_roots: BTreeSet<String> = members
+        let mut own_roots: BTreeSet<String> = members
             .iter()
             .filter(|(_, files)| files.iter().any(|f| f.starts_with("src/")))
             .map(|(pkg, _)| pkg.split('/').next().unwrap_or(pkg).to_string())
@@ -2084,47 +2143,40 @@ impl Session<'_> {
         let self_name_owned = Some(ws.manifest.package.name.clone()).filter(|n| !n.is_empty() && !names.contains(n.as_str()));
         let self_name = self_name_owned.as_deref();
         let dev_roots = ws.dev_roots();
-        let visibility = |pkg: &str, files: &[String]| -> (String, BTreeSet<String>) {
-            let from_src = files.iter().any(|f| f.starts_with("src/"));
-            let owner = package_owner(pkg, &ws, from_src);
-            // an example sees the package as its users do: by its name, not its packages'
-            let example = ebe_sema::scope::example_root(pkg).is_some() && !from_src;
-            let mut roots: BTreeSet<String> = match owner {
-                None if example => dev_roots.clone(),
-                None => own_roots.clone(),
-                Some(name) => BTreeSet::from([name.to_string()]),
-            };
-            roots.insert(ebe_sema::scope::CORE.to_string());
-            if owner != Some(ebe_sema::scope::CORE) {
-                roots.extend(ws.direct_deps(owner));
-            }
-            (owner.unwrap_or_default().to_string(), roots)
-        };
         let mut trees: HashMap<String, Arc<ItemsResult>> = HashMap::new();
         let mut deps: HashMap<String, BTreeSet<String>> = HashMap::new();
         // what the files other than tests import, to tell a cycle that only a test makes
         let mut program_deps: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut openapi_imports: BTreeMap<(FileId, String), String> = BTreeMap::new();
         let load_all_core = self.engine.scope.is_core() || self.st.all_core_required;
         let mut active_pkgs: BTreeSet<String> = BTreeSet::new();
         let mut core_queue: Vec<String> = Vec::new();
+        let mut any_schemas = false;
         let load_pkg = |this: &mut Self,
                             pkg: &str,
+                            members: &BTreeMap<String, Vec<String>>,
+                            names: &BTreeSet<String>,
                             trees: &mut HashMap<String, Arc<ItemsResult>>,
                             deps: &mut HashMap<String, BTreeSet<String>>,
                             program_deps: &mut HashMap<String, BTreeSet<String>>|
-         -> (BTreeSet<String>, bool) {
+         -> (BTreeSet<String>, bool, bool) {
             let Some(files) = members.get(pkg) else {
-                return (BTreeSet::new(), false);
+                return (BTreeSet::new(), false, false);
             };
             let mut has_tests = false;
+            let mut has_schemas = false;
             for f in files {
                 if let Some(items) = this.items(f) {
-                    if !has_tests
-                        && items.tree.defs.iter().any(|d| {
-                            matches!(&d.kind, ebe_sema::item_tree::DefKind::Fn(f) if f.test.is_some())
-                        })
-                    {
-                        has_tests = true;
+                    for d in &items.tree.defs {
+                        match &d.kind {
+                            ebe_sema::item_tree::DefKind::Fn(fn_d) if fn_d.test.is_some() => has_tests = true,
+                            ebe_sema::item_tree::DefKind::SchemaNewtype(_)
+                            | ebe_sema::item_tree::DefKind::Api(_)
+                            | ebe_sema::item_tree::DefKind::OpenApiImport(_) => has_schemas = true,
+                            ebe_sema::item_tree::DefKind::Struct(s) if s.is_schema => has_schemas = true,
+                            ebe_sema::item_tree::DefKind::Enum(e) if e.is_schema => has_schemas = true,
+                            _ => {}
+                        }
                     }
                     trees.insert(f.clone(), items);
                 }
@@ -2144,23 +2196,27 @@ impl Session<'_> {
             let names_it = files.iter().any(|f| f.starts_with("src/") || f.starts_with("examples/"))
                 || ws.names_project.contains(pkg.split('/').next().unwrap_or(pkg));
             let own = names_it.then_some(self_name).flatten();
-            let pkg_deps = package_deps(pkg, &pkg_trees, &names, own);
+            let pkg_deps = package_deps(pkg, &pkg_trees, names, own);
             deps.insert(pkg.to_string(), pkg_deps.clone());
-            program_deps.insert(pkg.to_string(), package_deps(pkg, &program_trees, &names, own));
-            (pkg_deps, has_tests)
+            program_deps.insert(pkg.to_string(), package_deps(pkg, &program_trees, names, own));
+            (pkg_deps, has_tests, has_schemas)
         };
         if load_all_core {
-            for pkg in &names {
+            let snapshot: Vec<String> = names.iter().cloned().collect();
+            for pkg in &snapshot {
                 active_pkgs.insert(pkg.clone());
-                load_pkg(self, pkg, &mut trees, &mut deps, &mut program_deps);
+                let _ = load_pkg(self, pkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
             }
         } else {
             let mut any_tests = false;
-            for pkg in &names {
+            let snapshot: Vec<String> = names.iter().cloned().collect();
+            for pkg in &snapshot {
                 if always_active_package(pkg) || self.st.required_core.contains(pkg) {
                     active_pkgs.insert(pkg.clone());
-                    let (pkg_deps, has_tests) = load_pkg(self, pkg, &mut trees, &mut deps, &mut program_deps);
+                    let (pkg_deps, has_tests, has_schemas) =
+                        load_pkg(self, pkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
                     any_tests |= has_tests;
+                    any_schemas |= has_schemas;
                     for d in pkg_deps {
                         if ebe_sema::scope::is_core_package(&d) && !active_pkgs.contains(&d) {
                             core_queue.push(d);
@@ -2173,6 +2229,12 @@ impl Session<'_> {
                 && !active_pkgs.contains(ebe_sema::scope::TESTING)
             {
                 core_queue.push(ebe_sema::scope::TESTING.to_string());
+            }
+            if any_schemas
+                && names.contains(ebe_sema::scope::SCHEMA)
+                && !active_pkgs.contains(ebe_sema::scope::SCHEMA)
+            {
+                core_queue.push(ebe_sema::scope::SCHEMA.to_string());
             }
             // Transitively expand any imported optional `core/*` packages in parallel waves.
             while !core_queue.is_empty() {
@@ -2193,7 +2255,8 @@ impl Session<'_> {
                     .collect();
                 self.warm_syntax(&wave_paths);
                 for pkg in wave {
-                    let (pkg_deps, _) = load_pkg(self, &pkg, &mut trees, &mut deps, &mut program_deps);
+                    let (pkg_deps, _, _) =
+                        load_pkg(self, &pkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
                     for d in pkg_deps {
                         if ebe_sema::scope::is_core_package(&d) && !active_pkgs.contains(&d) {
                             core_queue.push(d);
@@ -2202,6 +2265,78 @@ impl Session<'_> {
                 }
             }
         }
+        // Discover file-level `openapi <alias> from "<path>";` imports and synthesize virtual packages.
+        let mut discovered_openapi: Vec<(String, String, FileId, String, String)> = Vec::new();
+        for (pkg, files) in &members {
+            for f in files {
+                let Some(items) = trees.get(f) else { continue };
+                let Some(fid) = self.file_id(f) else { continue };
+                for def in &items.tree.defs {
+                    if let ebe_sema::item_tree::DefKind::OpenApiImport(decl) = &def.kind {
+                        discovered_openapi.push((pkg.clone(), f.clone(), fid, def.name.clone(), decl.path.clone()));
+                    }
+                }
+            }
+        }
+        if !discovered_openapi.is_empty() {
+            if names.contains(ebe_sema::scope::SCHEMA) && !active_pkgs.contains(ebe_sema::scope::SCHEMA) {
+                active_pkgs.insert(ebe_sema::scope::SCHEMA.to_string());
+                let (sdeps, _, _) = load_pkg(
+                    self,
+                    ebe_sema::scope::SCHEMA,
+                    &members,
+                    &names,
+                    &mut trees,
+                    &mut deps,
+                    &mut program_deps,
+                );
+                for d in sdeps {
+                    if ebe_sema::scope::is_core_package(&d) && active_pkgs.insert(d.clone()) {
+                        let _ = load_pkg(self, &d, &members, &names, &mut trees, &mut deps, &mut program_deps);
+                    }
+                }
+            }
+            for (declaring_pkg, file_logical, fid, alias, rel_path) in discovered_openapi {
+                let base_abs = self
+                    .st
+                    .files
+                    .get(&file_logical)
+                    .map(|e| e.abs.clone())
+                    .unwrap_or_else(|| self.engine.root.clone());
+                let spec_path = openapi_provider::resolve_spec_path(&base_abs, &rel_path, false);
+                let vpkg = openapi_provider::virtual_pkg_name(&alias, &spec_path);
+                let vlogical = format!("src/{vpkg}/api.ebe");
+                if self.load_openapi_virtual(&vlogical, &spec_path, "Api").is_ok() {
+                    openapi_imports.insert((fid, alias), vpkg.clone());
+                    own_roots.insert(vpkg.clone());
+                    if names.insert(vpkg.clone()) {
+                        members.entry(vpkg.clone()).or_default().push(vlogical.clone());
+                        active_pkgs.insert(vpkg.clone());
+                        let _ = load_pkg(self, &vpkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
+                    }
+                    deps.entry(declaring_pkg.clone()).or_default().insert(vpkg.clone());
+                    if !workspace::is_test_file(&file_logical) {
+                        program_deps.entry(declaring_pkg).or_default().insert(vpkg);
+                    }
+                }
+            }
+        }
+        let visibility = |pkg: &str, files: &[String]| -> (String, BTreeSet<String>) {
+            let from_src = files.iter().any(|f| f.starts_with("src/"));
+            let owner = package_owner(pkg, &ws, from_src);
+            // an example sees the package as its users do: by its name, not its packages'
+            let example = ebe_sema::scope::example_root(pkg).is_some() && !from_src;
+            let mut roots: BTreeSet<String> = match owner {
+                None if example => dev_roots.clone(),
+                None => own_roots.clone(),
+                Some(name) => BTreeSet::from([name.to_string()]),
+            };
+            roots.insert(ebe_sema::scope::CORE.to_string());
+            if owner != Some(ebe_sema::scope::CORE) {
+                roots.extend(ws.direct_deps(owner));
+            }
+            (owner.unwrap_or_default().to_string(), roots)
+        };
 
         // topological order; an edge that closes a cycle is left out of it, and the cycle is
         // noted for the scope builder to report at each of its imports
@@ -2313,6 +2448,7 @@ impl Session<'_> {
             features: ebe_sema::cfg::Features,
             dev_roots: BTreeSet<String>,
             names_project: bool,
+            openapi_imports: BTreeMap<(FileId, String), String>,
         }
         for level in levels {
             let mut jobs: Vec<Job> = Vec::new();
@@ -2345,12 +2481,19 @@ impl Session<'_> {
                 fp.str(&pkg_dev_roots.iter().cloned().collect::<Vec<_>>().join(",")).bytes(&[u8::from(names_project)]);
                 let mut inputs: Vec<(FileId, Arc<ItemsResult>)> = Vec::new();
                 let mut test_files: BTreeSet<FileId> = BTreeSet::new();
+                let mut pkg_openapi_imports: BTreeMap<(FileId, String), String> = BTreeMap::new();
                 for f in files {
                     let (Some(id), Some(items)) = (self.file_id(f), trees.get(f)) else { continue };
                     fp.str(f).bytes(&id.0.to_le_bytes()).hash(&items.hash);
                     inputs.push((id, items.clone()));
                     if workspace::is_test_file(f) {
                         test_files.insert(id);
+                    }
+                    for ((ofid, alias), vpkg) in &openapi_imports {
+                        if *ofid == id {
+                            fp.str(alias).str(vpkg);
+                            pkg_openapi_imports.insert((*ofid, alias.clone()), vpkg.clone());
+                        }
                     }
                 }
                 jobs.push(Job {
@@ -2365,6 +2508,7 @@ impl Session<'_> {
                         features,
                         dev_roots: pkg_dev_roots,
                         names_project,
+                        openapi_imports: pkg_openapi_imports,
                     }),
                 });
             }
@@ -2428,6 +2572,7 @@ impl Session<'_> {
                         features: owned.features.clone(),
                         dev_roots: owned.dev_roots.clone(),
                         names_project: owned.names_project,
+                        openapi_imports: owned.openapi_imports.clone(),
                     };
                     let comp_start = Instant::now();
                     let ((scope, dependencies), tainted) = ice::tainted(|| {
@@ -2507,6 +2652,57 @@ impl Session<'_> {
             }
             conflicts
         };
+        // Two functions exported for C under one name, wherever they are: the linker would
+        // have one symbol for both. The packages of two different programs of the project
+        // (`[bin]`, the examples) are never linked together, so they may share a name.
+        let mut conflicts = conflicts;
+        let programs: Vec<String> = {
+            let (declared, _) = self.ws.manifest.declared_binaries();
+            declared.into_iter().filter(|b| !b.package.is_empty()).map(|b| format!("src/{}/", b.package)).collect()
+        };
+        let program_of = |logical: &str| -> Option<String> {
+            if let Some(rest) = logical.strip_prefix("examples/") {
+                let name = rest.split('/').next().unwrap_or(rest);
+                return Some(format!("examples/{}", name.strip_suffix(".ebe").unwrap_or(name)));
+            }
+            programs.iter().find(|prefix| logical.starts_with(prefix.as_str())).cloned()
+        };
+        let mut exported: BTreeMap<&str, Vec<(String, Span, FileId)>> = BTreeMap::new();
+        for scope in env.scopes() {
+            for sig in scope.fns.values() {
+                let Some(export) = &sig.export else { continue };
+                let Some(logical) = self.logical_of(sig.id.file).filter(|path| active_paths.binary_search(path).is_ok()) else {
+                    continue;
+                };
+                let span = scope.def_info.get(&sig.id).map_or((0, 0), |d| d.name_span);
+                exported.entry(export.as_str()).or_default().push((logical, span, sig.id.file));
+            }
+        }
+        for (name, mut places) in exported {
+            if places.len() < 2 {
+                continue;
+            }
+            places.sort();
+            for (index, (path, span, file)) in places.iter().enumerate().skip(1) {
+                let program = program_of(path);
+                // the first export before this one that a link can meet it in
+                let Some((other_path, other_span, _)) = places[..index].iter().find(|(other, _, _)| {
+                    let theirs = program_of(other);
+                    program.is_none() || theirs.is_none() || program == theirs
+                }) else {
+                    continue;
+                };
+                let diagnostic = if path == other_path {
+                    let mut d = FileDiagnostic::new(*span, Severity::Error, format!("`{name}` is exported twice"));
+                    d.notes.push((*other_span, "the other export of the name".to_string()));
+                    d
+                } else {
+                    let message = format!("`{name}` is exported twice: the other export is in `{other_path}`");
+                    FileDiagnostic::new(*span, Severity::Error, message)
+                };
+                conflicts.entry(*file).or_default().push(diagnostic);
+            }
+        }
         let packages =
             Arc::new(Packages { env: Arc::new(env), global: global.finish(), conflicts, active_paths });
         if self.persist {
@@ -2582,6 +2778,13 @@ impl Session<'_> {
             self.require_core(&self.package_of(logical));
         }
         let mut out: Vec<FileDiagnostic> = Vec::new();
+        // The functions that did not parse, each from its first syntax error to its end: what
+        // the checker says of that part follows from the syntax error, and would bury it.
+        // What it says of the code before the error stands, except in the same arm of a
+        // `match`; and a `match` with an arm that did not parse is not told which values it
+        // leaves out.
+        let mut unparsed: Vec<Span> = Vec::new();
+        let mut matches: Vec<Span> = Vec::new();
         if let Some(parsed) = self.parse(logical) {
             for e in &parsed.parse.errors {
                 out.push(FileDiagnostic::new(
@@ -2589,6 +2792,25 @@ impl Session<'_> {
                     Severity::Error,
                     e.message.clone(),
                 ));
+            }
+            if !parsed.failed && !parsed.parse.errors.is_empty() {
+                let root = parsed.parse.syntax();
+                for e in &parsed.parse.errors {
+                    let token = root.token_at_offset(e.range.start());
+                    let Some(token) = token.clone().right_biased().or_else(|| token.left_biased()) else { continue };
+                    let function = token.parent_ancestors().find(|n| n.kind() == ebe_syntax::SyntaxKind::FN);
+                    if let Some(function) = function {
+                        let end = function.text_range().end();
+                        unparsed.push((e.range.start().into(), end.into()));
+                        let inner = token.parent_ancestors().take_while(|n| n.kind() != ebe_syntax::SyntaxKind::FN);
+                        let inner = inner.filter(|n| n.kind() == ebe_syntax::SyntaxKind::MATCH_EXPR);
+                        matches.extend(inner.map(|n| (n.text_range().start().into(), n.text_range().end().into())));
+                        let arm = token.parent_ancestors().find(|n| n.kind() == ebe_syntax::SyntaxKind::MATCH_ARM);
+                        if let Some(arm) = arm.filter(|arm| arm.text_range().start() >= function.text_range().start()) {
+                            unparsed.push((arm.text_range().start().into(), end.into()));
+                        }
+                    }
+                }
             }
         }
         let packages = self.packages();
@@ -2604,7 +2826,12 @@ impl Session<'_> {
             out.extend(conflicts.iter().cloned());
         }
         if let Some((checked, _)) = self.checked(logical) {
-            out.extend(checked.diagnostics.iter().cloned().map(Into::into));
+            let inside = |d: &FileDiagnostic| {
+                unparsed.iter().any(|(start, end)| *start <= d.span.0 && d.span.0 < *end)
+                    || (d.message.starts_with("non-exhaustive patterns")
+                        && matches.iter().any(|(start, end)| *start <= d.span.0 && d.span.0 < *end))
+            };
+            out.extend(checked.diagnostics.iter().cloned().map(Into::into).filter(|d| !inside(d)));
         }
         if self.overlay(logical).is_none()
             && let Some(error) = self.st.files.get(logical).and_then(|file| file.error.as_ref())
@@ -2629,5 +2856,112 @@ impl Session<'_> {
             out.insert(path.clone(), self.file_diagnostics(path));
         }
         out
+    }
+
+    /// Synthesize and register an in-memory Ebe file from an external OpenAPI 3.1 spec.
+    fn load_openapi_virtual(&mut self, logical: &str, spec_path: &Path, api_name: &str) -> Result<FileId, String> {
+        // Track the spec file in `engine.includes` so the daemon's watcher invalidates on edit.
+        let _ = self.engine.includes.read(spec_path, &spec_path.to_string_lossy());
+        let loaded = openapi_provider::load_spec(&self.engine.cache, spec_path, api_name)?;
+        if let Some(entry) = loaded.pending_entry
+            && self.persist
+        {
+            self.st.pending.push(entry);
+        }
+        let text: Arc<str> = Arc::from(loaded.synthesized.source);
+        let hash = ebe_cache::hash(text.as_bytes());
+        let stamp = workspace::file_stamp(spec_path).ok();
+        let id = if let Some(existing) = self.st.files.get(logical) {
+            existing.id
+        } else {
+            let taken: std::collections::HashSet<u32> = self.st.files.values().map(|e| e.id.0).collect();
+            FileId(workspace::stable_file_id(logical, |candidate| taken.contains(&candidate)))
+        };
+        self.st.files.insert(
+            logical.to_string(),
+            FileEntry {
+                id,
+                abs: spec_path.to_path_buf(),
+                stamp,
+                error: None,
+                hash,
+                text: Some(text),
+            },
+        );
+        self.st.openapi_origins.insert(
+            id,
+            openapi_provider::OpenApiOrigin {
+                spec_path: spec_path.to_path_buf(),
+                source_map: loaded.synthesized.source_map,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Map a synthesized OpenAPI file + byte offset back to `(spec_path, spec_span)` for LSP go-to-def.
+    pub fn openapi_origin(&self, file: FileId, offset: u32) -> Option<(PathBuf, Span)> {
+        let origin = self.st.openapi_origins.get(&file)?;
+        let span = origin.source_map.lookup(offset).unwrap_or((0, 0));
+        Some((origin.spec_path.clone(), span))
+    }
+
+    /// Export a resolved `api` contract from the workspace as OpenAPI 3.1.0 JSON or YAML.
+    pub fn emit_openapi(&mut self, api_name: Option<&str>, yaml: bool) -> Result<String, String> {
+        let packages = self.packages();
+        let env = &packages.env;
+        let apis = env.all_apis();
+        let chosen = match api_name {
+            Some(wanted) => apis
+                .into_iter()
+                .find(|a| a.name == wanted || format!("{}::{}", a.package.replace('/', "::"), a.name) == wanted)
+                .ok_or_else(|| format!("no `api` contract named `{wanted}` found in workspace"))?,
+            None => match apis.as_slice() {
+                [] => return Err("no `api` contract declarations found in workspace".to_string()),
+                [only] => *only,
+                many => {
+                    let names: Vec<&str> = many.iter().map(|a| a.name.as_str()).collect();
+                    return Err(format!(
+                        "multiple `api` contracts found ({}); specify one by name",
+                        names.join(", ")
+                    ));
+                }
+            },
+        };
+        let doc = ebe_sema::schema_check::export_api_doc(env, chosen.id)
+            .ok_or_else(|| format!("failed to export OpenAPI document for `{}`", chosen.name))?;
+        Ok(if yaml {
+            ebe_openapi::emit_yaml(&doc)
+        } else {
+            ebe_openapi::emit_json(&doc)
+        })
+    }
+
+    /// Compare an existing OpenAPI spec file against either another spec file or an Ebe `api` contract.
+    pub fn diff_openapi(&mut self, old_spec: &Path, new_target: &str) -> Result<ebe_openapi::DiffReport, String> {
+        let old_src = std::fs::read_to_string(old_spec)
+            .map_err(|e| format!("could not read `{}`: {e}", old_spec.display()))?;
+        let old_doc = ebe_openapi::parse_openapi(&old_src)
+            .map_err(|e| format!("invalid OpenAPI spec `{}`: {}", old_spec.display(), e.message))?
+            .doc;
+
+        let new_path = Path::new(new_target);
+        let new_doc = if new_path.exists() && new_path.is_file() {
+            let src = std::fs::read_to_string(new_path)
+                .map_err(|e| format!("could not read `{}`: {e}", new_path.display()))?;
+            ebe_openapi::parse_openapi(&src)
+                .map_err(|e| format!("invalid OpenAPI spec `{}`: {}", new_path.display(), e.message))?
+                .doc
+        } else {
+            let packages = self.packages();
+            let env = &packages.env;
+            let chosen = env
+                .all_apis()
+                .into_iter()
+                .find(|a| a.name == new_target)
+                .ok_or_else(|| format!("neither a file nor an `api` named `{new_target}` was found"))?;
+            ebe_sema::schema_check::export_api_doc(env, chosen.id)
+                .ok_or_else(|| format!("failed to export OpenAPI document for `{new_target}`"))?
+        };
+        Ok(ebe_openapi::diff_docs(&old_doc, &new_doc))
     }
 }

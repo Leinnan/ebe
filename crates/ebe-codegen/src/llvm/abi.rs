@@ -9,6 +9,7 @@ use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionTy
 use super::Unit;
 use crate::Layout;
 use crate::cabi::{self, ArgAbi, CTarget, CTy, Leaf, RetAbi};
+use crate::layout::Flatten;
 
 #[derive(Clone, Copy)]
 pub(super) struct Piece<'cx> {

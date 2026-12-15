@@ -1,17 +1,18 @@
-//! An image of everything around made ready to light a scene, on the GPU:
-//! [EnvironmentFilter].
+//! Prefiltering of environment images for image-based lighting, on the GPU: [EnvironmentFilter].
 //!
-//! A smooth ball mirrors the image as it is; a rough one mirrors all of it that lies
-//! around the mirror's direction, the more the rougher, and a surface that scatters
-//! gathers the light of half of it. An [Environment] holds those answers ready, in the
-//! levels of one cube texture. [Environment::from_faces] makes the levels by halving,
-//! which blurs every level the same square way and takes the soft light from a few
-//! texels on the CPU. The filter here draws them instead: each level blurred as a surface
-//! of its roughness mirrors (the GGX lobe, a few dozen directions a texel, read from
-//! levels small enough that none of them sparkles), and one small level that holds the
-//! light a rough surface gathers from every side. It only draws, so it is as good for an
-//! image the GPU made a moment ago (a sky that changes with the hour, what a camera in
-//! the middle of a room sees) as for a file, and nothing waits for it.
+//! A smooth surface mirrors the environment sharply. A rougher one blurs the reflection over a
+//! wider lobe, and a diffuse surface gathers light from the whole hemisphere it faces. An
+//! [Environment] stores these results precomputed in the mip levels of one cube texture.
+//!
+//! [Environment::from_faces] creates the levels by downsampling, which is only a rough
+//! approximation, and computes the diffuse light from a few texels on the CPU. The filter here
+//! renders the levels instead. It convolves the image with the GGX lobe for the roughness of each
+//! level, with 64 samples per texel read from mip levels small enough to avoid sparkles. One small
+//! level holds the diffuse light.
+//!
+//! The filter runs entirely on the GPU and never waits for it. It therefore also works for images
+//! the GPU has just drawn, such as a sky that changes with the time of day or a reflection probe
+//! captured in a room.
 //!
 //! ```ebe no_run
 //! # use core::fs;
@@ -35,8 +36,8 @@ const FILTER_STRIDE: u32 = 256;
 // the passes' values of one call: the copy's, then a level's each
 const FILTER_SLOTS: u32 = 14;
 
-/// What makes an [Environment] of an image of everything around by drawing: made once,
-/// before the first frame, and used for as many images as there are.
+/// Creates an [Environment] from an image of the surroundings by filtering it on the GPU. Create
+/// one filter before the first frame and use it for any number of images.
 pub struct EnvironmentFilter {
     cube_layout: BindLayout,
     flat_layout: BindLayout,
@@ -58,7 +59,7 @@ fn filtered_side(size: u32) -> u32 {
 }
 
 impl EnvironmentFilter {
-    /// A filter whose shaders are put together in `library`, which gets the module
+    /// Creates a filter. Its shaders are compiled through `library`, to which this adds the module
     /// `environment_filter`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<EnvironmentFilter, Error> {
         let cube_layout = gpu.bind_layout("environment filter", [LayoutEntry::dynamic_uniform(0, gpu::FRAGMENT), LayoutEntry::texture_of(1, 2, TextureKind::Cube)].as_slice());
@@ -114,12 +115,13 @@ impl EnvironmentFilter {
         gpu.texture(&TextureDesc { label, kind: TextureKind::Cube, layers: 6, mips: gpu::mip_count(side, side), ..TextureDesc::target(side, side, Format::Rgba16Float) })
     }
 
-    /// The environment of a cube texture, its colours as a shader reads them in linear
-    /// light: any format that is filtered, with or without levels. It is drawn into a
-    /// cube of half floats about `size` texels on a side (a power of two, 16 to 2048),
-    /// which is the environment's. The image may be one the GPU has just drawn: nothing
-    /// is read back, so [Environment::sh] is all zeros and the soft light is one of the
-    /// texture's levels ([Environment::soft_level]).
+    /// Creates an environment from a cube texture that shaders read as linear color. The texture
+    /// may have any filterable format, with or without mip levels.
+    ///
+    /// The result is a cube of half floats of about `size` texels per side (a power of two, 16 to
+    /// 2048). `image` may be a texture the GPU has just drawn. Nothing is read back to the CPU, so
+    /// [Environment::sh] is all zeros and one of the texture's mip levels holds the diffuse light
+    /// ([Environment::soft_level]).
     pub fn of_cube(&self, gpu: &Gpu, label: str, image: &Texture, size: u32) -> Environment {
         let side = filtered_side(size);
         let work = self.cube(gpu, "environment read", side);
@@ -127,27 +129,31 @@ impl EnvironmentFilter {
         self.filtered(gpu, label, &work)
     }
 
-    /// Draws the environment of a cube texture, as [EnvironmentFilter::of_cube] makes
-    /// one, into six layers of `into` from `first_layer`: a cube or an array of cubes of
-    /// half floats that is drawn to, a power of two from 16 on a side, with every level.
-    /// The levels before the one of four texels on a side are for rougher and rougher
-    /// surfaces, and that one holds the soft light. With `mirrored` each side of `image`
-    /// has left and right the other way round from a cube texture's, as a camera in the
-    /// middle of the cube sees it.
+    /// Filters a cube texture like [EnvironmentFilter::of_cube] and writes the result to six layers
+    /// of `into`, starting at `first_layer`.
+    ///
+    /// `into` is a cube or cube array render target of half floats. Its side is a power of two, at
+    /// least 16, and it has a full mip chain. The level of 4 by 4 texels holds the diffuse light,
+    /// and the levels before it are for increasing roughness. Set `mirrored` if the faces of
+    /// `image` are flipped horizontally compared with a cube texture, as when a camera at the
+    /// center drew them.
     pub fn draw_into(&self, gpu: &Gpu, image: &Texture, mirrored: bool, into: &Texture, first_layer: u32) {
         let work = self.cube(gpu, "environment read", into.width());
         self.read_cube(gpu, image, mirrored, &work);
         self.blur_into(gpu, &work, into, first_layer);
     }
 
-    /// Gathers the light of a cube texture, from every side, into three texels of one
-    /// slice of a block of half floats: `into` is one level of the block, and the texels
-    /// are in column `x` of its slice `slice`, the red's in row `y`, the green's `high`
-    /// rows under it and the blue's `high` under that. A texel holds how much light there
-    /// is, the same from every side, and which way most of it comes from: what
-    /// [IrradianceVolume] keeps at each of its places. `image` is a cube of half floats
-    /// of a power of two from 8 on a side with every level, whose levels this makes; with
-    /// `mirrored` its sides are as a camera saw them ([EnvironmentFilter::draw_into]).
+    /// Integrates the light of a cube texture over all directions and writes the result to three
+    /// texels of `into`: the data that an [IrradianceVolume] stores for each probe.
+    ///
+    /// Each texel belongs to one color channel and holds its average light and the main direction
+    /// the light comes from. `into` is one mip level of a 3D texture of half floats. The texels are
+    /// in slice `slice` and column `x`: red in row `y`, green `high` rows below it, and blue `high`
+    /// rows below that.
+    ///
+    /// `image` is a cube of half floats whose side is a power of two, at least 8, with a full mip
+    /// chain. This function generates the mip levels. `mirrored` has the same meaning as in
+    /// [EnvironmentFilter::draw_into].
     pub fn gather_into(&self, gpu: &Gpu, image: &Texture, mirrored: bool, into: &TextureView, slice: u32, x: u32, y: u32, high: u32) {
         gpu.generate_mips(image);
         // read from the level of eight texels on a side: 384 directions
@@ -197,13 +203,13 @@ impl EnvironmentFilter {
         gpu.submit(encoder);
     }
 
-    /// The environment of an image of everything around laid out flat, twice as wide as
-    /// high: across it once around the horizon, with what is ahead (-Z) a quarter of the
-    /// way across, what is to the right (+X) in the middle and what is behind (+Z) three
-    /// quarters across, and from straight up at the top to straight down at the bottom;
-    /// colours as a shader reads them in linear light.
-    /// With levels (as [HdrImage::texture] makes it) a big image does not sparkle in a
-    /// small cube. Otherwise as [EnvironmentFilter::of_cube].
+    /// Creates an environment from a panorama: an equirectangular image, twice as wide as high,
+    /// that shaders read as linear color.
+    ///
+    /// The width goes once around the horizon: -Z is at one quarter, +X in the middle, and +Z at
+    /// three quarters. The top row is straight up and the bottom row straight down. Give a large
+    /// image mip levels (as [HdrImage::texture] does) to avoid sparkles in a small cube. Otherwise
+    /// this works like [EnvironmentFilter::of_cube].
     pub fn of_panorama(&self, gpu: &Gpu, label: str, panorama: &Texture, size: u32) -> Environment {
         let side = filtered_side(size);
         let work = self.cube(gpu, "environment read", side);
@@ -228,8 +234,8 @@ impl EnvironmentFilter {
         self.filtered(gpu, label, &work)
     }
 
-    /// The environment of a Radiance picture of everything around ([decode_hdr]), as
-    /// [EnvironmentFilter::of_panorama] makes it.
+    /// Creates an environment from a Radiance HDR panorama ([decode_hdr]), like
+    /// [EnvironmentFilter::of_panorama].
     pub fn of_hdr(&self, gpu: &Gpu, label: str, image: &HdrImage, size: u32) -> Environment {
         let panorama = image.texture(gpu, label);
         self.of_panorama(gpu, label, &panorama, size)
@@ -274,9 +280,8 @@ impl EnvironmentFilter {
     }
 }
 
-/// The module `environment_filter`: a face of a cube drawn from an image of everything
-/// around, as it is, blurred as a rough surface mirrors it, or as the light a surface
-/// that scatters gathers from it.
+/// The shader module `environment_filter`. It draws a cube face from an environment image in one of
+/// three ways: unfiltered, prefiltered for a roughness, or convolved for diffuse light.
 pub const ENVIRONMENT_FILTER_WGSL: str = "
 struct Blur {
     // what is drawn (w): 0 the image as it is, read from its level x, each side with left

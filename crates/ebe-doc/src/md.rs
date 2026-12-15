@@ -49,7 +49,7 @@ pub fn render_markdown(docs: &Docs) -> (Vec<Page>, Vec<String>) {
             pages.push(Page { contents: writer.type_page(package, item, &file), path: file });
         }
     }
-    (pages, linker.take_warnings())
+    (pages, linker.take_warnings(docs))
 }
 
 /// The Markdown of what `query` names: a package (`core::http`), a type (`core::Vec`, or

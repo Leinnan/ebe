@@ -1,0 +1,130 @@
+//! The 3D renderer: draws lists of meshes with materials from a camera, lit by the sun,
+//! point and spot lights, the sky and an environment map, with shadows and fog.
+//!
+//! Materials use physically based rendering (PBR): surfaces have a base color, a metalness
+//! and a roughness, and reflect light the way real materials do. Start with these items:
+//!
+//! - [Renderer]: owns the material kinds and their pipelines, creates materials, and
+//!   draws. One game has one renderer.
+//! - [MeshBuilder] and [Mesh]: build vertices and triangles in code, then upload them to
+//!   the GPU. [Model] loads meshes, materials and a skeleton from a glTF file.
+//! - [MaterialDesc] and [Pbr]: a material, as a material kind with its parameters and
+//!   textures. [Renderer::pbr_material] creates a PBR material from a color.
+//! - [DrawList]: the meshes a frame draws, each with a material and a transform.
+//! - [Camera] and [View]: where the scene is seen from, and its projection onto a viewport.
+//! - [Lighting]: the sun, point lights, spot lights, area lights, the sky, fog and shadow
+//!   settings for a frame.
+//! - [Renderer::render_view]: draws a whole view of a lit scene, including its shadow maps,
+//!   and returns the targets it drew into ([SceneTargets]).
+//!
+//! ```ebe no_run
+//! # use core::math3d::{Mat4, Vec3};
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::shader::Library;
+//! # use gfx_core::Color;
+//! let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! let mut library = Library::new();
+//! let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! let mut builder = MeshBuilder::new();
+//! builder.cuboid(Vec3::ZERO, Vec3::ONE);
+//! let cube = builder.build(app.gpu(), "cube");
+//! let red = renderer.pbr_material(app.gpu(), &Pbr::new(Color::rgb(200, 40, 40)).with_metal(0.0, 0.5));
+//! let camera = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
+//! let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! let mut graph = FrameGraph::new();
+//! let mut list = DrawList::new();
+//! loop {
+//!     let frame = match app.frame() {
+//!         Some(frame) => frame,
+//!         None => break,
+//!     };
+//!     graph.begin();
+//!     renderer.begin(app.gpu(), frame.time as f32);
+//!     list.clear();
+//!     list.draw(&cube, &red, Mat4::IDENTITY);
+//!     let view = camera.seen_in(Viewport::new(frame.width(), frame.height()));
+//!     let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//!     // .. Post::apply in ebegine::post turns scene.color into the image on the screen ..
+//!     app.finish(frame);
+//! }
+//! ```
+//!
+//! # Render passes and the frame graph
+//!
+//! A game can draw with the renderer in two ways:
+//!
+//! - In its own render passes, with [Renderer::set_lighting], [Renderer::draw_shadows],
+//!   [Renderer::draw_solid], [Renderer::draw_sky] and [Renderer::draw_blended]. This mixes
+//!   well with the game's own drawing, and it is all that a device of the Baseline tier
+//!   supports.
+//! - With [Renderer::render_view], which owns the render passes and the targets of a view.
+//!   On the High tier it adds a depth prepass (a pass that writes only depth, normals and
+//!   motion vectors before the color pass), so that each pixel is shaded once.
+//!
+//! A [FrameGraph] (a render graph) keeps the render targets of a frame by name, creates
+//! them again when the window size changes, and names and times the render passes.
+//!
+//! # Materials
+//!
+//! A material kind is a WGSL module with a `fn surface(in: SurfaceIn) -> Surface`,
+//! registered once with [Renderer::kind]. The built-in kinds are `unlit` and `pbr`
+//! ([Renderer::unlit], [Renderer::pbr]). A material's [Queue] sets how it blends with what
+//! is already drawn: opaque, alpha-tested (masked), additive or transparent. Each kind is
+//! compiled into several shader variants ([Variant]), for example for shadow maps or
+//! skinned meshes. [Renderer::prepare] compiles them between frames.
+//!
+//! # Lighting and shadows
+//!
+//! The sun casts cascaded shadow maps, which split the view into up to [MAX_CASCADES]
+//! slices by distance. Point lights and spot lights cast shadows too. On the Baseline tier
+//! each pixel loops over every light, so at most [MAX_POINT_LIGHTS] point lights and
+//! [MAX_SPOT_LIGHTS] spot lights light a scene. On the High tier, clustered lighting sorts
+//! lights into the 3D cells of the view that they reach, so hundreds of lights can light a
+//! scene at once.
+//!
+//! An [Environment] holds the light of the surroundings, taken from an image. It stores
+//! diffuse light as spherical harmonics, and reflections as a cube map with prefiltered
+//! mipmaps: sharp for smooth surfaces and blurred for rough ones.
+//!
+//! On the High tier, a view drawn after a depth prepass can add these effects
+//! ([SceneSettings]):
+//!
+//! - Ambient occlusion ([Occlusion]): darkens ambient light in corners and creases, where
+//!   nearby geometry blocks it.
+//! - Screen-space reflections ([Reflections]): smooth surfaces reflect what the previous
+//!   frame shows.
+//! - Screen-space global illumination ([Bounce]): lit surfaces bounce light onto their
+//!   neighbors.
+//!
+//! Other lighting features include reflection probes ([Probe]), irradiance volumes
+//! ([IrradianceVolume]) baked over several frames ([Baker]), volumetric fog ([Mist]), a
+//! physically based sky ([Atmosphere]), clouds and stars ([CloudSettings]) and decals
+//! ([Decal]).
+//!
+//! # Models and animation
+//!
+//! [Model::from_glb] loads a glTF model. [Model::draw_posed] draws it skinned to a pose
+//! from [ebegine::anim], whose types this package also exports. [DrawList::draw_morphed]
+//! draws morph targets.
+//!
+//! # Many objects
+//!
+//! - Instancing: [DrawList::draw_instances] draws many copies of one mesh in one draw call,
+//!   each with a transform, a tint and four custom numbers ([Instance]).
+//! - Crowds: [DrawList::draw_crowd] draws many copies of a small mesh, such as blades of
+//!   grass, which the kind places in its vertex shader.
+//! - Levels of detail (LOD): [MeshLods] builds simpler copies of a mesh with meshoptimizer,
+//!   and the renderer picks one per instance by its size on the screen.
+//! - GPU culling ([SceneSettings::gpu_culling]): on the High tier, a compute pass tests
+//!   instances against the view and draws the visible ones with indirect draws.
+//! - Texture streaming ([StreamedTexture]): loads only the mip levels that drawing needs,
+//!   within a memory budget.
+//!
+//! # Particles and quads
+//!
+//! - [QuadBatch]: many textured quads as one mesh, such as tile map floors, billboards and
+//!   particles that face the camera.
+//! - [Emitter] and [Particles]: particles simulated on the CPU from settings, drawn as
+//!   camera-facing quads. [Particles::add_snow] adds falling snow.
+//! - [Specks]: bursts of sparks, dust and embers that the game spawns and controls.
+//! - [GpuParticles]: particles simulated on the GPU, many more than the CPU can move.

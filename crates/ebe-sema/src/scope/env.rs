@@ -502,6 +502,33 @@ impl Env {
         let id = self.named(REFLECT, name, false)?;
         self.fn_sig(id).map(|_| id)
     }
+    /// A type of `core::schema`, the package for first-class OpenAPI schema types.
+    pub fn schema_type(&self, name: &str) -> Option<DefId> {
+        self.named(SCHEMA, name, true)
+    }
+    /// A function of `core::schema`.
+    pub fn schema_fn(&self, name: &str) -> Option<DefId> {
+        let id = self.named(SCHEMA, name, false)?;
+        self.fn_sig(id).map(|_| id)
+    }
+    /// Resolved `api` contract definition, if `id` is an `api` item.
+    pub fn api(&self, id: DefId) -> Option<&ApiDef> {
+        read(|| Read::Adt(id));
+        self.file_scope(id.file)?.apis.get(&id)
+    }
+    /// All resolved `api` contracts across loaded workspace packages (excluding `core`).
+    pub fn all_apis(&self) -> Vec<&ApiDef> {
+        let mut out = Vec::new();
+        for (pkg, scope) in &self.scopes {
+            if is_core_package(pkg) {
+                continue;
+            }
+            for api in scope.apis.values() {
+                out.push(api);
+            }
+        }
+        out
+    }
     pub fn method(&self, adt: DefId, name: &str) -> Option<DefId> {
         read(|| Read::Method(adt, name.to_string()));
         self.file_scope(adt.file)?.methods.get(&adt)?.get(name).copied()
@@ -537,6 +564,12 @@ impl Env {
     pub(crate) fn import(&self, file: FileId, name: &str) -> Option<&Import> {
         read(|| Read::Import(file, name.to_string()));
         self.file_scope(file)?.imports.get(&file)?.get(name)
+    }
+
+    /// The path of every package there is, read or not: `shapes`, `core/io`, and the empty
+    /// path of the project's root package. For listing what a `use` can name.
+    pub fn package_names(&self) -> impl Iterator<Item = &str> {
+        self.packages.iter().map(String::as_str)
     }
 
     pub(super) fn has_package(&self, pkg: &str) -> bool {

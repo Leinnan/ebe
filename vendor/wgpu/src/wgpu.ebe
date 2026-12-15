@@ -1,8 +1,27 @@
-//! WebGPU: one graphics API over Vulkan, Metal, Direct3D 12 and OpenGL on the desktop
-//! (through [wgpu](https://wgpu.rs)) and over the browser's own WebGPU in a page.
+//! Draws and computes with the GPU through WebGPU, one graphics API for the desktop, phones
+//! and the browser.
 //!
-//! The package has no window: `vendor/wgpu_sdl3` makes a surface of an SDL window, and a
-//! program can draw into textures without one.
+//! The package wraps two implementations of WebGPU's C API (`webgpu.h`):
+//!
+//! - On the desktop and on phones, wgpu 29.0.1 ([wgpu.rs](https://wgpu.rs)) through its C
+//!   library wgpu-native 29.0.1.1. wgpu runs over Vulkan, Metal, Direct3D 12 and OpenGL.
+//!   Cargo builds it from Rust source the first time a project that uses the package is
+//!   built.
+//! - In the browser, the browser's own WebGPU through emdawnwebgpu v20261202.174758, which
+//!   is part of Dawn.
+//!
+//! The package has no window. `wgpu_sdl3` makes a surface from an SDL3 window, and a program
+//! can draw into textures without one.
+//!
+//! Start with these:
+//!
+//! - [Instance] finds an [Adapter] ([Instance::request_adapter]), which makes a [Device] and
+//!   its [Queue] ([Adapter::request_device]).
+//! - The device makes [Buffer]s, [Texture]s, [Sampler]s, [ShaderModule]s (in WGSL),
+//!   [BindGroup]s and pipelines.
+//! - [CommandEncoder] records [RenderPass]es and [ComputePass]es into a [CommandBuffer] for
+//!   the queue.
+//! - [Device::take_errors] returns the validation errors since the last call.
 //!
 //! ```ebe no_run
 //! let instance = wgpu::Instance::new();
@@ -11,45 +30,56 @@
 //! let queue = device.queue();
 //! ```
 //!
-//! The types are named as in Rust's wgpu and in WebGPU itself: an [Instance] finds an
-//! [Adapter], which makes a [Device] with its [Queue]; the device makes [Buffer]s,
-//! [Texture]s, [Sampler]s, [ShaderModule]s (WGSL), [BindGroup]s and pipelines; a
-//! [CommandEncoder] records [RenderPass]es and [ComputePass]es into a [CommandBuffer] for the
-//! queue. Each of these holds an object of the C library and gives it back when it is
-//! dropped; `clone()` makes another holder of the same object.
+//! ## Objects and descriptors
 //!
-//! A descriptor is a plain struct with a `new` that sets WebGPU's defaults, so a program
-//! names what it changes: `TextureDescriptor { mip_level_count: 4, ..TextureDescriptor::new(256, 256, format, usage) }`.
-//! A reference or a slice in a descriptor is read during the call it is passed to and not
-//! kept.
+//! The types are named as in Rust's wgpu and in WebGPU itself. Each object holds an object
+//! of the C library and releases it when dropped. `clone()` makes another holder of the same
+//! object.
 //!
-//! WebGPU answers some requests later. Here [Instance::request_adapter],
+//! A descriptor is a plain struct with a `new` function that sets WebGPU's defaults, so a
+//! program names only what it changes. A reference or a slice in a descriptor is read during
+//! the call it is passed to, and not kept.
+//!
+//! ```ebe
+//! let usage = wgpu::TEXTURE_USAGE_TEXTURE_BINDING;
+//! let base = wgpu::TextureDescriptor::new(256, 256, wgpu::TextureFormat::RGBA8Unorm, usage);
+//! let descriptor = wgpu::TextureDescriptor { mip_level_count: 4, ..base };
+//! descriptor.sample_count   // => 1
+//! ```
+//!
+//! ## Waiting and errors
+//!
+//! WebGPU answers some requests later. [Instance::request_adapter],
 //! [Adapter::request_device], [Device::pop_error_scope] and [Buffer::map] wait for the
-//! answer; in a browser they wait by letting the page's events run, which only a program's
-//! main thread can do.
+//! answer. In a browser they wait by letting the page's events run, which only the main
+//! thread of a program can do.
 //!
-//! A mistake in a call (a validation error) does not stop the program: the device keeps
-//! it, prints it to the standard error, and [Device::take_errors] gives what has come.
-//! [Device::create_shader_module] and the two pipeline constructors return the error
+//! A validation error (an invalid call) does not stop the program. The device keeps the
+//! error and prints it to standard error, and [Device::take_errors] returns the errors so
+//! far. [Device::create_shader_module] and the two pipeline constructors return the error
 //! instead, with the compiler's message.
 //!
-//! [wgpu::sys] is the C API as it is, for what is not wrapped here (render bundles,
-//! wgpu's own extensions); every holder gives its C object with `raw()`. The enumerations
-//! ([wgpu::TextureFormat]) and the constants ([wgpu::BUFFER_USAGE_VERTEX]) of this package
-//! are generated from the same headers. A struct of `sys` has an `init()` that sets the
-//! header's defaults, so a descriptor names only what it changes:
+//! ## The C API
+//!
+//! [wgpu::sys] is the C API under its C names, for what this package does not wrap (render
+//! bundles and wgpu's own extensions). Every object returns its C object with `raw()`. The
+//! enumerations ([wgpu::TextureFormat]) and constants ([wgpu::BUFFER_USAGE_VERTEX]) of this
+//! package are generated from the same headers. Each struct of `sys` has an `init()` that
+//! sets the header's defaults:
 //!
 //! ```ebe
 //! use wgpu::sys;
 //!
-//! let descriptor = sys::WGPUBufferDescriptor { size: 256, usage: wgpu::BUFFER_USAGE_VERTEX, ..sys::WGPUBufferDescriptor::init() };
+//! let usage = wgpu::BUFFER_USAGE_VERTEX;
+//! let defaults = sys::WGPUBufferDescriptor::init();
+//! let descriptor = sys::WGPUBufferDescriptor { size: 256, usage, ..defaults };
 //! descriptor.mappedAtCreation           // => 0
 //! ```
 
 use core::{alloc, dealloc};
 use wgpu::sys;
 
-/// What a request or a call could not do. Each carries the library's own message.
+/// The error of a failed request or call. Each variant carries the library's message.
 pub enum Error {
     /// No adapter fits the request. In a browser: it has no WebGPU, or has it turned off.
     NoAdapter(String),
@@ -99,7 +129,7 @@ impl Error {
     }
 }
 
-/// A colour of four numbers, each usually from 0 to 1: what a pass clears to, the blend
+/// A color of four numbers, each usually from 0 to 1: what a pass clears to, the blend
 /// constant.
 #[copy]
 pub struct Color {
@@ -114,7 +144,7 @@ pub struct Color {
 }
 
 impl Color {
-    /// A colour of its four parts.
+    /// A color of its four parts.
     pub fn new(r: f64, g: f64, b: f64, a: f64) -> Color {
         Color { r, g, b, a }
     }
@@ -147,7 +177,7 @@ pub struct Extent3d {
     pub width: u32,
     /// How many texels high.
     pub height: u32,
-    /// How many texels deep, for a 3D texture; how many layers, for another.
+    /// The depth in texels of a 3D texture, or the number of layers of any other texture.
     pub depth_or_array_layers: u32,
 }
 
@@ -175,7 +205,7 @@ pub struct Origin3d {
     pub x: u32,
     /// Texels from the top.
     pub y: u32,
-    /// Texels from the front of a 3D texture; the layer of another.
+    /// The depth offset in texels for a 3D texture, or the layer index for any other texture.
     pub z: u32,
 }
 
@@ -207,9 +237,9 @@ pub fn bytes_of_one<T>(item: &T) -> [u8] {
     unchecked { slice_from_raw(item as *T as *u8, size_of::<T>()) }
 }
 
-/// Shows what the library itself logs at this level and above on the standard error:
-/// the reason a surface or an adapter was refused is often only there. The desktop only;
-/// a browser logs to its console.
+/// Writes wgpu's log messages of this level and above to standard error. The log often holds the
+/// only explanation of why a surface or an adapter was refused. Not available in browsers, which
+/// log to their console.
 #[cfg(not(arch = "wasm32"))]
 pub fn set_log_level(level: LogLevel) {
     unchecked {
@@ -230,7 +260,7 @@ fn on_log(level: i32, message: sys::WGPUStringView, _data: *u8) {
     eprintln("wgpu {}: {}", name, text(message));
 }
 
-/// The version of wgpu-native as one number, `0x1D000101` for 29.0.1.1. The desktop only.
+/// The version of wgpu-native as one number, `0x1D000101` for 29.0.1.1. Not available in browsers.
 #[cfg(not(arch = "wasm32"))]
 pub fn version() -> u32 {
     unchecked { sys::wgpuGetVersion() }
@@ -286,7 +316,7 @@ fn pending() -> *Pending {
     }
 }
 
-/// What every callback does with its answer.
+/// Stores the result that a callback received in its [Pending] record and marks it as done.
 fn answered(at: *u8, status: i32, kind: i32, handle: *u8, message: sys::WGPUStringView) {
     unchecked {
         let at = at as *Pending;
@@ -298,8 +328,8 @@ fn answered(at: *u8, status: i32, kind: i32, handle: *u8, message: sys::WGPUStri
     }
 }
 
-/// How many times [settle] lets the library work before it gives up. On the desktop a turn
-/// waits for the device's work; in a browser it is a millisecond or a few.
+/// The number of times [settle] polls the library before it stops waiting. Outside a browser a poll
+/// waits for the device's work. In a browser it sleeps for about a millisecond.
 const TURNS: u32 = 20000;
 
 /// Waits for an answer and takes it. `None` when it has not come: its room is then left

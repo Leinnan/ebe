@@ -4,10 +4,10 @@
 
 use core::thread::Pool;
 
-/// What a row callback of a parallel query ([Query::par_for_each], [Schedule::add_par]) can
-/// do besides its row: read components it declared and resources, and queue changes and
-/// messages. The changes are made at the next [World::apply_deferred], in the order of
-/// the rows that asked for them.
+/// The access that the row callback of a parallel query has to the world ([Query::par_for_each],
+/// [Schedule::add_par]). Besides its row, a callback can read resources and the components it
+/// declared, and can queue changes and messages. The queued changes are applied at the next
+/// [World::apply_deferred], in the order of the rows that queued them.
 pub struct ParWorld {
     world: *World,
     commands: *Vec<send |&mut World| -> ()>,
@@ -30,7 +30,7 @@ impl ParWorld {
         unchecked { (&*self.reads).contains(&id) }
     }
 
-    /// Read `entity`'s `T` during `visit`. `T` must be read (not written) by the query, or
+    /// Reads `entity`'s `T` during `visit`. `T` must be read (not written) by the query, or
     /// declared with [SystemConfig::reads] (or `reads` of [Query::par_for_each_reading]).
     pub fn with_component<T, R>(&self, entity: Entity, visit: |&T| -> R) -> Option<R> {
         if !self.may_read(type_id::<T>()) {
@@ -81,12 +81,12 @@ impl ParWorld {
         }
     }
 
-    /// Run `change` at the next [World::apply_deferred].
+    /// Runs `change` at the next [World::apply_deferred].
     pub fn defer_change(&mut self, change: send |&mut World| -> ()) {
         self.push(change);
     }
 
-    /// Give `entity` a component at the next [World::apply_deferred], if it is alive then.
+    /// Gives `entity` a component at the next [World::apply_deferred], if it is alive then.
     pub fn defer_insert<T: Send>(&mut self, entity: Entity, value: T) {
         let mut value = Some(value);
         self.push(|w: &mut World| {
@@ -98,21 +98,21 @@ impl ParWorld {
         });
     }
 
-    /// Take `entity`'s `T` away at the next [World::apply_deferred].
+    /// Takes `entity`'s `T` away at the next [World::apply_deferred].
     pub fn defer_remove<T>(&mut self, entity: Entity) {
         self.push(|w: &mut World| {
             w.remove::<T>(entity);
         });
     }
 
-    /// Despawn `entity` at the next [World::apply_deferred].
+    /// Despawns `entity` at the next [World::apply_deferred].
     pub fn defer_despawn(&mut self, entity: Entity) {
         self.push(|w: &mut World| {
             w.despawn(entity);
         });
     }
 
-    /// Send a message at the next [World::apply_deferred].
+    /// Sends a message at the next [World::apply_deferred].
     pub fn send<T: Send>(&mut self, message: T) {
         let mut message = Some(message);
         self.push(|w: &mut World| {
@@ -172,7 +172,7 @@ impl<D: QueryData> ParRun<D> {
         ParRun { query: null(), visit: null(), reads: null(), world: null(), plan: None, terms: Terms::empty(), chunks: Vec::new() }
     }
 
-    /// Plan the run and split its rows for `threads` threads; how many chunks there are.
+    /// Plans the run, splits its rows for `threads` threads, and returns the number of chunks.
     fn prepare(&mut self, world: &mut World, threads: usize) -> usize {
         let query = unchecked { &*self.query };
         if !query.keep.is_empty() {
@@ -205,7 +205,7 @@ impl<D: QueryData> ParRun<D> {
         self.chunks.len()
     }
 
-    /// Visit the rows of chunk `c`. Several chunks may run at once.
+    /// Visits the rows of chunk `c`. Several chunks may run at once.
     fn run_chunk(&self, c: usize) {
         let plan = match &self.plan {
             Some(plan) => plan,
@@ -234,7 +234,7 @@ impl<D: QueryData> ParRun<D> {
         }
     }
 
-    /// Give back the access, raise the change bounds, and queue the chunks' changes on the
+    /// Gives back the access, raises the change bounds, and queues the chunks' changes on the
     /// world in row order.
     fn finish(&mut self, world: &mut World) {
         let query = unchecked { &*self.query };
@@ -303,11 +303,13 @@ unchecked impl<T> Send for Shared<T> {}
 unchecked impl<T> Sync for Shared<T> {}
 
 impl<D: QueryData> Query<D> {
-    /// Visit every matching entity on the threads of `pool` and this one. The callback
-    /// must be a `sync` closure: it can read what it captured, count in an `Atomic`, and
-    /// queue changes and messages through its [ParWorld], which are made at the next
-    /// [World::apply_deferred] in the order of the rows, whatever the number of threads.
-    /// The rows are split into chunks of at least 256. `matching` filters are not allowed.
+    /// Visits every matching entity in parallel, on the threads of `pool` and the calling thread.
+    /// The rows are split into chunks of at least 256.
+    ///
+    /// The callback must be a `sync` closure. It can read the variables it captured and count in an
+    /// `Atomic`. It queues changes and messages through its [ParWorld]. They are applied at the
+    /// next [World::apply_deferred] in the order of the rows, whatever the number of threads.
+    /// Queries with `matching` filters are not allowed.
     ///
     /// ```
     /// use core::sync::Atomic;
@@ -392,15 +394,15 @@ impl<D: QueryData> Query<D> {
 
 /// A system of a schedule that runs a query in parallel ([Schedule::add_par]).
 trait ParSystem: Send + Sync {
-    /// Add what the system touches.
+    /// Adds what the system touches.
     fn describe(&self, access: &mut SystemAccess);
-    /// Let the rows read the component type numbered `id` as well.
+    /// Lets the rows read the component type numbered `id` as well.
     fn allow_read(&mut self, id: u64, name: str);
-    /// Plan a run; how many chunks it has.
+    /// Plans a run and returns the number of chunks.
     fn prepare(&mut self, world: &mut World, threads: usize) -> usize;
-    /// Run chunk `c`, on any thread.
+    /// Runs chunk `c`, on any thread.
     fn run_chunk(&self, c: usize);
-    /// Finish the run, on the calling thread.
+    /// Finishes the run, on the calling thread.
     fn finish(&mut self, world: &mut World);
 }
 

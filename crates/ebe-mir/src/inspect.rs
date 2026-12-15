@@ -16,28 +16,29 @@ use crate::mir::{
 };
 use crate::mono::needs_drop;
 
-/// Cyclomatic complexity of a MIR body: `E - N + 2` over blocks reachable from entry (min 1).
+/// Cyclomatic complexity of a MIR body: the number of decisions in it plus one, where a
+/// block that can go on to `n` different blocks makes `n - 1` decisions. That is `E - N + 2`
+/// of a graph in which every block that leaves the function (a `return`, a call that does
+/// not return) has an edge to one exit: counted without that edge, each early `return`
+/// took one off the result.
+///
+/// The branches the compiler adds (bounds and division checks, drop flags) are decisions
+/// here too. `ebe inspect` counts the decisions written in the source instead, and uses
+/// this for a body it has no source of.
 pub fn cyclomatic_complexity(body: &Body) -> usize {
-    if body.blocks.is_empty() {
-        return 1;
-    }
     let reachable = reachable_blocks(body);
-    let mut nodes: isize = 0;
-    let mut edges: isize = 0;
+    let mut decisions = 0;
     for (idx, block) in body.blocks.iter().enumerate() {
         if !reachable[idx] {
             continue;
         }
-        nodes += 1;
         let mut uniq = BTreeSet::new();
         block.term.for_each_successor(|succ| {
-            if reachable.get(succ as usize).copied().unwrap_or(false) {
-                uniq.insert(succ);
-            }
+            uniq.insert(succ);
         });
-        edges += uniq.len() as isize;
+        decisions += uniq.len().saturating_sub(1);
     }
-    (edges - nodes + 2).max(1) as usize
+    decisions + 1
 }
 
 /// Reachable blocks from entry block 0.
@@ -254,6 +255,7 @@ fn callee_display(body: &Body, callee: &Callee, env: &Env) -> String {
         }
         Callee::Glue(kind, ty) => format!("{kind:?}<{}>", env.display(ty, &body.generics)),
         Callee::Ptr(op) | Callee::Value(op) => format!("({})", operand_display(body, op, env)),
+        Callee::ConstAssert => "const_assert".to_string(),
     }
 }
 
@@ -643,7 +645,7 @@ fn record_term_ownership(
     }
 }
 
-fn for_each_rvalue_operand<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
+pub fn for_each_rvalue_operand<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
     match rv {
         Rvalue::Use(op) | Rvalue::UnOp(_, op) | Rvalue::Cast(op, _, _) | Rvalue::DataPtr(op) | Rvalue::Repeat(op, _) => f(op),
         Rvalue::BinOp(_, a, b) | Rvalue::MakeSlice { ptr: a, len: b } | Rvalue::PtrOffset { ptr: a, offset: b, .. } => {
@@ -1084,7 +1086,11 @@ pub fn fallible_error_type(ty: &Ty, generics: &[String], env: &Env) -> Option<St
 }
 
 /// Inspect `Result` / `Option` construction, `?` propagation, and local handling inside `body`.
-pub fn body_error_events(body: &Body, env: &Env, try_spans: &BTreeSet<Span>) -> BodyErrorSummary {
+///
+/// `try_spans` are the `?` expressions of the file and `for_spans` its `for` loops. The
+/// `Err(..)` or `None` that a `?` returns is not a failure the function constructs, and the
+/// `Option` a `for` loop takes from its iterator's `next` is not an error the function handles.
+pub fn body_error_events(body: &Body, env: &Env, try_spans: &BTreeSet<Span>, for_spans: &BTreeSet<Span>) -> BodyErrorSummary {
     let mut out = BodyErrorSummary::default();
     if let Some(ret) = body.locals.first() {
         out.return_error_type = fallible_error_type(&ret.ty, &body.generics, env);
@@ -1099,6 +1105,7 @@ pub fn body_error_events(body: &Body, env: &Env, try_spans: &BTreeSet<Span>) -> 
         }
         for (stmt, &span) in block.stmts.iter().zip(&block.spans) {
             if let Stmt::Assign(_, Rvalue::Aggregate { ty, variant: Some(1), .. }) = stmt
+                && !try_spans.contains(&span)
                 && let Some(err_ty) = fallible_error_type(ty, &body.generics, env)
             {
                 let line = line_of(span.0);
@@ -1114,6 +1121,9 @@ pub fn body_error_events(body: &Body, env: &Env, try_spans: &BTreeSet<Span>) -> 
         }
         let Term::Call { callee, dest, target, .. } = &block.term else { continue };
         let (Callee::Fn(def, _) | Callee::TraitFn(def, _)) = callee else { continue };
+        if for_spans.contains(&block.term_span) {
+            continue;
+        }
         let Some(dest_decl) = body.locals.get(dest.local as usize) else { continue };
         let Some(err_ty) = fallible_error_type(&dest_decl.ty, &body.generics, env) else {
             continue;
@@ -1298,6 +1308,56 @@ mod tests {
         assert!(flow.edges.iter().any(|e| e.from == 2 && e.to == 1 && e.kind == CfgEdgeKind::LoopBack));
         assert!(flow.ownership.iter().any(|o| o.name == "acc" && o.kind == OwnershipKind::Created));
         assert!(flow.ownership.iter().any(|o| o.name == "acc" && o.kind == OwnershipKind::Mutated));
+    }
+
+    /// A body of blocks with no statements: block `i` ends in `terms[i]`.
+    fn body_of(terms: Vec<Term>) -> Body {
+        let mut body = sample_loop_body();
+        body.blocks = terms.into_iter().map(|term| Block { stmts: Vec::new(), spans: Vec::new(), term, term_span: (0, 0) }).collect();
+        body
+    }
+
+    fn branch(no: BlockIdx, yes: BlockIdx) -> Term {
+        Term::Switch { value: Operand::Const(Const::Bool(true)), cases: vec![(0, no)], default: yes }
+    }
+
+    #[test]
+    fn early_returns_and_question_marks_do_not_lower_the_complexity() {
+        // fn guards(n) { if n == 1 { return 10; } if n == 2 { return 20; } if n == 3 { return 30; } 0 }
+        let guards = body_of(vec![
+            branch(2, 1), Term::Return,
+            branch(4, 3), Term::Return,
+            branch(6, 5), Term::Return,
+            Term::Return,
+        ]);
+        assert_eq!(cyclomatic_complexity(&guards), 4);
+        // the same three decisions, each branch coming back to one way out
+        let chain = body_of(vec![
+            branch(2, 1), Term::Goto(2),
+            branch(4, 3), Term::Goto(4),
+            branch(6, 5), Term::Goto(6),
+            Term::Return,
+        ]);
+        assert_eq!(cyclomatic_complexity(&chain), 4);
+        // fn tries(n) { let a = parse(n)?; let b = parse(a - 1)?; Ok(a + b) }: each `?` leaves on failure
+        let call = |target| Term::Call {
+            callee: Callee::Fn(DefId { file: FileId(0), index: 1 }, Vec::new()),
+            args: Vec::new(),
+            dest: Place::local(RETURN),
+            target: Some(target),
+        };
+        let tries = body_of(vec![call(1), branch(3, 2), Term::Return, call(4), branch(6, 5), Term::Return, Term::Return]);
+        assert_eq!(cyclomatic_complexity(&tries), 3);
+        // a call that does not return leaves the function as a `return` does
+        let diverges = Term::Call {
+            callee: Callee::Fn(DefId { file: FileId(0), index: 2 }, Vec::new()),
+            args: Vec::new(),
+            dest: Place::local(RETURN),
+            target: None,
+        };
+        assert_eq!(cyclomatic_complexity(&body_of(vec![branch(2, 1), diverges, Term::Return])), 2);
+        assert_eq!(cyclomatic_complexity(&body_of(vec![Term::Return])), 1);
+        assert_eq!(cyclomatic_complexity(&body_of(Vec::new())), 1);
     }
 
     #[test]

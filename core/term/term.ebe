@@ -1,20 +1,41 @@
-//! Terminals: whether a stream is one, how big it is, colours and styles, the cursor and
-//! the screen, how wide text is when it is shown, raw mode and keys, questions, and
-//! pseudo-terminals.
+//! Terminal handling: detection and size, colors and styles, cursor movement, text width,
+//! raw mode and keys, prompts, and pseudo-terminals.
 //!
-//! Text still goes out through `print` or [core::io::stdout]; this package says what to
-//! write. [is_terminal] and [size] tell a program what it writes to, [width], [wrap] and
-//! [display_width] lay text out in columns, [Style] and [Color] colour it (shown only when
-//! [colors_enabled] says so, which honours `NO_COLOR`, `CLICOLOR_FORCE` and `TERM=dumb`),
-//! and constants such as [CLEAR_SCREEN] and functions such as [move_to] are the escape
-//! sequences that move the cursor and clear the screen.
+//! Text still goes out through `print` or [core::io::stdout]. This package works out what to
+//! write.
 //!
-//! For full-screen and interactive programs, [RawMode] hands over keys as they are pressed
-//! and [Keys] reads them as [Key]s; [prompt], [confirm] and [read_password] ask the person
-//! at the terminal. [Pty] makes a pseudo-terminal to run another program on.
+//! Start with these:
 //!
-//! On Windows the console is put in its virtual terminal mode, in which it reads and
-//! writes the same escape sequences as a Unix terminal, so the same code works on both.
+//! * [is_terminal] returns whether a stream is a terminal, and [size] returns the
+//!   terminal's size.
+//! * [width], [wrap] and [display_width] lay text out in columns.
+//! * [Style] and [Color] add color and emphasis to text.
+//! * Constants such as [CLEAR_SCREEN] and functions such as [move_to] are the escape sequences
+//!   that move the cursor and clear the screen.
+//! * [prompt], [confirm] and [read_password] ask the person at the terminal a question.
+//!
+//! ```
+//! use core::term;
+//! use core::term::{Color, Style};
+//!
+//! term::display_width("日本")                    // => 4
+//! term::wrap("the quick brown fox", 10)          // => ["the quick", "brown fox"]
+//! let warning = Style::new().bold().fg(Color::Yellow);
+//! println("{} disk almost full", warning.paint("warning:"));
+//! ```
+//!
+//! A [Style] shows its colors only when [colors_enabled] returns `true`. That function
+//! honors `NO_COLOR`, `CLICOLOR_FORCE` and `TERM=dumb`.
+//!
+//! ## Full-screen and interactive programs
+//!
+//! [RawMode] passes keys to the program as they are pressed, and [Keys] reads them as [Key]
+//! values. [Pty] creates a pseudo-terminal to run another program on.
+//!
+//! ## Windows
+//!
+//! On Windows the console is put in virtual terminal mode. In that mode it reads and writes
+//! the same escape sequences as a Unix terminal, so the same code works on both.
 //! Pseudo-terminals are not supported on Windows yet.
 
 use core::env;
@@ -92,8 +113,8 @@ pub fn size_of_fd(fd: i32) -> Option<Size> {
     Some(Size { cols: window[1], rows: window[0] })
 }
 
-/// The number of columns to lay text out in: the terminal's, or 80 when output is not a
-/// terminal or `COLUMNS` says otherwise.
+/// The number of columns to lay text out in: `COLUMNS` when it is set to a positive number,
+/// otherwise the terminal's width, or 80 when no standard stream is a terminal.
 pub fn width() -> usize {
     if let Some(columns) = env::var("COLUMNS") {
         if let Ok(n) = columns.as_str().parse_uint() {
@@ -110,7 +131,7 @@ pub fn width() -> usize {
 
 // Colours and styles.
 
-/// Where text with a `Style` goes, which decides whether it gets colours.
+/// Where text with a `Style` goes, which decides whether it gets colors.
 #[copy]
 pub enum Stream {
     /// Standard output.
@@ -119,9 +140,13 @@ pub enum Stream {
     Stderr,
 }
 
-/// Whether text written to `stream` should have colours: not when `NO_COLOR` is set, nor
-/// for `TERM=dumb`; always when `CLICOLOR_FORCE` is set to something other than `0`;
-/// otherwise when the stream is a terminal.
+/// Returns whether text written to `stream` should have colors. The first rule that applies
+/// decides:
+///
+/// 1. `false` when `NO_COLOR` is set and not empty.
+/// 2. `true` when `CLICOLOR_FORCE` is set to something other than `0` and is not empty.
+/// 3. `false` when `TERM` is `dumb`.
+/// 4. Otherwise, whether the stream is a terminal.
 #[cfg(family = "unix")]
 pub fn colors_enabled(stream: Stream) -> bool {
     if let Some(value) = env::var("NO_COLOR") {
@@ -145,8 +170,8 @@ pub fn colors_enabled(stream: Stream) -> bool {
     }
 }
 
-/// A colour of text or of its background. The first sixteen are the terminal's own,
-/// which the user's theme decides; `Ansi256` picks from the 256-colour table and `Rgb` is
+/// A color of text or of its background. The first sixteen are the terminal's own,
+/// which the user's theme decides; `Ansi256` picks from the 256-color table and `Rgb` is
 /// exact, where the terminal can show it.
 #[copy]
 pub enum Color {
@@ -166,7 +191,7 @@ pub enum Color {
     Cyan,
     /// The terminal's white: SGR 37, or 47 for the background.
     White,
-    /// The terminal's bright black (grey): SGR 90, or 100 for the background.
+    /// The terminal's bright black (gray): SGR 90, or 100 for the background.
     BrightBlack,
     /// The terminal's bright red: SGR 91, or 101 for the background.
     BrightRed,
@@ -182,21 +207,21 @@ pub enum Color {
     BrightCyan,
     /// The terminal's bright white: SGR 97, or 107 for the background.
     BrightWhite,
-    /// Entry `n` of the 256-colour table: 0 to 15 are the colours above, 16 to 231 a
-    /// 6×6×6 cube and 232 to 255 greys (SGR `38;5;n`).
+    /// Entry `n` of the 256-color table: 0 to 15 are the colors above, 16 to 231 a
+    /// 6×6×6 cube and 232 to 255 grays (SGR `38;5;n`).
     Ansi256(u8),
-    /// An exact colour from its red, green and blue, 0 to 255 each (SGR `38;2;r;g;b`), on
-    /// terminals with true colour.
+    /// An exact color from its red, green and blue, 0 to 255 each (SGR `38;2;r;g;b`), on
+    /// terminals with true color.
     Rgb(u8, u8, u8),
 }
 
 impl Color {
-    /// `text` in this colour, for standard output: `Color::Red.paint("error")`.
+    /// `text` in this color, for standard output: `Color::Red.paint("error")`.
     pub fn paint(self, text: str) -> Painted {
         Style::new().fg(self).paint(text)
     }
 
-    /// The parameters of the escape sequence for this colour, as text (`base` is 30 for
+    /// The parameters of the escape sequence for this color, as text (`base` is 30 for
     /// text, 40 for the background).
     fn code(&self, base: u32, out: &mut String) {
         let basic = match self {
@@ -229,8 +254,8 @@ impl Color {
     }
 }
 
-/// How text looks: colours, and bold, dim, italic, underlined or reversed, built a step at
-/// a time:
+/// The appearance of text: its colors, and whether it is bold, dim, italic, underlined or reversed.
+/// Build a style with chained method calls:
 ///
 /// ```
 /// use core::term::{Color, Style};
@@ -239,9 +264,9 @@ impl Color {
 /// println("{} disk almost full", warning.paint("warning:"));
 /// ```
 ///
-/// `paint` gives text with the style for standard output, which shows it only when
-/// `colors_enabled(Stream::Stdout)`; `paint_for(Stream::Stderr, ..)` decides for standard
-/// error.
+/// `paint` returns styled text for standard output. The style appears only when
+/// `colors_enabled(Stream::Stdout)` is `true`. For standard error, use
+/// `paint_for(Stream::Stderr, ..)`, which checks that stream instead.
 #[copy]
 pub struct Style {
     fg: Option<Color>,
@@ -254,7 +279,7 @@ pub struct Style {
 }
 
 impl Style {
-    /// A plain style: no colours, nothing set.
+    /// A plain style: no colors, nothing set.
     pub fn new() -> Style {
         Style { fg: None, bg: None, bold: false, dim: false, italic: false, underline: false, reverse: false }
     }
@@ -301,7 +326,7 @@ impl Style {
         me
     }
 
-    /// Swap the text and background colours.
+    /// Swaps the text and background colors.
     pub fn reverse(self) -> Style {
         let mut me = self;
         me.reverse = true;
@@ -318,7 +343,7 @@ impl Style {
         Painted { text: String::from(text), style: *self, enabled: colors_enabled(stream) }
     }
 
-    /// The escape sequence that starts the style; empty for a plain style.
+    /// Returns the escape sequence that starts the style. Empty for a plain style.
     pub fn prefix(&self) -> String {
         let mut codes = String::new();
         if self.bold {
@@ -360,8 +385,8 @@ fn push_code(codes: &mut String, code: str) {
     codes.push_str(code);
 }
 
-/// Text with a `Style`, as `Style::paint` gives it. `{}` prints it with the escape
-/// sequences of the style when colours are enabled, and plainly otherwise.
+/// Text with a `Style`, returned by `Style::paint`. `{}` prints it with the escape sequences of the
+/// style when colors are enabled, and without them otherwise.
 pub struct Painted {
     text: String,
     style: Style,
@@ -397,14 +422,15 @@ pub const CLEAR_SCREEN: str = "\x1b[2J";
 pub const CLEAR_LINE: str = "\x1b[2K";
 /// Clear from the cursor to the end of the screen.
 pub const CLEAR_BELOW: str = "\x1b[J";
-/// Stop showing the cursor, until `SHOW_CURSOR`.
+/// The escape sequence that hides the cursor until `SHOW_CURSOR`.
 pub const HIDE_CURSOR: str = "\x1b[?25l";
-/// Show the cursor again after `HIDE_CURSOR`.
+/// The escape sequence that shows the cursor again after `HIDE_CURSOR`.
 pub const SHOW_CURSOR: str = "\x1b[?25h";
-/// Switch to a screen of its own, as full-screen programs do, leaving what was on the
-/// terminal to come back to with `LEAVE_ALT_SCREEN`.
+/// The escape sequence that switches to the alternate screen, a separate screen for full-screen
+/// programs. `LEAVE_ALT_SCREEN` returns to the previous contents of the terminal.
 pub const ENTER_ALT_SCREEN: str = "\x1b[?1049h";
-/// Go back from the screen of `ENTER_ALT_SCREEN` to what was on the terminal before.
+/// The escape sequence that leaves the alternate screen and shows the previous contents of the
+/// terminal again.
 pub const LEAVE_ALT_SCREEN: str = "\x1b[?1049l";
 
 /// The escape sequence that moves the cursor to `row` and `col`, counted from 0 at the top

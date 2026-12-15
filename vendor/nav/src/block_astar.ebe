@@ -1,0 +1,160 @@
+//! Eight-connected A* search with octile heuristic and line-of-sight smoothing on [BlockGrid].
+
+use core::{Heap, Map, Ordering};
+
+const BLOCK_DIAGONAL: f32 = f32::SQRT_2;
+
+/// Default maximum cells expanded by [astar] before returning `None`.
+pub const DEFAULT_BUDGET: usize = 8192;
+
+struct BlockOpen {
+    estimate: f32,
+    travelled: f32,
+    cell: (i32, i32),
+}
+
+impl Eq for BlockOpen {
+    fn eq(&self, other: &BlockOpen) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Ord for BlockOpen {
+    fn cmp(&self, other: &BlockOpen) -> Ordering {
+        block_total_cmp(other.estimate, self.estimate).then(block_total_cmp(self.travelled, other.travelled))
+    }
+}
+
+fn block_total_cmp(a: f32, b: f32) -> Ordering {
+    let mut left = a.to_bits() as i32;
+    let mut right = b.to_bits() as i32;
+    left = left ^ (((left >> 31) as u32) >> 1) as i32;
+    right = right ^ (((right >> 31) as u32) >> 1) as i32;
+    left.cmp(&right)
+}
+
+fn octile_dist(from: (i32, i32), to: (i32, i32)) -> f32 {
+    let dx = (to.0 - from.0).abs() as f32;
+    let dz = (to.1 - from.1).abs() as f32;
+    let (long, short) = if dx > dz { (dx, dz) } else { (dz, dx) };
+    (long - short) + BLOCK_DIAGONAL * short
+}
+
+/// Finds the lowest-cost path from `start` to `goal` on `grid` within [DEFAULT_BUDGET] expansions.
+pub fn astar(grid: &BlockGrid, start: (i32, i32), goal: (i32, i32)) -> Option<Vec<(i32, i32)>> {
+    astar_within(grid, start, goal, DEFAULT_BUDGET)
+}
+
+/// Finds the lowest-cost path from `start` to `goal` on `grid`, expanding at most `budget` cells.
+pub fn astar_within(grid: &BlockGrid, start: (i32, i32), goal: (i32, i32), budget: usize) -> Option<Vec<(i32, i32)>> {
+    if !grid.is_walkable(start.0, start.1) || !grid.is_walkable(goal.0, goal.1) {
+        return None;
+    }
+    if start == goal {
+        let mut one: Vec<(i32, i32)> = Vec::new();
+        one.push(start);
+        return Some(one);
+    }
+
+    let mut came_from: Map<(i32, i32), (i32, i32)> = Map::new();
+    let mut travelled: Map<(i32, i32), f32> = Map::new();
+    let mut open: Heap<BlockOpen> = Heap::new();
+
+    travelled.insert(start, 0.0);
+    open.push(BlockOpen { estimate: octile_dist(start, goal), travelled: 0.0, cell: start });
+
+    let mut expanded: usize = 0;
+    while let Some(node) = open.pop() {
+        if node.cell == goal {
+            return Some(retrace_block(&came_from, goal));
+        }
+        if let Some(best) = travelled.get(&node.cell) {
+            if node.travelled > *best {
+                continue;
+            }
+        }
+        expanded += 1;
+        if expanded > budget {
+            return None;
+        }
+        for (dx, dz) in OFFSETS {
+            let next = (node.cell.0 + dx, node.cell.1 + dz);
+            if !grid.can_step(node.cell, next) {
+                continue;
+            }
+            let step = if dx != 0 && dz != 0 { BLOCK_DIAGONAL } else { 1.0 };
+            let cost = node.travelled + step * grid.cost(next.0, next.1);
+            if let Some(best) = travelled.get(&next) {
+                if cost >= *best {
+                    continue;
+                }
+            }
+            travelled.insert(next, cost);
+            came_from.insert(next, node.cell);
+            open.push(BlockOpen { estimate: cost + octile_dist(next, goal), travelled: cost, cell: next });
+        }
+    }
+    None
+}
+
+fn retrace_block(came_from: &Map<(i32, i32), (i32, i32)>, goal: (i32, i32)) -> Vec<(i32, i32)> {
+    let mut path: Vec<(i32, i32)> = Vec::new();
+    path.push(goal);
+    let mut cell = goal;
+    while let Some(previous) = came_from.get(&cell) {
+        cell = *previous;
+        path.push(cell);
+    }
+    path.as_mut_slice().reverse();
+    path
+}
+
+/// Removes redundant waypoints from `path` where a supercover line stays on walkable ground.
+pub fn smooth_block_path(grid: &BlockGrid, path: [(i32, i32)]) -> Vec<(i32, i32)> {
+    if path.len() < 3 {
+        return path.to_vec();
+    }
+    let mut out: Vec<(i32, i32)> = Vec::new();
+    out.push(path[0]);
+    let mut anchor = 0;
+    for index in 1..path.len() {
+        if index + 1 < path.len() && walkable_line(grid, path[anchor], path[index + 1]) {
+            continue;
+        }
+        out.push(path[index]);
+        anchor = index;
+    }
+    out
+}
+
+/// Returns `true` when every cell crossed by a straight supercover line from `from` to `to` is
+/// walkable without squeezing through blocked diagonal corners.
+pub fn walkable_line(grid: &BlockGrid, from: (i32, i32), to: (i32, i32)) -> bool {
+    let (mut x, mut z) = from;
+    let dx = (to.0 - x).abs();
+    let dz = (to.1 - z).abs();
+    let sx = if to.0 > x { 1 } else { -1 };
+    let sz = if to.1 > z { 1 } else { -1 };
+    let mut error = dx - dz;
+
+    loop {
+        if !grid.is_walkable(x, z) {
+            return false;
+        }
+        if (x, z) == to {
+            return true;
+        }
+        let doubled = error * 2;
+        if doubled > -dz && doubled < dx && !grid.is_walkable(x + sx, z) && !grid.is_walkable(x, z + sz) {
+            return false;
+        }
+        if doubled > -dz {
+            error -= dz;
+            x += sx;
+        }
+        if doubled < dx {
+            error += dx;
+            z += sz;
+        }
+    }
+}

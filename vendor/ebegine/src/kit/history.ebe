@@ -4,13 +4,14 @@ use core::sync::Atomic;
 
 static NEXT_STAMP: Atomic<u64> = Atomic::new(1);
 
-/// A new stamp, later than every one handed out before in this program: undo across several
+/// A new stamp, later than every one created before in this program: undo across several
 /// [History]s follows the order of their stamps.
 pub fn next_stamp() -> u64 {
     NEXT_STAMP.fetch_add(1)
 }
 
-/// One undo or redo step: the document as it was, when, and what the edit was.
+/// One undo or redo step: a snapshot of the document, a stamp for its order, and a label for the
+/// edit.
 pub struct Step<T> {
     /// The document before the edit (for an undo step) or before the undo (for a redo
     /// step).
@@ -18,13 +19,13 @@ pub struct Step<T> {
     /// When it was made, from [next_stamp]: steps of several histories with one stamp undo
     /// together.
     pub stamp: u64,
-    /// What the edit was, for a menu: "Move wave", "Rename enemy".
+    /// The name of the edit, to show in a menu: "Move wave", "Rename enemy".
     pub label: String,
 }
 
-/// A document's undo and redo stacks of whole snapshots. Before an edit the editor hands
-/// [History::record] the document as it was; [History::undo] and [History::redo] swap the
-/// current document with a kept one, so nothing is copied but what `record` is given:
+/// The undo and redo stacks of a document, stored as whole snapshots. Before an edit, the editor
+/// clones the document and passes the clone to [History::record]. [History::undo] and
+/// [History::redo] swap the current document with a stored snapshot, so they copy nothing:
 ///
 /// ```ebe
 /// # #[copy]
@@ -41,8 +42,8 @@ pub struct Step<T> {
 /// # assert(level.waves[3].start == 900);
 /// ```
 ///
-/// Edits with the same key in a row (typing into one field, a drag) join one step, which
-/// keeps the document from before the first of them; [History::end_edit] ends such a run.
+/// Consecutive edits with the same key (typing into one field, a drag) join into one step, which
+/// keeps the snapshot from before the first of them. [History::end_edit] ends such a run.
 pub struct History<T> {
     undo: Vec<Step<T>>,
     redo: Vec<Step<T>>,
@@ -86,7 +87,7 @@ impl<T> History<T> {
         };
     }
 
-    /// Take `current` back one step; `false` when there is none. The step undone goes on
+    /// Takes `current` back one step; `false` when there is none. The step undone goes on
     /// the redo stack with a new stamp.
     pub fn undo(&mut self, current: &mut T) -> bool {
         let Step { state, stamp: _, label } = match self.undo.pop() {
@@ -99,7 +100,7 @@ impl<T> History<T> {
         true
     }
 
-    /// Take `current` forward again one undone step; `false` when there is none.
+    /// Takes `current` forward again one undone step; `false` when there is none.
     pub fn redo(&mut self, current: &mut T) -> bool {
         let Step { state, stamp: _, label } = match self.redo.pop() {
             Some(s) => s,
@@ -111,12 +112,12 @@ impl<T> History<T> {
         true
     }
 
-    /// End the run of joined edits: a drag let go, typing paused.
+    /// Ends the current run of joined edits, for example when a drag is released or typing pauses.
     pub fn end_edit(&mut self) {
         self.last_edit = None;
     }
 
-    /// Whether a run of joined edits goes on.
+    /// Returns whether a run of joined edits is in progress.
     pub fn is_editing(&self) -> bool {
         self.last_edit.is_some()
     }
@@ -151,7 +152,7 @@ impl<T> History<T> {
         out
     }
 
-    /// Drop every step.
+    /// Drops every step.
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();

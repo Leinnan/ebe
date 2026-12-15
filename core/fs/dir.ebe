@@ -66,7 +66,7 @@ const AT_REMOVEDIR: i32 = 128;
 #[cfg(linux_like)]
 const AT_REMOVEDIR: i32 = 512;
 
-/// Make a directory. Its parent has to exist; `create_dir_all` makes the parents too.
+/// Makes a directory. Its parent has to exist; `create_dir_all` makes the parents too.
 #[cfg(family = "unix")]
 pub fn create_dir<P: AsPath>(path: P) -> Result<(), Error> {
     let path = path.as_path().as_str();
@@ -77,7 +77,7 @@ pub fn create_dir<P: AsPath>(path: P) -> Result<(), Error> {
     Ok(())
 }
 
-/// Make a directory and every directory above it that is missing. A directory that is
+/// Makes a directory and every directory above it that is missing. A directory that is
 /// already there is not an error.
 pub fn create_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
     let path = path.as_path();
@@ -100,7 +100,7 @@ pub fn create_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
     }
 }
 
-/// Remove an empty directory.
+/// Removes an empty directory.
 #[cfg(family = "unix")]
 pub fn remove_dir<P: AsPath>(path: P) -> Result<(), Error> {
     let path = path.as_path().as_str();
@@ -111,7 +111,7 @@ pub fn remove_dir<P: AsPath>(path: P) -> Result<(), Error> {
     Ok(())
 }
 
-/// Remove a directory and everything in it. A link inside is removed, not followed: what
+/// Removes a directory and everything in it. A link inside is removed, not followed: what
 /// it points at stays, even when a link is put in place of a directory while this runs.
 /// A `path` that is a file or a link is removed as one.
 #[cfg(family = "unix")]
@@ -130,7 +130,7 @@ pub fn remove_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
     remove_dir(path)
 }
 
-/// Remove everything in the open directory `dirfd`, and close it. `shown` is the path that
+/// Removes everything in the open directory `dirfd`, and closes it. `shown` is the path that
 /// errors name.
 #[cfg(family = "unix")]
 fn remove_contents(dirfd: i32, shown: str) -> Result<(), Error> {
@@ -193,7 +193,7 @@ fn read_entries(dir: *u8, shown: str) -> Result<Vec<(String, u8)>, Error> {
 }
 
 /// The next entry of an open directory other than `.` and `..`: its name and C's guess at
-/// its type, `DT_UNKNOWN` when the file system does not say.
+/// its type, `DT_UNKNOWN` when the file system does not report it.
 #[cfg(family = "unix")]
 fn next_entry(dir: *u8, shown: str) -> Option<Result<(String, u8), Error>> {
     loop {
@@ -334,8 +334,8 @@ impl DirEntry {
         self.path.file_name().unwrap_or("")
     }
 
-    /// What the entry is, without following a link. Most file systems say this in the
-    /// listing itself; for the others it costs a `symlink_metadata`.
+    /// Returns the type of the entry, without following a symbolic link. Most file systems include
+    /// the type in the directory listing. For the others, this calls `symlink_metadata`.
     pub fn file_type(&self) -> Result<FileType, Error> {
         match type_from_hint(self.hint) {
             Some(kind) => Ok(kind),
@@ -343,7 +343,7 @@ impl DirEntry {
         }
     }
 
-    /// What the system knows about the entry, without following a link.
+    /// Returns the metadata of the entry, without following a symbolic link.
     pub fn metadata(&self) -> Result<Metadata, Error> {
         symlink_metadata(self.path.as_path())
     }
@@ -366,7 +366,7 @@ impl DirEntry {
 /// }
 /// ```
 ///
-/// Links are not followed unless `follow_links()` says so, and then a link back to a
+/// Links are not followed unless `follow_links()` is called, and then a link back to a
 /// directory the walk is in is an error item, not an endless walk. A directory that cannot
 /// be read is an error item, and the walk goes on with the rest.
 pub fn walk<P: AsPath>(root: P) -> Walk {
@@ -384,9 +384,9 @@ pub fn walk<P: AsPath>(root: P) -> Walk {
 
 /// A walk through a tree of directories: see `fs::walk`.
 pub struct Walk {
-    /// The root, until it is handed out.
+    /// The root, until it is yielded.
     root: Option<PathBuf>,
-    /// The directories being walked, deepest last, with the entries still to hand out.
+    /// The directories being walked, deepest last, with the entries still to yield.
     stack: Vec<Frame>,
     min_depth: usize,
     max_depth: usize,
@@ -397,52 +397,52 @@ pub struct Walk {
 }
 
 struct Frame {
-    /// What is left of the directory, last first.
+    /// The entries of the directory that are still to be yielded, in reverse order.
     entries: Vec<WalkEntry>,
-    /// Which file the directory is, to notice a link back to it.
+    /// The device and inode of the directory, to detect a link that leads back to it.
     device: u64,
     inode: u64,
 }
 
 impl Walk {
-    /// Go at most `depth` levels below the root: 0 is the root alone, 1 what is in it.
+    /// Goes at most `depth` levels below the root: 0 is the root alone, 1 what is in it.
     pub fn max_depth(self, depth: usize) -> Walk {
         let mut me = self;
         me.max_depth = depth;
         me
     }
 
-    /// Hand out nothing above `depth`: 1 leaves out the root.
+    /// Yields nothing above `depth`: 1 leaves out the root.
     pub fn min_depth(self, depth: usize) -> Walk {
         let mut me = self;
         me.min_depth = depth;
         me
     }
 
-    /// Go into the directories that links point at, and say what a link points at rather
-    /// than that it is a link.
+    /// Goes into the directories that links point at, and reports the target of a link instead of
+    /// the link.
     pub fn follow_links(self) -> Walk {
         let mut me = self;
         me.follow_links = true;
         me
     }
 
-    /// Leave out every name that starts with `.`, and what is in such a directory.
+    /// Leaves out every name that starts with `.`, and what is in such a directory.
     pub fn skip_hidden(self) -> Walk {
         let mut me = self;
         me.skip_hidden = true;
         me
     }
 
-    /// Hand out the entries of each directory in the order of their names, rather than in
-    /// the order the file system keeps them.
+    /// Yields the entries of each directory in the order of their names, instead of the
+    /// order the file system keeps.
     pub fn sorted(self) -> Walk {
         let mut me = self;
         me.sorted = true;
         me
     }
 
-    /// Leave out each entry `leave_out` says yes to, and what is in it when it is a
+    /// Leaves out each entry for which `leave_out` returns `true`, and what is in it when it is a
     /// directory: `prune(|e| e.file_name() == ".git")`.
     pub fn prune(self, leave_out: |&WalkEntry| -> bool) -> Walk {
         let mut me = self;
@@ -457,8 +457,8 @@ impl Walk {
         }
     }
 
-    /// Start walking the directory of `entry`; an error when it cannot be read or is a
-    /// directory the walk is already in.
+    /// Starts walking the directory of `entry`. Fails when the directory cannot be read, or when
+    /// the walk is already inside it.
     fn enter(&mut self, entry: &WalkEntry) -> Result<(), Error> {
         let found = metadata(entry.path.as_path())?;
         let mut i = 0;
@@ -579,8 +579,8 @@ impl WalkEntry {
         core::replace(&mut me.path, PathBuf::new())
     }
 
-    /// The entry's name, without the directories above it; for a root such as `.` or `/`
-    /// that has no name, the whole path.
+    /// Returns the entry's name, without the directories above it. For a root that has no name,
+    /// such as `.` or `/`, returns the whole path.
     pub fn file_name(&self) -> str {
         self.path.file_name().unwrap_or(self.path.as_str())
     }
@@ -590,7 +590,8 @@ impl WalkEntry {
         self.depth
     }
 
-    /// What the entry is. When links are followed, this is what a link points at.
+    /// Returns the type of the entry. When the walk follows links, this is the type of the link's
+    /// target.
     pub fn file_type(&self) -> FileType {
         self.kind
     }
@@ -600,7 +601,8 @@ impl WalkEntry {
         self.link
     }
 
-    /// What the system knows about the entry; through a link when links are followed.
+    /// Returns the metadata of the entry. When the walk follows links, this is the metadata of the
+    /// link's target.
     pub fn metadata(&self) -> Result<Metadata, Error> {
         if self.link && !self.kind.is_symlink() {
             metadata(self.path.as_path())

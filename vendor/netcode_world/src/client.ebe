@@ -6,8 +6,8 @@ use core::reflect::{Ref, Value};
 use netcode::{Client, ClientEvent, ClientId, CodecError, Delivery, DisconnectReason, InterpolationClock, Reader, SendError, Tick, Writer};
 use world::{Entity, World, map_entities};
 
-/// What happened on a [NetClient] since [NetClient::events] was last called. Messages of
-/// the protocol go to the world instead.
+/// An event of a [NetClient], returned by [NetClient::events]. Protocol messages are not events.
+/// They are sent to the world instead.
 pub enum NetClientEvent {
     /// The server took the client, and gave it this id.
     Connected(ClientId),
@@ -31,8 +31,8 @@ const GRAVE_TICKS: u32 = 1200;
 
 /// A value at a tick.
 struct Stamped {
-    tick: Tick,
     value: Value,
+    tick: Tick,
     /// Not sent at this tick: the value before still held then.
     hold: bool,
 }
@@ -43,9 +43,9 @@ struct Track {
 }
 
 struct Confirmed {
-    number: u16,
-    tick: Tick,
     value: Value,
+    tick: Tick,
+    number: u16,
     checked: bool,
 }
 
@@ -70,8 +70,8 @@ impl Mirror {
         Mirror { local, server, role, ticks: Vec::new(), confirmed: Vec::new(), history: Vec::new(), buffers: Vec::new() }
     }
 
-    /// Whether a value of component `number` at `tick` is newer than what was applied;
-    /// notes it if so.
+    /// Returns whether a value of component `number` at `tick` is newer than the last one applied.
+    /// If it is, records the tick.
     fn fresh(&mut self, number: u16, tick: Tick) -> bool {
         for t in self.ticks.iter_mut() {
             if t.number == number {
@@ -211,7 +211,7 @@ impl NetClient {
         &self.protocol
     }
 
-    /// The id the server gave this client, once it said.
+    /// The id the server gave this client, once it has arrived.
     pub fn id(&self) -> Option<ClientId> {
         self.id
     }
@@ -232,14 +232,15 @@ impl NetClient {
         &mut self.clock
     }
 
-    /// What happened since the last call, oldest first.
+    /// Returns the events since the last call, oldest first, and clears them.
     pub fn events(&mut self) -> Vec<NetClientEvent> {
         core::replace(&mut self.events, Vec::new())
     }
 
-    /// The server tick the client shows now, as [NetClient::interpolate] last placed things:
-    /// what a client sends with its input so the server judges its hits against what it
-    /// saw (`netcode::rewind_tick`). Its low 16 bits; never 0, which means the present.
+    /// Returns the low 16 bits of the server tick that the client shows, the one that
+    /// [NetClient::interpolate] last used. A client sends it with its input, so that the server can
+    /// judge its hits against what the client saw (`netcode::rewind_tick`). It is never 0, because
+    /// 0 means the present.
     pub fn view_tick(&self) -> u16 {
         let low = (self.rendered as u64 & 0xffff) as u16;
         if low == 0 { 1 } else { low }
@@ -438,8 +439,8 @@ impl NetClient {
         }
     }
 
-    /// Change the server's entities in a value to the client's; one the client does not
-    /// have yet is made when `spawn`, else becomes `Entity::placeholder`.
+    /// Replaces the server's entities in a value with the client's. An entity that the client does
+    /// not have yet is created when `spawn` is `true`, and otherwise becomes `Entity::placeholder`.
     fn map_from_server(&mut self, world: &mut World, value: &mut Value, spawn: bool) {
         let me = self as *NetClient;
         let w = world as *World;
@@ -548,7 +549,7 @@ impl NetClient {
         }
     }
 
-    /// Check the server's values of predicted components against what was predicted for
+    /// Checks the server's values of predicted components against what was predicted for
     /// their ticks.
     fn check_predictions(&mut self, world: &mut World) {
         let mut wrong: Option<Tick> = None;
@@ -599,7 +600,7 @@ impl NetClient {
         }
     }
 
-    /// Put every predicted component back as it was after tick `t`: the server's value
+    /// Puts every predicted component back as it was after tick `t`: the server's value
     /// where one came for `t`, else what was predicted then.
     fn restore(&mut self, world: &mut World, t: Tick) {
         let me = self as *NetClient;
@@ -644,7 +645,7 @@ impl NetClient {
         core::replace(&mut self.rollback, None)
     }
 
-    /// Keep the predicted components as they are after tick `tick`, to check against the
+    /// Keeps the predicted components as they are after tick `tick`, to check against the
     /// server's when its values for that tick come.
     pub fn record(&mut self, world: &World, tick: Tick) {
         let me = self as *NetClient;
@@ -673,7 +674,7 @@ impl NetClient {
         }
     }
 
-    /// Put each interpolated component where the server had it a moment before `now`,
+    /// Puts each interpolated component where the server had it a moment before `now`,
     /// blended between the snapshots around that moment. Call it once a frame.
     pub fn interpolate(&mut self, world: &mut World, now: f64) {
         if !self.clock.is_known() {
@@ -713,7 +714,7 @@ impl NetClient {
         }
     }
 
-    /// Queue bytes of the game's own for the server; they arrive as
+    /// Queues application-defined bytes for the server, which receives them as
     /// [NetServerEvent::Raw].
     pub fn send_raw(&mut self, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
         let mut w = Writer::with_capacity(bytes.len() + 1);
@@ -722,8 +723,8 @@ impl NetClient {
         self.net.send(delivery, w.bytes())
     }
 
-    /// Send the server a message of the protocol; the client's entities in it are changed
-    /// to the server's.
+    /// Sends a protocol message to the server. The client's entities in the message are replaced
+    /// with the server's.
     pub fn send_message<T>(&mut self, message: T) -> Result<(), SendError> {
         let number = self.protocol.message_index::<T>();
         let delivery = self.protocol.messages[number].delivery;
@@ -749,7 +750,7 @@ impl NetClient {
         self.net.send(delivery, w.bytes())
     }
 
-    /// Send what is queued, and acknowledge the snapshots that arrived.
+    /// Sends what is queued, and acknowledges the snapshots that arrived.
     pub fn flush(&mut self, now: f64) {
         if self.need_ack && self.net.is_connected() {
             let mut w = Writer::new();
@@ -763,12 +764,12 @@ impl NetClient {
         self.net.flush(now);
     }
 
-    /// Leave the server.
+    /// Leaves the server.
     pub fn disconnect(&mut self, now: f64) {
         self.net.disconnect(now);
     }
 
-    /// Despawn every entity that came from the server, and forget them: after leaving.
+    /// Despawns every entity that came from the server, and forgets them: after leaving.
     pub fn clear(&mut self, world: &mut World) {
         for item in self.mirrors.iter() {
             world.despawn(item._1.local);

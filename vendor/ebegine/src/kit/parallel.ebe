@@ -1,0 +1,86 @@
+//! Lazy worker-pool parallel dispatch with single-threaded fallback on WebAssembly and for
+//! small workloads.
+
+use core::thread;
+use core::thread::Pool;
+use ebegine::app::web;
+
+/// Minimum chunk count required before waking worker threads pays off.
+const PARALLEL_MIN_CHUNKS: usize = 4;
+
+/// A lazily allocated thread pool for parallel chunk processing.
+///
+/// No threads are created until a workload is large enough to benefit from parallel execution.
+/// In a browser (`wasm32`) or on a single-core CPU, work runs inline on the calling thread.
+pub struct WorkPool {
+    pool: Option<Pool>,
+}
+
+impl Default for WorkPool {
+    fn default() -> WorkPool {
+        WorkPool::new()
+    }
+}
+
+impl WorkPool {
+    /// Creates an empty pool without spawning any worker threads yet.
+    pub fn new() -> WorkPool {
+        WorkPool { pool: None }
+    }
+
+    /// Returns the number of background worker threads available (0 in browsers or on a single core).
+    pub fn worker_count() -> usize {
+        if web::in_browser() {
+            0
+        } else {
+            thread::available_parallelism().saturating_sub(1)
+        }
+    }
+
+    /// Splits `items` into mutable slices of `chunk_size` and runs `f(chunk, chunk_index)` across
+    /// the calling thread and worker pool. Runs inline when there are fewer than four chunks or no
+    /// workers available.
+    pub fn par_chunks_mut<T: Send>(&mut self, items: [mut T], chunk_size: usize, f: sync |[mut T], usize|) {
+        if chunk_size == 0 || items.is_empty() {
+            return;
+        }
+        let pieces = (items.len() + chunk_size - 1) / chunk_size;
+        let workers = if pieces < PARALLEL_MIN_CHUNKS { 0 } else { WorkPool::worker_count() };
+        if workers == 0 {
+            let mut idx = 0;
+            let mut start = 0;
+            while start < items.len() {
+                let end = if start + chunk_size > items.len() { items.len() } else { start + chunk_size };
+                f(items[start..end], idx);
+                start = end;
+                idx += 1;
+            }
+            return;
+        }
+        if self.pool.is_none() {
+            self.pool = Some(Pool::new(workers));
+        }
+        match &self.pool {
+            Some(pool) => pool.chunks_mut(items, chunk_size, f),
+            None => {}
+        }
+    }
+
+    /// Takes ownership of the underlying [Pool], initializing it on first use, or returns `None`
+    /// when no background workers are available. Return it with [WorkPool::return_pool].
+    pub fn take_pool(&mut self) -> Option<Pool> {
+        let count = WorkPool::worker_count();
+        if count == 0 {
+            return None;
+        }
+        match self.pool.take() {
+            Some(pool) => Some(pool),
+            None => Some(Pool::new(count)),
+        }
+    }
+
+    /// Returns a [Pool] previously taken with [WorkPool::take_pool].
+    pub fn return_pool(&mut self, pool: Pool) {
+        self.pool = Some(pool);
+    }
+}

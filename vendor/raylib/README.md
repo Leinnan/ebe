@@ -6,7 +6,7 @@ unmodified sources in `native/raylib` with the package; there is nothing to inst
 
 ```toml
 [dependencies]
-raylib = { path = "../../vendor/raylib" }
+raylib = { vendor = true }
 ```
 
 ```rust
@@ -51,7 +51,7 @@ fn main() {
   (`from_axis_angle`, `from_rotation_y`, `from_euler`, `slerp`, `rotate`, `*`), `Matrix`
   (`translate`, `rotate`, `scale`, `look_at`, `perspective`, `*`) and `Transform` follow
   raymath's conventions, and a test checks them against raymath. `Color` has `hex`,
-  `from_hsv`, `lerp`, `with_alpha` and the named colours (`Color::ray_white()`).
+  `from_hsv`, `lerp`, `with_alpha` and the named colors (`Color::ray_white()`).
 
 ## Skeletal animation
 
@@ -80,13 +80,13 @@ and `draw_model` hands it the matrices. `examples/skinned` shows both.
 * **Instancing.** `draw_mesh_instanced(mesh, material, transforms)` draws a copy for each
   matrix in one draw call; the shader reads them as `in mat4 instanceTransform`.
   `load_mesh_attribute(mesh, location, components, data, dynamic)` adds a vertex buffer of the
-  program's own and `load_mesh_instance_attribute` one with a value for each copy (as a colour),
+  program's own and `load_mesh_instance_attribute` one with a value for each copy (as a color),
   fed to `layout(location = 13)` and up. `examples/instancing` draws 4,096 cubes this way.
 * **Textures and targets.** `load_texture_cubemap(image, layout)` for skies and reflections;
   `load_render_texture_depth(w, h)`, a depth-only render texture whose `depth` a shader samples,
   as for a shadow map (with `current_view_matrix() * current_projection_matrix()` for the light's
   matrix); `load_render_texture_mrt(w, h, formats)` with `begin_texture_mode_mrt`, which fills up
-  to four colour textures from one draw.
+  to four color textures from one draw.
 
 ## Gamepads and audio
 
@@ -112,7 +112,7 @@ and `draw_model` hands it the matrices. `examples/skinned` shows both.
 ## In the browser
 
 `ebe run --target wasm32-emscripten` builds a raylib program for the browser and serves it
-(see [Building for the browser](../../docs/packages-and-native.md#building-for-the-browser)).
+(see [Building for the browser](../../docs/packages-and-native/shipping.md#building-for-the-browser)).
 raylib draws with WebGL 2 there, and a `while !raylib::window_should_close()` loop works as
 on the desktop: the package links with Emscripten's ASYNCIFY, so each frame gives the
 browser its turn. Files the program loads go in with `--preload-file` in the project's

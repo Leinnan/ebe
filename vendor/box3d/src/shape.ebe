@@ -9,12 +9,13 @@
 use core::sync::Arc;
 use box3d::sys;
 
-/// How a shape is made. [ShapeDef::new] gives Box3D's defaults; change the fields, then hand
-/// it to one of the `add_..` methods of [Body].
+/// The definition a shape is created from. [ShapeDef::new] returns Box3D's defaults. Change the
+/// fields you need, then pass the definition to one of the `add_..` methods of [Body].
 pub struct ShapeDef {
     /// The surface: friction, restitution and so on.
     pub material: SurfaceMaterial,
-    /// The density, usually in kilograms per cubic meter, which gives the body its mass.
+    /// The density, usually in kilograms per cubic meter. The body's mass is computed from the
+    /// density and volume of its shapes.
     pub density: f32,
     /// Which other shapes it collides with.
     pub filter: Filter,
@@ -35,9 +36,9 @@ pub struct ShapeDef {
     pub invoke_contact_creation: bool,
     /// Whether adding the shape recomputes the body's mass.
     pub update_body_mass: bool,
-    /// A name to find the shape by in debug output; empty for none.
+    /// A name that identifies the shape in debug output. Empty for none.
     pub name: str,
-    /// A number of your own for the shape.
+    /// An application-defined number stored with the shape. Box3D does not use it.
     pub user_data: usize,
 }
 
@@ -279,20 +280,21 @@ impl Drop for HeightFieldData {
     }
 }
 
-/// Terrain: heights on a grid in the x-z plane, for static bodies. A copy shares it; Box3D
-/// frees it when the last copy is dropped and no world uses it.
+/// Terrain: heights on a grid in the x-z plane, for static bodies. A copy refers to the same data.
+/// Box3D frees the data when the last copy is dropped and no world uses it.
 ///
 /// **Layout.** The grid has `count_x` points along x (columns) and `count_z` along z (rows).
-/// Heights are given row after row: the height of the point in column `ix` and row `iz` is
-/// `heights[iz * count_x + ix]`, and it stands at `(ix * cell_x, height * scale_y,
-/// iz * cell_z)` in the body's frame. So the first `count_x` heights are the row at z = 0,
-/// from x = 0 up, and the field covers x from 0 to `(count_x - 1) * cell_x` and z from 0 to
-/// `(count_z - 1) * cell_z` from its body's origin: place the body at the field's corner, or
-/// at `center - HeightField::bounds().center()` (with y kept) to center it. A grid kept as
-/// `heights[ix][iz]` (x-major, as parry's) must be transposed first.
+/// Heights are stored row after row: the height of the point in column `ix` and row `iz` is
+/// `heights[iz * count_x + ix]`. That point is at `(ix * cell_x, height * scale_y, iz * cell_z)` in
+/// the body's frame. The first `count_x` heights are the row at z = 0, from x = 0 up.
 ///
-/// Box3D keeps each height in 16 bits between the lowest and the highest, so a height
-/// comes back within `(highest - lowest) / 65535` of what was given.
+/// The field covers x from 0 to `(count_x - 1) * cell_x` and z from 0 to `(count_z - 1) * cell_z`
+/// from its body's origin. Place the body at the field's corner, or at
+/// `center - HeightField::bounds().center()` (with y kept) to center it. A grid stored as
+/// `heights[ix][iz]` (x-major) must be transposed first.
+///
+/// Box3D stores each height in 16 bits between the lowest and the highest height. A stored height
+/// differs from the given one by at most `(highest - lowest) / 65535`.
 pub struct HeightField {
     data: Arc<HeightFieldData>,
 }
@@ -334,9 +336,9 @@ impl HeightField {
         HeightField::made(unchecked { sys::b3CreateHeightField(&def as *sys::b3HeightFieldDef) })
     }
 
-    /// The height field of a square grid: `count_x` by `count_z` points `cell_size` apart,
-    /// `heights` row after row (`heights[iz * count_x + ix]`, see [HeightField]'s layout)
-    /// in length units, as they are.
+    /// Creates a height field from a square grid of `count_x` by `count_z` points that are
+    /// `cell_size` apart. `heights` is stored row after row (`heights[iz * count_x + ix]`, see the
+    /// layout of [HeightField]). The heights are in length units and are not scaled.
     pub fn from_grid(heights: [f32], count_x: i32, count_z: i32, cell_size: f32) -> Result<HeightField, String> {
         HeightField::new(heights, count_x, count_z, Vec3::new(cell_size, 1.0, cell_size))
     }
@@ -362,8 +364,10 @@ impl HeightField {
         AABB::from_c(unchecked { (*self.data.raw).aabb })
     }
 
-    /// The height kept for the grid point in column `ix` and row `iz`, scaled; within
-    /// Box3D's 16-bit precision of what was given.
+    /// Returns the scaled height of the grid point in column `ix` and row `iz`. It differs from the
+    /// height that was given by at most Box3D's 16-bit precision.
+    ///
+    /// Panics if the point is outside the grid.
     pub fn height(&self, ix: i32, iz: i32) -> f32 {
         unchecked {
             let raw = self.data.raw;
@@ -416,7 +420,7 @@ impl CompoundDef {
         CompoundDef { spheres: Vec::new(), capsules: Vec::new(), hulls: Vec::new(), meshes: Vec::new() }
     }
 
-    /// Add a triangle mesh, placed by `transform` and scaled by `scale` (whose parts may be
+    /// Adds a triangle mesh, placed by `transform` and scaled by `scale` (whose parts may be
     /// negative, to mirror it), its triangles all of `material`. [Compound::new] copies it.
     pub fn add_mesh(&mut self, mesh: &Mesh, transform: Transform, scale: Vec3, material: SurfaceMaterial) {
         let count = unchecked { (*mesh.data.raw).materialCount }.max(1);
@@ -427,17 +431,17 @@ impl CompoundDef {
         self.meshes.push(CompoundMesh { mesh: mesh.clone(), transform, scale, materials });
     }
 
-    /// Add a sphere.
+    /// Adds a sphere.
     pub fn add_sphere(&mut self, sphere: Sphere, material: SurfaceMaterial) {
         self.spheres.push(sys::b3CompoundSphereDef { sphere: sphere.to_c(), material: material.to_c() });
     }
 
-    /// Add a capsule.
+    /// Adds a capsule.
     pub fn add_capsule(&mut self, capsule: Capsule, material: SurfaceMaterial) {
         self.capsules.push(sys::b3CompoundCapsuleDef { capsule: capsule.to_c(), material: material.to_c() });
     }
 
-    /// Add a hull, placed by `transform`. The hull must live until [Compound::new], which
+    /// Adds a hull, placed by `transform`. The hull must live until [Compound::new], which
     /// copies it.
     pub fn add_hull(&mut self, hull: &Hull, transform: Transform, material: SurfaceMaterial) {
         self.hulls.push(sys::b3CompoundHullDef { hull: hull.raw, transform: transform.to_c(), material: material.to_c() });
@@ -463,7 +467,7 @@ pub struct Compound {
 }
 
 impl Compound {
-    /// Bake the parts of `def`, which are copied.
+    /// Bakes the parts of `def`, which are copied.
     pub fn new(def: &CompoundDef) -> Result<Compound, String> {
         let mut meshes: Vec<sys::b3CompoundMeshDef> = Vec::new();
         for m in def.meshes.iter() {
@@ -497,47 +501,47 @@ impl Compound {
 // Adding shapes to bodies
 
 impl Body {
-    /// Add a sphere.
+    /// Adds a sphere.
     pub fn add_sphere(self, def: &ShapeDef, sphere: Sphere) -> Shape {
         let c = def.to_c();
         let s = sphere.to_c();
         Shape { id: unchecked { sys::b3CreateSphereShape(self.id, &c as *sys::b3ShapeDef, &s as *sys::b3Sphere) } }
     }
 
-    /// Add a capsule.
+    /// Adds a capsule.
     pub fn add_capsule(self, def: &ShapeDef, capsule: Capsule) -> Shape {
         let c = def.to_c();
         let s = capsule.to_c();
         Shape { id: unchecked { sys::b3CreateCapsuleShape(self.id, &c as *sys::b3ShapeDef, &s as *sys::b3Capsule) } }
     }
 
-    /// Add a box of half-size `half_extents`, centered on the body's origin.
+    /// Adds a box of half-size `half_extents`, centered on the body's origin.
     pub fn add_box(self, def: &ShapeDef, half_extents: Vec3) -> Shape {
         let c = def.to_c();
         let hull = unchecked { sys::b3MakeBoxHull(half_extents.x, half_extents.y, half_extents.z) };
         Shape { id: unchecked { sys::b3CreateHullShape(self.id, &c as *sys::b3ShapeDef, &hull.base as *sys::b3HullData) } }
     }
 
-    /// Add a box of half-size `half_extents`, placed by `transform` in the body's frame.
+    /// Adds a box of half-size `half_extents`, placed by `transform` in the body's frame.
     pub fn add_box_at(self, def: &ShapeDef, half_extents: Vec3, transform: Transform) -> Shape {
         let c = def.to_c();
         let hull = unchecked { sys::b3MakeTransformedBoxHull(half_extents.x, half_extents.y, half_extents.z, transform.to_c()) };
         Shape { id: unchecked { sys::b3CreateHullShape(self.id, &c as *sys::b3ShapeDef, &hull.base as *sys::b3HullData) } }
     }
 
-    /// Add a convex hull, which the shape copies.
+    /// Adds a convex hull, which the shape copies.
     pub fn add_hull(self, def: &ShapeDef, hull: &Hull) -> Shape {
         let c = def.to_c();
         Shape { id: unchecked { sys::b3CreateHullShape(self.id, &c as *sys::b3ShapeDef, hull.raw) } }
     }
 
-    /// Add a convex hull placed by `transform` and scaled by `scale`, which the shape copies.
+    /// Adds a convex hull placed by `transform` and scaled by `scale`, which the shape copies.
     pub fn add_hull_at(self, def: &ShapeDef, hull: &Hull, transform: Transform, scale: Vec3) -> Shape {
         let c = def.to_c();
         Shape { id: unchecked { sys::b3CreateTransformedHullShape(self.id, &c as *sys::b3ShapeDef, hull.raw, transform.to_c(), scale.to_c()) } }
     }
 
-    /// Add a triangle mesh, scaled by `scale`. Mesh shapes only make contacts when the body
+    /// Adds a triangle mesh, scaled by `scale`. Mesh shapes only make contacts when the body
     /// is static.
     pub fn add_mesh(self, def: &ShapeDef, mesh: &Mesh, scale: Vec3) -> Shape {
         let c = def.to_c();
@@ -545,14 +549,14 @@ impl Body {
         Shape { id: unchecked { sys::b3CreateMeshShape(self.id, &c as *sys::b3ShapeDef, mesh.data.raw, scale.to_c()) } }
     }
 
-    /// Add a height field. The body must be static.
+    /// Adds a height field. The body must be static.
     pub fn add_height_field(self, def: &ShapeDef, field: &HeightField) -> Shape {
         let c = def.to_c();
         self.world().keep_height_field(field);
         Shape { id: unchecked { sys::b3CreateHeightFieldShape(self.id, &c as *sys::b3ShapeDef, field.data.raw) } }
     }
 
-    /// Add a baked compound. The body must be static.
+    /// Adds a baked compound. The body must be static.
     pub fn add_compound(self, def: &ShapeDef, compound: &Compound) -> Shape {
         let mut c = def.to_c();
         self.world().keep_compound(compound);
@@ -564,8 +568,8 @@ impl Body {
 // Shapes
 
 impl Shape {
-    /// Remove the shape from its body; with `update_body_mass`, the body's mass is computed
-    /// again from the shapes left.
+    /// Removes the shape from its body. When `update_body_mass` is `true`, the body's mass is
+    /// computed again from the remaining shapes.
     pub fn destroy(self, update_body_mass: bool) {
         unchecked {
             sys::b3DestroyShape(self.id, update_body_mass);
@@ -582,31 +586,31 @@ impl Shape {
         World { id: unchecked { sys::b3Shape_GetWorld(self.id) } }
     }
 
-    /// The shape's name; empty when it has none.
+    /// Returns the shape's name, or an empty string when it has none.
     pub fn name(self) -> String {
         from_c_str(unchecked { sys::b3Shape_GetName(self.id) })
     }
 
-    /// Give the shape a name.
+    /// Gives the shape a name.
     pub fn set_name(self, name: str) {
         unchecked {
             sys::b3Shape_SetName(self.id, cstr(name));
         }
     }
 
-    /// The shape's number of your own.
+    /// Returns the application-defined number stored with the shape.
     pub fn user_data(self) -> usize {
         unchecked { sys::b3Shape_GetUserData(self.id) as usize }
     }
 
-    /// Set the shape's number of your own.
+    /// Sets the application-defined number stored with the shape.
     pub fn set_user_data(self, value: usize) {
         unchecked {
             sys::b3Shape_SetUserData(self.id, value as *u8);
         }
     }
 
-    /// Cast a ray against this shape alone, from `origin` along `translation`.
+    /// Casts a ray against this shape alone, from `origin` along `translation`.
     pub fn ray_cast(self, origin: Vec3, translation: Vec3) -> Option<RayHit> {
         let out = unchecked { sys::b3Shape_RayCast(self.id, origin.to_c(), translation.to_c()) };
         if !out.hit {
@@ -623,7 +627,7 @@ impl Shape {
         })
     }
 
-    /// Make the shape this sphere. The body's mass is not updated.
+    /// Makes the shape this sphere. The body's mass is not updated.
     pub fn set_sphere(self, sphere: Sphere) {
         let s = sphere.to_c();
         unchecked {
@@ -631,7 +635,7 @@ impl Shape {
         }
     }
 
-    /// Make the shape this capsule. The body's mass is not updated.
+    /// Makes the shape this capsule. The body's mass is not updated.
     pub fn set_capsule(self, capsule: Capsule) {
         let c = capsule.to_c();
         unchecked {
@@ -639,7 +643,7 @@ impl Shape {
         }
     }
 
-    /// Make the shape this hull, which it copies. The body's mass is not updated.
+    /// Makes the shape this hull, which it copies. The body's mass is not updated.
     pub fn set_hull(self, hull: &Hull) {
         unchecked {
             sys::b3Shape_SetHull(self.id, hull.raw);

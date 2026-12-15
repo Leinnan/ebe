@@ -248,6 +248,11 @@ impl GameServer {
         }
         println("{}", line);
     }
+
+    /// The game is over: a Box3D world is a handle, given back with `destroy`.
+    fn close(&self) {
+        self.world.destroy();
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -431,6 +436,11 @@ impl GameClient {
         }
         println("{}", line);
     }
+
+    /// The game is over: give the world back, as the server does.
+    fn close(&self) {
+        self.world.destroy();
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -466,12 +476,13 @@ fn local(seconds: f64) -> ExitCode {
     }
     let (sent, lost) = net.counts();
     println("{} datagrams sent, {} lost on the way", sent, lost);
+    let mut connected = true;
     for c in clients.iter() {
-        if c.gone || !c.net.is_connected() {
-            return ExitCode::failure();
-        }
+        connected = connected && !c.gone && c.net.is_connected();
+        c.close();
     }
-    ExitCode::success()
+    server.close();
+    if connected { ExitCode::success() } else { ExitCode::failure() }
 }
 
 /// Run `step` about 120 times a second, in real time, for `seconds` (forever if 0), with the
@@ -512,10 +523,13 @@ fn serve(on: str, seconds: f64) -> Result<(), String> {
         Box::new(udp)
     };
     let mut server = GameServer::new(transport);
-    real_time(seconds, |now: f64, seconds: f64, report: bool, _end: bool| -> bool {
+    real_time(seconds, |now: f64, seconds: f64, report: bool, end: bool| -> bool {
         server.frame(now, seconds);
         if report {
             server.report();
+        }
+        if end {
+            server.close();
         }
         true
     });
@@ -544,6 +558,9 @@ fn join(to: str, seconds: f64) -> Result<(), String> {
         if end {
             // tell the server, rather than leaving it to time out
             client.net.disconnect(now);
+        }
+        if end || client.gone {
+            client.close();
         }
         !client.gone
     });

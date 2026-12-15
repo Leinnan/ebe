@@ -124,12 +124,40 @@ impl<'a> Checker<'a> {
         None
     }
 
+    /// Whether a statement, a match arm or a field of a struct literal is part of the
+    /// program: every `#[cfg(..)]` on it holds. `#[cfg]` is the only attribute that can be
+    /// written there; one that cannot be read, or any other attribute, is reported and
+    /// keeps the node.
+    pub(super) fn cfg_keeps(&mut self, node: &ebe_syntax::SyntaxNode, place: &str) -> bool {
+        let mut keeps = true;
+        for attr in ast::attrs(node) {
+            let Some(name) = attr.name() else { continue };
+            if name != "cfg" {
+                self.error(
+                    sp(attr.syntax()),
+                    format!("`#[{name}]` cannot be written on {place}: the only attribute allowed here is `#[cfg(..)]`"),
+                );
+                continue;
+            }
+            match crate::cfg::parse(&attr, &self.scope.features) {
+                Ok(pred) => keeps &= crate::cfg::eval(&pred, &self.scope.features),
+                Err(message) => self.error(sp(attr.syntax()), message),
+            }
+        }
+        keeps
+    }
+
     pub(super) fn block(&mut self, b: &ast::BlockExpr) -> ExprId {
+        let tail_hint = self.tail_hint.take();
         self.scopes.push(HashMap::new());
+        self.local_consts.push(HashMap::new());
         let mut stmts = Vec::new();
         let mut diverges = false;
         let mut warned = false;
         for stmt in b.stmts() {
+            if !self.cfg_keeps(stmt.syntax(), "a statement") {
+                continue;
+            }
             if diverges && !warned {
                 warned = true;
                 self.diags.push(
@@ -176,7 +204,19 @@ impl<'a> Checker<'a> {
                     if ty == Ty::Never {
                         diverges = true;
                     }
-                    if !es.has_semi() && !matches!(ty, Ty::Never | Ty::Unit | Ty::Error) {
+                    // an expression under `#[cfg]` that was not ended is reported by the parser
+                    let unended = ast::attrs(es.syntax()).next().is_some()
+                        && !matches!(
+                            e.syntax().kind(),
+                            SyntaxKind::BLOCK_EXPR
+                                | SyntaxKind::UNCHECKED_EXPR
+                                | SyntaxKind::IF_EXPR
+                                | SyntaxKind::MATCH_EXPR
+                                | SyntaxKind::WHILE_EXPR
+                                | SyntaxKind::LOOP_EXPR
+                                | SyntaxKind::FOR_EXPR
+                        );
+                    if !es.has_semi() && !unended && !matches!(ty, Ty::Never | Ty::Unit | Ty::Error) {
                         // block-like expression used as a statement must be unit
                         self.coerce(&Ty::Unit, id);
                     }
@@ -194,6 +234,52 @@ impl<'a> Checker<'a> {
                     self.in_defer -= 1;
                     stmts.push(Stmt::Defer(id));
                 }
+                ast::Stmt::Const(c) => {
+                    let cspan = sp(c.syntax());
+                    let name = c.name().map(|n| n.text()).unwrap_or_default();
+                    let ty = self.ast_ty(c.ty());
+                    let expected_int = match &ty {
+                        Ty::Int(int) => Some(*int),
+                        _ => None,
+                    };
+                    if !matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Error) {
+                        self.error(cspan, "a local constant must have a number, `bool`, `char` or `str` type");
+                    } else if let Some(ce) = crate::consteval::lower(c.value()) {
+                        match self.eval_local_const(&ce, expected_int) {
+                            Ok(val) => {
+                                let fits = matches!(
+                                    (&ty, &val),
+                                    (Ty::Int(_), Lit::Int(_))
+                                        | (Ty::Float(_), Lit::Float(_) | Lit::Int(_))
+                                        | (Ty::Bool, Lit::Bool(_))
+                                        | (Ty::Char, Lit::Char(_))
+                                        | (Ty::Str, Lit::Str(_))
+                                        | (Ty::Error, _)
+                                );
+                                if !fits {
+                                    self.error(cspan, format!("the value of constant `{name}` does not match its type"));
+                                } else {
+                                    if let (Ty::Int(int), Lit::Int(v)) = (&ty, &val) {
+                                        let (min, max) = int.range();
+                                        if *v < min || *v > max {
+                                            self.error(cspan, format!("constant out of range for `{}`", int.name()));
+                                        }
+                                    }
+                                    let val = match (&ty, val) {
+                                        (Ty::Float(_), Lit::Int(v)) => Lit::Float((v as f64).to_bits()),
+                                        (_, v) => v,
+                                    };
+                                    if let Some(scope) = self.local_consts.last_mut() {
+                                        scope.insert(name, (ty, val));
+                                    }
+                                }
+                            }
+                            Err(msg) => self.error(cspan, msg),
+                        }
+                    } else {
+                        self.error(cspan, "a constant must be a constant expression: literals, other constants and operators");
+                    }
+                }
             }
         }
         if diverges && !warned
@@ -204,7 +290,7 @@ impl<'a> Checker<'a> {
                     .with_code(Code::Unreachable),
             );
         }
-        let tail = b.tail_expr().map(|e| self.expr(&e));
+        let tail = b.tail_expr().map(|e| self.expr_hinted(&e, &tail_hint));
         let ty = match tail {
             Some(t) if diverges => {
                 let _ = t;
@@ -215,6 +301,7 @@ impl<'a> Checker<'a> {
             None => Ty::Unit,
         };
         self.scopes.pop();
+        self.local_consts.pop();
         self.alloc(ExprKind::Block { stmts, tail }, ty, sp(b.syntax()))
     }
 
@@ -254,24 +341,58 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// An expression that is expected to be what the expression around it is: the value
+    /// of a block, a branch, what is between parentheses.
+    /// Whether an element that is expected to be a `wanted` is checked against it: one that
+    /// is to become a pointer to a `dyn` value, or a closure, which a named function becomes.
+    fn wanted_as_written(&self, wanted: &Ty) -> bool {
+        let wanted = self.infer.resolve(wanted);
+        wanted.has_dyn() || self.env.closure_sig(&wanted).is_some()
+    }
+
+    fn expr_hinted(&mut self, e: &ast::Expr, hint: &Option<Ty>) -> ExprId {
+        self.hint = hint.clone();
+        self.expr(e)
+    }
+
+    /// A block whose value is expected to be what the expression it belongs to is.
+    fn block_hinted(&mut self, b: &ast::BlockExpr, hint: &Option<Ty>) -> ExprId {
+        self.tail_hint = hint.clone();
+        self.block(b)
+    }
+
     pub(super) fn expr(&mut self, e: &ast::Expr) -> ExprId {
         let span = sp(e.syntax());
+        // only this expression is expected to be it, not the ones inside or after
+        let hint = self.hint.take();
         match e {
             ast::Expr::Literal(l) => self.literal(l, span),
             ast::Expr::Path(p) => self.path_expr(p, span),
-            ast::Expr::Struct(s) => self.struct_expr(s, span),
-            ast::Expr::Block(b) => self.block(b),
+            ast::Expr::Struct(s) => self.struct_expr(s, span, hint),
+            ast::Expr::Block(b) => self.block_hinted(b, &hint),
             ast::Expr::Unchecked(u) => {
                 self.unchecked += 1;
                 let id = match u.block() {
-                    Some(b) => self.block(&b),
+                    Some(b) => self.block_hinted(&b, &hint),
                     None => self.err(span),
                 };
                 self.unchecked -= 1;
                 id
             }
-            ast::Expr::If(i) => self.if_expr(i, span),
-            ast::Expr::Match(m) => self.match_expr(m, span),
+            ast::Expr::ConstBlock(cb) => {
+                self.in_const += 1;
+                self.const_scope_depth.push(self.scopes.len());
+                let inner = match cb.block() {
+                    Some(b) => self.block_hinted(&b, &hint),
+                    None => self.err(span),
+                };
+                self.const_scope_depth.pop();
+                self.in_const -= 1;
+                let ty = self.ty(inner);
+                self.alloc(ExprKind::ConstBlock(inner), ty, span)
+            }
+            ast::Expr::If(i) => self.if_expr(i, span, &hint),
+            ast::Expr::Match(m) => self.match_expr(m, span, &hint),
             ast::Expr::While(w) if w.let_cond().is_some() => {
                 // `while let P = value { body }` is
                 // `loop { match value { P => body, _ => break } }`
@@ -332,7 +453,7 @@ impl<'a> Checker<'a> {
                 }
                 let ret = self.ret_ty.clone();
                 let value = r.expr().map(|e| {
-                    let id = self.expr(&e);
+                    let id = self.expr_expecting(&e, Some(&ret));
                     self.coerce(&ret, id);
                     id
                 });
@@ -392,7 +513,7 @@ impl<'a> Checker<'a> {
             }
             ast::Expr::Prefix(p) => self.prefix_expr(p, span),
             ast::Expr::Bin(b) => self.bin_expr(b, span),
-            ast::Expr::Call(c) => self.call_expr(c, span),
+            ast::Expr::Call(c) => self.call_expr(c, span, hint),
             ast::Expr::MethodCall(m) => self.method_call(m, span),
             ast::Expr::Field(f) => self.field_expr(f, span),
             ast::Expr::Index(i) => self.index_expr(i, span),
@@ -414,10 +535,38 @@ impl<'a> Checker<'a> {
                 let ty = Ty::reference(self.ty(inner), mutable);
                 self.alloc(ExprKind::Ref { expr: inner, mutable }, ty, span)
             }
-            ast::Expr::Paren(p) => self.expr_opt(p.expr(), span),
+            ast::Expr::Paren(p) => match p.expr() {
+                Some(inner) => self.expr_hinted(&inner, &hint),
+                None => self.err(span),
+            },
             ast::Expr::Tuple(t) => {
-                let fields: Vec<ExprId> = t.exprs().map(|e| self.expr(&e)).collect();
-                let targs: Vec<Ty> = fields.iter().map(|f| self.ty(*f)).collect();
+                // the elements of a tuple that is expected to hold pointers to `dyn` values
+                let wanted = match hint.map(|h| self.shallow(&h)) {
+                    Some(Ty::Adt(id, args)) if self.resolver.tuple_type(args.len()) == Some(id) => args,
+                    _ => Vec::new(),
+                };
+                let wanted = if wanted.len() == t.exprs().count() { wanted } else { Vec::new() };
+                let fields: Vec<ExprId> = t
+                    .exprs()
+                    .enumerate()
+                    .map(|(i, e)| match wanted.get(i) {
+                        Some(w) if self.wanted_as_written(w) => {
+                            let id = self.expr_expecting(&e, Some(w));
+                            self.coerce(w, id);
+                            id
+                        }
+                        _ => self.expr(&e),
+                    })
+                    .collect();
+                // an element that was expected to be of a type is of it, or was reported
+                let targs: Vec<Ty> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| match wanted.get(i) {
+                        Some(w) if self.wanted_as_written(w) => w.clone(),
+                        _ => self.ty(*f),
+                    })
+                    .collect();
                 let Some(adt) = self.resolver.tuple_type(fields.len()) else {
                     let most = crate::scope::MAX_TUPLE;
                     self.error(span, format!("a tuple has between 2 and {most} elements"));
@@ -435,7 +584,10 @@ impl<'a> Checker<'a> {
                     let value = self.expr_opt(it.next(), span);
                     self.coerce(&elem, value);
                     let len = match crate::consteval::lower(it.next()) {
-                        Some(expr) => self.resolver.array_len_in(&expr, self.self_ty.as_ref()),
+                        Some(expr) => self.eval_local_const(&expr, Some(IntTy::Usize)).and_then(|v| match v {
+                            Lit::Int(n) => u64::try_from(n).map_err(|_| "an array length cannot be negative".to_string()),
+                            _ => Err("an array length must be an integer".to_string()),
+                        }),
                         None => Err("an array length must be a constant expression".to_string()),
                     };
                     let len = match len {
@@ -449,10 +601,15 @@ impl<'a> Checker<'a> {
                     let ty = Ty::Array(Box::new(elem), len);
                     return self.alloc(ExprKind::Repeat(value, len), ty, span);
                 }
+                // the elements of an array that is expected to hold pointers to `dyn` values
+                let hinted = match hint.map(|h| self.shallow(&h)) {
+                    Some(Ty::Array(wanted, _)) => self.infer.unify(&elem, &wanted),
+                    _ => false,
+                };
                 let ids: Vec<ExprId> = a
                     .exprs()
                     .map(|e| {
-                        let id = self.expr(&e);
+                        let id = if hinted { self.expr_expecting(&e, Some(&elem)) } else { self.expr(&e) };
                         self.coerce(&elem, id);
                         id
                     })
@@ -503,10 +660,17 @@ impl<'a> Checker<'a> {
             ast::LiteralKind::Int { value, suffix } => {
                 return self.int_literal_val(value, suffix.as_deref(), false, span);
             }
-            ast::LiteralKind::Float { ref suffix, .. } => match suffix.as_deref() {
+            ast::LiteralKind::Float { ref suffix, value } => match suffix.as_deref() {
                 Some("f32") => Ty::Float(FloatTy::F32),
                 Some(_) => Ty::Float(FloatTy::F64),
-                None => self.infer.fresh(VarKind::Float),
+                None => {
+                    let ty = self.infer.fresh(VarKind::Float);
+                    // it may turn out to be an `f32`, which holds less
+                    if (value as f32).is_infinite() {
+                        self.obligations.push(Obligation::FloatRange(ty.clone(), span));
+                    }
+                    ty
+                }
             },
             ast::LiteralKind::String(_) => Ty::Str,
             ast::LiteralKind::CString(_) => Ty::ptr(Ty::U8),
@@ -556,6 +720,25 @@ impl<'a> Checker<'a> {
         tys
     }
 
+    /// The type arguments of the enum a path to one of its variants names. Those written on
+    /// the variant, `Some::<i64>` or `Shape::Circle::<f32>`, are the enum's, as
+    /// `Option::<i64>::Some` gives them; `settled` says the type before the variant has
+    /// them already (written out, or as `Self` or an alias), and then they are given twice.
+    pub(super) fn variant_head(&mut self, adt: DefId, variant: &Seg, head: Vec<Ty>, settled: bool) -> Vec<Ty> {
+        if variant.args.is_none() {
+            return head;
+        }
+        if settled {
+            let msg = format!(
+                "the type of variant `{}` has its generic arguments already; remove those on the variant",
+                variant.name
+            );
+            self.error(variant.span, msg);
+            return head;
+        }
+        self.head_targs(adt, &variant.args, variant.span)
+    }
+
     /// A type alias where a value is made or a function called, `Point { .. }`,
     /// `ByName::new()`: the struct or enum it stands for, with the type arguments the alias
     /// gives it. The alias's own parameters are the arguments the path gives, or are worked
@@ -596,7 +779,7 @@ impl<'a> Checker<'a> {
         } else if self.env.fn_sig(id).is_some() {
             PathRes::Fn(id, head, seg.args.clone())
         } else {
-            PathRes::Const(id)
+            PathRes::Const(id, head)
         }
     }
 
@@ -609,9 +792,18 @@ impl<'a> Checker<'a> {
         if segs.len() == 1 {
             let s = &segs[0];
             if let Some(local) = self.lookup(&s.name) {
+                if let Some(&depth) = self.const_scope_depth.last() {
+                    let in_const_scope = self.scopes[depth..].iter().any(|sc| sc.values().any(|&id| id == local));
+                    if !in_const_scope {
+                        self.error(s.span, format!("cannot use runtime variable `{}` inside a `const` block", s.name));
+                    }
+                }
                 self.touch(local);
                 self.refs.push(PendingRef { span: s.span, target: RefTarget::Local(local), decl: false });
                 return PathRes::Local(local);
+            }
+            if let Some((ty, lit)) = self.lookup_local_const(&s.name) {
+                return PathRes::Lit(lit.clone(), ty.clone());
             }
             if s.name == "Self"
                 && let Some(Ty::Adt(id, args)) = self.self_ty.clone() {
@@ -622,7 +814,8 @@ impl<'a> Checker<'a> {
                 Some(Res::Value(id)) => return self.value_in(id, s, Vec::new()),
                 Some(Res::Variant(adt, idx)) => {
                     self.add_ref(s.span, Symbol::Variant(adt, idx));
-                    return PathRes::Variant(adt, idx, Vec::new());
+                    let head = self.variant_head(adt, s, Vec::new(), false);
+                    return PathRes::Variant(adt, idx, head);
                 }
                 _ => {}
             }
@@ -779,14 +972,14 @@ impl<'a> Checker<'a> {
                         2 => match self.resolver.in_package(&pkg, &rest[0].name, true) {
                             Ok(Some(id)) => (id, used, None),
                             Ok(None) => {
-                                self.error(
-                                    rest[0].span,
+                                let message = self.resolver.not_imported(&pkg, &rest[0].name).unwrap_or_else(|| {
                                     format!(
                                         "cannot find type `{}` in package `{}`",
                                         rest[0].name,
                                         pkg.replace('/', "::")
-                                    ),
-                                );
+                                    )
+                                });
+                                self.error(rest[0].span, message);
                                 return PathRes::Err;
                             }
                             Err(msg) => {
@@ -795,7 +988,11 @@ impl<'a> Checker<'a> {
                             }
                         },
                         _ => {
-                            self.error(full, format!("cannot resolve `{}`", names.join("::")));
+                            let message = rest
+                                .first()
+                                .and_then(|next| self.resolver.not_imported(&pkg, &next.name))
+                                .unwrap_or_else(|| format!("cannot resolve `{}`", names.join("::")));
+                            self.error(full, message);
                             return PathRes::Err;
                         }
                     }
@@ -838,6 +1035,7 @@ impl<'a> Checker<'a> {
                 }
             };
         }
+        let settled = self_head.is_some() || segs[adt_seg].args.is_some();
         let head = match self_head {
             Some(h) => h,
             None => self.head_targs(adt, &segs[adt_seg].args, segs[adt_seg].span),
@@ -846,6 +1044,7 @@ impl<'a> Checker<'a> {
         let Some(adt_def) = env.adt(adt) else { return PathRes::Err };
         if let Some(idx) = adt_def.variants().iter().position(|v| v.name == member.name) {
             self.add_ref(member.span, Symbol::Variant(adt, idx as u32));
+            let head = self.variant_head(adt, member, head, settled);
             return PathRes::Variant(adt, idx as u32, head);
         }
         if let Some(m) = env.method(adt, &member.name) {
@@ -1026,9 +1225,24 @@ impl<'a> Checker<'a> {
                 }
                 expr
             }
-            PathRes::Const(id) => {
+            PathRes::Const(id, head) => {
                 let Some(c) = env.const_sig(id) else { return self.err(span) };
-                if matches!(c.ty, Ty::Adt(..) | Ty::Array(..)) {
+                if !c.generics.is_empty() {
+                    let mut targs = head;
+                    while targs.len() < c.generics.len() {
+                        targs.push(self.fresh());
+                    }
+                    targs.truncate(c.generics.len());
+                    if let Some(init) = c.init.as_deref() {
+                        self.require_bounds(init, &targs, span);
+                    }
+                    let ty = c.ty.subst(&targs);
+                    return self.alloc(ExprKind::GenericConst(id, targs), ty, span);
+                }
+                if c.eval_in_mir {
+                    return self.alloc(ExprKind::ConstData(id), c.ty.clone(), span);
+                }
+                if matches!(c.ty, Ty::Adt(..) | Ty::Array(..) | Ty::Slice(_, false)) {
                     if c.aggregate.is_none() {
                         // its definition says why
                         return self.err(span);
@@ -1037,7 +1251,12 @@ impl<'a> Checker<'a> {
                 }
                 self.alloc(ExprKind::Lit(c.value.clone()), c.ty.clone(), span)
             }
-            PathRes::Static(id) => self.static_place(id, span),
+            PathRes::Static(id) => {
+                if self.in_const > 0 {
+                    self.error(span, "cannot read a `static` in a constant context");
+                }
+                self.static_place(id, span)
+            }
             PathRes::Variant(adt, idx, head) => {
                 let Some(def) = env.adt(adt) else { return self.err(span) };
                 let variant = &def.variants()[idx as usize];
@@ -1089,7 +1308,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn struct_expr(&mut self, s: &ast::StructExpr, span: Span) -> ExprId {
+    pub(super) fn struct_expr(&mut self, s: &ast::StructExpr, span: Span, hint: Option<Ty>) -> ExprId {
         let Some(path) = s.path() else { return self.err(span) };
         let env = self.env;
         let (adt, variant, head) = match self.resolve_path(&path) {
@@ -1097,6 +1316,9 @@ impl<'a> Checker<'a> {
             PathRes::Variant(id, idx, head) => (id, Some(idx), head),
             PathRes::Err => {
                 for f in s.fields() {
+                    if !self.cfg_keeps(f.syntax(), "a field of a struct literal") {
+                        continue;
+                    }
                     if let Some(e) = f.expr() {
                         self.expr(&e);
                     }
@@ -1120,15 +1342,27 @@ impl<'a> Checker<'a> {
             return self.err(span);
         }
         let targs = self.adt_targs(adt, head);
+        self.meet_hint(adt, &targs, hint.as_ref());
+        if variant.is_none() && def.is_schema_newtype() {
+            self.error(
+                span,
+                format!("schema newtype `{}` must be constructed with `{}::parse(..)`", def.name, def.name),
+            );
+        }
         let decl = def.fields(variant);
         let foreign = def.package != self.scope.path;
         let mut values: Vec<Option<ExprId>> = vec![None; decl.len()];
         for f in s.fields() {
+            if !self.cfg_keeps(f.syntax(), "a field of a struct literal") {
+                continue;
+            }
             let Some(name_ref) = f.name_ref() else { continue };
             let name = name_ref.text();
             let fspan = sp(name_ref.syntax());
+            // the type of the field is what its value is expected to be
+            let wanted = decl.iter().find(|d| d.name == name).map(|d| d.ty.subst(&targs));
             let value = match f.expr() {
-                Some(e) => self.expr(&e),
+                Some(e) => self.expr_expecting(&e, wanted.as_ref()),
                 None => match self.lookup(&name) {
                     Some(l) => {
                         self.touch(l);
@@ -1225,13 +1459,13 @@ impl<'a> Checker<'a> {
 
     // --- control flow -----------------------------------------------------------------------
 
-    pub(super) fn if_expr(&mut self, i: &ast::IfExpr, span: Span) -> ExprId {
+    pub(super) fn if_expr(&mut self, i: &ast::IfExpr, span: Span, hint: &Option<Ty>) -> ExprId {
         let else_id = |this: &mut Self| -> Option<ExprId> {
             match i.else_branch() {
-                Some(ast::ElseBranch::Block(b)) => Some(this.block(&b)),
+                Some(ast::ElseBranch::Block(b)) => Some(this.block_hinted(&b, hint)),
                 Some(ast::ElseBranch::If(nested)) => {
                     let s = sp(nested.syntax());
-                    Some(this.if_expr(&nested, s))
+                    Some(this.if_expr(&nested, s, hint))
                 }
                 None => None,
             }
@@ -1242,7 +1476,7 @@ impl<'a> Checker<'a> {
             self.scopes.push(HashMap::new());
             let pat = self.pat(lc.pat(), &sty, None);
             let then = match i.then_branch() {
-                Some(b) => self.block(&b),
+                Some(b) => self.block_hinted(&b, hint),
                 None => self.err(span),
             };
             self.scopes.pop();
@@ -1264,7 +1498,7 @@ impl<'a> Checker<'a> {
         let cond = self.expr_opt(i.cond(), span);
         self.coerce(&Ty::Bool, cond);
         let then = match i.then_branch() {
-            Some(b) => self.block(&b),
+            Some(b) => self.block_hinted(&b, hint),
             None => self.err(span),
         };
         let els = else_id(self);
@@ -1278,13 +1512,16 @@ impl<'a> Checker<'a> {
         self.alloc(ExprKind::If { cond, then, els }, ty, span)
     }
 
-    pub(super) fn match_expr(&mut self, m: &ast::MatchExpr, span: Span) -> ExprId {
+    pub(super) fn match_expr(&mut self, m: &ast::MatchExpr, span: Span, hint: &Option<Ty>) -> ExprId {
         let scrutinee = self.expr_opt(m.scrutinee(), span);
         let sty = self.ty(scrutinee);
         let mut arms = Vec::new();
         let mut ty: Option<Ty> = None;
         let mut first_body: Option<ExprId> = None;
         for arm in m.arms() {
+            if !self.cfg_keeps(arm.syntax(), "a match arm") {
+                continue;
+            }
             self.scopes.push(HashMap::new());
             let first_pat = self.pats.len() as PatId;
             let pat = self.pat(arm.pat(), &sty, None);
@@ -1294,7 +1531,10 @@ impl<'a> Checker<'a> {
                 self.guarded.extend(first_pat..self.pats.len() as PatId);
                 id
             });
-            let body = self.expr_opt(arm.expr(), sp(arm.syntax()));
+            let body = match arm.expr() {
+                Some(e) => self.expr_hinted(&e, hint),
+                None => self.err(sp(arm.syntax())),
+            };
             self.scopes.pop();
             ty = Some(match first_body {
                 None => self.ty(body),
@@ -1620,6 +1860,11 @@ impl<'a> Checker<'a> {
         }
         if let ExprKind::Local(l) = self.exprs[place as usize].kind
             && self.deferred_init.contains(&l) {
+                // the first value of `let x;`; a second one needs the `mut`, which the
+                // move checker sees to
+                if self.locals[l as usize].mutable {
+                    self.mutated.insert(l);
+                }
                 return;
             }
         self.check_mutable(place, "assign to");
@@ -1627,10 +1872,14 @@ impl<'a> Checker<'a> {
 
     pub(super) fn bin_expr(&mut self, b: &ast::BinExpr, span: Span) -> ExprId {
         let Some(op) = b.op() else { return self.err(span) };
-        let lhs = self.expr_opt(b.lhs(), span);
-        let rhs = self.expr_opt(b.rhs(), span);
-        let lt = self.ty(lhs);
         use ast::BinaryOp as B;
+        let lhs = self.expr_opt(b.lhs(), span);
+        let lt = self.ty(lhs);
+        // what is assigned is expected to be of the type of the place
+        let rhs = match b.rhs() {
+            Some(value) if matches!(op, B::Assign) => self.expr_expecting(&value, Some(&lt)),
+            value => self.expr_opt(value, span),
+        };
         let arith = |a: ast::ArithOp| match a {
             ast::ArithOp::Add => BinOp::Add,
             ast::ArithOp::Sub => BinOp::Sub,

@@ -1,22 +1,50 @@
-//! glTF 2.0 binary files (`.glb`) read from their bytes, so a file can come from a pak as well
-//! as a folder: [Document::from_glb].
+//! Reads and writes glTF 2.0 files, the standard format for 3D scenes and models, in plain
+//! Ebe with no native code.
 //!
-//! - [Document::nodes]: the node tree, each with its name, parent, children, local transform,
-//!   mesh and skin; [Document::world] works out a node's place in the scene.
-//! - [Document::meshes]: each primitive's positions, normals, tangents, both UV sets, colours,
-//!   joints, weights and indices, decoded to floats and 32-bit indices whatever the file
-//!   stores, its material and its morph targets (positions and normals), with the mesh's
-//!   default weights.
-//! - [Document::materials]: glTF's metallic-roughness materials whole: factors and textures,
-//!   normal scale, occlusion strength, emissive and `KHR_materials_emissive_strength`, alpha
-//!   mode and cut-off, double-sidedness, `KHR_materials_unlit`, and `KHR_texture_transform` on
-//!   each texture.
-//! - [Document::images]: the embedded images, still encoded (PNG or JPEG), with
-//!   [Document::textures] and [Document::samplers] saying how each is sampled.
-//! - [Document::skins] (joints and inverse bind matrices) and [Document::animations] (keyed
-//!   translations, rotations, scales and morph weights).
+//! A `.glb` file is read from its bytes, so it can come from an archive as well as from a
+//! folder. Images stay encoded (PNG, JPEG or KTX2 bytes) for the caller to decode.
 //!
-//! Draco and meshopt compression, sparse accessors and external files are not read.
+//! Start with these:
 //!
-//! [Writer] builds `.glb` files from the same types, and [Document::to_glb] writes a
-//! document read; [glb_parts] and [glb_of] take a file apart and put it together again.
+//! - [Document::from_glb] reads a `.glb` file. [Document::from_gltf] reads a `.gltf` file
+//!   whose buffer and images are separate files.
+//! - [Document] holds the parts of the file in plain fields: [Document::nodes],
+//!   [Document::meshes], [Document::materials], [Document::images], [Document::skins] and
+//!   [Document::animations].
+//! - [Document::world] returns a node's transform in the scene, and [Document::find] finds
+//!   a node by name.
+//! - [Writer] builds a `.glb` file from the same types, and [Document::to_glb] writes a
+//!   whole document.
+//!
+//! ```ebe
+//! let document = Document::from_glb(include_bytes("testdata/skinned_triangle.glb"))?;
+//! let node = document.find("Triangle").unwrap();
+//! let mesh = document.nodes[node].mesh.unwrap();
+//! document.meshes[mesh].primitives[0].indices   // => [0, 1, 2]
+//! document.skins.len()                          // => 1
+//! let again = Document::from_glb(document.to_glb("example").as_slice())?;
+//! again.nodes.len() == document.nodes.len()     // => true
+//! ```
+//!
+//! ## What is read
+//!
+//! - Nodes: the node tree, each node with its name, parent, children, local transform, mesh
+//!   and skin.
+//! - Meshes: each primitive's positions, normals, tangents, both UV sets, colors, joints,
+//!   weights and indices, its material, and its morph targets (positions and normals), with
+//!   the mesh's default weights. Attributes are decoded to floats and indices to 32 bits,
+//!   whatever the file stores.
+//! - Materials: glTF's metallic-roughness materials with all their factors and textures,
+//!   normal scale, occlusion strength, emissive color and `KHR_materials_emissive_strength`,
+//!   alpha mode and cutoff, double-sidedness, `KHR_materials_unlit`, and
+//!   `KHR_texture_transform` on each texture.
+//! - Images, including the KTX2 images of `KHR_texture_basisu`, with [Document::textures]
+//!   and [Document::samplers] for how each is sampled.
+//! - Skins (joints and inverse bind matrices) and animations (keyed translations,
+//!   rotations, scales and morph weights).
+//!
+//! Draco and meshopt compression and sparse accessors are not read. [Document::from_gltf]
+//! reads one buffer, and not a buffer embedded as a `data:` URI.
+//!
+//! [glb_parts] splits a `.glb` file into its JSON and its binary chunk, and [glb_of] joins
+//! them again.

@@ -48,6 +48,11 @@ const COMPILER_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Half-written files older than this belong to a process that is gone.
 const STALE_PARTIAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The file in a copy of the core library's sources that says how each file was when it
+/// was last compared with what the compiler has built in: see `materialise_core` in the
+/// engine, which writes and reads it.
+pub const CORE_VERIFIED: &str = ".ready";
+
 /// The prefix of the namespaces of one compiler's build.
 const COMPILER_PREFIX: &str = "compiler-";
 
@@ -322,7 +327,9 @@ impl SharedStore {
     }
 
     /// Let go of everything, but for the core library's sources of each compiler, which
-    /// running daemons read (and which are small).
+    /// running daemons read (and which are small). Those lose the record that says they are
+    /// as the compiler wrote them, so that the next one to start compares every file with
+    /// what it has built in and writes anew what differs.
     pub fn clean(&self) -> io::Result<()> {
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join(".collect.lock"))?;
         lock.lock()?;
@@ -331,16 +338,21 @@ impl SharedStore {
             if entry.file_type().is_ok_and(|t| t.is_dir()) && entry.file_name().to_string_lossy().starts_with(COMPILER_PREFIX) {
                 for inner in std::fs::read_dir(&path)?.flatten() {
                     let inner_path = inner.path();
-                    if inner.file_type().is_ok_and(|t| t.is_dir()) && !is_core_copy(&inner_path) {
-                        std::fs::remove_dir_all(&inner_path)?;
+                    if !inner.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    if is_core_copy(&inner_path) {
+                        let _ = remove_file(&inner_path.join(CORE_VERIFIED));
+                    } else {
+                        remove_tree(&inner_path)?;
                     }
                 }
             } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 // renamed away first, so that no process writes into what is being removed
                 let gone = self.dir.join(format!(".gone-{}-{}", std::process::id(), unique()));
                 match std::fs::rename(&path, &gone) {
-                    Ok(()) => std::fs::remove_dir_all(&gone)?,
-                    Err(_) => std::fs::remove_dir_all(&path)?,
+                    Ok(()) => remove_tree(&gone)?,
+                    Err(_) => remove_tree(&path)?,
                 }
             }
         }
@@ -416,7 +428,7 @@ fn collect_in(dir: &Path, size: u64) -> io::Result<Collected> {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if name.starts_with(".gone-") {
-            let _ = std::fs::remove_dir_all(&path);
+            let _ = remove_tree(&path);
             continue;
         }
         if !name.starts_with(COMPILER_PREFIX) {
@@ -427,7 +439,7 @@ fn collect_in(dir: &Path, size: u64) -> io::Result<Collected> {
             let mut files = Vec::new();
             list_files(&path, &mut files);
             let gone = dir.join(format!(".gone-{}-{}", std::process::id(), unique()));
-            if std::fs::rename(&path, &gone).is_ok() && std::fs::remove_dir_all(&gone).is_ok() {
+            if std::fs::rename(&path, &gone).is_ok() && remove_tree(&gone).is_ok() {
                 collected.files += files.len() as u64;
                 collected.bytes += files.iter().map(|f| f.size).sum::<u64>();
             }
@@ -508,6 +520,96 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&partial);
     }
     written
+}
+
+/// Write `bytes` to `path` whole or not at all, as a file that is not to be written to: the
+/// sources of the core library, which an editor opens when it goes to a definition there.
+/// It replaces what is at `path`, a read-only file too. That the file system has no such
+/// permission is no error.
+pub fn write_read_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let partial = partial_of(path);
+    let written = std::fs::write(&partial, bytes).and_then(|()| {
+        retry_while_replaced(|| {
+            // Windows does not put a file in the place of a read-only one
+            #[cfg(windows)]
+            make_writable(path);
+            std::fs::rename(&partial, path)
+        })
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return written;
+    }
+    // after the rename: a file of this name is whole from the start, and Windows renames a
+    // read-only file no more readily than it replaces one
+    let _ = set_read_only(path);
+    Ok(())
+}
+
+/// Take the permission to write to the file at `path` from everyone.
+pub fn set_read_only(path: &Path) -> io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    if !permissions.readonly() {
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+/// Remove the file at `path`, a read-only one too, which Windows does not delete as it is.
+pub fn remove_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    make_writable(path);
+    std::fs::remove_file(path)
+}
+
+/// Remove the directory at `path` with all it holds, read-only files too: the core
+/// library's sources are written out read-only, and Windows does not delete such a file as
+/// it is.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    let removed = std::fs::remove_dir_all(path);
+    #[cfg(windows)]
+    if removed.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+        make_tree_writable(path);
+        return std::fs::remove_dir_all(path);
+    }
+    removed
+}
+
+/// Clear the read-only attribute of the file at `path`, when it is there and has it.
+#[cfg(windows)]
+// the attribute is all there is to clear on Windows: no file becomes writable by others
+#[allow(clippy::permissions_set_readonly_false)]
+fn make_writable(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+
+/// [`make_writable`] for everything under `path`, links not followed.
+#[cfg(windows)]
+fn make_tree_writable(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            make_tree_writable(&entry.path());
+        }
+    }
+    make_writable(path);
 }
 
 /// Runs `op` again, a few times, when it fails for a reason other than the file not being

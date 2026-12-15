@@ -227,7 +227,8 @@ fn doc_writes_json_and_markdown_too() {
     p.write("src/main.ebe", "/// See [Nowhere].\npub fn f() {}\n\nfn main() {}\n");
     let out = p.ebe(&["doc", "--format", "json", "--out", "j"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stderr(&out).contains("warning: the link `[Nowhere]`"), "{}", stderr(&out));
+    // with the comment it is in, and where that is
+    assert!(stderr(&out).contains("warning: the link `[Nowhere]` in the documentation of `f` (src/main.ebe:2) names nothing"), "{}", stderr(&out));
     let out = p.ebe(&["doc", "--format", "markdown", "--format", "json", "--out", "j", "--deny-warnings"]);
     assert_eq!(out.status.code(), Some(1));
     // told once, though both formats met it
@@ -332,6 +333,10 @@ fn doc_shows_one_thing_by_its_name() {
     assert!(stdout(&out).starts_with("# Struct `core::Vec`"), "{}", stdout(&out));
     let out = p.ebe(&["doc", "show", "Polygon"]);
     assert!(stdout(&out).contains("A shape with straight edges."), "{}", stdout(&out));
+    // under the project's own name too, as its dependants write it
+    let out = p.ebe(&["doc", "show", "demo::shapes::Polygon::grow"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).starts_with("# method `shapes::Polygon::grow`"), "{}", stdout(&out));
 
     let out = p.ebe(&["doc", "show", "nothing_here"]);
     assert_eq!(out.status.code(), Some(1));

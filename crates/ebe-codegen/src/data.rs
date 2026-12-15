@@ -168,6 +168,12 @@ impl Writer<'_, '_> {
             (Ty::Ref(..), ConstValue::TypeInfo(of)) => {
                 point(out, at, Target::Static(Instance::TypeInfo(of.clone()).symbol(env)))?;
             }
+            (Ty::Ref(..), ConstValue::SchemaInfo(of)) => {
+                point(out, at, Target::Static(Instance::SchemaInfo(of.clone()).symbol(env)))?;
+            }
+            (Ty::Ref(..), ConstValue::ApiInfo(id)) => {
+                point(out, at, Target::Static(Instance::ApiInfo(*id).symbol(env)))?;
+            }
             (Ty::Ptr(_) | Ty::FnPtr(..), ConstValue::FnAddr(inst)) => {
                 point(out, at, Target::Fn(inst.clone()))?;
             }

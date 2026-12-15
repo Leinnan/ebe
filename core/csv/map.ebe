@@ -21,7 +21,7 @@ pub fn from_str<T>(text: str) -> Result<Vec<T>, Error> {
     from_str_with::<T>(text, Options::new())
 }
 
-/// Every record of `text` as a `T`, read as `options` say. Without headers, the fields of a
+/// Every record of `text` as a `T`, read as `options` specifies. Without headers, the fields of a
 /// row are its columns in order.
 pub fn from_str_with<T>(text: str, options: Options) -> Result<Vec<T>, Error> {
     let values = read(text, options, type_info::<T>())?;
@@ -192,7 +192,16 @@ fn cell_value(text: str, info: &TypeInfo) -> Result<reflect::Value, String> {
             Err(_) => return Err(format("expected `{}`, found `{}`", info.name, text)),
         },
         Kind::Float => match text.parse_float() {
-            Ok(n) => reflect::Value::from_f64(info, if info.size == 4 { (n as f32) as f64 } else { n }),
+            Ok(n) => {
+                // digits that spell more than the type holds are not infinity, which is
+                // written `inf`
+                let spelled_out = text.contains("i") || text.contains("I");
+                let too_big = if info.size == 4 { n.is_finite() && n.abs() > f32::MAX as f64 } else { false };
+                if too_big || (n.is_infinite() && !spelled_out) {
+                    return Err(format("`{}` does not fit in a `{}`", text, info.name));
+                }
+                reflect::Value::from_f64(info, if info.size == 4 { (n as f32) as f64 } else { n })
+            }
             Err(_) => return Err(format("expected `{}`, found `{}`", info.name, text)),
         },
         Kind::Char => {
@@ -210,6 +219,10 @@ fn cell_value(text: str, info: &TypeInfo) -> Result<reflect::Value, String> {
                 let inner = cell_value(text, info.args[0])?;
                 reflect::Value::some(info, inner)
             }
+        }
+        Kind::Box => {
+            let inner = cell_value(text, info.args[0])?;
+            reflect::Value::boxed(info, inner)
         }
         Kind::Enum => {
             for variant in info.variants {
@@ -274,8 +287,8 @@ pub fn to_string<T>(rows: [T]) -> Result<String, Error> {
     Ok(writer.finish())
 }
 
-/// Write the rows with `writer`, with the names of the fields as headers first when
-/// `headers` says so.
+/// Writes the rows with `writer`, with the names of the fields as headers first when `headers` is
+/// `true`.
 pub fn write_rows<T>(rows: [T], writer: &mut Writer, headers: bool) -> Result<(), Error> {
     let info = type_info::<T>();
     match info.kind {
@@ -298,7 +311,7 @@ pub fn write_rows<T>(rows: [T], writer: &mut Writer, headers: bool) -> Result<()
     Ok(())
 }
 
-/// Write one struct or tuple as a record.
+/// Writes one struct or tuple as a record.
 pub fn write_row(row: Ref, writer: &mut Writer) -> Result<(), Error> {
     let info = row.info();
     let fields = info.fields;
@@ -356,13 +369,13 @@ fn cell_text(value: Ref, out: &mut String) -> Result<(), Error> {
             }
             return fail_at(format("a `{}` cannot be a cell", info.name), 0);
         }
-        Kind::Ref => return cell_text(value.deref(), out),
+        Kind::Ref | Kind::Box => return cell_text(value.deref(), out),
         _ => return fail_at(format("a `{}` cannot be a cell", info.name), 0),
     }
     Ok(())
 }
 
-/// Give a number written from `start` on a decimal point if it has neither point nor exponent,
+/// Gives a number written from `start` on a decimal point if it has neither point nor exponent,
 /// as Rust writes floats.
 fn finish_float(out: &mut String, start: usize) {
     let bytes = out.as_str().bytes();

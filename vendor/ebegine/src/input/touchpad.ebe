@@ -1,42 +1,46 @@
-//! The [TouchPad]: sticks and buttons on a touch screen that press keys.
+//! On-screen controls for touch screens ([TouchPad]): sticks and buttons that press keys.
 
 use core::math3d::Vec2;
 use gfx_core::Rect;
 
-/// How far a stick is pushed before it counts, of its radius.
+/// The dead zone of a stick, as a fraction of its radius.
 const DEAD_ZONE: f32 = 0.2;
-/// How far along an axis a stick is pushed before it presses that axis's key.
+/// The distance along an axis, as a fraction of the radius, at which a stick presses that axis's
+/// key.
 const KEY_PUSH: f32 = 0.4;
 
-/// A stick of a [TouchPad]: a ring a finger pushes a knob about in.
+/// A stick of a [TouchPad]: a ring with a knob that a finger moves.
 #[copy]
 pub struct TouchStick {
-    /// The middle of the ring, in the frame's pixels. A floating stick's moves to where
-    /// the finger comes down.
+    /// The center of the ring, in the frame's pixels. The center of a floating stick moves to the
+    /// position where the finger touches the screen.
     pub center: Vec2,
-    /// How far the knob goes from the middle, in pixels.
+    /// The maximum distance of the knob from the center, in pixels.
     pub radius: f32,
-    /// Where a floating stick may be put down; `None` for one that stays in place.
+    /// The area in which a floating stick can appear, or `None` for a stick that stays in place.
     area: Option<Rect>,
-    /// The keys pushing up, down, left and right holds; [KEY_NULL] for none.
+    /// The keys held when the stick is pushed up, down, left and right, or [KEY_NULL] for none.
     keys: [i32; 4],
     /// The finger that holds the stick.
     finger: Option<u64>,
     value: Vec2,
     /// Fraction of travel at which the outer zone starts. Zero disables it.
     pub outer_zone: f32,
+    /// Response curve exponent applied to normalized stick deflection (1.0 is linear, 2.0 is quadratic).
+    pub curve: f32,
     direction: Vec2,
 }
 
 impl TouchStick {
-    /// How far the stick is pushed: `x` to the right and `y` down the screen, each from -1
-    /// to 1 and together no longer than 1; zero when no finger holds it or it is hardly
-    /// pushed.
+    /// Returns the stick's position as a vector with a length of at most 1. `x` is positive to the
+    /// right and `y` is positive down the screen, each from -1 to 1. Returns zero when no finger
+    /// holds the stick or when it is inside the dead zone.
     pub fn value(self) -> Vec2 {
         self.value
     }
 
-    /// Whether the current push reaches the enabled outer zone.
+    /// Returns whether the stick is pushed into its outer zone. Returns `false` when the zone is
+    /// disabled.
     pub fn in_outer_zone(self) -> bool {
         self.outer_zone > 0.0 && self.value.length() >= self.outer_zone.min(0.999999)
     }
@@ -46,22 +50,22 @@ impl TouchStick {
         self.direction
     }
 
-    /// Whether a finger holds the stick.
+    /// Returns whether a finger holds the stick.
     pub fn held(self) -> bool {
         self.finger.is_some()
     }
 
-    /// Where the knob is, in the frame's pixels: for drawing it.
+    /// Returns the knob's position in the frame's pixels, for drawing it.
     pub fn knob(self) -> Vec2 {
         self.center + self.value * self.radius
     }
 }
 
-/// A button of a [TouchPad]: a circle a finger presses.
+/// A round button of a [TouchPad].
 pub struct TouchButton {
-    /// The middle of the button, in the frame's pixels.
+    /// The center of the button, in the frame's pixels.
     pub center: Vec2,
-    /// How far from the middle a finger still presses it, in pixels.
+    /// The distance from the center within which a finger presses the button, in pixels.
     pub radius: f32,
     key: i32,
     down: bool,
@@ -71,72 +75,77 @@ pub struct TouchButton {
 }
 
 impl TouchButton {
-    /// Whether a finger is on the button.
+    /// Returns whether a finger is on the button.
     pub fn down(&self) -> bool {
         self.down
     }
 
-    /// Whether the button went down at the last update.
+    /// Returns whether the button was pressed in the last update.
     pub fn pressed(&self) -> bool { self.down && !self.was_down }
 
-    /// Whether the button went up at the last update or release.
+    /// Returns whether the button was released in the last update or by [TouchPad::release].
     pub fn released(&self) -> bool { !self.down && self.was_down }
 
-    /// The key the button presses.
+    /// Returns the key that the button presses.
     pub fn key(&self) -> i32 {
         self.key
     }
 }
 
-/// Sticks and buttons laid over a game's picture on a touch screen. A finger on one holds
-/// keys down through [Input::inject_key], so the game reads its keys and its actions as it
-/// does with a keyboard and needs no second way in. [ebegine::ui::draw_touch_pad] draws
+/// On-screen sticks and buttons for touch screens. A finger on a control holds keys down through
+/// [Input::inject_key], so the game reads its keys and actions in the same way as with a keyboard.
+/// [ebegine::ui::draw_touch_pad] draws the controls, and its example sets up a pad and reads it in
+/// a game's loop.
 /// it, and its example sets a pad up and reads it in a game's loop.
 ///
-/// Places are in the frame's pixels, as [Input::touches] are: lay the pad out from
-/// `App::safe_area`, and again when the frame's size changes ([TouchPad::place_stick],
-/// [TouchPad::place_button]). A stick is held by the finger that came down on it until
-/// that finger is lifted, wherever it goes meanwhile; a button is down while any finger
-/// that holds no stick is on it. SDL also reports the first finger as the mouse:
-/// [TouchPad::owns] tells a game that reads the pointer which fingers are the pad's.
+/// Positions are in the frame's pixels, like those of [Input::touches]. Place the controls inside
+/// `App::safe_area`, and place them again when the frame's size changes ([TouchPad::place_stick],
+/// [TouchPad::place_button]).
+///
+/// A finger that touches a stick holds it until the finger is lifted, even if it moves off the
+/// stick. A button is down while any finger that holds no stick is on it.
+///
+/// SDL also reports the first finger as the mouse. A game that reads the pointer can call
+/// [TouchPad::owns] to check whether a finger belongs to the pad.
 pub struct TouchPad {
     sticks: Vec<TouchStick>,
     buttons: Vec<TouchButton>,
-    /// The fingers on buttons this frame.
+    /// The fingers that are on buttons this frame.
     pressing: Vec<u64>,
     seen: bool,
 }
 
 impl TouchPad {
-    /// A pad with nothing on it.
+    /// Creates a pad without controls.
     pub fn new() -> TouchPad {
         TouchPad { sticks: Vec::new(), buttons: Vec::new(), pressing: Vec::new(), seen: false }
     }
 
-    /// Adds a stick that stays at `center`, pushed as far as `radius` pixels, which holds
-    /// the keys of `keys` for up, down, left and right ([KEY_NULL] for none: read
-    /// [TouchStick::value] instead). Gives its number.
+    /// Adds a stick that stays at `center`, with a knob that moves up to `radius` pixels, and
+    /// returns its index. `keys` are the keys it holds for up, down, left and right. Use
+    /// [KEY_NULL] for none and read [TouchStick::value] instead.
     pub fn add_stick(&mut self, center: Vec2, radius: f32, keys: [i32; 4]) -> usize {
-        self.sticks.push(TouchStick { center, radius, area: None, keys, finger: None, value: Vec2::ZERO, outer_zone: 0.0, direction: Vec2::ZERO });
+        self.sticks.push(TouchStick { center, radius, area: None, keys, finger: None, value: Vec2::ZERO, outer_zone: 0.0, curve: 1.0, direction: Vec2::ZERO });
         self.sticks.len() - 1
     }
 
-    /// Adds a stick that appears where a finger comes down within `area`, as the left half
-    /// of the screen is used in most games for phones. Until then it rests in the middle of
-    /// the area. Gives its number.
+    /// Adds a stick that appears where a finger touches `area`, and returns its index. Many phone
+    /// games use the left half of the screen this way. Until it is touched, the stick rests in the
+    /// center of the area.
     pub fn add_floating_stick(&mut self, area: Rect, radius: f32, keys: [i32; 4]) -> usize {
         let center = Vec2::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
-        self.sticks.push(TouchStick { center, radius, area: Some(area), keys, finger: None, value: Vec2::ZERO, outer_zone: 0.0, direction: Vec2::ZERO });
+        self.sticks.push(TouchStick { center, radius, area: Some(area), keys, finger: None, value: Vec2::ZERO, outer_zone: 0.0, curve: 1.0, direction: Vec2::ZERO });
         self.sticks.len() - 1
     }
 
-    /// Adds a round button at `center` that holds `key` while a finger is on it. Gives its
-    /// number.
+    /// Adds a round button at `center` that holds `key` while a finger is on it, and returns its
+    /// index.
     pub fn add_button(&mut self, center: Vec2, radius: f32, key: i32) -> usize {
         self.add_labeled_button(center, radius, key, "")
     }
 
-    /// Adds a round button with a label. Use KEY_NULL for action-map-only input.
+    /// Adds a round button with a label and returns its index. Use [KEY_NULL] for a button that is
+    /// only read through an action map.
     pub fn add_labeled_button(&mut self, center: Vec2, radius: f32, key: i32, label: str) -> usize {
         self.buttons.push(TouchButton { center, radius, key, down: false, was_down: false, label: String::from(label) });
         self.buttons.len() - 1
@@ -178,7 +187,14 @@ impl TouchPad {
         }
     }
 
-    /// Moves a stick that stays in place, as when the frame's size changed.
+    /// Sets the response curve exponent for `stick` (1.0 is linear, 2.0 is quadratic).
+    pub fn set_stick_curve(&mut self, stick: usize, curve: f32) {
+        if stick < self.sticks.len() {
+            self.sticks[stick].curve = curve.max(0.1);
+        }
+    }
+
+    /// Moves a stick that stays in place, for example after the frame's size changed.
     pub fn place_stick(&mut self, stick: usize, center: Vec2, radius: f32) {
         if stick < self.sticks.len() {
             self.sticks[stick].center = center;
@@ -186,7 +202,7 @@ impl TouchPad {
         }
     }
 
-    /// Gives a floating stick another area, and puts it to rest in the middle of it.
+    /// Sets the area of a floating stick and moves the resting stick to the area's center.
     pub fn place_floating_stick(&mut self, stick: usize, area: Rect, radius: f32) {
         if stick < self.sticks.len() {
             self.sticks[stick].area = Some(area);
@@ -205,8 +221,8 @@ impl TouchPad {
         }
     }
 
-    /// Reads the fingers of the frame and holds or lets go of the keys. Call it once a
-    /// frame, after [Input::update] and before anything reads the keys.
+    /// Reads the fingers of the frame and presses or releases the keys. Call it once per frame,
+    /// after [Input::update] and before any code reads the keys.
     pub fn update(&mut self, input: &mut Input) {
         let touches = input.touches().to_vec();
         if !touches.is_empty() {
@@ -254,8 +270,10 @@ impl TouchPad {
                     let far = pushed.length();
                     if far < DEAD_ZONE {
                         Vec2::ZERO
-                    } else if far > 1.0 {
+                    } else if far >= 1.0 {
                         pushed / far
+                    } else if stick.curve != 1.0 {
+                        (pushed / far) * far.powf(stick.curve)
                     } else {
                         pushed
                     }
@@ -309,8 +327,8 @@ impl TouchPad {
         self.sticks.iter().any(|stick| stick.finger == Some(finger))
     }
 
-    /// Lets go of every key the pad holds and of every finger, as when a menu opens over
-    /// the game and the pad is no longer updated.
+    /// Releases every key and every finger that the pad holds. Call it when the pad is no longer
+    /// updated, for example when a menu opens over the game.
     pub fn release(&mut self, input: &mut Input) {
         for i in 0..self.sticks.len() {
             self.sticks[i].finger = None;
@@ -331,34 +349,34 @@ impl TouchPad {
         self.pressing.clear();
     }
 
-    /// Stick number `stick`, as [TouchPad::add_stick] gave it.
+    /// Returns the stick with the index that [TouchPad::add_stick] returned.
     pub fn stick(&self, stick: usize) -> TouchStick {
         self.sticks[stick]
     }
 
-    /// Button number `button`, as [TouchPad::add_button] gave it.
+    /// Returns the button with the index that [TouchPad::add_button] returned.
     pub fn button(&self, button: usize) -> &TouchButton {
         &self.buttons[button]
     }
 
-    /// The sticks, in the order they were added: for drawing them.
+    /// Returns the sticks in the order they were added, for drawing them.
     pub fn sticks(&self) -> [TouchStick] {
         self.sticks.as_slice()
     }
 
-    /// The buttons, in the order they were added: for drawing them.
+    /// Returns the buttons in the order they were added, for drawing them.
     pub fn buttons(&self) -> [TouchButton] {
         self.buttons.as_slice()
     }
 
-    /// Whether the finger of this id holds a stick or is on a button, as of the last
-    /// [TouchPad::update]: a game that also reads touches or the pointer leaves it be.
+    /// Returns whether the finger with the ID `finger` held a stick or was on a button at the last
+    /// [TouchPad::update]. A game that also reads touches or the pointer ignores such a finger.
     pub fn owns(&self, finger: u64) -> bool {
         self.holds_stick(finger) || self.pressing.iter().any(|id| *id == finger)
     }
 
-    /// Whether a finger has touched the screen since the pad was made: the time to show
-    /// the pad. A desktop with a keyboard and a mouse never does.
+    /// Returns whether a finger has touched the screen since the pad was created. Use it to show
+    /// the pad only on devices with a touch screen.
     pub fn seen(&self) -> bool {
         self.seen
     }

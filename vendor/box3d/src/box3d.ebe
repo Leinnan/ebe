@@ -1,27 +1,71 @@
-//! Box3D, Erin Catto's 3D physics engine for games, compiled from its sources with the
-//! package: rigid bodies, their shapes and the joints between them, stepped together in a
-//! [World], with ray casts, overlap tests and character movement against what is in it
-//! ([solve_planes] and [clip_vector] slide a character along what it touches).
+//! Bindings to Box3D, Erin Catto's 3D physics engine for games: rigid bodies, shapes, joints,
+//! queries, events and character movement, stepped on worker threads.
+//!
+//! The package wraps Box3D 0.1.0 plus later commits, from the main branch at commit
+//! `c49bcc6` of 2026-11-30, and compiles its C source in single precision with the program.
 //! Upstream calls Box3D alpha software.
 //!
-//! A [World] is made from a [WorldDef]; [World::create_body] adds a [Body] made from a
-//! [BodyDef], and the `add_..` methods of [Body] give it shapes made from a [ShapeDef]:
-//! spheres, capsules, boxes, convex [Hull]s, and for static bodies triangle [Mesh]es,
-//! [HeightField]s and [Compound]s. Joints join two bodies: each kind has a definition
-//! ([RevoluteJointDef], [DistanceJointDef], ...) and a `create_.._joint` method of [World]
-//! that gives a typed joint ([RevoluteJoint], ...). Call [World::step] each frame, then read
-//! the bodies' transforms, or the events of the step ([World::contact_events],
-//! [World::sensor_events], [World::body_moves]).
+//! A rigid body is a solid object that moves and rotates but does not deform. A joint
+//! constrains how two bodies move relative to each other, such as a hinge or a slider.
 //!
-//! `World`, `Body`, `Shape`, `Joint` and `Contact` are handles: a copy refers to the same
-//! thing, which is released once, with `destroy` (a world destroys everything in it). Their
-//! `raw()` gives the id for `box3d::sys`, the whole C API under its C names. Units are
-//! meters, kilograms and seconds unless [set_length_units_per_meter] says otherwise; angles
-//! are radians. Constants drop Box3D's `b3_` and `B3_` ([DYNAMIC_BODY], [MAX_WORKERS]).
+//! Start with these:
 //!
-//! [WorldDef::workers] above one steps the world on a pool of threads of its own; Box3D's
-//! results do not depend on how many, nor on the platform, so a [Recording] made anywhere
-//! replays anywhere. The callbacks [World::set_custom_filter] and [World::set_pre_solve] run
-//! on those threads. [World::draw] hands the world to a [DebugDraw] as lines and solids;
-//! `box3d_raylib` draws them with raylib. In the browser (`--target wasm32-emscripten`) a
-//! world steps on one thread.
+//! - [World]: holds the bodies and joints. [World::new] creates one from a [WorldDef], and
+//!   [World::step] advances the simulation.
+//! - [Body]: a rigid body, created with [World::create_body] from a [BodyDef]. Its `add_..`
+//!   methods, such as [Body::add_box] and [Body::add_sphere], attach collision shapes made
+//!   from a [ShapeDef].
+//! - [RevoluteJointDef] and [World::create_revolute_joint]: a hinge joint. Each joint kind
+//!   has a definition and a `create_.._joint` method that returns a typed joint.
+//! - [World::cast_ray_closest], [World::cast_shape] and [World::overlap_shape]: find the
+//!   shapes along a ray, along a moving shape's path, or inside a shape.
+//! - [solve_planes] and [clip_vector]: slide a character controller along the surfaces it
+//!   touches.
+//!
+//! This example drops a ball onto the ground and steps the world for two seconds.
+//!
+//! ```ebe
+//! use box3d::{BodyDef, ShapeDef, Sphere, Vec3, World, WorldDef};
+//!
+//! let world = World::new(&WorldDef::new())?;
+//! let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+//! ground.add_box(&ShapeDef::new(), Vec3::new(10.0, 0.5, 10.0));
+//! let ball = world.create_body(&BodyDef::dynamic(Vec3::new(0.0, 4.0, 0.0)));
+//! ball.add_sphere(&ShapeDef::new(), Sphere::new(Vec3::zero(), 0.5));
+//! for _ in 0..120 {
+//!     world.step(1.0 / 60.0, 4);
+//! }
+//! let height = ball.position().y;
+//! height > 0.49 && height < 0.51     // => true
+//! world.destroy();
+//! ```
+//!
+//! ## Shapes, joints and events
+//!
+//! A body can have spheres, capsules, boxes and convex [Hull]s. Static bodies can also have
+//! triangle [Mesh]es, [HeightField]s and [Compound]s. After [World::step], read the bodies'
+//! transforms or the events of the step: [World::contact_events], [World::sensor_events]
+//! and [World::body_moves].
+//!
+//! ## Handles and units
+//!
+//! [World], [Body], [Shape], [Joint] and [Contact] are handles. A copy refers to the same
+//! object, and `destroy` releases it once. Destroying a world destroys everything in it. A
+//! handle's `raw()` method returns the ID that the C API in `box3d::sys` takes. Units are
+//! meters, kilograms and seconds unless [set_length_units_per_meter] changes the length unit.
+//! Angles are in radians. Constants drop Box3D's `b3_` and `B3_` prefixes, as in
+//! [DYNAMIC_BODY] and [MAX_WORKERS].
+//!
+//! ## Threads and determinism
+//!
+//! With [WorldDef::workers] above one, a world steps on a pool of threads that it creates.
+//! Box3D's results do not depend on the number of workers or on the platform, so a
+//! [Recording] made on one machine replays the same on another. The callbacks of
+//! [World::set_custom_filter] and [World::set_pre_solve] run on the worker threads. In the
+//! browser (`--target wasm32-emscripten`), a world steps on one thread.
+//!
+//! ## Debug drawing
+//!
+//! [World::draw] passes the world's shapes, joints and contacts to a [DebugDraw] as lines
+//! and solids. The `box3d_raylib` package draws them with raylib, and `box3d_canvas` with
+//! OpenGL.

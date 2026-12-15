@@ -13,6 +13,7 @@ import {
 } from "vscode-languageclient/node";
 import { requireEbe } from "./binary";
 import { findRoot, rootOf, sameRoot } from "./roots";
+import { initializationOptions } from "./serverCommands";
 
 /** Middleware methods whose first argument is the document they act on. */
 const DOCUMENT_METHODS = [
@@ -288,6 +289,8 @@ export class ClientManager implements vscode.Disposable {
       traceOutputChannel: trace === "off" ? undefined : this.traceChannel,
       diagnosticCollectionName: `ebe:${root}`,
       middleware: ownershipMiddleware(root),
+      // the commands are the extension's, registered once for all the servers (see there)
+      initializationOptions: initializationOptions(),
     };
     const name = path.basename(root);
     const client = new LanguageClient(`ebe:${root}`, `Ebe (${name})`, serverOptions, clientOptions);

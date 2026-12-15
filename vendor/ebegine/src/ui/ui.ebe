@@ -1,6 +1,15 @@
-//! An immediate-mode UI for games: each frame the game draws its panels, text and buttons,
-//! and a button says whether it was clicked. Buttons remember, by their id, how far their
-//! hover and press animations have got.
+//! Game UIs, in two styles: an immediate-mode UI, where the game draws its panels, text and
+//! buttons every frame, and a retained UI tree with widgets.
+//!
+//! Start with these items:
+//!
+//! - [Ui]: the immediate-mode UI. Between [Ui::begin] and [Ui::end] the game draws blocks,
+//!   text and buttons. [Ui::button] returns whether the button was clicked.
+//! - [Look] and [ButtonStyle]: how panels and buttons are drawn (a flat color with an
+//!   optional border, or a tinted nine-patch image).
+//! - [Focus] and [Nav]: move between the buttons of a menu with the keyboard and gamepads.
+//! - [Column], [Row], [Grid], [centered] and [anchored]: lay out rectangles.
+//! - [Tree]: the retained UI, a tree of nodes laid out by flexbox and grid.
 //!
 //! ```ebe no_run
 //! # use ebegine::app::{App, AppDesc};
@@ -34,34 +43,50 @@
 //! }
 //! ```
 //!
-//! The [Ui] owns a 2D batch, [Ui::draw], and everything it draws goes into it in the order
-//! it is asked for. A game draws its own shapes and pictures through the same batch
-//! (`ui.draw.rect(..)`), so they lie under and over the UI's as the code reads.
+//! # The immediate-mode UI
 //!
-//! Places and sizes are in units, which are pixels of the target until [Ui::set_scale] says
-//! otherwise: with a scale of 2 a unit is two pixels, [Ui::screen_rect] is half as wide and
-//! high, the pointer is where the units say, and text is drawn with the glyphs of twice the
-//! size, so it stays sharp. A game laid out for 720 lines sets the scale to the height of
-//! its target over 720.
+//! Buttons keep the state of their hover and press animations between frames, keyed by
+//! their id.
 //!
-//! Around the [Ui] are things drawn with it: [Focus] and [Nav] steer a menu from the
-//! keyboard and gamepads, [Column], [Row], [Grid] and [anchored] lay rectangles out,
-//! [MeterStyle] draws a [ebegine::kit::Meter], [Popups] are floating numbers, a [Banner] is
-//! a line that sweeps across the screen and a [Transition] covers the screen between two
-//! scenes.
+//! The [Ui] owns a 2D batch, [Ui::draw], and draws everything into it in the order of the
+//! calls. A game draws its own shapes and images through the same batch
+//! (`ui.draw.rect(..)`), so they go under and over the UI's in the order of the code.
 //!
-//! # A retained UI
+//! Positions and sizes are in UI units, which are pixels of the target unless
+//! [Ui::set_scale] sets a scale. With a scale of 2, a unit is two pixels and
+//! [Ui::screen_rect] is half as wide and half as high. The pointer position is converted to
+//! units, and text is rasterized at twice the size, so it stays sharp. A game laid out for
+//! a height of 720 units sets the scale to its target's height divided by 720.
 //!
-//! A [Tree] keeps its nodes from frame to frame instead, as Bevy's UI does: each a box
-//! laid out by flexbox and grid (`ebegine::layout`) with a [Paint] for each state, text or a
-//! picture, and a part to play. The builders make buttons, checkboxes, sliders, text fields,
-//! scroll views, lists and tabs in the looks of a [Theme]; [Tree::update] works them with
-//! the pointer, the keyboard and the wheel and reports [UiEvent]s, and [Tree::draw] draws
-//! the tree through a [Ui]. Modal scopes keep the pointer and the focus inside a dialog,
-//! draggable nodes drop on drop targets, tooltips show where the pointer rests, and the
-//! colours of hover and press fade. The arrows and a gamepad ([Tree::navigate]) move the
-//! focus to the nearest node that way, and a node can be chosen only by holding it
-//! ([Tree::set_hold]).
+//! These helpers draw with the [Ui]:
+//!
+//! - [MeterStyle] draws an [ebegine::kit::Meter], such as a health bar.
+//! - [Popups] are floating numbers, such as damage numbers.
+//! - A [Banner] is a line of text that sweeps across the screen.
+//! - A [Transition] covers the screen between two scenes.
+//!
+//! # The retained UI
+//!
+//! A [Tree] keeps its nodes from frame to frame. Each node is a box laid out by flexbox and
+//! grid ([ebegine::layout]). It has a [Paint] for each state, text or an image, and a
+//! behavior such as a button or a slider. Builder functions create buttons, checkboxes,
+//! sliders, text fields, scroll views, lists and tabs in the style of a [Theme].
+//!
+//! [Tree::update] handles the pointer, the keyboard and the mouse wheel, and reports
+//! [UiEvent]s. [Tree::draw] draws the tree through a [Ui]. The tree also supports these
+//! features:
+//!
+//! - Modal scopes keep the pointer and the focus inside a dialog.
+//! - Draggable nodes can be dropped on drop targets.
+//! - Tooltips appear where the pointer rests.
+//! - Hover and press colors fade in and out.
+//! - The arrow keys and a gamepad move the focus to the nearest node in that direction
+//!   ([Tree::navigate]).
+//! - A node can require the player to hold it to activate it ([Tree::set_hold]).
+//! - Nodes have accessibility roles ([Role]) and names for screen readers ([Accessible]).
+//!
+//! [Templates] build a tree from markup files in the format of bevy_hui, so the `.html` UI
+//! files of a Bevy game can be used without changes.
 
 use core::math3d::Vec2;
 use ebegine::draw2d;
@@ -73,46 +98,46 @@ use ebegine::text;
 use ebegine::text::{Font, Laid, Span, TextDecor};
 use gfx_core::{Color, Rect};
 
-/// A picture the [Ui] keeps, as [Ui::add_image] hands out: what a [Look] and a
+/// An image the [Ui] keeps, as returned by [Ui::add_image]: what a [Look] and a
 /// [ButtonStyle] name their textures by.
 #[copy]
 #[reflect]
 pub struct Image {
-    /// Which of the UI's pictures it is, in the order they were added.
+    /// Which of the UI's images it is, in the order they were added.
     pub index: usize,
-    /// How wide the picture is, in texels.
+    /// How wide the image is, in texels.
     pub width: u32,
-    /// How high the picture is, in texels.
+    /// How high the image is, in texels.
     pub height: u32,
 }
 
 impl Image {
-    /// The whole picture, in texels: what [Ui::icon] takes as its part.
+    /// The whole image, in texels: what [Ui::icon] takes as its part.
     pub fn rect(self) -> Rect {
         Rect::new(0.0, 0.0, self.width as f32, self.height as f32)
     }
 }
 
-/// How a panel or a button looks: a flat colour, or a nine-patch picture tinted with it.
+/// How a panel or a button looks: a flat color, or a nine-patch image tinted with it.
 #[copy]
 pub struct Look {
-    /// The flat colour, or the tint of the picture.
-    pub color: Color,
-    /// The nine-patch picture; `None` for a flat colour.
+    /// The nine-patch image; `None` for a flat color.
     pub image: Option<Image>,
-    /// The part of the picture that is the nine-patch, in texels.
+    /// The part of the image that is the nine-patch, in texels.
     pub source: Rect,
     /// How many texels wide and high the corners of the nine-patch are: they keep their
     /// size, the edges between them stretch.
     pub slice: f32,
     /// A frame this thick around a flat panel, in `border_color`.
     pub border: f32,
-    /// The colour of the frame.
+    /// The flat color, or the tint of the image.
+    pub color: Color,
+    /// The color of the frame.
     pub border_color: Color,
 }
 
 impl Look {
-    /// A flat colour without a frame.
+    /// A flat color without a frame.
     pub fn flat(color: Color) -> Look {
         Look { color, image: None, source: Rect::new(0.0, 0.0, 0.0, 0.0), slice: 0.0, border: 0.0, border_color: color }
     }
@@ -128,12 +153,12 @@ impl Look {
     }
 }
 
-/// What a button looks like.
+/// The style of a button: its look, its label and its scale animation.
 #[copy]
 pub struct ButtonStyle {
-    /// How the button looks as usual.
+    /// The normal look of the button.
     pub look: Look,
-    /// The colour of its label as usual.
+    /// The color of the label in the normal state.
     pub text_color: Color,
     /// The size of its label.
     pub text_size: f32,
@@ -143,11 +168,11 @@ pub struct ButtonStyle {
     pub press_scale: f32,
     /// Whether it grows in from small the first time it is shown.
     pub appear: bool,
-    /// How it looks while hovered or focused, when not as usual.
+    /// The look while hovered or focused. `None` keeps the normal look.
     pub hover_look: Option<Look>,
-    /// The colour of its label while hovered or focused; `None` keeps `text_color`.
+    /// The color of its label while hovered or focused; `None` keeps `text_color`.
     pub hover_text: Option<Color>,
-    /// A picture left of the label: an image and the part of it, in texels.
+    /// An image left of the label: an image and the part of it, in texels.
     pub icon: Option<(Image, Rect)>,
 }
 
@@ -168,7 +193,7 @@ impl ButtonStyle {
         }
     }
 
-    /// The look and the label's colour while hovered or focused.
+    /// The look and the label's color while hovered or focused.
     pub fn with_hover(self, look: Look, text: Color) -> ButtonStyle {
         let mut s = self;
         s.hover_look = Some(look);
@@ -176,7 +201,7 @@ impl ButtonStyle {
         s
     }
 
-    /// A picture, the part `source` of `image`, left of the label.
+    /// An image, the part `source` of `image`, left of the label.
     pub fn with_icon(self, image: Image, source: Rect) -> ButtonStyle {
         let mut s = self;
         s.icon = Some((image, source));
@@ -184,7 +209,7 @@ impl ButtonStyle {
     }
 }
 
-/// A typeface of the [Ui], as [Ui::add_family] hands out. The font given to [Ui::new] is
+/// A typeface of the [Ui], as returned by [Ui::add_family]. The font given to [Ui::new] is
 /// family 0.
 #[copy]
 #[reflect]
@@ -194,13 +219,13 @@ pub struct Family {
 }
 
 impl Family {
-    /// The family at `index`; family 0 is the one of [Ui::new].
+    /// Returns the family at `index`. Family 0 is the one passed to [Ui::new].
     pub fn new(index: usize) -> Family {
         Family { index }
     }
 }
 
-/// What a button was doing last frame, and its scale animation.
+/// The state of a button in the previous frame, and its scale animation.
 struct ButtonState {
     scale: Tween<f32>,
     /// 0 idle, 1 hovered, 2 held.
@@ -208,7 +233,7 @@ struct ButtonState {
     seen: bool,
 }
 
-/// An immediate-mode UI: its batch, its fonts and pictures, the pointer, and the animations
+/// An immediate-mode UI: its batch, its fonts and images, the pointer, and the animations
 /// of its buttons. Each frame, call [Ui::begin], draw panels, text and buttons, call
 /// [Ui::end], and [Ui::flush] it into a pass. See the package's notes.
 pub struct Ui {
@@ -221,12 +246,12 @@ pub struct Ui {
     /// The family text is drawn in now (see [Ui::use_family]).
     family: usize,
     images: Vec<TextureView>,
-    /// What the alpha of every colour the UI draws is multiplied by, for fading a whole
-    /// screen in and out; back to 1 at [Ui::begin].
+    /// The factor that multiplies the alpha of every color the UI draws, to fade a whole screen in
+    /// or out. [Ui::begin] resets it to 1.
     pub alpha: f32,
-    /// The space between characters, on top of what the font says.
+    /// The space between characters, in addition to the font's own spacing.
     pub spacing: f32,
-    /// How many pixels a unit is.
+    /// How many pixels make one unit.
     scale: f32,
     /// The size of the target, in pixels.
     width: u32,
@@ -246,7 +271,7 @@ pub struct Ui {
 }
 
 impl Ui {
-    /// A UI that draws into passes whose colour target has `format`
+    /// A UI that draws into passes whose color target has `format`
     /// ([ebegine::app::App::format] for the screen), with text in `font`, which becomes
     /// family 0.
     pub fn new(gpu: &Gpu, format: Format, font: Font) -> Result<Ui, draw2d::Error> {
@@ -279,7 +304,7 @@ impl Ui {
     /// Starts a frame for a target of `width` by `height` pixels: begins the batch and
     /// reads the pointer and the left mouse button from `input`. When something took the
     /// mouse already ([Input::mouse_taken]) the frame has no pointer, as after
-    /// [Ui::block_mouse]. Every button not drawn in the frame before forgets its state.
+    /// [Ui::block_mouse]. Every button not drawn in the previous frame forgets its state.
     pub fn begin(&mut self, gpu: &Gpu, input: &Input, width: u32, height: u32, dt: f32) {
         self.dt = dt;
         self.time += dt;
@@ -306,7 +331,7 @@ impl Ui {
         }
     }
 
-    /// Ignore the mouse for the rest of the frame, after [Ui::begin]: no button is hovered,
+    /// Ignores the mouse for the rest of the frame, after [Ui::begin]: no button is hovered,
     /// pressed or clicked. For when something drawn over the UI has the pointer, such as a
     /// debug panel.
     pub fn block_mouse(&mut self) {
@@ -316,7 +341,7 @@ impl Ui {
         self.released = false;
     }
 
-    /// Ends a frame. What was drawn stays in the batch until it is flushed.
+    /// Ends a frame. The drawn shapes and text stay in the batch until it is flushed.
     pub fn end(&mut self) {
         if !self.down {
             self.active = 0;
@@ -337,13 +362,13 @@ impl Ui {
         }
     }
 
-    /// How many pixels a unit is; 1 unless [Ui::set_scale] said otherwise.
+    /// How many pixels make one unit; 1 unless [Ui::set_scale] sets another.
     pub fn scale(&self) -> f32 {
         self.scale
     }
 
-    /// The camera the UI draws under: its scale and nothing else. A game that sets a camera
-    /// of its own on [Ui::draw] puts this one back before the UI draws again:
+    /// Returns the camera the UI draws with, which only applies the UI's scale. A game that sets a
+    /// different camera on [Ui::draw] restores this one before the UI draws again:
     /// `ui.draw.set_camera(Some(ui.camera()))`.
     pub fn camera(&self) -> Camera2d {
         Camera2d { zoom: self.scale, ..Camera2d::new(Vec2::ZERO, Vec2::ZERO) }
@@ -365,9 +390,9 @@ impl Ui {
         self.time
     }
 
-    /// Whether the pointer was over a button or a panel drawn with `block` this frame, so
-    /// the game should not take the click as its own ([Input::take_mouse] says so to the
-    /// rest of the game).
+    /// Returns whether the pointer was over a button or a panel drawn with `block` this frame, so
+    /// the game should not take the click as its own ([Input::take_mouse] marks it as taken for
+    /// the rest of the game).
     pub fn wants_mouse(&self) -> bool {
         self.over_ui
     }
@@ -377,7 +402,7 @@ impl Ui {
         self.mouse
     }
 
-    /// Whether the pointer is over `rect`.
+    /// Returns whether the pointer is over `rect`.
     pub fn hovered(&self, rect: Rect) -> bool {
         rect.contains(self.mouse)
     }
@@ -401,8 +426,8 @@ impl Ui {
 
     // pictures
 
-    /// Keeps a texture for the UI to draw and gives the handle its looks, icons and
-    /// [Ui::image] name it by. The texture lives for as long as the UI.
+    /// Adds a texture for the UI to draw and returns its handle, which styles, icons and
+    /// [Ui::image] take. The UI keeps the texture for as long as it exists.
     pub fn add_image(&mut self, view: &TextureView) -> Image {
         self.images.push(view.clone());
         Image { index: self.images.len() - 1, width: view.width(), height: view.height() }
@@ -460,7 +485,7 @@ impl Ui {
         self.panel(rect, look);
     }
 
-    /// Draws a look as it is given, without the UI's alpha.
+    /// Draws a style as given, without the UI's alpha.
     fn draw_look(&mut self, rect: Rect, look: Look) {
         match look.image {
             Some(image) => {
@@ -482,15 +507,15 @@ impl Ui {
 
     // text
 
-    /// Another typeface; text is drawn in it after [Ui::use_family]. One font draws every
-    /// size: a game that shows text at sizes that change names the sizes its glyphs are
-    /// drawn at with [Font::set_sizes] before it hands the font over.
+    /// Adds another typeface and returns its family. Text is drawn in it after [Ui::use_family].
+    /// One font draws every size. A game whose text changes size should set the sizes to rasterize
+    /// glyphs at with [Font::set_sizes] before it passes the font.
     pub fn add_family(&mut self, font: Font) -> Family {
         self.fonts.push(font);
         Family::new(self.fonts.len() - 1)
     }
 
-    /// Draw text in `family` from now on (until [Ui::begin], which goes back to family 0).
+    /// Draws text in `family` from now on (until [Ui::begin], which goes back to family 0).
     /// A family the UI does not have is passed over.
     pub fn use_family(&mut self, family: Family) {
         if family.index < self.fonts.len() {
@@ -545,8 +570,8 @@ impl Ui {
         self.fonts[self.family].draw(&mut self.draw, text, position, size, self.spacing, tint);
     }
 
-    /// Text with its top-left corner at `position`, with the outline and shadow `decor`
-    /// says, drawn from the distance fields of its glyphs ([Font::draw_decorated]).
+    /// Text with its top-left corner at `position`, with the outline and shadow `decor` specifies,
+    /// drawn from the distance fields of its glyphs ([Font::draw_decorated]).
     pub fn text_decorated(&mut self, text: str, position: Vec2, size: f32, color: Color, decor: TextDecor) {
         let tint = self.fade(color);
         let mut faded = decor;
@@ -555,8 +580,8 @@ impl Ui {
         self.fonts[self.family].draw_decorated(&mut self.draw, text, position, size, self.spacing, tint, faded);
     }
 
-    /// Draws `text` wrapped to the width of `rect` from its top, one line under another;
-    /// how tall it came out. Lines past the bottom of `rect` are drawn too.
+    /// Draws `text` wrapped to the width of `rect`, starting at its top, and returns the height of
+    /// the text. Lines past the bottom of `rect` are drawn too.
     pub fn text_wrapped(&mut self, text: str, rect: Rect, size: f32, color: Color) -> f32 {
         let lines = self.wrap(text, size, rect.width);
         let step = (size * 1.2).round();
@@ -574,16 +599,16 @@ impl Ui {
         self.text_decorated(text, position, size, color, TextDecor::none().outlined(d, outline).shadowed(Vec2::new(0.0, d), 0.0, outline));
     }
 
-    /// Outlined text centred in `rect`.
+    /// Outlined text centered in `rect`.
     pub fn text_centered_outlined(&mut self, text: str, rect: Rect, size: f32, color: Color, outline: Color) {
         let m = self.measure(text, size);
         let at = Vec2::new(self.snap(rect.x + (rect.width - m.x) * 0.5), self.snap(rect.y + (rect.height - m.y) * 0.5));
         self.text_outlined(text, at, size, color, outline);
     }
 
-    /// Text that comes in a letter at a time, `stagger` seconds apart, each dropping into
-    /// place and settling, `elapsed` seconds after it started; with a drop shadow when
-    /// `shadow` is not transparent.
+    /// Draws text that appears one letter at a time, `stagger` seconds apart. Each letter drops
+    /// into place and settles. `elapsed` is the time in seconds since the text started. The text
+    /// has a drop shadow when `shadow` is not transparent.
     pub fn text_reveal(&mut self, text: str, position: Vec2, size: f32, color: Color, shadow: Color, elapsed: f32, stagger: f32) {
         // each letter and what comes before it are slices of `text`: drawn every frame, it
         // allocates nothing
@@ -621,7 +646,7 @@ impl Ui {
         self.text(text, position, size, color);
     }
 
-    /// Text centred in `rect`.
+    /// Text centered in `rect`.
     pub fn text_centered(&mut self, text: str, rect: Rect, size: f32, color: Color) {
         let m = self.measure(text, size);
         let at = Vec2::new(self.snap(rect.x + (rect.width - m.x) * 0.5), self.snap(rect.y + (rect.height - m.y) * 0.5));
@@ -630,14 +655,14 @@ impl Ui {
 
     // meters and the vignette
 
-    /// A meter (see `kit::Meter`) over `rect`. Like the vignette it is drawn as its style says,
-    /// whatever the UI's `alpha`.
+    /// A meter (see `kit::Meter`) over `rect`. Like the vignette it is drawn in its style, whatever
+    /// the UI's `alpha`.
     pub fn meter(&mut self, rect: Rect, meter: &Meter, style: MeterStyle) {
         draw_meter(&mut self.draw, rect, meter, style, self.time);
     }
 
     /// The edges of the screen shaded towards `color`, as for danger: `strength` from 0
-    /// (none) to 1 (the colour at the very edge, fading in over a quarter of the screen).
+    /// (none) to 1 (the color at the very edge, fading in over a quarter of the screen).
     pub fn vignette(&mut self, color: Color, strength: f32) {
         if strength <= 0.0 {
             return;
@@ -656,7 +681,7 @@ impl Ui {
     // buttons
 
     /// A button with `label` on it, which is true in the frame it is clicked (the mouse let
-    /// go over it after going down on it). `id` tells buttons apart from frame to frame.
+    /// go over it after going down on it). `id` identifies the button from frame to frame.
     pub fn button(&mut self, id: str, rect: Rect, label: str, style: ButtonStyle) -> bool {
         self.button_with(id, rect, label, style, false)
     }
@@ -731,7 +756,7 @@ fn snap_to(value: f32, zoom: f32) -> f32 {
     if zoom == 1.0 || zoom <= 0.0 { value.round() } else { (value * zoom).round() / zoom }
 }
 
-/// How many bytes the character that starts with the byte `first` takes in UTF-8.
+/// Returns the length in bytes of the UTF-8 character that starts with the byte `first`.
 fn utf8_width(first: u8) -> usize {
     if first < 0x80 {
         1

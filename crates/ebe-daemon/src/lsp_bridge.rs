@@ -559,6 +559,43 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
 }
 
 /// One message of the LSP framing: its body, or `None` at the end of the stream.
+/// The language server for a directory that is in no project, which has no daemon to
+/// forward to: it answers the editor's handshake with nothing it can do and shows `problem`
+/// (there is no `ebe.toml` here or above), where a process that ends before the handshake
+/// is to the editor a server that crashes, started again and again. It serves until the
+/// editor ends the session; a project made meanwhile is served by the next one.
+pub fn lsp_without_project(problem: &str) -> Result<ExitCode, String> {
+    let mut stdin = BufReader::new(std::io::stdin().lock());
+    let mut stdout = std::io::stdout().lock();
+    let mut shut_down = false;
+    while let Some(body) = read_message(&mut stdin) {
+        let Ok(frame) = serde_json::from_slice::<Value>(&body) else { continue };
+        let method = frame["method"].as_str().unwrap_or_default();
+        let sent = match (method, frame.get("id")) {
+            ("exit", _) => return Ok(if shut_down { ExitCode::SUCCESS } else { ExitCode::FAILURE }),
+            ("initialize", Some(id)) => write_json(&mut stdout, &json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": { "capabilities": {}, "serverInfo": { "name": "ebe", "version": env!("CARGO_PKG_VERSION") } },
+            })),
+            ("initialized", _) => write_json(
+                &mut stdout,
+                &notification("window/showMessage", json!({ "type": 2, "message": format!("Ebe: {problem}") })),
+            ),
+            ("shutdown", Some(id)) => {
+                shut_down = true;
+                write_json(&mut stdout, &json!({ "jsonrpc": "2.0", "id": id, "result": null }))
+            }
+            // a request for what was not offered
+            (method, Some(id)) if !method.is_empty() => request_error(&mut stdout, id, -32601, problem),
+            _ => Ok(()),
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+    Ok(ExitCode::FAILURE)
+}
+
 fn read_message(reader: &mut impl std::io::BufRead) -> Option<Vec<u8>> {
     let mut length = None;
     loop {

@@ -1,36 +1,66 @@
-//! Skeletal animation without a GPU: what a game, its tools and a dedicated server share to
-//! pose skeletons, on a window or none.
+//! Skeletal animation without a GPU, so that a game, its tools and a dedicated server pose
+//! characters with the same code.
 //!
-//! - [Skeleton]: the bones, how they hang from each other, where they rest and how they were
-//!   bound to a mesh. Many characters share one.
-//! - [Clip]: an animation as keys over time for each bone, relative to its parent: read from
-//!   a glTF file, made in code, or taken over from another skeleton by bone names
-//!   ([Clip::retarget]). [RootMotion] takes a clip's travel out of it.
-//! - [Pose]: where each bone of one character is, both relative to its parent and in the
-//!   model's space. Clips are sampled and blended relative to the parents, then placed in
-//!   the model's space once; procedural changes (turns, two-bone IK, FABRIK) work in the
-//!   model's space.
-//! - [BoneMask]: how much each bone takes of a layer: the upper body, an arm, all but the
-//!   legs.
-//! - [Animator]: plays clips with crossfades, and layers over them, each with a mask and a
-//!   weight, blended or added.
-//! - [SkinBinding]: the bones of a skeleton that bend a mesh skinned to another, matched by
-//!   name, so parts made apart (a helmet, a cloak, boots) go on one character.
-//! - [morph_cycle]: weights for morph targets played in turn, each faded into the next (a
-//!   wing beat of three shapes, there and back).
+//! Skeletal animation moves a mesh by moving a hierarchy of bones. Each bone has a
+//! transform relative to its parent bone. [ebegine::render] uses the same types and draws a
+//! mesh skinned to a pose.
 //!
-//! [ebegine::render] names these types too, and draws a mesh bent by a pose.
+//! Start with these types:
 //!
-//! ```ebe no_run
-//! # let document = gltf::Document::from_glb(core::fs::read("knight.glb")?.as_slice())?;
-//! # let dt = 1.0 / 60.0;
-//! let skeleton = Skeleton::from_gltf(&document, 0);
-//! let mut animator = Animator::new(Clip::all_from_gltf(&document, &skeleton));
-//! let upper = animator.add_layer(Some(BoneMask::subtree(&skeleton, skeleton.find("spine").unwrap())), false);
-//! animator.play_layer(upper, animator.find("swing").unwrap(), false, 0.15);
+//! - [Skeleton]: the bones, the parent of each bone, its rest transform and its inverse
+//!   bind matrix. Many characters share one skeleton.
+//! - [Clip]: keyframes over time for each bone, relative to the bone's parent. Read a clip
+//!   from a glTF file, build it in code, or retarget it to another skeleton by bone names
+//!   ([Clip::retarget]). [RootMotion] holds the root motion extracted from a clip.
+//! - [Pose]: the transform of each bone of one character, both relative to its parent and
+//!   in model space. Clips are sampled and blended in parent space and converted to model
+//!   space once. Procedural changes (turns, two-bone IK, FABRIK) work in model space.
+//! - [Animator]: plays clips with crossfades, and plays layers on top of them. Each layer
+//!   has a [BoneMask] and a weight, and is blended or additive.
+//! - [AnimGraph]: a state machine driven by parameters, with crossfades, 1D and 2D blend
+//!   spaces ([BlendSpace1D], [BlendSpace2D]), masked one-shot clips and events.
+//!
+//! This example builds a skeleton of two bones and a clip that moves the root, then samples
+//! the clip halfway through:
+//!
+//! ```ebe
+//! use core::math3d::{Transform, Vec3, Vec4};
+//!
+//! let mut names: Vec<String> = Vec::new();
+//! names.push(String::from("hips"));
+//! names.push(String::from("head"));
+//! let parents: Vec<i32> = [-1, 0].as_slice().to_vec();
+//! let neck = Transform::from_translation(Vec3::new(0.0, 1.0, 0.0));
+//! let rest: Vec<Transform> = [Transform::IDENTITY, neck].as_slice().to_vec();
+//! let skeleton = Skeleton::new(names, parents, rest)?;
+//!
+//! // A one-second clip that moves the hips 2 units along x.
+//! let mut hips = Track::new(0, "hips");
+//! let times: Vec<f32> = [0.0f32, 1.0].as_slice().to_vec();
+//! let places: Vec<Vec4> = [Vec4::ZERO, Vec4::new(2.0, 0.0, 0.0, 0.0)].as_slice().to_vec();
+//! hips.translation = Keys::new(times, places, false);
+//! let mut tracks: Vec<Track> = Vec::new();
+//! tracks.push(hips);
+//! let mut clips: Vec<Clip> = Vec::new();
+//! clips.push(Clip::new("slide", 1.0, tracks));
+//!
+//! let mut animator = Animator::new(clips);
 //! let mut pose = Pose::new(&skeleton);
-//! // each frame
-//! animator.update(dt);
+//! animator.update(0.5);
 //! animator.sample(&mut pose);
-//! let hand = pose.position(skeleton.find("hand_R").unwrap());
+//! let head = pose.position(skeleton.find("head").unwrap());
+//! println("{} {} {}", head.x, head.y, head.z);
+//! // Output:
+//! // 1.0 1.0 0.0
 //! ```
+//!
+//! # Other types
+//!
+//! - [SkinBinding]: matches the bones of a skeleton to a mesh skinned to another skeleton,
+//!   by bone name. Parts modeled separately (a helmet, a cloak, boots) then go on one
+//!   character.
+//! - [EventTrack]: named events at times in a clip, fired when playback crosses them.
+//! - [Timeline]: keyframed tracks of numbers, vectors, rotations and colors, with events,
+//!   for animating properties other than bones.
+//! - [morph_cycle]: weights for morph targets played in turn, each faded into the next (for
+//!   example a wing beat of three shapes, played forward and back).

@@ -5,86 +5,92 @@
 use core::math3d::Vec2;
 use core::ron;
 
-/// One physical input an action can be bound to. Keys, buttons and axes are named by their
-/// numbers ([KEY_SPACE], [MOUSE_BUTTON_LEFT], [PAD_BUTTON_RIGHT_FACE_DOWN],
-/// [PAD_AXIS_LEFT_X]).
+/// A physical input that an action can be bound to. Keys, buttons and axes are given by their
+/// numbers, such as [KEY_SPACE], [MOUSE_BUTTON_LEFT], [PAD_BUTTON_RIGHT_FACE_DOWN] and
+/// [PAD_AXIS_LEFT_X].
 #[copy]
 #[reflect]
 pub enum Binding {
-    /// A key: 1 while it is down.
+    /// A key. Its value is 1 while it is held.
     Key(i32),
-    /// Two keys as an axis: the first gives -1, the second 1.
+    /// Two keys that form an axis. The first key gives -1 and the second gives 1.
     Keys(i32, i32),
-    /// A mouse button: 1 while it is down.
+    /// A mouse button. Its value is 1 while it is held.
     Mouse(i32),
-    /// A gamepad button: 1 while it is down.
+    /// A gamepad button. Its value is 1 while it is held.
     Button(i32),
-    /// A gamepad stick's axis, from -1 to 1.
+    /// An axis of a gamepad stick, from -1 to 1.
     Axis(i32),
-    /// The positive half of a stick's axis, from 0 to 1.
+    /// The positive half of a stick axis, from 0 to 1.
     AxisPositive(i32),
-    /// The negative half of a stick's axis, from 0 to 1 as it goes negative.
+    /// The negative half of a stick axis. Its value is 0 at the center and 1 at the negative end.
     AxisNegative(i32),
-    /// A gamepad trigger's axis, from 0 at rest to 1 pulled all the way.
+    /// The axis of a gamepad trigger, from 0 at rest to 1 when fully pulled.
     Trigger(i32),
-    /// X of a virtual stick, positive to the right.
+    /// The horizontal axis of a virtual stick, positive to the right.
     TouchStickX(usize),
-    /// Y of a virtual stick, positive down.
+    /// The vertical axis of a virtual stick, positive downward.
     TouchStickY(usize),
-    /// 1 when a virtual stick reaches its outer zone.
+    /// A virtual stick's outer zone. Its value is 1 while the stick is pushed into that zone.
     TouchStickOuter(usize),
-    /// 1 while a virtual button is down.
+    /// A virtual button. Its value is 1 while it is held.
     TouchButton(usize),
 }
 
-/// What an action gives.
+/// The kind of value that an action returns.
 #[copy]
 #[reflect]
 pub enum ActionKind {
-    /// Down or up, with the frames it went down and up.
+    /// A button that is down or up, with the frames in which it was pressed and released.
     Button,
-    /// A number from -1 to 1, as for steering.
+    /// A number from -1 to 1, for example for steering.
     Axis,
-    /// A vector of length at most 1, as for moving.
+    /// A vector with a length of at most 1, for example for movement.
     Axis2,
 }
 
-/// A named action and what drives it.
+/// A named action and the inputs bound to it.
 #[reflect]
 pub struct Action {
-    /// Its name, which a saved map is matched by.
+    /// The action's name. A saved map is matched by name.
     pub name: String,
     /// Whether it is a button, an axis or a 2D axis.
     pub kind: ActionKind,
-    /// What drives it; for a 2D axis, its X. The input pushed furthest wins.
+    /// The inputs bound to the action, or to the X of a 2D axis. The input with the largest value
+    /// wins.
     pub bindings: Vec<Binding>,
-    /// What drives the Y of a 2D axis.
+    /// The inputs bound to the Y of a 2D axis.
     pub y_bindings: Vec<Binding>,
-    /// Stick values nearer 0 than this count as 0, and those past it are stretched to reach 1.
+    /// The dead zone of an axis. Values closer to 0 than this count as 0, and the remaining range
+    /// is scaled so that it still reaches 1.
     pub dead_zone: f32,
-    /// How far an axis must go for the action to count as down.
+    /// The value that an axis must reach for the action to count as down.
     pub press_point: f32,
-    /// How far back it must come for the action to count as up again: below the press
-    /// point, so that a stick resting near it does not press and let go frame after frame.
-    /// 0, the default, is the press point itself.
+    /// The value that an axis must fall below for the action to count as up again. The default, 0,
+    /// uses the press point.
+    ///
+    /// Set it lower than the press point to keep a stick that rests near the press point from
+    /// pressing and releasing the action in alternating frames.
     #[default]
     pub release_point: f32,
-    /// The context it belongs to ([ActionMap::in_context]): read only while a player has
-    /// it on ([PlayerInput::enable]). Empty for one read in any context.
+    /// The context that the action belongs to ([ActionMap::in_context]). A player reads the action
+    /// only while that context is enabled ([PlayerInput::enable]). An action with an empty context
+    /// is always read.
     #[default]
     pub context: String,
 }
 
-/// An action in an [ActionMap].
+/// The ID of an action in an [ActionMap].
 #[copy]
 #[reflect]
 pub struct ActionId {
-    /// Its place in the map.
+    /// The action's index in the map.
     pub index: usize,
 }
 
-/// A game's actions, which every [PlayerInput] reads through its own devices. Save it with
-/// [ActionMap::to_ron] after rebinding and take a saved one back with [ActionMap::merge_saved].
+/// The actions of a game and their bindings. Each [PlayerInput] reads them through its own
+/// devices. Save the map with [ActionMap::to_ron] after rebinding, and load a saved one with
+/// [ActionMap::merge_saved].
 ///
 /// ```ebe no_run
 /// # fn kick() {}
@@ -109,7 +115,7 @@ pub struct ActionMap {
 }
 
 impl ActionMap {
-    /// No actions.
+    /// Creates a map without actions.
     pub fn new() -> ActionMap {
         ActionMap { actions: Vec::new() }
     }
@@ -136,12 +142,12 @@ impl ActionMap {
         self.add(name, ActionKind::Axis, bindings, [].as_slice())
     }
 
-    /// Adds a 2D axis action, `x` driving its X and `y` its Y.
+    /// Adds a 2D axis action. The bindings `x` control its X and the bindings `y` its Y.
     pub fn axis2(&mut self, name: str, x: [Binding], y: [Binding]) -> ActionId {
         self.add(name, ActionKind::Axis2, x, y)
     }
 
-    /// The action named `name`.
+    /// Returns the ID of the action named `name`.
     pub fn find(&self, name: str) -> Option<ActionId> {
         for i in 0..self.actions.len() {
             if self.actions[i].name.as_str() == name {
@@ -151,13 +157,13 @@ impl ActionMap {
         None
     }
 
-    /// The action `id`, to change its bindings, its dead zone or its press point.
+    /// Returns the action `id`, to change its bindings, its dead zone or its press point.
     pub fn action(&mut self, id: ActionId) -> &mut Action {
         &mut self.actions[id.index]
     }
 
-    /// Puts `binding` in place `slot` of action `id`'s bindings, or after them for a slot past
-    /// the end: what a rebinding menu does with [capture]'s answer.
+    /// Sets binding number `slot` of the action `id` to `binding`, or appends it when `slot` is
+    /// past the end. A rebinding menu calls it with the result of [capture].
     pub fn rebind(&mut self, id: ActionId, slot: usize, binding: Binding) {
         let bindings = &mut self.actions[id.index].bindings;
         if slot < bindings.len() {
@@ -167,12 +173,12 @@ impl ActionMap {
         }
     }
 
-    /// The map as RON, to save.
+    /// Returns the map as RON text, to save.
     pub fn to_ron(&self) -> String {
         ron::to_string_pretty(self).unwrap()
     }
 
-    /// A map saved with [ActionMap::to_ron], or why `text` is not one.
+    /// Parses a map saved with [ActionMap::to_ron], or returns an error message.
     pub fn from_ron(text: str) -> Result<ActionMap, String> {
         match ron::from_str::<ActionMap>(text) {
             Ok(map) => Ok(map),
@@ -180,9 +186,9 @@ impl ActionMap {
         }
     }
 
-    /// Puts the actions `ids` in `context` (a name the game picks, such as "play" or
-    /// "menu"): a player reads them only while that context is on for them. An action in
-    /// no context is read in any.
+    /// Assigns the actions `ids` to `context`, a name that the game chooses, such as "play" or
+    /// "menu". A player reads these actions only while the context is enabled for that player.
+    /// Actions without a context are always read.
     pub fn in_context(&mut self, context: str, ids: [ActionId]) {
         for id in ids.iter() {
             if id.index < self.actions.len() {
@@ -191,8 +197,8 @@ impl ActionMap {
         }
     }
 
-    /// Takes the bindings and settings of each action in `saved` that this map has by name,
-    /// so a game's new actions keep their defaults when an old saved map is loaded.
+    /// Copies the bindings and settings from `saved` for every action that this map has under the
+    /// same name. New actions of the game keep their defaults when an older saved map is loaded.
     pub fn merge_saved(&mut self, saved: &ActionMap) {
         for s in saved.actions.iter() {
             if let Some(id) = self.find(s.name.as_str()) {
@@ -207,31 +213,30 @@ impl ActionMap {
     }
 }
 
-/// The devices a player reads: the keyboard, the mouse, a gamepad, or some of each.
+/// The devices assigned to a player: the keyboard, the mouse, a gamepad, or a combination.
 #[copy]
 #[reflect]
 pub struct Devices {
-    /// Whether the keyboard is theirs.
+    /// Whether the player uses the keyboard.
     pub keyboard: bool,
-    /// Whether the mouse is theirs.
+    /// Whether the player uses the mouse.
     pub mouse: bool,
-    /// Which gamepad is theirs, by its place in what [Pads::poll] gives, from 0; -1 for
-    /// none.
+    /// The index of the player's gamepad in the result of [Pads::poll], or -1 for none.
     pub gamepad: i32,
 }
 
 impl Devices {
-    /// The keyboard and the mouse.
+    /// Assigns the keyboard and the mouse.
     pub fn keyboard_and_mouse() -> Devices {
         Devices { keyboard: true, mouse: true, gamepad: -1 }
     }
 
-    /// Gamepad `index` alone.
+    /// Assigns only the gamepad `index`.
     pub fn gamepad(index: i32) -> Devices {
         Devices { keyboard: false, mouse: false, gamepad: index }
     }
 
-    /// The keyboard, the mouse and the first gamepad: one player with everything.
+    /// Assigns the keyboard, the mouse and the first gamepad, for a game with one player.
     pub fn all() -> Devices {
         Devices { keyboard: true, mouse: true, gamepad: 0 }
     }
@@ -244,8 +249,8 @@ struct State {
     was_down: bool,
     /// Whether the action was read last frame.
     heard: bool,
-    /// Whether its input was already held when it began to be read, and has not been let
-    /// go since ([PlayerInput::wait_for_release]).
+    /// Whether the input was already held when the action began to be read, and has not been
+    /// released since ([PlayerInput::wait_for_release]).
     held_over: bool,
 }
 
@@ -255,50 +260,57 @@ impl State {
     }
 }
 
-/// One player's actions, read each frame from their [Devices].
+/// The actions of one player, read each frame from the player's [Devices].
 ///
-/// Actions in a context ([ActionMap::in_context]) are read only while the player has it on:
-/// a game turns "play" off and "menu" on as a menu opens, so the same button does one
-/// thing at a time. While the player is suspended ([PlayerInput::suspend]: the game paused
-/// by the system, an overlay open) no action is read. An action that is not read is up, and
-/// comes up (is released) the frame it stops being read.
+/// Actions in a context ([ActionMap::in_context]) are read only while the player has that context
+/// enabled. A game disables "play" and enables "menu" when a menu opens, so the same button has
+/// one meaning at a time.
+///
+/// No action is read while the player is suspended ([PlayerInput::suspend]), for example while the
+/// system has paused the game or an overlay is open. An action that is not read is up. If it was
+/// down, it counts as released in the first frame in which it is not read.
 pub struct PlayerInput {
-    /// The devices read.
-    pub devices: Devices,
-    /// An action that begins to be read (its context turned on, the player resumed) while
-    /// its input is held stays up until that input is let go, rather than going down at
-    /// once: the button that chose a menu's last item, still held as play begins, does not
-    /// act in play too. Off by default.
-    pub wait_for_release: bool,
     states: Vec<State>,
     contexts: Vec<String>,
+    /// The devices that the player uses.
+    pub devices: Devices,
+    /// Whether an action whose input is already held when the action begins to be read stays up
+    /// until that input is released. An action begins to be read when its context is enabled or
+    /// the player is resumed.
+    ///
+    /// Set it to true so that the button that selected a menu item does not also act in the game
+    /// when play begins. The default is false.
+    pub wait_for_release: bool,
     suspended: bool,
 }
 
 impl PlayerInput {
-    /// A player reading `devices`, with nothing pressed yet.
+    /// Creates a player that uses `devices`, with no action pressed.
     pub fn new(devices: Devices) -> PlayerInput {
         PlayerInput { devices, wait_for_release: false, states: Vec::new(), contexts: Vec::new(), suspended: false }
     }
 
-    /// Reads the player's devices plus this player's touch pad after its frame update.
+    /// Reads every action from the player's devices and from the player's touch pad. Call it after
+    /// the touch pad's own update for the frame.
     pub fn update_with_touch(&mut self, map: &ActionMap, input: &Input, pads: [PadSnapshot], touch: &TouchPad) {
         let devices = self.devices;
         self.update_with(map, |b: Binding| -> f32 { read(b, devices, input, pads, Some(touch)) });
     }
 
-    /// Reads every action of `map` from the player's devices: the keys and the mouse
-    /// buttons of `input`, and their gamepad among `pads`, this frame's ([Pads::poll]).
-    /// Call once a frame, after [Input::update] and after any UI had its chance to take
-    /// the keyboard or the mouse: keys read as up while the keyboard is taken
-    /// ([Input::take_keyboard]) and mouse buttons while the mouse is.
+    /// Reads every action of `map` from the player's devices: the keys and mouse buttons of
+    /// `input`, and the player's gamepad in `pads`, which is this frame's result of [Pads::poll].
+    ///
+    /// Call it once per frame after [Input::update], and after the UI has had the chance to take
+    /// the keyboard or the mouse. Keys read as up while the keyboard is taken
+    /// ([Input::take_keyboard]), and mouse buttons read as up while the mouse is taken.
     pub fn update(&mut self, map: &ActionMap, input: &Input, pads: [PadSnapshot]) {
         let devices = self.devices;
         self.update_with(map, |b: Binding| -> f32 { read(b, devices, input, pads, None) });
     }
 
-    /// Reads every action of `map` with `read` giving each binding's value (0 to 1, or -1
-    /// to 1 for axes): [PlayerInput::update] with the devices, or a replay or a test.
+    /// Reads every action of `map` with the values that `read` returns for each binding: 0 to 1,
+    /// or -1 to 1 for an axis. Use it for replays and tests. [PlayerInput::update] calls it with
+    /// the player's devices.
     pub fn update_with(&mut self, map: &ActionMap, read: |Binding| -> f32) {
         while self.states.len() < map.actions.len() {
             self.states.push(State::new());
@@ -339,25 +351,26 @@ impl PlayerInput {
         }
     }
 
-    /// Turns `context` on: its actions are read.
+    /// Enables `context`, so that its actions are read.
     pub fn enable(&mut self, context: str) {
         if !self.is_on(context) {
             self.contexts.push(String::from(context));
         }
     }
 
-    /// Turns `context` off: its actions read as up.
+    /// Disables `context`, so that its actions read as up.
     pub fn disable(&mut self, context: str) {
         self.contexts.retain(|c: &String| c.as_str() != context);
     }
 
-    /// Turns every context off and `context` on: from play to a menu and back.
+    /// Disables every context and enables `context`, for example to change between play and a
+    /// menu.
     pub fn switch_to(&mut self, context: str) {
         self.contexts.clear();
         self.contexts.push(String::from(context));
     }
 
-    /// Whether `context` is on.
+    /// Returns whether `context` is enabled.
     pub fn is_on(&self, context: str) -> bool {
         // a loop, not `any` with a closure: a closure that captures allocates each time it
         // is made, and this is asked for every action every frame
@@ -369,22 +382,22 @@ impl PlayerInput {
         false
     }
 
-    /// The contexts on, in the order they were turned on.
+    /// Returns the enabled contexts, in the order they were enabled.
     pub fn contexts(&self) -> [String] {
         self.contexts.as_slice()
     }
 
-    /// Reads no action until [PlayerInput::resume], whatever the contexts.
+    /// Stops reading all actions, in every context, until [PlayerInput::resume].
     pub fn suspend(&mut self) {
         self.suspended = true;
     }
 
-    /// Reads the actions of the contexts on again.
+    /// Starts reading the actions of the enabled contexts again after [PlayerInput::suspend].
     pub fn resume(&mut self) {
         self.suspended = false;
     }
 
-    /// Whether it is suspended.
+    /// Returns whether the player is suspended.
     pub fn is_suspended(&self) -> bool {
         self.suspended
     }
@@ -410,18 +423,19 @@ impl PlayerInput {
         !s.down && s.was_down
     }
 
-    /// The value of action `id`: 0 to 1 for a button, -1 to 1 for an axis, a 2D axis's X.
+    /// Returns the value of action `id`: 0 to 1 for a button, -1 to 1 for an axis, or the X of a
+    /// 2D axis.
     pub fn value(&self, id: ActionId) -> f32 {
         self.state(id).value.x
     }
 
-    /// The vector of a 2D axis action `id`, of length at most 1.
+    /// Returns the vector of the 2D axis action `id`, with a length of at most 1.
     pub fn vector(&self, id: ActionId) -> Vec2 {
         self.state(id).value
     }
 }
 
-/// The value of whichever binding is pushed furthest.
+/// Returns the value of the binding with the largest magnitude.
 fn strongest(bindings: [Binding], read: &|Binding| -> f32) -> f32 {
     let mut best: f32 = 0.0;
     for b in bindings.iter() {
@@ -433,7 +447,8 @@ fn strongest(bindings: [Binding], read: &|Binding| -> f32) -> f32 {
     best
 }
 
-/// `value` with the part nearer 0 than `zone` taken away and the rest stretched back to 1.
+/// Applies a dead zone to a value: returns 0 for values closer to 0 than `zone`, and scales the
+/// remaining range so that it still reaches 1.
 pub fn dead_zone(value: f32, zone: f32) -> f32 {
     let a = value.abs();
     if a <= zone || zone >= 1.0 {
@@ -442,8 +457,8 @@ pub fn dead_zone(value: f32, zone: f32) -> f32 {
     value.signum() * ((a - zone) / (1.0 - zone)).min(1.0)
 }
 
-/// `v` with lengths under `zone` taken as none and the rest stretched to reach 1, keeping
-/// its direction: a round dead zone for a stick.
+/// Applies a round dead zone to a stick's vector: returns zero for lengths below `zone`, and
+/// scales the remaining range so that it still reaches 1. The direction does not change.
 pub fn radial_dead_zone(v: Vec2, zone: f32) -> Vec2 {
     let length = (v.x * v.x + v.y * v.y).sqrt();
     if length <= zone || zone >= 1.0 {
@@ -453,8 +468,9 @@ pub fn radial_dead_zone(v: Vec2, zone: f32) -> Vec2 {
     Vec2::new(v.x * scale, v.y * scale)
 }
 
-/// What `binding` reads now on `devices`; 0 for a device that is not theirs or that a UI
-/// took. `pads` are this frame's pads; `devices.gamepad` is a place among them.
+/// Returns the current value of `binding` on `devices`. Returns 0 for a device that is not the
+/// player's or that a UI took. `devices.gamepad` is an index into `pads`, which holds this frame's
+/// gamepads.
 fn read(binding: Binding, devices: Devices, input: &Input, pads: [PadSnapshot], touch: Option<&TouchPad>) -> f32 {
     let pad = devices.gamepad;
     let has_pad = pad >= 0 && (pad as usize) < pads.len();
@@ -500,10 +516,12 @@ fn pad_axis(pads: [PadSnapshot], pad: i32, a: i32) -> f32 {
     if pad >= 0 && (pad as usize) < pads.len() && a >= 0 && (a as usize) < PAD_AXES { pads[pad as usize].axes[a as usize] } else { 0.0 }
 }
 
-/// The first input touched this frame on `devices`, for a rebinding menu: a key or a mouse
-/// button of `input` that went down, a gamepad button that did, or a stick or a trigger
-/// pushed past halfway. `pads` are this frame's pads ([Pads::poll]). A keyboard or a mouse
-/// that a UI took this frame gives nothing.
+/// Returns the first input that was used this frame on `devices`, for a rebinding menu. It detects
+/// a key or a mouse button of `input` that was pressed, a gamepad button that was pressed, and a
+/// stick or a trigger pushed past half of its range.
+///
+/// `pads` holds this frame's gamepads ([Pads::poll]). Input from a keyboard or a mouse that a UI
+/// took this frame is ignored.
 pub fn capture(devices: Devices, input: &Input, pads: [PadSnapshot]) -> Option<Binding> {
     if devices.keyboard && !input.keyboard_taken() {
         for k in 1..KEY_COUNT {

@@ -1,0 +1,286 @@
+// Stack overflow in a development build: a report instead of a bare crash.
+//
+// A thread whose calls nest too deep runs off the end of its stack into pages nothing may
+// touch, and the system ends the program with a signal: no message, and what standard
+// output still held is lost. A development build asks for that signal instead. The handler
+// cannot run on the stack that is used up, so each thread gets a small stack of its own
+// for it: the main thread when the program starts ([main_started]), a thread of
+// `core::thread` when it starts ([signal_stack_begin]). A fault next to the low end of the
+// thread's stack is reported as a panic is; any other fault is left to the system, as
+// before.
+//
+// A release build has none of this: the tests of `development_build()` fold away.
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+extern "C" {
+    fn sigaltstack(new: *u8, old: *u8) -> i32;
+}
+
+#[cfg(apple)]
+extern "C" {
+    fn pthread_get_stacksize_np(thread: usize) -> usize;
+}
+
+// C's `stack_t`: where the stack starts, its size, and its flags
+const SIGNAL_STACK_T_BYTES: usize = 24;
+const SIGNAL_STACK_T_START: usize = 0;
+#[cfg(apple)]
+const SIGNAL_STACK_T_SIZE: usize = 8;
+#[cfg(apple)]
+const SIGNAL_STACK_T_FLAGS: usize = 16;
+#[cfg(apple)]
+const SS_DISABLE: i32 = 4;
+#[cfg(apple)]
+const SA_ONSTACK: i32 = 1;
+#[cfg(linux_like)]
+const SIGNAL_STACK_T_SIZE: usize = 16;
+#[cfg(linux_like)]
+const SIGNAL_STACK_T_FLAGS: usize = 8;
+#[cfg(linux_like)]
+const SS_DISABLE: i32 = 2;
+#[cfg(linux_like)]
+const SA_ONSTACK: i32 = 0x08000000;
+
+/// The stack a thread's fault handler runs on: the report looks names up and may call the
+/// program's panic hook. Its pages are only taken when a handler runs.
+const SIGNAL_STACK_BYTES: usize = 256 * 1024;
+/// The distance around the low end of a stack within which a fault counts as an overflow. A
+/// function with large locals can step over the closed pages below a stack, and the end of
+/// the main thread's stack that the system reports is not exact. Usable pages of a stack
+/// never fault, so no other fault is mistaken for an overflow on that side.
+const OVERFLOW_REACH: usize = 1024 * 1024;
+
+// What a thread keeps at the start of its signal stack, as words: the lowest and the
+// highest address of its own stack, and the size of the mapping this is the start of.
+const SIGNAL_STACK_LOW: usize = 0;
+const SIGNAL_STACK_TOP: usize = 1;
+const SIGNAL_STACK_MAPPED: usize = 2;
+const SIGNAL_STACK_HEADER: usize = 64;
+
+/// The key under which each thread keeps the address of its signal stack.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+static SIGNAL_STACK_KEY: usize = new_signal_stack_key();
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn new_signal_stack_key() -> usize {
+    let mut key: usize = 0;
+    if unchecked { pthread_key_create(&mut key as *usize, signal_stack_end) } != 0 {
+        return usize::MAX;
+    }
+    key
+}
+
+/// Whether stack overflows are reported on this system, which is the case on macOS and Linux.
+/// Phones have their own crash reporter, and the handler here would take the fault from it.
+#[cfg(any(os = "macos", os = "linux"))]
+fn reports_stack_overflow() -> bool {
+    true
+}
+
+#[cfg(not(any(os = "macos", os = "linux")))]
+fn reports_stack_overflow() -> bool {
+    false
+}
+
+/// Turns on the report of stack overflows in a development build. The program's entry point calls
+/// this first. It does nothing in a release build, on Windows, on a phone or in the browser.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+pub fn main_started() {
+    if !development_build() || !reports_stack_overflow() {
+        return;
+    }
+    signal_stack_begin();
+    catch_faults();
+}
+
+#[cfg(any(os = "windows", arch = "wasm32"))]
+pub fn main_started() {}
+
+/// Allocates a separate stack for the calling thread's fault handler, so that an overflow of the
+/// thread's normal stack is reported. This has an effect only in a development build, and only once
+/// per thread.
+///
+/// `thread::spawn` calls it in each thread that it starts. Call it yourself in a thread started
+/// through C. The stack is freed when the thread ends.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+pub fn signal_stack_begin() {
+    if !development_build() || !reports_stack_overflow() {
+        return;
+    }
+    let key = SIGNAL_STACK_KEY;
+    unchecked {
+        if key == usize::MAX || !pthread_getspecific(key).is_null() {
+            return;
+        }
+        let (low, top) = own_stack();
+        if top == 0 {
+            return;
+        }
+        let page = page_bytes();
+        let mapped = round_up(SIGNAL_STACK_HEADER + SIGNAL_STACK_BYTES, page);
+        let base = mmap(null(), mapped, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if base as isize == -1 {
+            return;
+        }
+        let words = base as *usize;
+        words.add(SIGNAL_STACK_LOW).write(low);
+        words.add(SIGNAL_STACK_TOP).write(top);
+        words.add(SIGNAL_STACK_MAPPED).write(mapped);
+        let mut stack: [u8; SIGNAL_STACK_T_BYTES] = [0; SIGNAL_STACK_T_BYTES];
+        let at = stack.as_mut_slice().ptr();
+        (at.add(SIGNAL_STACK_T_START) as *usize).write(base as usize + SIGNAL_STACK_HEADER);
+        (at.add(SIGNAL_STACK_T_SIZE) as *usize).write(mapped - SIGNAL_STACK_HEADER);
+        if sigaltstack(at, null::<u8>()) != 0 {
+            munmap(base, mapped);
+            return;
+        }
+        pthread_setspecific(key, base);
+    }
+}
+
+#[cfg(any(os = "windows", arch = "wasm32"))]
+pub fn signal_stack_begin() {}
+
+/// Frees the signal stack that starts at `base`. The system calls this when a thread ends.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn signal_stack_end(base: *u8) {
+    unchecked {
+        if base.is_null() {
+            return;
+        }
+        let mut stack: [u8; SIGNAL_STACK_T_BYTES] = [0; SIGNAL_STACK_T_BYTES];
+        let at = stack.as_mut_slice().ptr();
+        (at.add(SIGNAL_STACK_T_FLAGS) as *i32).write(SS_DISABLE);
+        // some systems want a size even of a stack that is being taken away
+        (at.add(SIGNAL_STACK_T_SIZE) as *usize).write(SIGNAL_STACK_BYTES);
+        sigaltstack(at, null::<u8>());
+        munmap(base, (base as *usize).add(SIGNAL_STACK_MAPPED).read());
+    }
+}
+
+/// The lowest and the highest address of the calling thread's stack, or zeros where they
+/// cannot be known.
+#[cfg(apple)]
+fn own_stack() -> (usize, usize) {
+    let top = stack_top();
+    let size = unchecked { pthread_get_stacksize_np(pthread_self()) };
+    if top == 0 || size == 0 || size > top {
+        return (0, 0);
+    }
+    (top - size, top)
+}
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn own_stack() -> (usize, usize) {
+    // larger than `pthread_attr_t` on every Linux target
+    let mut attr: [usize; 16] = [0; 16];
+    let at = attr.as_mut_slice().ptr() as *u8;
+    let mut base: *u8 = null();
+    let mut size: usize = 0;
+    unchecked {
+        if pthread_getattr_np(pthread_self(), at) != 0 {
+            return (0, 0);
+        }
+        let found = pthread_attr_getstack(at, &mut base as **u8, &mut size as *usize) == 0;
+        pthread_attr_destroy(at);
+        if !found || size == 0 {
+            return (0, 0);
+        }
+    }
+    // the fault handler follows the frames of the stack, and must not look this up there
+    let top = stack_top();
+    if top == 0 {
+        return (0, 0);
+    }
+    (base as usize, base as usize + size)
+}
+
+/// Registers a handler for memory access faults. It runs on the thread's signal stack if the thread
+/// has one.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn catch_faults() {
+    let f: fn(i32, *u8, *u8) = on_guard_fault;
+    let handler = unchecked { (&f as *fn(i32, *u8, *u8) as *usize).read() };
+    set_fault_action(SIGSEGV, handler, SA_SIGINFO | SA_ONSTACK);
+    set_fault_action(SIGBUS, handler, SA_SIGINFO | SA_ONSTACK);
+}
+
+/// Whether a fault at `address` is the calling thread running off the low end of its stack.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn stack_overflowed(address: usize) -> bool {
+    if !development_build() {
+        return false;
+    }
+    let key = SIGNAL_STACK_KEY;
+    if key == usize::MAX {
+        return false;
+    }
+    let kept = pthread_getspecific(key) as *usize;
+    if kept.is_null() {
+        return false;
+    }
+    let low = kept.add(SIGNAL_STACK_LOW).read();
+    address + OVERFLOW_REACH >= low && address < low + OVERFLOW_REACH
+}
+
+/// Reports that the calling thread used up its stack, in the format of a panic, and ends the
+/// program. It first writes out the buffer of standard output. The report names the function in
+/// which the stack ran out and the innermost calls that led to it.
+///
+/// `context` is the state of the thread that the system saved at the fault. Nothing here allocates,
+/// because the fault may have happened inside the allocator.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn report_stack_overflow(context: *u8) -> ! {
+    flush_before_panic();
+    let (pc, frame) = interrupted_at(context);
+    let kept = pthread_getspecific(SIGNAL_STACK_KEY) as *usize;
+    let mut line = Line::new();
+    line.put("panic: stack overflow");
+    if pc != 0 {
+        line.put(" in `");
+        put_frame_name(&mut line, pc);
+        line.put("`");
+    }
+    if !kept.is_null() {
+        let size = kept.add(SIGNAL_STACK_TOP).read() - kept.add(SIGNAL_STACK_LOW).read();
+        line.put(": the calls are nested too deep for the thread's stack of ").number(size).put(" bytes");
+    }
+    line.put("\n");
+    write_whole(2, line.text());
+    if wants_backtrace() && pc != 0 {
+        // The innermost calls say what repeats; the rest of a stack this deep is more of
+        // the same. A function that calls itself is listed once.
+        let mut frames: [usize; 32] = [0; 32];
+        let count = capture_stack_from(frame, frames.as_mut_slice(), 0);
+        let mut list = Line::new();
+        list.put("stack backtrace:\n   0: ");
+        put_frame_name(&mut list, pc);
+        list.put("\n");
+        write_whole(2, list.text());
+        let mut last = function_of(pc);
+        let mut shown = 1;
+        let mut i = 0;
+        while i < count && shown < 8 {
+            // inside the call, not after it
+            let inside = frames[i] - 1;
+            let function = function_of(inside);
+            if function != last {
+                let mut entry = Line::new();
+                entry.put("   ").number(shown).put(": ");
+                put_frame_name(&mut entry, inside);
+                entry.put("\n");
+                write_whole(2, entry.text());
+                last = function;
+                shown += 1;
+            }
+            i += 1;
+        }
+        if i < count || count == frames.len() {
+            write_whole(2, "   ...\n".bytes());
+        }
+    }
+    run_panic_hook("stack overflow", "");
+    trace_panic();
+    quiet_abort();
+    abort()
+}

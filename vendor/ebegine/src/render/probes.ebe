@@ -1,18 +1,19 @@
-//! What a room mirrors of itself: [Probe] and [Renderer::set_probes].
+//! Reflection probes, which give surfaces in a room reflections of that room: [Probe] and
+//! [Renderer::set_probes].
 //!
-//! The [Environment] is one image for the whole scene, taken from nowhere in it: a ball
-//! in a red room mirrors the sky. A view finds some of what a surface mirrors in its own
-//! picture ([Reflections]), but not what is behind the camera or hidden. A probe is an
-//! image of the scene from a place in it, drawn once (or again when the room changes,
-//! [Renderer::capture_probe]) and blurred for rough surfaces as an environment is. Each
-//! stands for a box of the scene, its room: a surface in the box mirrors the probe's
-//! image in place of the environment, read where the mirrored ray leaves the box, so
-//! that the walls are mirrored where they are and not as if they were endlessly far. The
-//! box is the room itself, wall to wall and floor to ceiling: all of it mirrors the
-//! probe's image, and beyond its sides the probe gives way to the others and to the
-//! environment. Where the boxes of several probes meet, each has its part.
+//! The [Environment] is one image for the whole scene, so a mirror ball in a red room reflects the
+//! sky. Screen-space reflections ([Reflections]) add what is visible in the view, but not what is
+//! hidden or behind the camera. A reflection probe is a cube map of the scene captured from a
+//! position inside it. It is captured once, or again when the room changes
+//! ([Renderer::capture_probe]), and prefiltered for rough surfaces like an environment.
 //!
-//! Only on [Tier::High], where the probes' images are the layers of one texture.
+//! Each probe covers a box, usually a room from wall to wall and floor to ceiling. Surfaces in the
+//! box reflect the probe's image instead of the environment. The lookup uses the point where the
+//! reflected ray leaves the box (parallax correction), so walls appear at their real position and
+//! not infinitely far away. Outside the box the probe fades out in favor of other probes and the
+//! environment. Where several boxes overlap, the probes are blended.
+//!
+//! Requires [Tier::High], where the probes' images are layers of one texture.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -34,48 +35,50 @@ use core::math3d::Vec3;
 use ebegine::gpu;
 use ebegine::gpu::{Buffer, BufferKind, Format, Gpu, Texture, TextureDesc, TextureKind};
 
-/// The most probes a scene has ([Renderer::set_probes]).
+/// The maximum number of probes in a scene ([Renderer::set_probes]).
 pub const MAX_PROBES: usize = 32;
 
 // how many numbers the shader's Probe is
 const PROBE_NUMBERS: usize = 12;
 
-/// A place the scene is mirrored from, and the box of the scene it stands for.
+/// A reflection probe: the position it captures the scene from and the box it covers.
 #[copy]
 pub struct Probe {
-    /// Where the scene is looked at from: inside the box, and not inside anything.
+    /// The position from which the scene is captured. It must be inside the box and outside any
+    /// object.
     pub position: Vec3,
-    /// The middle of the box.
+    /// The center of the box.
     pub center: Vec3,
-    /// From the middle of the box to its sides: half its width, height and depth.
+    /// Half the width, height and depth of the box.
     pub half: Vec3,
-    /// How far beyond the box's sides the probe still answers for some of what is
-    /// mirrored, less and less, in the world's units.
+    /// The distance beyond the sides of the box over which the probe's reflections fade out, in
+    /// world units.
     pub fade: f32,
-    /// How far it sees.
+    /// The far plane distance when the probe captures the scene.
     pub reach: f32,
 }
 
 impl Probe {
-    /// A probe in the middle of a room of `size` around `center`, that gives way over a
-    /// unit beyond its walls and sees 200 units far.
+    /// Returns a probe at the center of a room of `size` around `center`. Its reflections fade out
+    /// over one unit beyond the walls, and it captures surfaces up to 200 units away.
     pub fn room(center: Vec3, size: Vec3) -> Probe {
         Probe { position: center, center, half: size * 0.5, fade: 1.0, reach: 200.0 }
     }
 
-    /// Looking from `position` instead of the middle.
+    /// Returns the probe with `position` as its capture position, instead of the center.
     pub fn from(self, position: Vec3) -> Probe {
         Probe { position, ..self }
     }
 
-    /// Giving way over `fade` units beyond the sides of its box.
+    /// Returns the probe with its reflections fading out over `fade` units beyond the sides of its
+    /// box.
     pub fn with_fade(self, fade: f32) -> Probe {
         Probe { fade, ..self }
     }
 
-    /// How much of what a surface at `point` mirrors the probe answers for, 0 to 1: all
-    /// of it in the box and on its sides, none further beyond them than
-    /// [Probe::fade].
+    /// Returns the weight of the probe at `point`, from 0 to 1: the share of the reflections that
+    /// it provides there. The weight is 1 inside the box and falls to 0 at the distance
+    /// [Probe::fade] outside it.
     pub fn weight_at(self, point: Vec3) -> f32 {
         let outside = (point - self.center).abs() - self.half;
         let beyond = outside.x.max(outside.y).max(outside.z).max(0.0);
@@ -158,11 +161,12 @@ impl Renderer {
         self.last_view = None;
     }
 
-    /// Sets the places the scene is mirrored from, in place of those it had: at most
-    /// [MAX_PROBES], each with an image of `side` texels on a side (a power of two, 16 to
-    /// 1024). None of them answers for anything until it is drawn
-    /// ([Renderer::capture_probe]). With none, or on a tier under [Tier::High], the
-    /// scene has no probes. It makes textures, so not in every frame.
+    /// Replaces the reflection probes of the scene. A scene has at most [MAX_PROBES], each with an
+    /// image of `side` texels per side (a power of two, 16 to 1024).
+    ///
+    /// A probe has no effect until it is captured ([Renderer::capture_probe]). An empty slice
+    /// removes all probes. Below [Tier::High] the scene never has probes. This creates textures, so
+    /// do not call it every frame.
     pub fn set_probes(&mut self, gpu: &Gpu, probes: [Probe], side: u32) {
         if !self.clustered || probes.len() == 0 {
             if self.probes.is_some() {
@@ -193,7 +197,7 @@ impl Renderer {
         self.regroup(gpu);
     }
 
-    /// The places the scene is mirrored from ([Renderer::set_probes]).
+    /// Returns the reflection probes of the scene ([Renderer::set_probes]).
     pub fn probes(&self) -> Vec<Probe> {
         match &self.probes {
             Some(set) => set.list.clone(),
@@ -201,8 +205,8 @@ impl Renderer {
         }
     }
 
-    /// Whether the probe number `index` has been drawn, and answers for what surfaces in
-    /// its box mirror.
+    /// Returns whether the probe with index `index` has been captured, so that surfaces in its box
+    /// reflect its image.
     pub fn probe_drawn(&self, index: usize) -> bool {
         match &self.probes {
             Some(set) => index < set.drawn.len() && set.drawn[index],
@@ -210,17 +214,20 @@ impl Renderer {
         }
     }
 
-    /// Draws the image of the probe number `index`: all of `list` as it is seen from the
-    /// probe's place to each of six sides, lit by `lighting`, with the sky and shadows,
-    /// then blurred by `filter` for rougher surfaces. From then on surfaces in the
-    /// probe's box mirror it. After [Renderer::begin], at any time in a frame: it is
-    /// drawn and sent at once, not with the frame's passes, and waits for nothing. Six
-    /// views of the scene with their shadows are not cheap; a room that does not change
-    /// is drawn once.
+    /// Captures the image of the probe with index `index`.
     ///
-    /// What the probe sees mirrors what the probes drawn before it saw, itself as it was
-    /// drawn last among them: drawing them all a second time gives the light that is
-    /// mirrored twice.
+    /// The renderer draws `list` from the probe's position in six directions, lit by `lighting`,
+    /// with the sky and shadows. `filter` then prefilters the image for rough surfaces. From then
+    /// on, surfaces in the probe's box reflect it. Call it at any time after [Renderer::begin]. The
+    /// work is submitted to the GPU immediately, separately from the frame's passes, and the call
+    /// does not wait for it.
+    ///
+    /// The six views with their shadows are expensive. Capture a room that does not change only
+    /// once.
+    ///
+    /// Surfaces in the captured image reflect the probes captured earlier, including the previous
+    /// image of the same probe. Capture all probes a second time to include reflections of
+    /// reflections.
     pub fn capture_probe(&mut self, gpu: &Gpu, filter: &EnvironmentFilter, index: usize, lighting: &Lighting, list: &DrawList) {
         let mut set = match self.probes.take() {
             Some(set) => set,

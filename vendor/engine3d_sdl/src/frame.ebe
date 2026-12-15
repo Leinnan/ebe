@@ -1,5 +1,5 @@
-//! What the renderer knows of the frame being drawn: the window's size, the framebuffer drawn
-//! into, the camera's matrices, and how to share the GL context with another renderer.
+//! The state of the frame being drawn: the window's size, the framebuffer drawn into, the
+//! camera's matrices, and how to share the GL context with another renderer.
 
 use core::Cell;
 use core::math3d::Mat4;
@@ -22,9 +22,9 @@ struct Frame {
 #[thread_local]
 static FRAME: Cell<Frame> = Cell::new(Frame { screen_width: 1, screen_height: 1, target: 0, target_width: 1, target_height: 1, view: Mat4::IDENTITY, projection: Mat4::IDENTITY, flush: None, camera_begin: None, camera_end: None });
 
-/// Tells the renderer the size of the window's framebuffer, in pixels: call once a frame, before
-/// drawing, and when the window changes size. [Viewport::full] is this size, and the renderer
-/// puts the GL state back over it after drawing.
+/// Sets the size of the window's framebuffer, in pixels. Call it once per frame before drawing,
+/// and when the window changes size. [Viewport::full] has this size, and the renderer restores the
+/// GL state for this size after drawing.
 pub fn set_screen(width: i32, height: i32) {
     let mut f = FRAME.get();
     let into_screen = f.target == 0;
@@ -43,20 +43,19 @@ pub fn screen_size() -> (i32, i32) {
     (f.screen_width, f.screen_height)
 }
 
-/// Shares the GL context with another renderer that batches its drawing (raylib's 2D while a
-/// game moves off it): `flush` draws what that renderer has batched, and is called before the
-/// renderer draws anything itself, so the two keep their order. After drawing, the renderer
-/// leaves the state as [gl::reset_2d_state] does.
+/// Sets a function that flushes another renderer sharing the GL context, such as raylib's batched
+/// 2D drawing. The renderer calls `flush` before it draws anything, so that the two keep their
+/// drawing order. After drawing, the renderer leaves the GL state as [gl::reset_2d_state] does.
 pub fn set_flush(flush: Option<fn()>) {
     let mut f = FRAME.get();
     f.flush = flush;
     FRAME.set(f);
 }
 
-/// Has [Camera::begin] call `begin` with the camera's view and projection matrices, and
-/// [Camera::end] call `end` before it puts the state back: for another renderer drawing in
-/// 3D inside the camera (raylib's immediate mode while a game moves off it), which sets its
-/// own matrices from them and draws what it batched at the end.
+/// Sets functions that [Camera::begin] and [Camera::end] call, for another renderer that draws in
+/// 3D inside the camera, such as raylib's immediate mode. `begin` receives the camera's view and
+/// projection matrices, so that the other renderer can set its own. `end` is called before the
+/// camera restores the GL state, so that the other renderer can draw what it batched.
 pub fn set_camera_hooks(begin: Option<fn(Mat4, Mat4)>, end: Option<fn()>) {
     let mut f = FRAME.get();
     f.camera_begin = begin;

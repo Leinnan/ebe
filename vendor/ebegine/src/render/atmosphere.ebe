@@ -1,19 +1,22 @@
-//! The sky as air makes it: [Atmosphere] and [SkyMaker].
+//! A physically based sky: [Atmosphere] and [SkyMaker].
 //!
-//! A sky of three colours ([Sky]) is the same at noon and at dusk unless a game changes
-//! the colours by hand, and the sun in it is as white low down as high up. What the sky
-//! looks like follows from what air does to the sun's light: its molecules scatter blue
-//! more than red (which is the blue overhead, and the red left over when the light has
-//! come a long way through it), haze scatters every colour forward (the white glow
-//! around the sun), and ozone takes some of the orange (the blue of the hour after
-//! sunset). An [Atmosphere] is those numbers. A [SkyMaker] draws the sky they give for a
-//! sun in some direction into a cube texture, the way Hillaire's "A Scalable and
-//! Production Ready Sky and Atmosphere Rendering Technique" (2020) does: a small table of
-//! how much light gets through the air along every ray, a smaller one of the light
-//! that has been scattered more than once, and then a march through the air for each
-//! texel of the cube. An [EnvironmentFilter] makes the cube the scene's [Environment],
-//! so the same sky is seen, lights the scene and is mirrored in it, and
-//! [Atmosphere::sunlight] is the colour the sun has left when it reaches the ground.
+//! A sky of three colors ([Sky]) looks the same at noon and at dusk unless its colors
+//! are updated, and its sun stays white near the horizon. An [Atmosphere] instead describes how air
+//! affects sunlight:
+//!
+//! - Rayleigh scattering by the air's molecules scatters blue more than red. It makes the sky blue
+//!   and leaves the light red after a long way through the air.
+//! - Mie scattering by haze scatters all colors forward. It makes the white glow around the sun.
+//! - Ozone absorbs some of the orange. It makes the sky blue in the hour after sunset.
+//!
+//! A [SkyMaker] draws the sky of an [Atmosphere] into a cube texture for a given sun direction. It
+//! follows Hillaire's "A Scalable and Production Ready Sky and Atmosphere Rendering Technique"
+//! (2020). It computes a transmittance table for rays through the air and a smaller table of
+//! multiple scattering, then marches a ray through the air for each texel of the cube.
+//!
+//! An [EnvironmentFilter] turns the cube into the scene's [Environment], so the same sky is
+//! visible, lights the scene and appears in reflections. [Atmosphere::sunlight] returns how much of
+//! the sun's light reaches the ground.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -33,8 +36,8 @@
 //! let reaching = air.sunlight(0.2, sun.direction) * above;
 //! ```
 //!
-//! Distances are in kilometres here, whatever the scene's units are: a scene is a speck
-//! on the ground of the planet, and the eye's height is all of it the sky needs.
+//! Distances here are in kilometers, whatever units the scene uses. The sky depends on the height
+//! of the viewer and not on the horizontal position.
 
 use core::math3d::{Vec3, Vec4};
 use ebegine::gpu;
@@ -42,37 +45,39 @@ use ebegine::gpu::{Bind, BindGroup, Buffer, BufferKind, ColorAttachment, ColorTa
 use ebegine::shader::Library;
 use gfx_core::Color;
 
-/// What the air of a planet does to light, by the kilometre.
+/// The optical properties of a planet's air, per kilometer.
 #[copy]
 pub struct Atmosphere {
-    /// The planet's radius, in kilometres.
+    /// The planet's radius, in kilometers.
     pub ground_radius: f32,
-    /// How high the air reaches above the ground, in kilometres.
+    /// The height of the top of the atmosphere above the ground, in kilometers.
     pub height: f32,
-    /// What the air's molecules scatter of red, green and blue light in a kilometre at
-    /// the ground.
+    /// The Rayleigh scattering coefficients of the air's molecules at the ground, for red, green
+    /// and blue light, per kilometer.
     pub rayleigh: Vec3,
-    /// The height over which the molecules thin to a third (1/e), in kilometres.
+    /// The height over which the density of the molecules falls to 1/e (about a third), in
+    /// kilometers.
     pub rayleigh_height: f32,
-    /// What haze (dust, droplets) scatters of every colour in a kilometre at the ground.
+    /// The Mie scattering coefficient of haze (dust, droplets) at the ground, the same for every
+    /// color, per kilometer.
     pub mie: f32,
-    /// What haze takes of the light without scattering it.
+    /// The absorption coefficient of haze at the ground, per kilometer.
     pub mie_absorption: f32,
-    /// The height over which haze thins to a third, in kilometres.
+    /// The height over which the density of haze falls to 1/e (about a third), in kilometers.
     pub mie_height: f32,
-    /// How much of what haze scatters goes on forward: 0 the same every way, towards 1
-    /// a narrow glow around the sun.
+    /// The anisotropy of the scattering by haze: 0 scatters equally in all directions, and values
+    /// near 1 scatter forward into a narrow glow around the sun.
     pub mie_forward: f32,
-    /// What ozone takes of red, green and blue in a kilometre where it is thickest, 25
-    /// kilometres up.
+    /// The absorption coefficients of ozone for red, green and blue light, per kilometer, at the
+    /// height where it is densest (25 kilometers).
     pub ozone: Vec3,
-    /// The colour of the ground far below, in linear light: what it gives back of the
-    /// sun's light into the air.
+    /// The albedo of the ground far below, in linear color: the share of the sun's light that it
+    /// reflects into the air.
     pub ground: Vec3,
 }
 
 impl Atmosphere {
-    /// The Earth's air on a clear day.
+    /// Returns the Earth's atmosphere on a clear day.
     pub fn earth() -> Atmosphere {
         Atmosphere {
             ground_radius: 6360.0,
@@ -88,7 +93,8 @@ impl Atmosphere {
         }
     }
 
-    /// With `times` as much haze: 1 a clear day, 5 a hazy one, 20 a dull white sky.
+    /// Returns the atmosphere with its haze multiplied by `times`: 1 for a clear day, 5 for a hazy
+    /// one, 20 for a dull white sky.
     pub fn with_haze(self, times: f32) -> Atmosphere {
         let clear = Atmosphere::earth();
         Atmosphere { mie: clear.mie * times, mie_absorption: clear.mie_absorption * times, ..self }
@@ -103,9 +109,10 @@ impl Atmosphere {
         self.rayleigh * thin + Vec3::ONE * ((self.mie + self.mie_absorption) * haze) + self.ozone * ozone
     }
 
-    /// How much of red, green and blue light gets through the air along a ray that
-    /// starts `height` kilometres above the ground and leaves it at an angle whose cosine
-    /// from straight up is `cos`: 1 all of it. Nothing where the ray meets the ground.
+    /// Returns the transmittance of the air: the share of red, green and blue light that passes
+    /// through it along a ray. The ray starts `height` kilometers above the ground, and `cos` is
+    /// the cosine of its angle from straight up. The result is 1 where all light passes, and 0 for
+    /// a ray that hits the ground.
     pub fn transmittance(&self, height: f32, cos: f32) -> Vec3 {
         let (ground, top) = (self.ground_radius, self.ground_radius + self.height);
         let r = (ground + height.max(0.001)).min(top - 0.001);
@@ -129,10 +136,12 @@ impl Atmosphere {
         Vec3::new((-taken.x).exp(), (-taken.y).exp(), (-taken.z).exp())
     }
 
-    /// What is left of a sun's light when it reaches an eye `height` kilometres above the
-    /// ground, the light going in `direction` (as [Sun::direction]): white from straight
-    /// overhead, less and redder the lower the sun, nothing once the planet is in the
-    /// way. Times the sun's colour above the air, it is the colour to light a scene by.
+    /// Returns the share of the sun's light that reaches a viewer `height` kilometers above the
+    /// ground, for light that travels in `direction` (as [Sun::direction]).
+    ///
+    /// The result is nearly white for a sun straight overhead, darker and redder for a lower sun,
+    /// and zero when the planet blocks the sun. Multiply it by the sun's color above the air to get
+    /// the color of the sunlight in the scene.
     pub fn sunlight(&self, height: f32, direction: Vec3) -> Vec3 {
         let size = direction.length();
         if size < 0.000001 {
@@ -141,9 +150,9 @@ impl Atmosphere {
         self.transmittance(height, -direction.y / size)
     }
 
-    /// `sun`, which is as it shines above the air, as it reaches an eye `height`
-    /// kilometres above the ground: its colour and how bright it is after the air
-    /// ([Atmosphere::sunlight]), for [Lighting::sun].
+    /// Returns `sun` with the color and intensity it has after its light passes through the air to
+    /// a viewer `height` kilometers above the ground ([Atmosphere::sunlight]). `sun` describes the
+    /// light above the air. Use the result for [Lighting::sun].
     pub fn sun_below(&self, height: f32, sun: Sun) -> Sun {
         let light = self.sunlight(height, sun.direction) * sun.color.linear();
         let most = light.x.max(light.y).max(light.z);
@@ -154,8 +163,8 @@ impl Atmosphere {
     }
 }
 
-/// What draws the sky an [Atmosphere] makes into a cube texture: made once, before the
-/// first frame, and used whenever the sun has moved.
+/// Draws the sky of an [Atmosphere] into a cube texture. Create it once, before the first frame,
+/// and draw with it whenever the sun has moved.
 pub struct SkyMaker {
     through: Pipeline,
     scattered: Pipeline,
@@ -175,9 +184,9 @@ pub struct SkyMaker {
 }
 
 impl SkyMaker {
-    /// A maker of skies `side` texels on a side (a power of two, 16 to 1024; 128 is
-    /// plenty for a sky without clouds), whose shaders are put together in `library`,
-    /// which gets the module `atmosphere`.
+    /// Creates a sky maker whose cube texture has `side` texels per side: a power of two from 16 to
+    /// 1024. 128 is enough for a sky without clouds. The shaders are compiled through `library`, to
+    /// which this adds the module `atmosphere`.
     pub fn new(gpu: &Gpu, library: &mut Library, side: u32) -> Result<SkyMaker, Error> {
         let mut wide = 16u32;
         while wide * 2 <= side && wide < 1024 {
@@ -223,11 +232,11 @@ impl SkyMaker {
         Ok(SkyMaker { through, scattered, sides, values, through_map, scattered_map, sky, first, second, third })
     }
 
-    /// Draws the sky of `air` as an eye `height` kilometres above the ground sees it,
-    /// with the sun's light going in `direction` (as [Sun::direction]) and being `light`
-    /// above the air: its colour in linear light times how bright it is, as a surface
-    /// facing it would be lit ([Sun::intensity]). The ground is the plane of X and Z, and
-    /// up is +Y. Nothing waits for the GPU.
+    /// Draws the sky of `air` as seen from `height` kilometers above the ground.
+    ///
+    /// The sun's light travels in `direction` (as [Sun::direction]). `light` is the sunlight above
+    /// the air: its linear color times its intensity ([Sun::intensity]). The ground is parallel to
+    /// the plane of X and Z, and +Y is up. The call does not wait for the GPU.
     pub fn draw(&self, gpu: &Gpu, air: &Atmosphere, height: f32, direction: Vec3, light: Vec3) {
         let size = direction.length();
         let to_sun = if size < 0.000001 { Vec3::Y } else { direction * (-1.0 / size) };
@@ -288,27 +297,27 @@ impl SkyMaker {
         gpu.submit(encoder);
     }
 
-    /// The sky as last drawn: a cube of half floats, without the sun's own disc.
+    /// Returns the sky as last drawn: a cube texture of half floats, without the sun's disc.
     pub fn sky(&self) -> &Texture {
         &self.sky
     }
 
-    /// The table of how much light gets through the air, as last drawn: 256 by 64 half
-    /// floats, across it the direction of a ray from straight down to straight up, down
-    /// it the height the ray starts at from the ground to the top of the air.
+    /// Returns the transmittance table as last drawn: 256 by 64 half-float texels. The column is
+    /// the direction of a ray, from straight down to straight up. The row is the height at which
+    /// the ray starts, from the ground to the top of the atmosphere.
     pub fn light_through(&self) -> &Texture {
         &self.through_map
     }
 
-    /// The sky as last drawn made the scene's light: an [Environment] about `size` texels
-    /// on a side, for [Renderer::set_environment]. Where it is also what is seen
-    /// (`as_sky`), the sun's disc is drawn over it as [Sky::sun_size] says.
+    /// Filters the sky as last drawn into an [Environment] of about `size` texels per side, for
+    /// [Renderer::set_environment]. Where the environment is also the visible sky (`as_sky`), the
+    /// sun's disc is drawn over it with the size [Sky::sun_size].
     pub fn environment(&self, gpu: &Gpu, filter: &EnvironmentFilter, size: u32) -> Environment {
         filter.of_cube(gpu, "sky", &self.sky, size).with_sun_disc()
     }
 }
 
-/// The module `atmosphere`: the three steps of a [SkyMaker].
+/// The shader module `atmosphere`, with the three passes of a [SkyMaker].
 pub const ATMOSPHERE_WGSL: str = "
 struct Air {
     // what the air's molecules scatter of red, green and blue a kilometre at the ground,

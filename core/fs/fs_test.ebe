@@ -167,6 +167,63 @@ fn directories_links_and_walks() -> Result<(), Error> {
 
 #[cfg(family = "unix")]
 #[test]
+fn write_atomic_keeps_permissions_and_links() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-fs-")?;
+    let root = scratch.path();
+
+    // a file that is there keeps its permissions
+    let script = root.join("script.sh");
+    write_str(script.as_path(), "#!/bin/sh\necho one\n")?;
+    set_permissions(script.as_path(), Permissions::from_mode(0o755))?;
+    write_atomic(script.as_path(), "#!/bin/sh\necho two\n".bytes())?;
+    assert_eq(format("{}", metadata(script.as_path())?.permissions()), "rwxr-xr-x");
+    assert_eq(read_to_string(script.as_path())?, "#!/bin/sh\necho two\n");
+    set_permissions(script.as_path(), Permissions::from_mode(0o440))?;
+    write_atomic(script.as_path(), "three".bytes())?;
+    assert_eq(metadata(script.as_path())?.permissions().mode(), 0o440);
+
+    // a new file gets what `write` gives a new file, whatever the umask is
+    write_atomic(root.join("fresh.txt"), "x".bytes())?;
+    write_str(root.join("plain.txt"), "x")?;
+    assert_eq(metadata(root.join("fresh.txt"))?.permissions().mode(), metadata(root.join("plain.txt"))?.permissions().mode());
+
+    // a link stays a link, and the file it points at is the one replaced
+    create_dir(root.join("real"))?;
+    write_str(root.join("real/config"), "old")?;
+    symlink("real/config", root.join("link"))?;
+    symlink("link", root.join("second"))?;
+    write_atomic(root.join("second"), "new".bytes())?;
+    assert(symlink_metadata(root.join("second"))?.is_symlink() && symlink_metadata(root.join("link"))?.is_symlink());
+    assert_eq(read_to_string(root.join("real/config"))?, "new");
+    // a link to a file that is not there yet makes the file
+    symlink("real/later", root.join("dangling"))?;
+    write_atomic(root.join("dangling"), "made".bytes())?;
+    assert(symlink_metadata(root.join("dangling"))?.is_symlink());
+    assert_eq(read_to_string(root.join("real/later"))?, "made");
+    // links in a circle are an error, not a loop
+    symlink("b", root.join("a"))?;
+    symlink("a", root.join("b"))?;
+    let circle = write_atomic(root.join("a"), "x".bytes()).err().unwrap();
+    assert(circle.detail.ends_with("too many levels of symbolic links"), "{}", circle.detail);
+
+    // nothing but the files asked for is left behind
+    let mut names: Vec<String> = Vec::new();
+    for entry in read_dir(root)? {
+        names.push(String::from(entry?.file_name()));
+    }
+    names.sort();
+    assert_eq(format("{:?}", names), "[\"a\", \"b\", \"dangling\", \"fresh.txt\", \"link\", \"plain.txt\", \"real\", \"script.sh\", \"second\"]");
+
+    // renaming a file to itself, by this name or another of its names, loses nothing
+    rename(script.as_path(), script.as_path())?;
+    hard_link(script.as_path(), root.join("twin"))?;
+    rename(script.as_path(), root.join("twin"))?;
+    assert_eq(read_to_string(root.join("twin"))?, "three");
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
 fn copies_renames_temporary_files_and_removal() -> Result<(), Error> {
     let scratch = TempDir::new("ebe-fs-")?;
     let root = scratch.path();
@@ -208,6 +265,49 @@ fn copies_renames_temporary_files_and_removal() -> Result<(), Error> {
     remove_dir_all(kept.as_path())?;
     assert(!exists(kept.as_path()));
     assert(env::current_dir()?.is_absolute());
+    Ok(())
+}
+
+/// Copying a file onto itself, under any of its names, leaves it as it was.
+#[cfg(family = "unix")]
+#[test]
+fn copying_a_file_onto_itself_is_refused() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-fs-")?;
+    let data = scratch.join("data.txt");
+    write_str(data.as_path(), "precious contents")?;
+
+    let same = copy(data.as_path(), data.as_path()).unwrap_err();
+    assert(same.is(ErrorKind::InvalidInput));
+    assert(format("{}", same).ends_with("are the same file: invalid input"));
+    assert_eq(read_to_string(data.as_path())?, "precious contents");
+    // the same file by another spelling of its path
+    assert(copy(data.as_path(), scratch.join("./data.txt")).unwrap_err().is(ErrorKind::InvalidInput));
+    assert_eq(read_to_string(data.as_path())?, "precious contents");
+
+    if env::OS != "android" {
+        hard_link(data.as_path(), scratch.join("again.txt"))?;
+        assert(copy(data.as_path(), scratch.join("again.txt")).unwrap_err().is(ErrorKind::InvalidInput));
+        assert(copy(scratch.join("again.txt"), data.as_path()).unwrap_err().is(ErrorKind::InvalidInput));
+        assert_eq(read_to_string(data.as_path())?, "precious contents");
+    }
+
+    symlink("data.txt", scratch.join("link"))?;
+    assert(copy(data.as_path(), scratch.join("link")).unwrap_err().is(ErrorKind::InvalidInput));
+    assert(copy(scratch.join("link"), data.as_path()).unwrap_err().is(ErrorKind::InvalidInput));
+    assert_eq(read_to_string(data.as_path())?, "precious contents");
+    assert(symlink_metadata(scratch.join("link"))?.is_symlink());
+
+    // another file with the same contents is not the same file, and a link to one is
+    // written through
+    write_str(scratch.join("other.txt"), "old")?;
+    symlink("other.txt", scratch.join("other-link"))?;
+    assert_eq(copy(data.as_path(), scratch.join("other-link"))?, 17);
+    assert_eq(read_to_string(scratch.join("other.txt"))?, "precious contents");
+    assert_eq(copy(data.as_path(), scratch.join("new.txt"))?, 17);
+    // a link that points at nothing is no file yet
+    symlink("missing.txt", scratch.join("dangling"))?;
+    assert_eq(copy(data.as_path(), scratch.join("dangling"))?, 17);
+    assert_eq(read_to_string(scratch.join("missing.txt"))?, "precious contents");
     Ok(())
 }
 
@@ -254,6 +354,10 @@ fn windows_files_and_directories() -> Result<(), Error> {
     assert_eq(copy(dir.join("x/y/z/deep.txt").as_path(), dir.join("copy.txt").as_path())?, 4);
     hard_link(dir.join("copy.txt").as_path(), dir.join("link.txt").as_path())?;
     assert_eq(metadata(dir.join("link.txt").as_path())?.links(), 2);
+    // a file is not copied onto itself, under either of its names
+    assert(copy(dir.join("copy.txt").as_path(), dir.join("copy.txt").as_path()).unwrap_err().is(ErrorKind::InvalidInput));
+    assert(copy(dir.join("copy.txt").as_path(), dir.join("link.txt").as_path()).unwrap_err().is(ErrorKind::InvalidInput));
+    assert_eq(read_to_string(dir.join("copy.txt").as_path())?, "deep");
     let mut walked = 0;
     for entry in walk(dir.join("x").as_path()) {
         entry?;

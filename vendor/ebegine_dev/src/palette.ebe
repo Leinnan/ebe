@@ -1,0 +1,63 @@
+//! Fuzzy command matching and Dear ImGui UX audit summary helpers for [DevOverlay].
+
+use ebegine::ui::UxFinding;
+use imgui;
+
+/// Computes a case-insensitive subsequence match score for `query` against `text`, or `None` if
+/// not every non-whitespace character of `query` appears in order. Consecutive and word-boundary
+/// matches score higher. An empty query matches everything with score `0`.
+pub fn fuzzy_score(query: str, text: str) -> Option<i32> {
+    let mut q: Vec<char> = Vec::new();
+    for c in query.to_lower().chars() {
+        if !c.is_whitespace() {
+            q.push(c);
+        }
+    }
+    if q.is_empty() {
+        return Some(0);
+    }
+    let t: Vec<char> = text.to_lower().chars().collect();
+    let mut score: i32 = 0;
+    let mut qi: usize = 0;
+    let mut previous: Option<usize> = None;
+    for ti in 0..t.len() {
+        let c = t[ti];
+        if qi < q.len() && c == q[qi] {
+            score += 1;
+            if ti > 0 && previous == Some(ti - 1) {
+                score += 3;
+            }
+            if ti == 0 || fuzzy_word_break(t[ti - 1]) {
+                score += 2;
+            }
+            previous = Some(ti);
+            qi += 1;
+        }
+    }
+    if qi == q.len() { Some(score - t.len() as i32 / 8) } else { None }
+}
+
+fn fuzzy_word_break(c: char) -> bool {
+    c == '/' || c == '_' || c == '.' || c == ' ' || c == '-'
+}
+
+/// Draws a Dear ImGui summary window listing [UxFinding] results from `ebegine::ui::audit_tree`.
+pub fn draw_ux_audit_window(findings: [UxFinding], only_failures: bool) {
+    if imgui::begin("UX Audit") {
+        let mut passed: usize = 0;
+        let mut failed: usize = 0;
+        for f in findings.iter() {
+            if f.pass { passed += 1; } else { failed += 1; }
+        }
+        imgui::text(format("Passed: {}   Failed: {}", passed, failed).as_str());
+        imgui::separator();
+        for f in findings.iter() {
+            if only_failures && f.pass {
+                continue;
+            }
+            let status = if f.pass { "PASS" } else { "FAIL" };
+            imgui::text(format("[{}] {} ({}): {}", status, f.rule, f.label, f.detail).as_str());
+        }
+    }
+    imgui::end();
+}

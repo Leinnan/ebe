@@ -1,23 +1,24 @@
-//! Levels of detail and the distances things are seen between.
+//! Levels of detail for meshes ([MeshLods]) and visibility by distance ([VisibilityRange]).
 //!
-//! [MeshLods] is a mesh and simpler copies of it, its levels, each knowing how far at most
-//! it is from the mesh, in the mesh's units. [MeshLods::build] makes them with
-//! meshoptimizer from a [MeshBuilder]: each level has about half the triangles of the one
-//! before, of the same vertices. [DrawList::draw_lods] draws one, and the renderer draws
-//! each instance at the simplest level whose error covers at most
-//! [Renderer::set_lod_error] pixels of the view (one at first), so that levels change
-//! where it cannot be seen. With [Renderer::set_lod_fade], where instances are stored
-//! ([Tier::High]), a level about to change fades into the next through a pattern of the
-//! screen's pixels instead of changing at once.
+//! A [MeshLods] holds a mesh and simplified versions of it, called levels. Each level has an error:
+//! its largest distance from the original mesh, in the mesh's units. [MeshLods::build] generates
+//! levels from a [MeshBuilder] with meshoptimizer. Each has about half the triangles of the
+//! previous one and uses the same vertices.
 //!
-//! [VisibilityRange] is the distances from the camera a draw is seen between
-//! ([DrawList::set_range]): a building drawn in detail up close, and from afar a block
-//! that stands for a whole street. Where its fades meet another's, the two cross: where
-//! instances are stored the one fades out as the other fades in; elsewhere they change at
-//! once, halfway through.
+//! [DrawList::draw_lods] draws a [MeshLods]. The renderer selects for each instance the simplest
+//! level whose error covers at most [Renderer::set_lod_error] pixels of the view (1 by default), so
+//! that changes of level are not visible. [Renderer::set_lod_fade] blends between two levels with a
+//! dither pattern instead of switching at once. It needs instances in a storage buffer
+//! ([Tier::High]).
 //!
-//! Shadow maps draw the levels the last view of colours chose, without fading, for the
-//! shadows to match what casts them.
+//! A [VisibilityRange] is the range of camera distances at which a draw is visible
+//! ([DrawList::set_range]). For example, a detailed building can be visible up close, and a single
+//! block for the whole street from far away. If the fades of two ranges cover the same distances,
+//! one fades out while the other fades in. Where instances are not in a storage buffer, they switch
+//! at once, halfway through the fade.
+//!
+//! Shadow maps use the levels selected for the last color view, without fading, so that shadows
+//! match the objects that cast them.
 //!
 //! ```ebe no_run
 //! # use core::math3d::{Mat4, Vec3};
@@ -39,55 +40,57 @@ use meshopt;
 use core::math3d::{Aabb3, Mat4, Vec3};
 use ebegine::gpu::Gpu;
 
-/// How [MeshLods::build] simplifies a mesh.
+/// The settings for [MeshLods::build].
 #[copy]
 pub struct LodDesc {
-    /// The most levels, the mesh itself among them: 6 at first.
+    /// The maximum number of levels, including the original mesh. The default is 6.
     pub max_levels: u32,
-    /// How many of the triangles of the level before a level keeps at most: a half at
-    /// first.
+    /// The maximum share of the previous level's triangles that a level keeps. The default is 0.5.
     pub reduction: f32,
-    /// The largest error a level may have, relative to the size of the mesh: 0.05 at
-    /// first. Levels stop where the next could not be simpler within it.
+    /// The maximum error of a level, relative to the size of the mesh. The default is 0.05. No more
+    /// levels are made when the mesh cannot be simplified further within this error.
     pub max_error: f32,
-    /// How much a change of normal counts beside one of position: 0.5 at first.
+    /// The weight of changes to the normal, compared with changes to the position. The default is
+    /// 0.5.
     pub normal_weight: f32,
-    /// How much a change of texture coordinates counts beside one of position: none at
-    /// first, since their seams are kept anyway.
+    /// The weight of changes to the texture coordinates, compared with changes to the position. The
+    /// default is 0, because the seams of the texture coordinates are preserved anyway.
     pub uv_weight: f32,
-    /// Whether the mesh's border stays where it is: for parts of a larger mesh, whose
-    /// seams must still meet.
+    /// Whether the border of the mesh stays in place. Use it for parts of a larger mesh, whose
+    /// edges must still meet.
     pub lock_border: bool,
 }
 
 impl LodDesc {
-    /// Up to six levels, each about half the one before, within 5% of the mesh's size.
+    /// Returns the default settings: up to six levels, each with about half the triangles of the
+    /// previous one, within 5% of the mesh's size.
     pub fn new() -> LodDesc {
         LodDesc { max_levels: 6, reduction: 0.5, max_error: 0.05, normal_weight: 0.5, uv_weight: 0.0, lock_border: false }
     }
 
-    /// With at most `levels` levels, the mesh among them.
+    /// Returns the settings with at most `levels` levels, including the original mesh.
     pub fn with_max_levels(self, levels: u32) -> LodDesc {
         LodDesc { max_levels: levels.max(1), ..self }
     }
 
-    /// Each level keeping at most `reduction` of the triangles of the one before.
+    /// Returns the settings with each level keeping at most the share `reduction` of the previous
+    /// level's triangles.
     pub fn with_reduction(self, reduction: f32) -> LodDesc {
         LodDesc { reduction: reduction.clamp(0.01, 0.95), ..self }
     }
 
-    /// Levels within `max_error` of the mesh, relative to its size.
+    /// Returns the settings with a maximum error of `max_error`, relative to the size of the mesh.
     pub fn with_max_error(self, max_error: f32) -> LodDesc {
         LodDesc { max_error, ..self }
     }
 
-    /// Weighing changes of normal and of texture coordinates so against changes of
-    /// position.
+    /// Returns the settings with the given weights for changes to normals and to texture
+    /// coordinates.
     pub fn with_weights(self, normal_weight: f32, uv_weight: f32) -> LodDesc {
         LodDesc { normal_weight, uv_weight, ..self }
     }
 
-    /// Keeping the mesh's border where it is.
+    /// Returns the settings with the mesh's border locked in place.
     pub fn with_locked_border(self) -> LodDesc {
         LodDesc { lock_border: true, ..self }
     }
@@ -99,24 +102,25 @@ impl Default for LodDesc {
     }
 }
 
-/// A mesh and simpler copies of it, its levels of detail, each with how far it is from
-/// the mesh at most. Copies of one (`lods.clone()`) are the same levels.
+/// A mesh with its levels of detail: simplified versions of it, each with its maximum distance from
+/// the original. Copies (`lods.clone()`) share the same levels.
 pub struct MeshLods {
     levels: Vec<Mesh>,
     errors: Vec<f32>,
 }
 
 impl MeshLods {
-    /// Levels of detail made from the mesh of `builder`, as `desc` asks: the mesh, its
-    /// triangles in the order the GPU's cache of vertices likes, then simpler ones of the
-    /// same vertices, each in the GPU's buffers. A skinned or morphed mesh is simplified
-    /// into triangles of more even shapes, which bend better.
+    /// Generates levels of detail from the mesh of `builder`, with the settings `desc`.
+    ///
+    /// The first level is the mesh itself, with its triangles reordered for the GPU's vertex cache.
+    /// The others are simplified versions that use the same vertices. A skinned or morphed mesh is
+    /// simplified into more regular triangles, which deform better.
     pub fn build(gpu: &Gpu, label: str, builder: &MeshBuilder, desc: &LodDesc) -> MeshLods {
         MeshLods::of_mesh(gpu, label, &builder.build(gpu, label), builder, desc)
     }
 
-    /// As [MeshLods::build], of `mesh`, which was built from `builder`: its levels share
-    /// the mesh's buffer of vertices instead of building another.
+    /// Generates levels of detail like [MeshLods::build] for `mesh`, which was built from
+    /// `builder`. The levels share the vertex buffer of `mesh` instead of creating another.
     pub fn of_mesh(gpu: &Gpu, label: str, mesh: &Mesh, builder: &MeshBuilder, desc: &LodDesc) -> MeshLods {
         let base = mesh.clone();
         let count = builder.positions.len();
@@ -165,9 +169,12 @@ impl MeshLods {
         MeshLods { levels, errors }
     }
 
-    /// Levels made elsewhere (by an artist, or a file's own): `levels` from the most
-    /// detailed, each with how far it is from the first at most in the mesh's units. The
-    /// errors are made to grow from level to level, the first's 0.
+    /// Creates levels of detail from existing meshes, such as those made by an artist or stored in
+    /// a file.
+    ///
+    /// `levels` starts with the most detailed mesh. `errors` holds the maximum distance of each
+    /// level from the first, in the mesh's units. The first error is set to 0, and an error smaller
+    /// than the previous one is raised to it.
     pub fn from_levels(levels: [Mesh], errors: [f32]) -> MeshLods {
         let mut kept: Vec<Mesh> = Vec::new();
         let mut grown: Vec<f32> = Vec::new();
@@ -179,23 +186,25 @@ impl MeshLods {
         MeshLods { levels: kept, errors: grown }
     }
 
-    /// How many levels it has, the mesh itself among them.
+    /// Returns the number of levels, including the original mesh.
     pub fn len(&self) -> usize {
         self.levels.len()
     }
 
-    /// The level `level`: 0 the mesh itself.
+    /// Returns the level with index `level`, where 0 is the original mesh. An index past the end
+    /// returns the last level.
     pub fn level(&self, level: usize) -> &Mesh {
         &self.levels[level.min(self.levels.len() - 1)]
     }
 
-    /// How far the level `level` is from the mesh at most, in the mesh's units.
+    /// Returns the maximum distance between the level with index `level` and the original mesh, in
+    /// the mesh's units.
     pub fn error(&self, level: usize) -> f32 {
         self.errors[level.min(self.errors.len() - 1)]
     }
 
-    /// The simplest level whose error covers at most `threshold` pixels where a unit of
-    /// the mesh is `pixels_per_unit` pixels long ([pixels_per_unit]).
+    /// Returns the index of the simplest level whose error covers at most `threshold` pixels.
+    /// `pixels_per_unit` is the length of one mesh unit on the screen ([pixels_per_unit]).
     pub fn level_for(&self, pixels_per_unit: f32, threshold: f32) -> usize {
         let mut level = self.errors.len() - 1;
         while level > 0 && self.errors[level] * pixels_per_unit > threshold {
@@ -205,39 +214,39 @@ impl MeshLods {
     }
 }
 
-/// How many pixels long a unit of the world is in `view` at `distance` from its camera:
-/// what makes an error in the world one on the screen. The same at every distance for an
-/// orthographic view.
+/// Returns the length in pixels of one world unit at `distance` from the camera of `view`. It
+/// converts a geometric error into an error on the screen. For an orthographic view it is the same
+/// at every distance.
 pub fn pixels_per_unit(view: &View, distance: f32) -> f32 {
     let p = view.clip_from_view;
     let across = view.viewport.height as f32 * 0.5 * p.y_axis.y.abs();
     if p.w_axis.w == 0.0 { across / distance.max(0.0001) } else { across }
 }
 
-/// The distances from the camera a draw is seen between, measured to the middle of its
-/// box: fully from `near` to `far`, fading in over `near_fade` before `near` and out over
-/// `far_fade` after `far` ([DrawList::set_range]).
+/// The range of camera distances at which a draw is visible ([DrawList::set_range]), measured to
+/// the center of its bounding box. It is fully visible from `near` to `far`. It fades in over
+/// `near_fade` before `near` and fades out over `far_fade` after `far`.
 #[copy]
 pub struct VisibilityRange {
-    /// The distance it is fully seen from.
+    /// The distance from which the draw is fully visible.
     pub near: f32,
-    /// The distance it is fully seen to.
+    /// The distance up to which the draw is fully visible.
     pub far: f32,
-    /// How far before `near` it starts to fade in; 0 for no fade.
+    /// The length of the fade-in before `near`. 0 turns the fade off.
     pub near_fade: f32,
-    /// How far past `far` it is faded out by; 0 for no fade.
+    /// The length of the fade-out after `far`. 0 turns the fade off.
     pub far_fade: f32,
 }
 
 impl VisibilityRange {
-    /// Seen from `near` to `far`, without fading.
+    /// Returns a range from `near` to `far` without fades.
     pub fn new(near: f32, far: f32) -> VisibilityRange {
         VisibilityRange { near, far, near_fade: 0.0, far_fade: 0.0 }
     }
 
-    /// Fading in over `near_fade` before its near distance and out over `far_fade` after
-    /// its far one. Where one range's far fade is the same distances as another's near
-    /// fade, the two cross there.
+    /// Returns the range with a fade-in over `near_fade` before its near distance and a fade-out
+    /// over `far_fade` after its far distance. If the fade-out of one range covers the same
+    /// distances as the fade-in of another, the two draws cross-fade.
     pub fn with_fades(self, near_fade: f32, far_fade: f32) -> VisibilityRange {
         VisibilityRange { near_fade: near_fade.max(0.0), far_fade: far_fade.max(0.0), ..self }
     }
@@ -250,9 +259,9 @@ impl VisibilityRange {
 struct LodEye {
     position: Vec3,
     pixels: f32,
-    perspective: bool,
     threshold: f32,
     fade: f32,
+    perspective: bool,
     dither: bool,
 }
 

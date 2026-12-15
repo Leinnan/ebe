@@ -1,36 +1,97 @@
-//! Ragdolls for skeletons, simulated with Box3D.
+//! Ragdolls for animated characters, simulated with Box3D: hit and death ragdolls that settle
+//! and freeze, powered ragdolls that follow an animation, partial ragdolls and recovery.
 //!
-//! A [RagdollProfile] says what a ragdoll is made of, before it meets a skeleton: its bones,
-//! the capsules, spheres and boxes of each, their masses and how far each joint turns
-//! ([JointLimits]: a twist, a swing and a tilt range in the joint's frame). It is plain
-//! `#[reflect]` data, so it can be read with `core::ron`. [map_limits] makes each joint's
-//! limits a Box3D joint: a hinge (revolute joint) keeps its range exactly, a ball (spherical
-//! joint) gets a cone around the middle of its swing and tilt ranges and its twist range.
+//! A ragdoll replaces a character's skeleton with a chain of rigid bodies connected by
+//! joints, so the character falls and reacts to hits under physics. Each joint has limits
+//! that keep the limbs within a natural range of motion.
 //!
-//! A [RagdollBlueprint] binds a profile to a [SkeletonDef], a skeleton's bone names, parents
-//! and bind pose, matching bones by name or by index ([BoneBinding]). It is made once per
-//! skeleton: which bone gets which body, the body each is jointed to (bones without a body
-//! are jointed past), and where each joint is on both bodies.
+//! Start with these:
 //!
-//! A [Ragdoll] of a blueprint is activated in a Box3D `World` from a pose of the skeleton
-//! ([Activation]: where the model is, an impulse at a point, the velocity each limb had),
-//! raised out of the ground if it starts in it. Its limbs share a negative collision group of
-//! their own, so they never collide with each other and do with everything else. Call
-//! [Ragdoll::after_step] after each step: once every body rests (or the ragdoll times out or
-//! falls off the world) it is frozen, its bodies removed and its last pose kept. Its pose
-//! comes back interpolated between the last two steps ([Ragdoll::model_pose]). A
-//! [RagdollSet] keeps many, freezing the oldest beyond [RagdollSettings::max_active].
-//! [humanoid] is a ready profile, with [humanoid_skeleton] to try it on.
+//! - [RagdollProfile]: the bones of a ragdoll, with their shapes, masses and [JointLimits].
+//!   [humanoid] returns a ready profile, and [humanoid_skeleton] a skeleton to try it on.
+//! - [RagdollBlueprint]: a profile bound to a [SkeletonDef], built once per skeleton.
+//! - [Ragdoll]: one ragdoll of a blueprint. [Ragdoll::activate] creates its bodies in a
+//!   Box3D world from a pose, and [Ragdoll::after_step] runs after each step of the world.
+//! - [RagdollSet]: many ragdolls, with a limit on how many are simulated at once.
+//! - [Activation]: where the model is when the ragdoll starts, the impulse of the hit and
+//!   the velocity of each limb.
 //!
-//! A ragdoll can also be **powered**: [Ragdoll::animate] hands it the animation's pose before
-//! each step, and with [Ragdoll::set_strength] its joints' springs pull toward that pose, and
-//! with [Ragdoll::set_follow] its root body is pulled to the animation's root, so a character
-//! keeps standing and still reacts to hits. A [BoneMask] makes a **partial** ragdoll: an arm
-//! simulated while the other bones follow the animation as kinematic bodies.
-//! [Ragdoll::recover] goes back to the animation, blending the drawn pose
-//! ([Ragdoll::blended_model_pose]) from the ragdoll's to the animation's; [Ragdoll::rest_root]
-//! says where to stand the model where the ragdoll lies.
+//! This example knocks a humanoid over and steps the world until the ragdoll comes to rest.
 //!
-//! [draw_limits] draws each joint's range and where its child points with any Box3D
-//! `DebugDraw`, and [draw_skeleton] a pose's bones; `box3d_raylib` reads a raylib model's
-//! skeleton and pose for a ragdoll and writes the ragdoll's pose back.
+//! ```ebe
+//! use box3d::{BodyDef, ShapeDef, Transform, Vec3, World, WorldDef};
+//! use box3d_ragdoll::{Activation, Ragdoll, SettleReason, humanoid_blueprint, humanoid_skeleton};
+//! use core::sync::Arc;
+//!
+//! let world = World::new(&WorldDef::new())?;
+//! let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+//! ground.add_box(&ShapeDef::new(), Vec3::new(20.0, 0.5, 20.0));
+//!
+//! let mut ragdoll = Ragdoll::new(Arc::new(humanoid_blueprint()));
+//! let pose = humanoid_skeleton().bind_pose();
+//! let hit = Activation::new(Transform::identity()).with_impulse(Vec3::new(0.0, 0.0, 200.0), Vec3::new(0.0, 1.5, 0.0));
+//! ragdoll.activate(world, pose.as_slice(), &hit);
+//! let mut reason: Option<SettleReason> = None;
+//! while reason.is_none() {
+//!     world.step(1.0 / 60.0, 8);
+//!     reason = ragdoll.after_step(1.0 / 60.0);
+//! }
+//! reason              // => Some(Settled)
+//! ragdoll.state()     // => Frozen
+//! world.destroy();
+//! ```
+//!
+//! ## Profiles and joint limits
+//!
+//! A [RagdollProfile] describes a ragdoll before it meets a skeleton: its bones, the
+//! capsules, spheres and boxes of each bone, their masses and the limits of each joint.
+//! [JointLimits] holds a twist, a swing and a tilt range in the joint's frame. Profiles are
+//! plain `#[reflect]` data, so they can be read with `core::ron`.
+//!
+//! [map_limits] turns each joint's limits into a Box3D joint. A hinge becomes a revolute
+//! joint that keeps its range exactly. A ball becomes a spherical joint, with a cone around
+//! the middle of its swing and tilt ranges and with its twist range.
+//!
+//! ## Blueprints
+//!
+//! A [RagdollBlueprint] binds a profile to a [SkeletonDef], which holds a skeleton's bone
+//! names, parents and bind pose. Bones are matched by name or by index ([BoneBinding]). The
+//! blueprint records which bone gets which body, the body that each body is jointed to, and
+//! where each joint sits on both bodies. A bone without a body is skipped, and the bodies
+//! below it are jointed to the body above it.
+//!
+//! ## Simulation and freezing
+//!
+//! [Ragdoll::activate] creates the bodies from a pose of the skeleton and an [Activation].
+//! A ragdoll that starts inside the ground is lifted out of it first. The limbs of one
+//! ragdoll share a negative collision group, so they never collide with each other but do
+//! collide with everything else.
+//!
+//! Once every body is at rest, or the ragdoll times out or falls off the world,
+//! [Ragdoll::after_step] freezes it. Freezing removes the bodies and keeps the last pose.
+//! [Ragdoll::model_pose] returns the pose, interpolated between the last two steps. A
+//! [RagdollSet] freezes its oldest ragdoll when more than [RagdollSettings::max_active] are
+//! simulated.
+//!
+//! ## Powered and partial ragdolls
+//!
+//! A powered ragdoll follows an animation while it still reacts to hits.
+//! [Ragdoll::animate] passes it the animation's pose before each step. With
+//! [Ragdoll::set_strength], the joints' springs pull toward that pose, and with
+//! [Ragdoll::set_follow], a joint pulls the root body to the animation's root, so the
+//! character keeps standing.
+//!
+//! A [BoneMask] makes a partial ragdoll. For example, one arm is simulated while the other
+//! bones are kinematic bodies, which the animation moves and which still push what they
+//! touch.
+//!
+//! [Ragdoll::recover] returns to the animation. During recovery, draw
+//! [Ragdoll::blended_model_pose], which blends from the ragdoll's pose to the animation's.
+//! [Ragdoll::rest_root] returns where to stand the model where the ragdoll lies.
+//!
+//! ## Debug drawing
+//!
+//! [draw_limits] draws each joint's ranges and the direction of its child bone with any
+//! Box3D `DebugDraw`, and [draw_skeleton] draws the bones of a pose. The `box3d_raylib`
+//! package reads a raylib model's skeleton and pose for a ragdoll, and writes the ragdoll's
+//! pose back to the model.

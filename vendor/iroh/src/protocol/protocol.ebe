@@ -1,5 +1,12 @@
-//! Serving protocols: a [Router] accepts the connections of an endpoint and hands each to the
-//! [ProtocolHandler] of its ALPN, on a thread of its own.
+//! Serves protocols on an iroh endpoint: a [Router] accepts the endpoint's connections and
+//! passes each to the [ProtocolHandler] of its ALPN, on a separate thread.
+//!
+//! Start with these:
+//!
+//! - [ProtocolHandler] is the trait of a handler. Its `accept` serves one connection.
+//! - [Router::builder] returns a [RouterBuilder]. [RouterBuilder::accept] sets the handler
+//!   of an ALPN, and [RouterBuilder::spawn] starts the router.
+//! - [Router::shutdown] stops the router.
 //!
 //! ```no_run
 //! # use core::io::Write;
@@ -24,9 +31,9 @@
 //! router.shutdown();
 //! ```
 //!
-//! As in iroh's Rust crate, with two differences the C library makes: a handler is a plain
-//! function that waits, not an `async` one; and the endpoint has to be bound with the ALPNs the
-//! router serves (`Endpoint::builder().alpn(..)`), since they cannot be added afterwards.
+//! Unlike iroh's Rust crate, a handler is a plain function that blocks, not an `async`
+//! function. The endpoint must also be bound with the ALPNs that the router serves
+//! (`Endpoint::builder().alpn(..)`), because the C library cannot add them afterwards.
 
 use core::io;
 use core::sync::{Arc, Atomic, Condvar, Mutex};
@@ -35,10 +42,11 @@ use core::thread::JoinHandle;
 use iroh;
 use iroh::{Connection, Endpoint, Error};
 
-/// Serves one protocol: what a [Router] runs for each connection of its ALPN.
+/// A handler that serves the connections of one protocol. A [Router] calls it for each connection
+/// with the protocol's ALPN.
 pub trait ProtocolHandler: Send + Sync {
-    /// Serve a connection, until it is done. Runs on a thread of its own, so it may wait for
-    /// as long as it needs. An error is written to standard error with the ALPN.
+    /// Serves one connection and returns when it is done. Each call runs on a separate thread, so
+    /// it can block for as long as it needs. An error is written to standard error with the ALPN.
     fn accept(&self, connection: Connection) -> Result<(), AcceptError>;
 
     /// The router is shutting down: stop serving. Called once, after the router has stopped
@@ -80,7 +88,7 @@ pub struct RouterBuilder {
 }
 
 impl RouterBuilder {
-    /// Serve the connections for `alpn` with `handler`, in place of a handler given for it
+    /// Serves the connections for `alpn` with `handler`, in place of a handler given for it
     /// before.
     pub fn accept<H: ProtocolHandler>(mut self, alpn: str, handler: H) -> RouterBuilder {
         self.routes.retain(|route| route.alpn.as_str() != alpn);
@@ -89,7 +97,7 @@ impl RouterBuilder {
         self
     }
 
-    /// Start accepting connections, on a thread of the router's. An error when the endpoint
+    /// Starts accepting connections, on a thread of the router's. An error when the endpoint
     /// was not bound with one of the ALPNs, since it would never get its connections.
     pub fn spawn(self) -> Result<Router, Error> {
         let RouterBuilder { endpoint, routes } = self;
@@ -107,7 +115,7 @@ impl RouterBuilder {
     }
 }
 
-/// What the router's threads share.
+/// The state shared by the router's threads.
 struct Shared {
     routes: Vec<Route>,
     /// How many handlers are running.
@@ -127,9 +135,9 @@ impl Shared {
     }
 }
 
-/// Accepts the connections of an endpoint and runs the [ProtocolHandler] of each one's ALPN
-/// on a thread of its own; connections for an ALPN it has no handler for are closed. Stop it
-/// with [Router::shutdown], which dropping it does too.
+/// Accepts the connections of an endpoint and runs the [ProtocolHandler] for each one's ALPN on a
+/// separate thread. A connection whose ALPN has no handler is closed. [Router::shutdown] stops the
+/// router, and so does dropping it.
 pub struct Router {
     endpoint: Endpoint,
     shared: Arc<Shared>,
@@ -184,7 +192,7 @@ impl Drop for Router {
     }
 }
 
-/// Accept connections until the endpoint closes, each served by its handler on a thread.
+/// Accepts connections until the endpoint closes, each served by its handler on a thread.
 fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
     while let Some(incoming) = endpoint.accept() {
         let Ok(connection) = incoming.accept() else { continue };

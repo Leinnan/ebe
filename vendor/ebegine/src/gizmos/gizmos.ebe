@@ -1,5 +1,15 @@
-//! Lines and plain solids in three dimensions, for what a game shows while it is being
-//! made: bounds, paths, skeletons, the shapes of its physics.
+//! Debug drawing in 3D: lines and simple solids that show bounds, paths, skeletons and
+//! physics shapes while a game is in development.
+//!
+//! Start with these items:
+//!
+//! - [Gizmos]: the batch. [Gizmos::new] creates it for a color format, an optional depth
+//!   format and a sample count.
+//! - [Gizmos::begin]: starts a new frame of gizmos.
+//! - [Gizmos::line], [Gizmos::grid], [Gizmos::cuboid], [Gizmos::sphere] and
+//!   [Gizmos::capsule]: add wireframe shapes. [Gizmos::solid_cuboid] and
+//!   [Gizmos::solid_sphere] add solid ones.
+//! - [Gizmos::flush]: draws everything added since the last flush into a render pass.
 //!
 //! ```ebe no_run
 //! # use core::math3d::{Mat4, Vec3, Vec4};
@@ -20,14 +30,15 @@
 //! gizmos.flush(app.gpu(), &pass, projection * view);
 //! ```
 //!
-//! Places are in the world; [Gizmos::flush] is given the matrix that takes the world to
-//! clip space and draws what was added since the last flush into a pass, so two cameras
-//! are two flushes. The pass's colour target has the format and the samples the gizmos
-//! were made for, and a depth target if they were made for one: then things hide what is
-//! behind them, unless [Gizmos::set_xray] is on.
+//! Positions are in world space. [Gizmos::flush] takes the view-projection matrix, which
+//! transforms world space to clip space, so two cameras need two flushes. The render pass
+//! must have a color target with the format and the sample count that the gizmos were
+//! created for. If they were created with a depth format, the pass needs a depth target of
+//! that format. Gizmos are then hidden behind closer surfaces, unless [Gizmos::set_xray] is
+//! on.
 //!
-//! Colours are [gfx_core::Color] (sRGB bytes), turned into linear light for targets that
-//! hold it.
+//! Colors are [gfx_core::Color] values (sRGB bytes), converted to linear color space for
+//! targets with an sRGB format.
 
 use core::math3d::{Mat4, Quat, Vec3, Vec4};
 use ebegine::gpu;
@@ -53,12 +64,12 @@ struct GizmoVertex {
 }
 ";
 
-/// Floats of a vertex as it is kept (a place in the world and a colour) and as it is sent
-/// (a place in clip space and a colour).
+/// The floats per vertex, as stored (a world position and a color) and as uploaded (a clip-space
+/// position and a color).
 const KEPT: usize = 7;
 const SENT: usize = 8;
 
-/// A run of vertices drawn the same way.
+/// A range of vertices drawn with the same state.
 #[copy]
 struct Run {
     lines: bool,
@@ -69,20 +80,20 @@ struct Run {
 
 /// A batch of debug lines and solids.
 pub struct Gizmos {
-    /// Lines and triangles, each tested against the depth and drawn over everything.
+    /// The pipelines for lines and for triangles, each with and without the depth test.
     pipelines: Vec<Pipeline>,
     linear: bool,
     xray: bool,
     vertices: Vec<f32>,
     runs: Vec<Run>,
     buffer: Option<Buffer>,
-    /// Vertices the buffer holds of this frame.
+    /// The number of this frame's vertices already in the buffer.
     used: usize,
 }
 
 impl Gizmos {
-    /// Gizmos for passes whose colour target has this format and this many samples a
-    /// texel, and a depth target of the format `depth`, if any.
+    /// Creates a batch of gizmos for render passes whose color target has the format `format` and
+    /// `samples` samples per texel, and whose depth target has the format `depth`, if any.
     pub fn new(gpu: &Gpu, format: Format, depth: Option<Format>, samples: u32) -> Result<Gizmos, gpu::Error> {
         let shader = gpu.shader("gizmos", GIZMOS_WGSL)?;
         let attrs = [VertexAttr::new(0, VertexFormat::F32x4, 0), VertexAttr::new(1, VertexFormat::F32x4, 16)];
@@ -113,7 +124,7 @@ impl Gizmos {
         Ok(Gizmos { pipelines, linear, xray: false, vertices: Vec::new(), runs: Vec::new(), buffer: None, used: 0 })
     }
 
-    /// Starts a frame: forgets what was added, and what is added hides behind things again.
+    /// Starts a frame: discards all gizmos and turns x-ray drawing off.
     pub fn begin(&mut self) {
         self.vertices.clear();
         self.runs.clear();
@@ -121,13 +132,13 @@ impl Gizmos {
         self.xray = false;
     }
 
-    /// With `true`, what is added from now on is drawn over everything, whatever is in
-    /// front of it.
+    /// Sets whether gizmos added from now on are drawn over everything, even when a surface is in
+    /// front of them.
     pub fn set_xray(&mut self, on: bool) {
         self.xray = on;
     }
 
-    /// How many vertices are waiting for the next flush.
+    /// Returns the number of vertices waiting for the next flush.
     pub fn vertex_count(&self) -> usize {
         self.vertices.len() / KEPT
     }
@@ -159,13 +170,13 @@ impl Gizmos {
         self.vertices.push(color.a as f32 / 255.0);
     }
 
-    /// A line from `from` to `to`.
+    /// Draws a straight line from `from` to `to`.
     pub fn line(&mut self, from: Vec3, to: Vec3, color: Color) {
         self.vertex(true, from, color);
         self.vertex(true, to, color);
     }
 
-    /// A line through the points, from each to the next.
+    /// Draws lines that connect `points` in order.
     pub fn path(&mut self, points: [Vec3], color: Color) {
         let mut i = 1;
         while i < points.len() {
@@ -174,14 +185,14 @@ impl Gizmos {
         }
     }
 
-    /// A filled triangle, seen from both sides.
+    /// Draws a filled triangle, visible from both sides.
     pub fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: Color) {
         self.vertex(false, a, color);
         self.vertex(false, b, color);
         self.vertex(false, c, color);
     }
 
-    /// Three short lines that cross at `at`, `size` long.
+    /// Draws three axis-aligned lines of length `size` that cross at `at`.
     pub fn cross(&mut self, at: Vec3, size: f32, color: Color) {
         let h = size * 0.5;
         self.line(at - Vec3::new(h, 0.0, 0.0), at + Vec3::new(h, 0.0, 0.0), color);
@@ -189,15 +200,15 @@ impl Gizmos {
         self.line(at - Vec3::new(0.0, 0.0, h), at + Vec3::new(0.0, 0.0, h), color);
     }
 
-    /// The three axes of something at `at` turned by `rotation`: x red, y green, z blue,
-    /// each `size` long.
+    /// Draws the axes of an object at `at` with the rotation `rotation`, each `size` long: x red,
+    /// y green, z blue.
     pub fn axes(&mut self, at: Vec3, rotation: Quat, size: f32) {
         self.line(at, at + rotation.mul_vec3(Vec3::new(size, 0.0, 0.0)), Color::rgb(230, 60, 60));
         self.line(at, at + rotation.mul_vec3(Vec3::new(0.0, size, 0.0)), Color::rgb(60, 200, 60));
         self.line(at, at + rotation.mul_vec3(Vec3::new(0.0, 0.0, size)), Color::rgb(70, 110, 240));
     }
 
-    /// A line from `from` to `to` with a head at `to`.
+    /// Draws an arrow from `from` to `to`.
     pub fn arrow(&mut self, from: Vec3, to: Vec3, color: Color) {
         self.line(from, to, color);
         let along = to - from;
@@ -214,8 +225,8 @@ impl Gizmos {
         self.line(to, back - v * wide, color);
     }
 
-    /// A grid of `slices` by `slices` squares, each `spacing` wide, on the ground about the
-    /// origin; the two lines through the origin are in `axis_color`.
+    /// Draws a grid of `slices` by `slices` squares, each `spacing` wide, on the ground around the
+    /// origin. The two lines through the origin have the color `axis_color`.
     pub fn grid(&mut self, slices: i32, spacing: f32, color: Color, axis_color: Color) {
         let half = slices / 2;
         let edge = half as f32 * spacing;
@@ -227,7 +238,7 @@ impl Gizmos {
         }
     }
 
-    /// The edges of a box of `size` about `center`.
+    /// Draws the edges of a box of `size` centered on `center`.
     pub fn cuboid(&mut self, center: Vec3, size: Vec3, color: Color) {
         let p = box_corners(center, size);
         for e in BOX_EDGES {
@@ -235,7 +246,7 @@ impl Gizmos {
         }
     }
 
-    /// The edges of a box of `size` about `center`, turned by `rotation`.
+    /// Draws the edges of a box of `size` centered on `center` and rotated by `rotation`.
     pub fn cuboid_turned(&mut self, center: Vec3, rotation: Quat, size: Vec3, color: Color) {
         let p = box_corners(Vec3::new(0.0, 0.0, 0.0), size);
         for e in BOX_EDGES {
@@ -243,12 +254,12 @@ impl Gizmos {
         }
     }
 
-    /// The edges of the box from `min` to `max`.
+    /// Draws the edges of the axis-aligned box from `min` to `max`.
     pub fn bounds(&mut self, min: Vec3, max: Vec3, color: Color) {
         self.cuboid((min + max) * 0.5, max - min, color);
     }
 
-    /// A filled box of `size` about `center`.
+    /// Draws a filled box of `size` centered on `center`.
     pub fn solid_cuboid(&mut self, center: Vec3, size: Vec3, color: Color) {
         let p = box_corners(center, size);
         for f in BOX_FACES {
@@ -257,7 +268,7 @@ impl Gizmos {
         }
     }
 
-    /// A circle of `radius` about `center` in the plane that `normal` stands on.
+    /// Draws a circle of `radius` around `center` in the plane perpendicular to `normal`.
     pub fn circle(&mut self, center: Vec3, normal: Vec3, radius: f32, color: Color) {
         let (u, v) = basis(normal);
         let mut i = 0;
@@ -269,14 +280,14 @@ impl Gizmos {
         }
     }
 
-    /// A sphere of `radius` about `center` as three circles.
+    /// Draws a sphere of `radius` around `center` as three circles.
     pub fn sphere(&mut self, center: Vec3, radius: f32, color: Color) {
         self.circle(center, Vec3::new(1.0, 0.0, 0.0), radius, color);
         self.circle(center, Vec3::new(0.0, 1.0, 0.0), radius, color);
         self.circle(center, Vec3::new(0.0, 0.0, 1.0), radius, color);
     }
 
-    /// A filled sphere of `radius` about `center`.
+    /// Draws a filled sphere of `radius` around `center`.
     pub fn solid_sphere(&mut self, center: Vec3, radius: f32, color: Color) {
         let (rings, slices) = (12, 16);
         for i in 0..rings {
@@ -295,7 +306,8 @@ impl Gizmos {
         }
     }
 
-    /// A cylinder of `radius` from `from` to `to`: its two ends and lines between them.
+    /// Draws a cylinder of `radius` from `from` to `to` as its two end circles and lines between
+    /// them.
     pub fn cylinder(&mut self, from: Vec3, to: Vec3, radius: f32, color: Color) {
         let axis = to - from;
         let (u, v) = basis(axis);
@@ -310,8 +322,8 @@ impl Gizmos {
         }
     }
 
-    /// A filled cylinder from `from` to `to`, `start_radius` wide at `from` and
-    /// `end_radius` at `to`: a cone when one of them is 0.
+    /// Draws a filled cylinder from `from` to `to`, with the radius `start_radius` at `from` and
+    /// `end_radius` at `to`. It is a cone when one radius is 0.
     pub fn solid_cylinder(&mut self, from: Vec3, to: Vec3, start_radius: f32, end_radius: f32, color: Color) {
         let (u, v) = basis(to - from);
         let mut i = 0;
@@ -334,16 +346,16 @@ impl Gizmos {
         }
     }
 
-    /// A capsule of `radius` about the line from `from` to `to`: a cylinder with a sphere
-    /// at each end.
+    /// Draws a capsule of `radius` around the line from `from` to `to`.
     pub fn capsule(&mut self, from: Vec3, to: Vec3, radius: f32, color: Color) {
         self.cylinder(from, to, radius, color);
         self.sphere(from, radius, color);
         self.sphere(to, radius, color);
     }
 
-    /// The edges of what a camera sees, given the matrix that takes its clip space to the
-    /// world (the inverse of what [Gizmos::flush] is given for it).
+    /// Draws the edges of a camera's view frustum. `world_from_clip` transforms the camera's clip
+    /// space to world space. It is the inverse of the matrix passed to [Gizmos::flush] for that
+    /// camera.
     pub fn frustum(&mut self, world_from_clip: Mat4, color: Color) {
         let mut p = box_corners(Vec3::new(0.0, 0.0, 0.5), Vec3::new(2.0, 2.0, 1.0));
         let mut i = 0;
@@ -358,8 +370,8 @@ impl Gizmos {
         }
     }
 
-    /// Draws into a pass what was added since the last flush, as the camera with the matrix
-    /// `clip_from_world` (its projection times its view) sees it.
+    /// Draws everything added since the last flush into a render pass. `clip_from_world` is the
+    /// camera's view-projection matrix.
     pub fn flush(&mut self, gpu: &Gpu, pass: &RenderPass, clip_from_world: Mat4) {
         let count = self.vertices.len() / KEPT;
         if count == 0 {
@@ -408,7 +420,7 @@ impl Gizmos {
     }
 }
 
-/// The sides of a circle.
+/// The number of line segments per circle.
 const SEGMENTS: i32 = 32;
 
 const BOX_FACES: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [3, 7, 6, 2], [0, 4, 7, 3], [1, 2, 6, 5]];
@@ -435,7 +447,7 @@ fn sphere_point(center: Vec3, radius: f32, ring: f32, slice: f32) -> Vec3 {
     center + Vec3::new(lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()) * radius
 }
 
-/// Two directions square to `axis` and to each other.
+/// Returns two directions perpendicular to `axis` and to each other.
 fn basis(axis: Vec3) -> (Vec3, Vec3) {
     let a = axis.normalize_or_zero();
     let helper = if a.y.abs() < 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };

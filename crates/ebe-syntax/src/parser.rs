@@ -341,6 +341,14 @@ impl<'a> Parser<'a> {
         Checkpoint { tree: self.builder.checkpoint(), pos: self.pos, children: self.heights.len() }
     }
 
+    /// Start a node here, or one that holds what was parsed since `cp` when there is one.
+    fn start_after(&mut self, cp: Option<Checkpoint>, kind: SyntaxKind) {
+        match cp {
+            Some(cp) => self.start_at(cp, kind),
+            None => self.start(kind),
+        }
+    }
+
     /// Start a node that holds what was parsed since `cp`.
     fn start_at(&mut self, cp: Checkpoint, kind: SyntaxKind) {
         self.builder.start_node_at(cp.tree, kind.into());
@@ -419,6 +427,14 @@ impl<'a> Parser<'a> {
         self.error_at(range, message);
     }
 
+    /// Report something the language does not have, once in a file: every later use of it
+    /// is the same mistake.
+    fn error_once(&mut self, message: &str) {
+        if !self.errors.iter().any(|e| e.message == message) {
+            self.error(message);
+        }
+    }
+
     fn error_at(&mut self, range: TextRange, message: impl Into<String>) {
         if self.deep.is_some() {
             return;
@@ -440,6 +456,53 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `async` or `await` where a name is wanted: said once, and the word is passed over so
+    /// that what follows is read as if a name stood there.
+    fn reserved_word(&mut self) {
+        self.error_once("`async` and `await` are reserved for a later version of the language and cannot be names");
+        self.start(ERROR);
+        self.bump();
+        self.finish();
+    }
+
+    /// Pass over the brackets that open here and what they hold, as one error node.
+    fn skip_brackets(&mut self) {
+        let mut level = 0usize;
+        self.start(ERROR);
+        while !self.at(EOF) {
+            match self.current() {
+                L_PAREN | L_BRACK | L_BRACE => level += 1,
+                R_PAREN | R_BRACK | R_BRACE => level = level.saturating_sub(1),
+                _ => {}
+            }
+            self.bump();
+            if level == 0 {
+                break;
+            }
+        }
+        self.finish();
+    }
+
+    /// Pass over a statement that cannot be one, up to and with its `;`, as one error node.
+    fn skip_statement(&mut self) {
+        let mut level = 0usize;
+        self.start(ERROR);
+        while !self.at(EOF) {
+            match self.current() {
+                L_PAREN | L_BRACK | L_BRACE => level += 1,
+                R_BRACE if level == 0 => break,
+                R_PAREN | R_BRACK | R_BRACE => level -= 1,
+                SEMI if level == 0 => {
+                    self.bump();
+                    break;
+                }
+                _ => {}
+            }
+            self.bump();
+        }
+        self.finish();
+    }
+
     fn name(&mut self) -> bool {
         if self.at(IDENT) {
             self.start(NAME);
@@ -447,7 +510,7 @@ impl<'a> Parser<'a> {
             self.finish();
             true
         } else if self.at(ASYNC_KW) || self.at(AWAIT_KW) {
-            self.error("`async` and `await` are reserved for a later version of the language and cannot be names");
+            self.reserved_word();
             false
         } else {
             self.error("expected a name");
@@ -492,6 +555,7 @@ fn item_nested(p: &mut Parser) {
     match p.current() {
         FN_KW => fn_(p, cp, true),
         UNCHECKED_KW if p.nth(1) == FN_KW => fn_(p, cp, true),
+        CONST_KW if p.nth(1) == FN_KW || (p.nth(1) == UNCHECKED_KW && p.nth(2) == FN_KW) => fn_(p, cp, true),
         STRUCT_KW => struct_(p, cp),
         ENUM_KW => enum_(p, cp),
         IMPL_KW => impl_(p, cp),
@@ -502,6 +566,11 @@ fn item_nested(p: &mut Parser) {
         USE_KW => use_(p, cp),
         EXTERN_KW => extern_block(p, cp),
         IDENT if p.at_word("type") && p.nth(1) == IDENT => type_alias(p, cp),
+        IDENT if p.at_word("schema") && p.nth(1) == STRUCT_KW => struct_(p, cp),
+        IDENT if p.at_word("schema") && p.nth(1) == ENUM_KW => enum_(p, cp),
+        IDENT if p.at_word("schema") && p.nth(1) == IDENT => schema_newtype(p, cp),
+        IDENT if p.at_word("api") && p.nth(1) == IDENT => api_decl(p, cp),
+        IDENT if p.at_word("openapi") && p.nth(1) == IDENT => openapi_import(p, cp),
         _ => {
             p.error(
                 "expected an item (`fn`, `struct`, `enum`, `trait`, `impl`, `type`, `const`, `static`, `use` or `extern`)",
@@ -517,6 +586,40 @@ fn item_nested(p: &mut Parser) {
             }
         }
     }
+}
+
+/// The place of the token after the attributes that start at the `from`th token, counted
+/// like the argument of `nth`. `None` when what is there is not a whole attribute.
+fn after_attrs(p: &Parser, from: usize) -> Option<usize> {
+    let mut i = from;
+    while p.nth(i) == HASH {
+        if p.nth(i + 1) != L_BRACK {
+            return None;
+        }
+        i += 2;
+        let mut depth = 1;
+        while depth > 0 {
+            match p.nth(i) {
+                L_BRACK => depth += 1,
+                R_BRACK => depth -= 1,
+                EOF | L_BRACE | R_BRACE => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+/// Whether the attributes here, inside a body, are those of an item: the block they are in
+/// was never closed. Otherwise they are on a statement or on a match arm.
+fn attrs_of_item(p: &Parser) -> bool {
+    debug_assert!(p.at(HASH));
+    let Some(i) = after_attrs(p, 0) else { return true };
+    matches!(
+        p.nth(i),
+        FN_KW | STRUCT_KW | ENUM_KW | IMPL_KW | TRAIT_KW | CONST_KW | STATIC_KW | USE_KW | PUB_KW | EXTERN_KW | EOF
+    ) || (p.nth(i) == UNCHECKED_KW && matches!(p.nth(i + 1), FN_KW | IMPL_KW))
 }
 
 fn attr(p: &mut Parser) {
@@ -654,6 +757,231 @@ fn type_alias(p: &mut Parser, cp: Checkpoint) {
     p.finish();
 }
 
+/// `schema Name = Base where { min: 1, max: 100 };`: nominal constrained schema newtype.
+fn schema_newtype(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, SCHEMA_NEWTYPE);
+    p.bump(); // schema
+    p.name();
+    generic_params(p);
+    if p.expect(EQ) {
+        type_(p);
+    }
+    if p.at(WHERE_KW) && p.nth(1) == L_BRACE {
+        schema_where(p);
+    }
+    p.expect(SEMI);
+    p.finish();
+}
+
+/// `where { min: 1, max: 100, pattern: "^[a-z]+$" }`
+fn schema_where(p: &mut Parser) {
+    p.start(SCHEMA_WHERE);
+    p.bump(); // where
+    p.expect(L_BRACE);
+    while !p.at(R_BRACE) && !p.at(EOF) {
+        if p.at(IDENT) {
+            p.start(SCHEMA_CONSTRAINT);
+            p.name();
+            if p.expect(COLON) {
+                expr(p);
+            }
+            p.finish();
+        } else {
+            p.error_recover("expected a schema constraint such as `min: 1` or `format: \"email\"`", &[R_BRACE, COMMA]);
+        }
+        if !p.eat(COMMA) && !p.at(R_BRACE) {
+            p.error_at(p.prev_end_range(), "expected `,` or `}`");
+            break;
+        }
+    }
+    p.expect(R_BRACE);
+    p.finish();
+}
+
+/// `by "kind"`, `by "type" content "payload"`, or `untagged`.
+fn schema_tag_clause(p: &mut Parser) {
+    p.start(SCHEMA_TAG_CLAUSE);
+    if p.at_word("untagged") {
+        p.bump();
+    } else if p.at_word("by") {
+        p.bump();
+        p.expect(STRING);
+        if p.at_word("content") {
+            p.bump();
+            p.expect(STRING);
+        }
+    }
+    p.finish();
+}
+
+/// `openapi alias from "../specs/petstore.openapi.yaml";`
+fn openapi_import(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, OPENAPI_IMPORT);
+    p.bump(); // openapi
+    p.name();
+    if p.at_word("from") {
+        p.bump();
+    } else {
+        p.error("expected `from` followed by an OpenAPI specification path");
+    }
+    p.expect(STRING);
+    p.expect(SEMI);
+    p.finish();
+}
+
+/// `api PetStore { info { ... } security ...; GET "/pets/{id}" as get_pet(...) -> { 200: Pet }; }`
+fn api_decl(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, API_DECL);
+    p.bump(); // api
+    p.name();
+    if !p.expect(L_BRACE) {
+        p.finish();
+        return;
+    }
+    while !p.at(R_BRACE) && !p.at(EOF) {
+        let member_cp = p.checkpoint();
+        while p.at(HASH) {
+            attr(p);
+        }
+        if p.at_word("info") && p.nth(1) == L_BRACE {
+            api_info(p, member_cp);
+        } else if p.at_word("security") && p.nth(1) == IDENT {
+            api_security(p, member_cp);
+        } else if p.at(IDENT) && p.nth(1) == STRING {
+            api_route(p, member_cp);
+        } else {
+            p.error_recover(
+                "expected `info { .. }`, `security ..;`, or an HTTP route (`GET \"/path\" as name(..) -> { .. };`)",
+                &[R_BRACE, SEMI],
+            );
+            p.eat(SEMI);
+        }
+    }
+    p.expect(R_BRACE);
+    p.finish();
+}
+
+fn api_info(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, API_INFO);
+    p.bump(); // info
+    p.expect(L_BRACE);
+    while !p.at(R_BRACE) && !p.at(EOF) {
+        if p.at(IDENT) {
+            p.start(API_INFO_FIELD);
+            p.name();
+            if p.expect(COLON) {
+                p.expect(STRING);
+            }
+            p.finish();
+        } else {
+            p.error_recover("expected an info field such as `title: \"...\"`", &[R_BRACE, COMMA]);
+        }
+        if !p.eat(COMMA) && !p.at(R_BRACE) {
+            p.error_at(p.prev_end_range(), "expected `,` or `}`");
+            break;
+        }
+    }
+    p.expect(R_BRACE);
+    p.finish();
+}
+
+/// `security BearerAuth: http(bearer, format: "JWT");`
+/// `security ApiKey: api_key(header: "X-API-Key");`
+fn api_security(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, API_SECURITY);
+    p.bump(); // security
+    p.name();
+    if p.expect(COLON) {
+        p.expect(IDENT); // http | api_key
+        if p.expect(L_PAREN) {
+            while !p.at(R_PAREN) && !p.at(EOF) {
+                if p.at(IDENT) {
+                    p.bump();
+                    if p.eat(COLON) {
+                        p.expect(STRING);
+                    }
+                } else {
+                    p.error_recover("expected security option", &[R_PAREN, COMMA]);
+                }
+                if !p.eat(COMMA) && !p.at(R_PAREN) {
+                    break;
+                }
+            }
+            p.expect(R_PAREN);
+        }
+    }
+    p.expect(SEMI);
+    p.finish();
+}
+
+/// `GET "/pets/{id}" as get_pet(path id: PetId, query limit: Option<u16>, body: NewPet) -> { 200: Pet, 404: ApiError };`
+fn api_route(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, API_ROUTE);
+    p.bump(); // HTTP method (GET, POST, ...)
+    p.expect(STRING); // path template
+    if p.expect(AS_KW) {
+        p.name(); // operation id
+    }
+    if p.at(L_PAREN) {
+        p.start(API_PARAM_LIST);
+        p.bump(); // (
+        while !p.at(R_PAREN) && !p.at(EOF) {
+            if p.at(IDENT) {
+                p.start(API_PARAM);
+                // `body: Type` OR `path|query|header|cookie ["Wire-Name"] name: Type`
+                let is_body = p.at_word("body") && p.nth(1) == COLON;
+                p.bump(); // kind (`path`, `query`, `header`, `cookie`, `body`)
+                if !is_body {
+                    if p.at(STRING) {
+                        p.bump(); // optional explicit wire name, e.g. header "X-Request-Id" req_id: ...
+                    }
+                    p.name();
+                }
+                if p.expect(COLON) {
+                    type_(p);
+                    if p.at(WHERE_KW) && p.nth(1) == L_BRACE {
+                        schema_where(p);
+                    }
+                }
+                p.finish();
+            } else {
+                p.error_recover("expected route parameter (`path`, `query`, `header`, `cookie`, or `body`)", &[R_PAREN, COMMA]);
+            }
+            if !p.eat(COMMA) && !p.at(R_PAREN) {
+                p.error_at(p.prev_end_range(), "expected `,` or `)`");
+                break;
+            }
+        }
+        p.expect(R_PAREN);
+        p.finish();
+    }
+    if p.expect(ARROW) {
+        p.start(API_RESPONSE_LIST);
+        if p.expect(L_BRACE) {
+            while !p.at(R_BRACE) && !p.at(EOF) {
+                if p.at(INT) || p.at(IDENT) {
+                    p.start(API_RESPONSE);
+                    p.bump(); // status code (`200`) or `default`
+                    if p.expect(COLON) {
+                        type_(p);
+                    }
+                    p.finish();
+                } else {
+                    p.error_recover("expected HTTP status code (e.g. `200: Pet`) or `default: ApiError`", &[R_BRACE, COMMA]);
+                }
+                if !p.eat(COMMA) && !p.at(R_BRACE) {
+                    p.error_at(p.prev_end_range(), "expected `,` or `}`");
+                    break;
+                }
+            }
+            p.expect(R_BRACE);
+        }
+        p.finish();
+    }
+    p.expect(SEMI);
+    p.finish();
+}
+
 /// The members between the braces of a trait or an impl.
 fn members(p: &mut Parser, what: &str) {
     while !p.at(R_BRACE) && !p.at(EOF) {
@@ -666,7 +994,10 @@ fn members(p: &mut Parser, what: &str) {
             p.bump();
             p.finish();
         }
-        if p.at(FN_KW) || (p.at(UNCHECKED_KW) && p.nth(1) == FN_KW) {
+        if p.at(FN_KW)
+            || (p.at(UNCHECKED_KW) && p.nth(1) == FN_KW)
+            || (p.at(CONST_KW) && (p.nth(1) == FN_KW || (p.nth(1) == UNCHECKED_KW && p.nth(2) == FN_KW)))
+        {
             fn_(p, cp, true);
         } else if p.at_word("type") && p.nth(1) == IDENT {
             assoc_type(p, cp);
@@ -701,6 +1032,7 @@ fn trait_(p: &mut Parser, cp: Checkpoint) {
 
 fn fn_(p: &mut Parser, cp: Checkpoint, allow_body: bool) {
     p.start_at(cp, FN);
+    p.eat(CONST_KW);
     p.eat(UNCHECKED_KW);
     p.bump(); // fn
     p.name();
@@ -778,11 +1110,19 @@ fn param_list(p: &mut Parser) {
 
 fn struct_(p: &mut Parser, cp: Checkpoint) {
     p.start_at(cp, STRUCT);
-    p.bump();
+    if p.at_word("schema") {
+        p.bump(); // contextual `schema`
+    }
+    p.bump(); // struct
     p.name();
     generic_params(p);
     if p.at(L_BRACE) {
         field_list(p);
+    } else if p.at(L_PAREN) {
+        // Rust's `struct Wrap(i32);`
+        p.error("tuple structs are not supported; name the fields: `struct Wrap { value: i32 }`");
+        p.skip_brackets();
+        p.eat(SEMI);
     } else if !p.eat(SEMI) {
         p.error("expected `{`");
     }
@@ -806,6 +1146,9 @@ fn field_list(p: &mut Parser) {
             p.name();
             if p.expect(COLON) {
                 type_(p);
+                if p.at(WHERE_KW) && p.nth(1) == L_BRACE {
+                    schema_where(p);
+                }
             }
             p.finish();
         } else {
@@ -831,9 +1174,15 @@ fn field_list(p: &mut Parser) {
 
 fn enum_(p: &mut Parser, cp: Checkpoint) {
     p.start_at(cp, ENUM);
-    p.bump();
+    if p.at_word("schema") {
+        p.bump(); // contextual `schema`
+    }
+    p.bump(); // enum
     p.name();
     generic_params(p);
+    if p.at_word("by") || p.at_word("untagged") {
+        schema_tag_clause(p);
+    }
     if p.at(L_BRACE) {
         p.start(VARIANT_LIST);
         p.bump();
@@ -1256,8 +1605,9 @@ fn block_nested(p: &mut Parser) {
     p.bump();
     while !p.at(R_BRACE) && !p.at(EOF) {
         // An item keyword at statement level means the block was never closed.
-        if p.at_any(&[FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, USE_KW, PUB_KW, EXTERN_KW, HASH])
+        if p.at_any(&[FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, USE_KW, PUB_KW, EXTERN_KW])
             || (p.at(UNCHECKED_KW) && p.nth(1) == FN_KW)
+            || (p.at(HASH) && attrs_of_item(p))
         {
             break;
         }
@@ -1270,20 +1620,30 @@ fn block_nested(p: &mut Parser) {
 fn is_block_like(kind: SyntaxKind) -> bool {
     matches!(
         kind,
-        BLOCK_EXPR | UNCHECKED_EXPR | IF_EXPR | MATCH_EXPR | WHILE_EXPR | LOOP_EXPR | FOR_EXPR
+        BLOCK_EXPR | UNCHECKED_EXPR | CONST_BLOCK_EXPR | IF_EXPR | MATCH_EXPR | WHILE_EXPR | LOOP_EXPR | FOR_EXPR
     )
 }
 
 fn stmt(p: &mut Parser) {
+    // `#[cfg(..)]` on a statement: the attributes are the first children of its node
+    let attrs = if p.at(HASH) {
+        let cp = p.checkpoint();
+        while p.at(HASH) {
+            attr(p);
+        }
+        Some(cp)
+    } else {
+        None
+    };
     match p.current() {
         SEMI => {
             // stray semicolon: keep it as an empty expression statement
-            p.start(EXPR_STMT);
+            p.start_after(attrs, EXPR_STMT);
             p.bump();
             p.finish();
         }
         LET_KW => {
-            p.start(LET_STMT);
+            p.start_after(attrs, LET_STMT);
             p.bump();
             pattern(p);
             if p.eat(COLON) {
@@ -1299,8 +1659,20 @@ fn stmt(p: &mut Parser) {
             p.expect(SEMI);
             p.finish();
         }
+        CONST_KW if p.nth(1) != L_BRACE => {
+            let cp = attrs.unwrap_or_else(|| p.checkpoint());
+            const_(p, cp);
+        }
+        STATIC_KW => {
+            p.error("a static cannot be declared inside a function; declare it in the file");
+            p.skip_statement();
+            if let Some(cp) = attrs {
+                p.start_at(cp, ERROR);
+                p.finish();
+            }
+        }
         DEFER_KW => {
-            p.start(DEFER_STMT);
+            p.start_after(attrs, DEFER_STMT);
             p.bump();
             let kind = expr(p);
             if !kind.is_some_and(is_block_like) || p.at(SEMI) {
@@ -1309,11 +1681,14 @@ fn stmt(p: &mut Parser) {
             p.finish();
         }
         _ => {
-            let cp = p.checkpoint();
+            let cp = match attrs {
+                Some(cp) => cp,
+                None => p.checkpoint(),
+            };
             let starts_block_like = matches!(
                 p.current(),
                 L_BRACE | IF_KW | MATCH_KW | WHILE_KW | LOOP_KW | FOR_KW
-            ) || (p.at(UNCHECKED_KW) && p.nth(1) == L_BRACE)
+            ) || (matches!(p.current(), UNCHECKED_KW | CONST_KW) && p.nth(1) == L_BRACE)
                 || (p.at(LABEL) && p.nth(1) == COLON);
             let kind = if starts_block_like {
                 // A block-like expression at statement level ends the statement; it does not
@@ -1331,11 +1706,27 @@ fn stmt(p: &mut Parser) {
                     p.bump();
                     p.finish();
                 }
+                if attrs.is_some() {
+                    p.start_at(cp, ERROR);
+                    p.finish();
+                }
                 return;
             };
             if p.at(R_BRACE) {
-                // tail expression: stays a bare expression child of the block
-                return;
+                if attrs.is_none() {
+                    // tail expression: stays a bare expression child of the block
+                    return;
+                }
+                if !is_block_like(kind) {
+                    // left out, it would leave the block without its value
+                    p.error_at(
+                        p.prev_end_range(),
+                        "an expression under an attribute cannot be the value of its block: end the statement with `;`",
+                    );
+                    p.start_at(cp, EXPR_STMT);
+                    p.finish();
+                    return;
+                }
             }
             p.start_at(cp, EXPR_STMT);
             if is_block_like(kind) {
@@ -1569,7 +1960,17 @@ fn arg_list(p: &mut Parser) {
 
 fn looks_like_struct_literal(p: &Parser) -> bool {
     debug_assert!(p.at(L_BRACE));
-    matches!(p.nth(1), R_BRACE | DOT2) || (p.nth(1) == IDENT && matches!(p.nth(2), COLON | COMMA | R_BRACE))
+    // the first field may be under attributes: `Config { #[cfg(..)] port: 80, .. }`
+    let first = if p.nth(1) == HASH {
+        match after_attrs(p, 1) {
+            Some(i) => i,
+            None => return false,
+        }
+    } else {
+        1
+    };
+    matches!(p.nth(first), R_BRACE | DOT2)
+        || (p.nth(first) == IDENT && matches!(p.nth(first + 1), COLON | COMMA | R_BRACE))
 }
 
 fn atom(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
@@ -1585,7 +1986,14 @@ fn atom(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
             p.start(PATH_EXPR);
             path(p, PathMode::Expr);
             p.finish();
-            if p.at(L_BRACE) && !r.no_struct && looks_like_struct_literal(p) {
+            // `for i in 0..Range { lo: 1, hi: 4 }.count() {`: no block starts with `name:`
+            let literal_in_head = r.no_struct && p.at(L_BRACE) && p.nth(1) == IDENT && p.nth(2) == COLON;
+            if literal_in_head {
+                p.error(
+                    "a struct literal cannot stand here, before the `{` of a block; put it in parentheses: `(Point { x: 1 })`",
+                );
+            }
+            if p.at(L_BRACE) && (!r.no_struct || literal_in_head) && looks_like_struct_literal(p) {
                 p.start_at(cp, STRUCT_EXPR);
                 struct_expr_fields(p);
                 p.finish();
@@ -1685,6 +2093,13 @@ fn atom(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
             p.finish();
             UNCHECKED_EXPR
         }
+        CONST_KW if p.nth(1) == L_BRACE => {
+            p.start(CONST_BLOCK_EXPR);
+            p.bump();
+            block(p);
+            p.finish();
+            CONST_BLOCK_EXPR
+        }
         IF_KW => {
             if_expr(p);
             IF_EXPR
@@ -1729,6 +2144,10 @@ fn atom(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
             p.eat(LABEL);
             p.finish();
             CONTINUE_EXPR
+        }
+        ASYNC_KW | AWAIT_KW => {
+            p.reserved_word();
+            ERROR
         }
         _ => {
             p.error("expected an expression");
@@ -1819,10 +2238,14 @@ fn match_expr(p: &mut Parser) {
         p.start(MATCH_ARM_LIST);
         p.bump();
         while !p.at(R_BRACE) && !p.at(EOF) {
-            if p.at_any(ITEM_START) || p.at(LET_KW) {
+            if p.at(LET_KW) || if p.at(HASH) { attrs_of_item(p) } else { p.at_any(ITEM_START) } {
                 break;
             }
             p.start(MATCH_ARM);
+            // `#[cfg(..)]` on an arm
+            while p.at(HASH) {
+                attr(p);
+            }
             let pat_ok = pattern(p);
             if !pat_ok && !p.at(FAT_ARROW) {
                 p.finish();
@@ -1883,11 +2306,15 @@ fn struct_expr_fields(p: &mut Parser) {
             }
             break;
         }
-        if !p.at(IDENT) {
+        if !p.at(IDENT) && !(p.at(HASH) && after_attrs(p, 0).is_some_and(|i| p.nth(i) == IDENT)) {
             p.error_recover("expected a field name", STMT_RECOVERY);
             break;
         }
         p.start(STRUCT_EXPR_FIELD);
+        // `#[cfg(..)]` on a field
+        while p.at(HASH) {
+            attr(p);
+        }
         p.name_ref();
         if p.eat(COLON) {
             expr(p);
@@ -1942,6 +2369,24 @@ fn literal_pattern(p: &mut Parser) -> bool {
     }
 }
 
+/// Parse a constant name or path as the end of a range pattern (`0..=LIMIT`, `0..=Foo::MAX`).
+fn range_const_end(p: &mut Parser) {
+    if p.at(IDENT) && p.nth(1) != COLON2 {
+        p.start(IDENT_PAT);
+        p.name();
+        p.finish();
+    } else {
+        p.start(PATH_PAT);
+        path(p, PathMode::Plain);
+        p.finish();
+    }
+}
+
+/// Whether a literal pattern can start with a token of this kind.
+fn literal_start(kind: SyntaxKind) -> bool {
+    matches!(kind, INT | FLOAT | STRING | CHAR | BYTE | TRUE_KW | FALSE_KW | MINUS)
+}
+
 fn single_pattern(p: &mut Parser) -> bool {
     p.enter();
     let result = single_pattern_nested(p);
@@ -1977,16 +2422,23 @@ fn single_pattern_nested(p: &mut Parser) -> bool {
                 p.error("expected a pattern");
                 return false;
             }
-            // `1..=9`, `'a'..'z'`
+            // `1..=9`, `'a'..'z'`, `0..=LIMIT`
             if p.at(DOT2) || p.at(DOT2EQ) {
                 p.bump();
-                if !literal_pattern(p) {
+                if matches!(p.current(), IDENT | SELF_TYPE_KW) {
+                    range_const_end(p);
+                } else if !literal_pattern(p) {
                     p.error("expected the end of the range");
                 }
                 p.start_at(cp, RANGE_PAT);
                 p.finish();
             }
         }
+        L_BRACK => {
+            p.error_once("array patterns are not supported; index the array (`a[0]`) or compare it with `==`");
+            p.skip_brackets();
+        }
+        ASYNC_KW | AWAIT_KW => p.reserved_word(),
         MUT_KW => {
             p.start(IDENT_PAT);
             p.bump();
@@ -1995,14 +2447,45 @@ fn single_pattern_nested(p: &mut Parser) -> bool {
         }
         IDENT | SELF_TYPE_KW => {
             let simple = p.at(IDENT) && !matches!(p.nth(1), COLON2 | L_PAREN | L_BRACE);
+            let cp = p.checkpoint();
             if simple {
                 p.start(IDENT_PAT);
                 p.name();
                 p.finish();
+            } else {
+                path(p, PathMode::Plain);
+                // `Some::<i32>(v)`, `Option::<i32>::Some(v)`
+                if p.at(COLON2) && p.nth(1) == LT {
+                    p.error_once("type arguments cannot be written in a pattern; the type of the matched value gives them");
+                    p.start(ERROR);
+                    p.bump();
+                    generic_args(p);
+                    while p.at(COLON2) && p.nth(1) == IDENT {
+                        p.bump();
+                        p.bump();
+                    }
+                    p.finish();
+                }
+            }
+            // `LOW..=9`, `LOW..=HIGH`
+            if (p.at(DOT2) || p.at(DOT2EQ)) && (literal_start(p.nth(1)) || matches!(p.nth(1), IDENT | SELF_TYPE_KW)) {
+                if !simple {
+                    p.start_at(cp, PATH_PAT);
+                    p.finish();
+                }
+                p.bump();
+                if matches!(p.current(), IDENT | SELF_TYPE_KW) {
+                    range_const_end(p);
+                } else if !literal_pattern(p) {
+                    p.error("expected the end of the range");
+                }
+                p.start_at(cp, RANGE_PAT);
+                p.finish();
                 return true;
             }
-            let cp = p.checkpoint();
-            path(p, PathMode::Plain);
+            if simple {
+                return true;
+            }
             if p.at(L_PAREN) {
                 p.start_at(cp, TUPLE_STRUCT_PAT);
                 p.bump();

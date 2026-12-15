@@ -1,45 +1,64 @@
-//! WGSL put together from named modules.
+//! WGSL shaders composed from named modules, with `#import`, `#define` and `#ifdef`.
 //!
-//! WGSL has no way to share code between shaders, so the engine's shaders and a game's are
-//! kept as modules in a [Library], and a shader is one module with everything it imports:
+//! WGSL has no way to share code between shaders. The engine therefore keeps its shaders
+//! and a game's shaders as modules in a [Library]. A shader is one module together with
+//! everything it imports.
 //!
-//! ```ebe no_run
-//! # use ebegine::gpu::Gpu;
+//! Start with these items:
+//!
+//! - [Library]: the modules, by name. [Library::add] adds a module from text, and
+//!   [Library::add_file] from a file.
+//! - [Library::build]: composes a module with a list of defines and compiles it into a GPU
+//!   shader.
+//! - [Library::compose]: returns the composed WGSL text ([Composed]) without compiling it.
+//! - [Composed::explain]: rewrites a compiler error so that it names the module and the
+//!   line in that module.
+//! - [UniformLayout]: computes the WGSL layout of a uniform struct and sets its fields by
+//!   name.
+//!
+//! ```ebe
 //! # fn main() -> Result<(), Error> {
-//! # let gpu = Gpu::headless().unwrap();
 //! let mut library = Library::new();
-//! library.add("fog", "fn fog(color: vec3f, distance: f32) -> vec3f { .. }");
-//! library.add("ground", "
-//! #import fog
-//! #ifdef SNOW
-//! const WHITENESS = 0.9;
+//! library.add("fog", "fn fog(color: vec3f) -> vec3f { return color * 0.5; }");
+//! library.add("ground", "#import fog
+//! #ifdef WET
+//! const SHINE = 0.9;
 //! #else
-//! const WHITENESS = 0.0;
-//! #endif
-//! @fragment fn fs() -> @location(0) vec4f { .. }
-//! ");
-//! let shader = library.build(&gpu, "ground", ["SNOW"].as_slice())?;
+//! const SHINE = 0.0;
+//! #endif");
+//! let composed = library.compose("ground", ["WET"].as_slice())?;
+//! println("{}", composed.source());
 //! # Ok(())
 //! # }
+//! // Output:
+//! // fn fog(color: vec3f) -> vec3f { return color * 0.5; }
+//! // const SHINE = 0.9;
 //! ```
 //!
-//! The directives, each on a line of its own:
+//! [Library::build] composes the same way and compiles the result: `library.build(gpu,
+//! "ground", ["WET"].as_slice())?` returns a GPU shader.
 //!
-//! - `#import name` puts the module `name` there, once a shader however many modules
-//!   import it;
-//! - `#define NAME` and `#define NAME value` define a name from there on; a name with a
-//!   value is replaced by it wherever it stands as a word;
-//! - `#ifdef NAME`, `#ifndef NAME`, `#else`, `#endif` keep or leave out the lines between
-//!   them, and nest.
+//! # Directives
 //!
-//! [Library::compose] is a function of the modules and the defines alone: the same ones
-//! give the same text, on every system. So the variants of a shader can be listed and
-//! checked ahead of time, and nothing is generated while a game runs.
+//! Each directive stands on its own line:
 //!
-//! A compiler's error names a line of the composed text; [Composed::explain] puts the
-//! module and its line there instead. On the desktop a library can watch the files its
-//! modules came from ([Library::add_file], [Library::changed]) for reloading shaders while
-//! the game runs.
+//! - `#import name` inserts the module `name` at that point, once per shader, however many
+//!   modules import it.
+//! - `#define NAME` and `#define NAME value` define a name from that line on. A name with a
+//!   value is replaced by the value wherever it appears as a whole word.
+//! - `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` keep or remove the lines between
+//!   them. They can be nested.
+//!
+//! # Variants
+//!
+//! [Library::compose] depends only on the modules and the defines: the same inputs produce
+//! the same text on every platform. So the variants of a shader can be listed and checked
+//! ahead of time, and nothing is generated while a game runs.
+//!
+//! A compiler error names a line of the composed text. [Composed::explain] replaces it with
+//! the module and the line in that module. On the desktop, a library can watch the files
+//! that its modules came from ([Library::add_file], [Library::changed]), so shaders can be
+//! reloaded while the game runs.
 
 use core::fs;
 use core::time::SystemTime;
@@ -48,11 +67,11 @@ use ebegine::gpu;
 use ebegine::gpu::Gpu;
 use ebegine::kit::LoadTimer;
 
-/// Why a shader could not be put together or compiled.
+/// An error from composing or compiling a shader.
 pub enum Error {
-    /// A module that was asked for or imported is not in the library.
+    /// A requested or imported module is not in the library.
     Missing(String),
-    /// A directive is wrong: an `#endif` without an `#ifdef`, an unknown one.
+    /// A directive is invalid, such as an `#endif` without an `#ifdef` or an unknown directive.
     Directive(String),
     /// The composed WGSL does not compile. The message names modules and their lines.
     Compile(String),
@@ -61,7 +80,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// What went wrong.
+    /// Returns the error message.
     pub fn message(&self) -> str {
         match self {
             Error::Missing(text) => text.as_str(),
@@ -82,30 +101,30 @@ impl Error {
     }
 }
 
-/// A module that came from a file.
+/// A module that was loaded from a file.
 struct Watched {
     name: String,
     path: String,
     stamp: Option<SystemTime>,
 }
 
-/// Named WGSL modules.
+/// A collection of named WGSL modules.
 pub struct Library {
     modules: Map<String, String>,
     files: Vec<Watched>,
     wait: f32,
-    /// Seconds between looks at the files of [Library::changed].
+    /// The seconds between two checks of the files in [Library::changed].
     pub interval: f32,
 }
 
-/// Where a line of composed text came from.
+/// The origin of a line of composed text.
 #[copy]
 struct Origin {
     module: u32,
     line: u32,
 }
 
-/// A shader's whole text, and where each of its lines came from.
+/// The complete text of a shader, with the origin of each of its lines.
 pub struct Composed {
     source: String,
     modules: Vec<String>,
@@ -113,13 +132,13 @@ pub struct Composed {
 }
 
 impl Composed {
-    /// The WGSL.
+    /// Returns the WGSL text.
     pub fn source(&self) -> str {
         self.source.as_str()
     }
 
-    /// The module and the line in it that line `line` of the text (counted from 1) came
-    /// from.
+    /// Returns the module from which line `line` of the text came, and the line number in that
+    /// module. Lines are counted from 1.
     pub fn origin(&self, line: u32) -> Option<(str, u32)> {
         if line == 0 || line as usize > self.origins.len() {
             return None;
@@ -128,8 +147,8 @@ impl Composed {
         Some((self.modules[origin.module as usize].as_str(), origin.line))
     }
 
-    /// A compiler's message with each place in the composed text (`:12:5`, or `wgsl:12:5`)
-    /// replaced by the module and its line (`fog:3:5`).
+    /// Returns a compiler's message in which each position in the composed text (`:12:5` or
+    /// `wgsl:12:5`) is replaced by the module and the line in it (`fog:3:5`).
     pub fn explain(&self, message: str) -> String {
         let bytes = message.bytes();
         let mut out = String::new();
@@ -166,7 +185,8 @@ impl Composed {
     }
 }
 
-/// The number written at `from`, and where it ends (`from` when there is none).
+/// Parses the number at `from` and returns it with the index of its end. The index is `from` when
+/// there is no number.
 fn number(bytes: [u8], from: usize) -> (u32, usize) {
     let mut value = 0u32;
     let mut at = from;
@@ -181,19 +201,19 @@ fn is_word(byte: u8) -> bool {
     (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 95
 }
 
-/// A name and what stands for it; an empty value for a name that is only defined.
+/// A defined name and its replacement text, which is empty for a name defined without a value.
 struct Define {
     name: String,
     value: String,
 }
 
-/// What is being put together.
+/// The state of composing one shader.
 struct Work {
     out: String,
     modules: Vec<String>,
     origins: Vec<Origin>,
     defines: Vec<Define>,
-    /// Whether any define has a value, so that lines are looked through for names.
+    /// Whether any define has a value, so that lines must be searched for defined names.
     replacing: bool,
 }
 
@@ -221,7 +241,7 @@ impl Work {
         self.replacing = self.replacing || !value.is_empty();
     }
 
-    /// Writes a line of a module, its defined names replaced by their values.
+    /// Writes a line of a module, with defined names replaced by their values.
     fn emit(&mut self, line: str, module: u32, number: u32) {
         if self.replacing {
             let bytes = line.bytes();
@@ -259,7 +279,8 @@ impl Work {
     }
 }
 
-/// The rest of a line after a directive's name, when the line is that directive.
+/// Returns the rest of a line after the directive `name`, or `None` when the line is not that
+/// directive.
 fn directive(line: str, name: str) -> Option<str> {
     let rest = line.strip_prefix(name)?;
     if rest.is_empty() {
@@ -274,23 +295,23 @@ fn directive(line: str, name: str) -> Option<str> {
 }
 
 impl Library {
-    /// No modules.
+    /// Creates an empty library.
     pub fn new() -> Library {
         Library { modules: Map::new(), files: Vec::new(), wait: 0.0, interval: 0.5 }
     }
 
-    /// Adds the module `source` as `name`, replacing one of that name:
+    /// Adds the module `source` under `name` and replaces an existing module with that name:
     /// `library.add("fog", include_str("shaders/fog.wgsl"))`.
     pub fn add(&mut self, name: str, source: str) {
         self.modules.insert(String::from(name), String::from(source));
     }
 
-    /// Whether there is a module called `name`.
+    /// Returns whether the library has a module named `name`.
     pub fn has(&self, name: str) -> bool {
         self.modules.contains_key(&String::from(name))
     }
 
-    /// The text of a module.
+    /// Returns the text of the module `name`.
     pub fn get(&self, name: str) -> Option<str> {
         match self.modules.get(&String::from(name)) {
             Some(source) => Some(source.as_str()),
@@ -298,7 +319,7 @@ impl Library {
         }
     }
 
-    /// Adds the module in a file, and remembers the file for [Library::changed].
+    /// Adds a module from a file, which [Library::changed] then watches.
     pub fn add_file(&mut self, name: str, path: str) -> Result<(), Error> {
         let source = match files::read_text(path) {
             Ok(source) => source,
@@ -318,9 +339,8 @@ impl Library {
         Ok(())
     }
 
-    /// Adds every `.wgsl` file of a directory as a module named after the file
-    /// (`fog.wgsl` is `fog`), and remembers them for [Library::changed]. Gives how many
-    /// there were.
+    /// Adds every `.wgsl` file of a directory as a module named after the file (`fog.wgsl` becomes
+    /// `fog`), and returns the number of files. [Library::changed] then watches them.
     pub fn add_dir(&mut self, dir: str) -> Result<usize, Error> {
         let entries = match files::list_dir(dir) {
             Ok(entries) => entries,
@@ -341,10 +361,12 @@ impl Library {
         Ok(names.len())
     }
 
-    /// Looks at the files modules came from, every [Library::interval] seconds of `dt`, and
-    /// reads again those that changed. True when any did: the shaders built from the
-    /// library are then built again by whoever holds them. A file that cannot be read
-    /// keeps its last text.
+    /// Checks the files of the modules for changes, loads the changed ones again, and returns
+    /// whether any changed. After a change, the program has to rebuild the shaders that it built
+    /// from the library.
+    ///
+    /// Call it every frame with the elapsed seconds `dt`. It checks the files once every
+    /// [Library::interval] seconds. A module whose file cannot be read keeps its previous text.
     pub fn changed(&mut self, dt: f32) -> bool {
         self.wait -= dt;
         if self.wait > 0.0 || self.files.is_empty() {
@@ -370,9 +392,8 @@ impl Library {
         any
     }
 
-    /// The whole text of the shader whose top module is `root`. Each of `defines` is a
-    /// name (`"SNOW"`) or a name and its value (`"LIGHTS=4"`), defined before the first
-    /// line.
+    /// Composes the shader with the main module `root` and returns its text. Each of `defines` is
+    /// a name (`"SNOW"`) or a name with a value (`"LIGHTS=4"`), defined before the first line.
     pub fn compose(&self, root: str, defines: [str]) -> Result<Composed, Error> {
         let mut work = Work { out: String::new(), modules: Vec::new(), origins: Vec::new(), defines: Vec::new(), replacing: false };
         for define in defines.iter() {
@@ -386,8 +407,8 @@ impl Library {
         Ok(Composed { source: out, modules, origins })
     }
 
-    /// Composes a shader and compiles it. A compiler's error comes back with the modules'
-    /// names and lines in it.
+    /// Composes a shader and compiles it. The positions in a compiler error refer to the modules
+    /// and their lines.
     pub fn build(&self, device: &Gpu, root: str, defines: [str]) -> Result<gpu::Shader, Error> {
         let timer = LoadTimer::start();
         let composed = self.compose(root, defines)?;
@@ -398,9 +419,9 @@ impl Library {
         }
     }
 
-    /// Composes and compiles the shader of `root` once for each set of defines, and waits
-    /// for the GPU's word on them all at once ([Gpu::shaders]): what [Library::build] would
-    /// have given for each set, in their order.
+    /// Composes and compiles the shader of `root` once for each set of defines, and returns the
+    /// results in the same order. It is equivalent to calling [Library::build] for each set, but
+    /// waits only once for the GPU to compile all the shaders ([Gpu::shaders]).
     pub fn build_all(&self, device: &Gpu, root: str, sets: [Vec<str>]) -> Vec<Result<gpu::Shader, Error>> {
         let timer = LoadTimer::start();
         let mut composed: Vec<Result<Composed, Error>> = Vec::with_capacity(sets.len());

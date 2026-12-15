@@ -1,6 +1,6 @@
 # Raven for Ebe
 
-[Raven](https://github.com/oscar-soirey/Raven) 0.3.1, a lightweight multithreaded GUI
+[Raven](https://github.com/oscar-soirey/Raven) 0.3.1, a multithreaded GUI
 library in C: windows, panels and a large set of widgets, dialogs, a text editor, drawing,
 images and a document format in XML. It is AppKit and Metal on macOS, X11 and Wayland with
 Vulkan on Linux, Win32 with Vulkan on Windows, UIKit on iOS, NativeActivity on Android and

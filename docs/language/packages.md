@@ -1,5 +1,13 @@
 # Projects and packages
 
+This chapter covers how the source files of an Ebe project are organized: packages and
+groups, imports and visibility, dependencies on other projects and on the packages that
+come with the compiler, and C sources built with a package.
+
+## Packages
+
+An Ebe package is a directory of source files. A project looks like this:
+
 ```
 hello/
   ebe.toml            [package] name = "hello"
@@ -18,31 +26,40 @@ hello/
           dagger.ebe  package `game`
 ```
 
-* Each unmarked source directory is a **package**. All files in the package share a
-  namespace and see each other's items without imports.
-* Below a first-level package, a directory containing `mod.ebe` is a **group** and belongs to
-  the package above it. For example, `src/game/rules/mod.ebe` makes every Ebe file directly
-  in `src/game/rules/` part of `game`. Mark a subdirectory such as `rules/weapons/` to
-  join it to the same package. An unmarked subdirectory starts its own package and can
-  have groups of its own.
-* A `mod.ebe` in `src/`, in a first-level directory such as `src/game/`, or in an
-  example root such as `examples/demo/` is an ordinary source file. The same source tree
-  keeps its package boundaries when another project uses it as a dependency.
-* For a binary or example with an explicit `package` setting, use the enclosing package
-  path if its `main` is in a group.
-* Items and struct fields are private to their package unless marked `pub`.
-* Other packages are imported per file: `use geometry::Point;`, `use geometry::{Point, origin};`,
-  `use geometry;` (then `geometry::origin()`), `use geometry::Point as P;`.
+* Each source directory is a **package**, unless it is a group (see the next item). `src/`
+  itself is the root package. All files in a package share one namespace: each file sees
+  the items of the other files without imports.
+* Below a first-level package, a directory that contains a file named `mod.ebe` is a
+  **group**. A group belongs to the package above it. For example,
+  `src/game/rules/mod.ebe` makes every Ebe file directly in `src/game/rules/` part of the
+  package `game`. To add a subdirectory such as `rules/weapons/` to the same package, give
+  it a `mod.ebe` too. A subdirectory without a `mod.ebe` starts a new package, which can
+  contain groups as well.
+* A `mod.ebe` in `src/`, in a first-level directory such as `src/game/`, or in an example
+  root such as `examples/demo/` is an ordinary source file and does not make a group.
+* A source tree keeps the same package boundaries when another project uses it as a
+  dependency.
+* A binary or an example can name its package with an explicit `package` setting. When its
+  `main` is in a group, give the path of the package that contains the group.
+
+## Imports and visibility
+
+* Items and struct fields are private to their package unless they are marked `pub`.
+* A file imports other packages with `use`. Each import applies to the file that contains
+  it. The forms are `use geometry::Point;`, `use geometry::{Point, origin};`,
+  `use geometry;` (then write `geometry::origin()`) and `use geometry::Point as P;`.
 * Import cycles between packages are an error. The root package cannot be imported.
-* `core` is the standard library. `Option`, `Result`, `Vec`, `String`, `Map` and the variants
-  `Some`, `None`, `Ok`, `Err` are always in scope. Sub-packages are imported explicitly:
-  `use core::io;`, `use core::math::sqrt;`.
+* `core` is the core library. `Option`, `Result`, `Vec`, `String`, `Map` and the variants
+  `Some`, `None`, `Ok` and `Err` are in scope in every file. The packages inside `core` are
+  imported explicitly: `use core::io;`, `use core::math::sqrt;`.
 
 ## Dependencies
 
-A project can use packages that live outside it. A dependency is a directory with its own
-`ebe.toml` and `src/` tree, declared by path, or one of the packages that come with the
-compiler, declared with `vendor = true`:
+A project can use packages that live outside it. A dependency is either a directory with
+its own `ebe.toml` and `src/` tree, declared with `path`, or a vendor package, declared
+with `vendor = true`. Vendor packages come with the compiler, and the Ebe repository keeps
+them in `vendor/`. `vendor = true` takes the package of that name from the packages
+installed with `ebe` (see [Vendor packages](../packages-and-native/dependencies.md#vendor-packages)).
 
 ```toml
 [package]
@@ -53,33 +70,43 @@ raylib = { vendor = true }
 geo = { path = "../geo" }
 ```
 
-* The name on the left is the import root and must match the dependency's `[package] name`.
-  Its `src/` is the package `raylib`, and `src/shapes/` is `raylib::shapes`.
-* Paths are relative to the `ebe.toml` that declares them.
-* `vendor = true` takes the package of that name from those installed with `ebe`.
-* A package can only import what its own manifest declares: a dependency of a dependency is
-  not visible until you list it yourself, and a dependency never sees your project's packages.
-* Dependencies are compiled from source with the project and are never touched by `ebe fmt`.
-  Problems with a manifest are reported as errors on that `ebe.toml`.
+* The name on the left is the import root and must match the dependency's
+  `[package] name`. The dependency's `src/` is the package `raylib`, and its
+  `src/shapes/` is `raylib::shapes`.
+* A `path` is relative to the `ebe.toml` that declares it.
+* A package can import only the dependencies that its own manifest declares. A dependency
+  of a dependency is not visible until you list it yourself, and a dependency never sees
+  your project's packages.
+* Dependencies are compiled from source with the project. `ebe fmt` never changes them.
+  Problems with a dependency's manifest are reported as errors on that `ebe.toml`.
 
-`name = { vendor = true }` names one of the packages that come with the compiler, which the
-Ebe repository keeps in `vendor/` (see
-[Vendor packages](../packages-and-native.md#vendor-packages)):
-`vendor/raylib` and `vendor/sdl3` (with `sdl3_image`, `sdl3_ttf` and `sdl3_mixer`) for games
-and media, `vendor/gamekit` and `vendor/engine3d` for games on raylib, `vendor/box3d` (with
-`box3d_raylib`) for 3D physics, `vendor/libui` and `vendor/raven` for native windows and
-controls, `vendor/imgui` for tools, `vendor/tls` for encrypted connections over OpenSSL,
-`vendor/iroh` for peer-to-peer
-QUIC connections dialled by public key, `vendor/zstd` for Zstandard compression, `vendor/lua`
-for sandboxed Lua 5.4 scripts that call the program, `vendor/yarn` for Yarn Spinner dialogues,
-`vendor/world` for an entity store with queries and systems (with `world_imgui`, an
-inspector over one), and `vendor/tracy` for
-profiling with the Tracy profiler.
+### Vendor packages
+
+These are some of the vendor packages:
+
+| Packages | Use |
+|---|---|
+| `raylib`; `sdl3` with `sdl3_image`, `sdl3_ttf` and `sdl3_mixer` | Games and media. |
+| `gamekit`, `engine3d` | Games on raylib. |
+| `box3d`, with `box3d_raylib` | 3D physics. |
+| `libui`, `raven` | Native windows and controls. |
+| `imgui` | Tools with a Dear ImGui interface. |
+| `tls` | Encrypted connections over OpenSSL. |
+| `iroh` | Peer-to-peer QUIC connections, dialed by public key. |
+| `zstd` | Zstandard compression. |
+| `lua` | Sandboxed Lua 5.4 scripts that call the program. |
+| `yarn` | Yarn Spinner dialogues. |
+| `world`, with `world_imgui` | An entity store with queries and systems. `world_imgui` is an inspector for one. |
+| `tracy` | Profiling with the Tracy profiler. |
+
+The `vendor/` directory of the repository holds more, such as the `ebegine` engine and
+`wgpu`. The API reference documents each vendor package.
 
 ## Native code in a package
 
-A package can carry C sources. They are compiled with the system C compiler the first time
-the project is built, cached under `.ebe/build/native/`, and linked into the executable:
+A package can contain C sources. The system C compiler builds them the first time the
+project is built. The result is cached under `.ebe/build/native/` and linked into the
+executable:
 
 ```toml
 [native]
@@ -95,6 +122,10 @@ pkg_config = []                    # system libraries found with pkg-config
 frameworks = ["Cocoa"]
 ```
 
-Paths are relative to the package. The library is rebuilt when the configuration, a source
-file, or any file next to the sources or under an `include` directory changes. `ebe check` and
-the language server never compile C.
+* Paths are relative to the package.
+* The library is rebuilt when the configuration changes, when a source file changes, or
+  when any file next to the sources or under an `include` directory changes.
+* `ebe check` and the language server never compile C.
+
+The guide [Packages, dependencies and native C](../packages-and-native.md) covers
+packages, dependencies and native builds in more depth.

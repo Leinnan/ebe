@@ -13,24 +13,25 @@ use ebegine::kit::LoadTimer;
 
 /// A bone of a model's skeleton.
 pub struct Bone {
-    /// Its node's name.
+    /// The name of the bone's node.
     pub name: String,
-    /// The bone it hangs from, -1 for a root.
+    /// The index of the parent bone, or -1 for a root.
     pub parent: i32,
-    /// The glTF node it is.
+    /// The index of the bone's glTF node.
     pub node: usize,
 }
 
-/// A model from a glTF file on the GPU:
+/// A model loaded from a glTF file onto the GPU:
 ///
-/// - one mesh for each triangle primitive of each node with a mesh, in the order of the
-///   nodes, its vertices placed by its node's transform in the file (a skinned one too);
-/// - [Model::mesh_material] the glTF material's index plus one, 0 being a default
-///   material; the materials are of the built-in kinds `pbr` and `unlit`
-///   (`KHR_materials_unlit`), cut out, see-through or two-sided as the file says;
-/// - the bones the joints of the first skin, in its order, each hanging from the nearest
-///   joint above it, their bind pose the inverse of the inverse bind matrices; and the same
-///   as a [Skeleton] ([Model::skeleton]) for poses and clips.
+/// - It has one mesh for each triangle primitive of each node with a mesh, in the order of the
+///   nodes. The vertices are transformed by the node's transform in the file, also for skinned
+///   meshes.
+/// - [Model::mesh_material] holds the index of each mesh's glTF material plus one. 0 is a default
+///   material. The materials use the built-in kinds `pbr` and `unlit` (`KHR_materials_unlit`), and
+///   are alpha tested, transparent or two-sided as the file specifies.
+/// - The bones are the joints of the first skin, in its order. The parent of a bone is the nearest
+///   joint above it. The bind pose is the inverse of the inverse bind matrices. [Model::skeleton]
+///   holds the same bones as a [Skeleton] for poses and clips.
 ///
 /// ```ebe no_run
 /// # use core::math3d::{Mat4, Vec3};
@@ -53,45 +54,45 @@ pub struct Bone {
 /// rider.draw_posed(&mut list, Mat4::from_translation(at), &pose);
 /// ```
 pub struct Model {
-    /// Its meshes.
+    /// The meshes of the model.
     pub meshes: Vec<Mesh>,
-    /// What each mesh's vertices were, for code that reads them.
+    /// The vertices and triangles of each mesh on the CPU, for code that needs to read them.
     pub mesh_data: Vec<MeshBuilder>,
-    /// The material of each mesh: the glTF material's index plus one, 0 for none.
+    /// The material of each mesh: the index of the glTF material plus one, 0 for none.
     pub mesh_material: Vec<usize>,
-    /// The node each mesh comes from.
+    /// The index of the node each mesh comes from.
     pub mesh_node: Vec<usize>,
-    /// How much of each of its morph targets each mesh takes where nothing animates them:
-    /// the file's weights of its mesh ([Model::weights_at] gives an animation's).
+    /// The default weights of each mesh's morph targets, from the file. [Model::weights_at] returns
+    /// the weights of an animation.
     pub mesh_weights: Vec<Vec<f32>>,
-    /// The levels of detail of each mesh, where [Model::make_lods] made them: what
-    /// [Model::draw] draws a mesh that is not bent with.
+    /// The levels of detail of each mesh, if [Model::make_lods] generated them. [Model::draw] uses
+    /// them for meshes that are not skinned or morphed.
     pub mesh_lods: Vec<Option<MeshLods>>,
-    /// The materials: a default one, then the file's.
+    /// The materials: a default one, then those of the file.
     pub materials: Vec<Material>,
-    /// What each material was made from: change a copy of one and make it with
-    /// [Renderer::material] for a material like the file's but for a colour or a queue.
+    /// The description of each material. To change a color or the queue of a material, modify a
+    /// copy of its description and pass it to [Renderer::material].
     pub material_descs: Vec<MaterialDesc>,
-    /// The textures the materials read.
+    /// The textures that the materials use.
     pub textures: Vec<Texture>,
-    /// The skeleton.
+    /// The bones of the skeleton.
     pub bones: Vec<Bone>,
-    /// Where each bone is as modelled, in the model's space.
+    /// The transform of each bone in the bind pose, in model space.
     pub bind_pose: Vec<Transform>,
-    /// The skeleton of the first skin, which its poses and clips are of; no bones when the
-    /// file has no skin.
+    /// The skeleton of the first skin, for the model's poses and clips. It has no bones if the file
+    /// has no skin.
     pub skeleton: Skeleton,
-    /// A transform before the one each draw gives.
+    /// The model's own transform, applied before the transform of each draw.
     pub transform: Mat4,
-    /// The box around its vertices, in its own space.
+    /// The bounding box of the vertices, in model space.
     pub bounds: Aabb3,
-    /// The file, for its nodes and animations.
+    /// The parsed glTF document, with its nodes and animations.
     pub document: Document,
 }
 
 impl Model {
-    /// The model in a `.glb` file's bytes. `label` names its meshes and textures in error
-    /// messages and GPU debuggers.
+    /// Loads a model from the bytes of a `.glb` file. `label` names its meshes and textures in
+    /// error messages and GPU debuggers.
     pub fn from_glb(gpu: &Gpu, renderer: &Renderer, label: str, bytes: [u8]) -> Result<Model, String> {
         let timer = LoadTimer::start();
         let document = Document::from_glb(bytes)?;
@@ -99,8 +100,8 @@ impl Model {
         Ok(Model::from_document(gpu, renderer, label, document))
     }
 
-    /// The model in the file at `path`: a `.glb`, or a `.gltf` whose buffer and images are
-    /// files beside it. `label` names its meshes and textures.
+    /// Loads the model in the file at `path`: a `.glb`, or a `.gltf` with its buffer and images in
+    /// separate files. `label` names its meshes and textures.
     pub fn open(gpu: &Gpu, renderer: &Renderer, label: str, path: str) -> Result<Model, String> {
         if !path.to_lower().ends_with(".gltf") {
             let bytes = files::read(path).map_err(|e| format("{}: {}", path, e))?;
@@ -158,8 +159,8 @@ impl Model {
         Ok(clips)
     }
 
-    /// The model `document` describes; its images are decoded and uploaded. An image that
-    /// cannot be decoded is left out, and what would read it is white.
+    /// Creates a model from a parsed glTF document. Its images are decoded and uploaded. An image
+    /// that cannot be decoded is replaced by a white texture.
     pub fn from_document(gpu: &Gpu, renderer: &Renderer, label: str, document: Document) -> Model {
         let timer = LoadTimer::start();
         let (material_descs, textures, bumped) = load_materials(gpu, renderer, label, &document);
@@ -250,10 +251,12 @@ impl Model {
         }
     }
 
-    /// Makes levels of detail of each mesh that bones and morph targets do not move, as
-    /// `desc` asks ([MeshLods]), of the same vertices: from then on [Model::draw] and the
-    /// draws like it draw each such mesh at the level each view chooses. Says how many
-    /// meshes have more than one level.
+    /// Generates levels of detail for each mesh without bones and morph targets, with the settings
+    /// `desc` ([MeshLods]).
+    ///
+    /// The levels use the vertices of the mesh. Afterwards [Model::draw] and similar methods draw
+    /// each such mesh at the level that the view selects. Returns the number of meshes with more
+    /// than one level.
     pub fn make_lods(&mut self, gpu: &Gpu, desc: &LodDesc) -> usize {
         self.mesh_lods.clear();
         let mut made = 0;
@@ -274,58 +277,57 @@ impl Model {
         made
     }
 
-    /// How many meshes it has.
+    /// Returns the number of meshes.
     pub fn mesh_count(&self) -> usize {
         self.meshes.len()
     }
 
-    /// The rest pose of its skeleton, to play clips into.
+    /// Returns the rest pose of the skeleton, into which clips can be sampled.
     pub fn pose(&self) -> Pose {
         Pose::new(&self.skeleton)
     }
 
-    /// The clips of its file, one for each animation, for its skeleton.
+    /// Returns the clips of the file for the model's skeleton, one for each animation.
     pub fn clips(&self) -> Vec<Clip> {
         Clip::all_from_gltf(&self.document, &self.skeleton)
     }
 
-    /// Takes `pose`, a pose of its skeleton, as a skin of `list`, to draw its meshes bent by
-    /// it ([Model::draw_skinned], [Model::draw_parts]). On the Baseline tier a skeleton of
-    /// more than [MAX_BONES] bones is cut short.
+    /// Adds `pose`, a pose of the model's skeleton, to `list` as a skin for [Model::draw_skinned]
+    /// and [Model::draw_parts]. On the Baseline tier only the first [MAX_BONES] bones are used.
     pub fn skin(&self, pose: &Pose, list: &mut DrawList) -> Skin {
         list.skin(pose.matrices(&self.skeleton).as_slice())
     }
 
-    /// How its skin's joints are bent by the bones of `skeleton` with the same names: a part
-    /// modelled apart from a body (a helmet, boots) put on it.
+    /// Returns the binding of the model's skin to the bones of `skeleton` with the same names. Use
+    /// it to attach a separately modeled part, such as a helmet or boots, to a body.
     pub fn binding(&self, skeleton: &Skeleton) -> SkinBinding {
         SkinBinding::new(&self.skeleton, skeleton)
     }
 
-    /// Takes `pose`, a pose of another skeleton that `binding` ([Model::binding]) binds this
-    /// model's skin to, as a skin of `list`.
+    /// Adds `pose` to `list` as a skin for this model. `pose` belongs to another skeleton, to which
+    /// `binding` ([Model::binding]) binds this model's skin.
     pub fn skin_bound(&self, pose: &Pose, binding: &SkinBinding, list: &mut DrawList) -> Skin {
         list.skin(pose.matrices_for(binding).as_slice())
     }
 
-    /// Draws every mesh with its own material, bent by `pose` of another skeleton through
-    /// `binding`: a part on a body.
+    /// Draws every mesh with its own material, skinned to `pose` of another skeleton through
+    /// `binding`. Use it for a part attached to a body.
     pub fn draw_bound(&self, list: &mut DrawList, world: Mat4, pose: &Pose, binding: &SkinBinding) {
         let skin = self.skin_bound(pose, binding, list);
         self.draw_with(list, self.materials.as_slice(), world, None, Some(skin));
     }
 
-    /// How many bones its skeleton has.
+    /// Returns the number of bones in the skeleton.
     pub fn bone_count(&self) -> usize {
         self.bones.len()
     }
 
-    /// The index of the bone named `name`.
+    /// Returns the index of the bone named `name`, or `None` if there is none.
     pub fn find_bone(&self, name: str) -> Option<usize> {
         self.bones.iter().position(|b| b.name.as_str() == name)
     }
 
-    /// Whether any of its meshes has bone weights, so that a pose bends it.
+    /// Returns whether any mesh has bone weights, so that a pose deforms it.
     pub fn is_skinned(&self) -> bool {
         for mesh in self.meshes.iter() {
             if mesh.is_skinned() {
@@ -335,11 +337,12 @@ impl Model {
         false
     }
 
-    /// The model's materials again, each with the light baked for the model
-    /// ([MaterialDesc::with_lightmap]), which its meshes' second texture coordinates
-    /// (`TEXCOORD_1` of the file) are laid out for: to draw it with by
-    /// [Model::draw_with]. Tell the renderer of them ([Renderer::want]) and call
-    /// [Renderer::prepare] before the first frame that draws them.
+    /// Returns copies of the model's materials with a lightmap ([MaterialDesc::with_lightmap]), for
+    /// [Model::draw_with].
+    ///
+    /// The meshes' second texture coordinates (`TEXCOORD_1` in the file) must match the lightmap.
+    /// Request the materials with [Renderer::want] and call [Renderer::prepare] before the first
+    /// frame that draws them.
     pub fn lightmapped(&self, gpu: &Gpu, renderer: &Renderer, view: &TextureView, sampler: &Sampler) -> Vec<Material> {
         let mut all: Vec<Material> = Vec::with_capacity(self.material_descs.len());
         for desc in self.material_descs.iter() {
@@ -348,22 +351,22 @@ impl Model {
         all
     }
 
-    /// Draws every mesh with its own material as it was modelled, placed by `world` after
-    /// the model's own transform.
+    /// Draws every mesh with its own material in the bind pose. `world` is applied after the
+    /// model's own transform.
     pub fn draw(&self, list: &mut DrawList, world: Mat4) {
         self.draw_with(list, self.materials.as_slice(), world, None, None);
     }
 
-    /// Draws every mesh with its own material, bent by `pose`: a character. One skin is
-    /// taken in `list` for it; to draw one pose more than once (several meshes apart, or
-    /// again for a reflection) take the skin with [Model::skin] and use
-    /// [Model::draw_skinned].
+    /// Draws every mesh with its own material, skinned to `pose`, as for a character.
+    ///
+    /// This adds one skin to `list`. To draw the same pose more than once, for example for a
+    /// reflection, create the skin with [Model::skin] and call [Model::draw_skinned].
     pub fn draw_posed(&self, list: &mut DrawList, world: Mat4, pose: &Pose) {
         let skin = self.skin(pose, list);
         self.draw_with(list, self.materials.as_slice(), world, None, Some(skin));
     }
 
-    /// Draws every mesh with its own material, bent by `skin`.
+    /// Draws every mesh with its own material, deformed by `skin`.
     pub fn draw_skinned(&self, list: &mut DrawList, world: Mat4, skin: Skin) {
         self.draw_with(list, self.materials.as_slice(), world, None, Some(skin));
     }
@@ -404,20 +407,20 @@ impl Model {
         }
     }
 
-    /// The posed bone's world transform, including the model's own transform.
+    /// Returns the world transform of a posed bone, including the model's own transform.
     pub fn bone_world(&self, world: Mat4, pose: &Pose, bone: usize) -> Mat4 {
         world * self.transform * pose.bone_matrix(bone)
     }
 
-    /// Draws the meshes `meshes` only, bent by `skin` when there is one: one model drawn
-    /// as several characters, each with its own pose and some of the meshes.
+    /// Draws only the meshes with the indices `meshes`, deformed by `skin` if there is one. One
+    /// model can then serve as several characters, each with its own pose and some of the meshes.
     pub fn draw_parts(&self, list: &mut DrawList, world: Mat4, meshes: [usize], skin: Option<Skin>) {
         self.draw_with(list, self.materials.as_slice(), world, Some(meshes), skin);
     }
 
-    /// Draws with `materials` in place of the model's own, each mesh with the one its
-    /// material index picks (the last for an index past them): all the meshes, or `meshes`
-    /// only; bent by `skin` when there is one.
+    /// Draws the model with `materials` in place of those from the file. Each mesh uses the one
+    /// at its material index, or the last one if the index is past the end. `meshes` limits the
+    /// draw to some meshes, and `None` draws all of them. `skin` deforms them if there is one.
     pub fn draw_with(&self, list: &mut DrawList, materials: [Material], world: Mat4, meshes: Option<[usize]>, skin: Option<Skin>) {
         self.draw_with_instance(list, materials, Instance::new(world), meshes, skin);
     }
@@ -444,9 +447,10 @@ impl Model {
         }
     }
 
-    /// How much of each of its morph targets each mesh takes `seconds` into the animation
-    /// `animation` of its file, blended between keys (cubic keys as straight lines): the
-    /// mesh's own weights ([Model::mesh_weights]) where the animation does not move them.
+    /// Returns the morph target weights of each mesh at `seconds` in the animation `animation` of
+    /// the file. The weights are interpolated linearly between keys, also for cubic keys. A mesh
+    /// whose weights the animation does not change keeps its default weights
+    /// ([Model::mesh_weights]).
     pub fn weights_at(&self, animation: usize, seconds: f32) -> Vec<Vec<f32>> {
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(self.mesh_weights.len());
         for weights in self.mesh_weights.iter() {
@@ -491,9 +495,9 @@ impl Model {
         out
     }
 
-    /// Draws every mesh with its own material, those with morph targets moved by
-    /// `weights` (one list a mesh, as [Model::weights_at] gives), bent by `skin` when there
-    /// is one.
+    /// Draws every mesh with its own material, with its morph targets blended by `weights` and
+    /// deformed by `skin` if there is one. `weights` has one list per mesh, as [Model::weights_at]
+    /// returns.
     pub fn draw_weighted(&self, list: &mut DrawList, world: Mat4, weights: [Vec<f32>], skin: Option<Skin>) {
         if self.materials.len() == 0 {
             return;
@@ -529,7 +533,7 @@ impl Model {
     }
 }
 
-/// A primitive's vertices, placed by `world`.
+/// Returns the vertices of a primitive, transformed by `world`.
 fn primitive_builder(prim: &gltf::Primitive, world: Mat4, normal_matrix: Mat4) -> MeshBuilder {
     let n = prim.positions.len();
     let mut b = MeshBuilder::new();
@@ -595,10 +599,11 @@ struct Uploads {
     packed: Vec<(String, Texture)>,
 }
 
-/// What the document's materials are made from, after a default one, the textures they
-/// read, and whether each has a normal map: the factors, the five maps (base colour and
-/// emission as sRGB textures, the rest as data), the alpha mode, two-sidedness and
-/// `KHR_materials_unlit`.
+/// Loads the materials of the document. Returns their descriptions after a default one, the
+/// textures they use, and whether each has a normal map.
+///
+/// It reads the factors, the five textures (base color and emission as sRGB, the others as linear
+/// data), the alpha mode, the two-sided flag and `KHR_materials_unlit`.
 fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document) -> (Vec<MaterialDesc>, Vec<Texture>, Vec<bool>) {
     let mut uploads = Uploads { made: Vec::new(), all: Vec::new(), samplers: Vec::new(), decoded: Vec::new(), packed: Vec::new() };
     for _ in 0..doc.textures.len() {
@@ -710,9 +715,9 @@ fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document) ->
     (out, all, bumped)
 }
 
-/// The values of the kind `layered` of a material with layers, over `pbr`: its clear coat,
-/// sheen, anisotropy, specular and index of refraction, and the turn of its base colour's
-/// texture coordinates and their set, which every texture of it is read with.
+/// Returns the parameters of the kind `layered` for a material with layers over `pbr`: clear coat,
+/// sheen, anisotropy, specular and index of refraction. The rotation and the set of the base
+/// color's texture coordinates apply to all its textures.
 fn layered_of(m: &gltf::Material, pbr: Pbr) -> Layered {
     let lobe = if m.anisotropy_texture.is_some() {
         Lobe::Stretch
@@ -797,10 +802,11 @@ fn packed_pixels(sources: [(Option<gltf::TextureRef>, usize); 4], decoded: [Opti
     (pixels, width, height)
 }
 
-/// `desc` with a texture packed of channels of others as its texture number `slot`: its
-/// red, green, blue and alpha each the channel (0 red to 3 alpha) of the texture named for
-/// it, or 255 where none is; read with the first one's sampler, as stored. Left as it is
-/// when none of them is there.
+/// Returns `desc` with a texture in slot `slot` that combines channels of other textures.
+///
+/// `sources` names the texture and the channel (0 for red to 3 for alpha) for each of red, green,
+/// blue and alpha. A missing source gives 255. The texture uses the sampler of the first source.
+/// `desc` is returned unchanged if there are no sources.
 fn with_packed(desc: MaterialDesc, slot: usize, gpu: &Gpu, label: str, doc: &Document, sources: [(Option<gltf::TextureRef>, usize); 4], srgb: bool, uploads: &mut Uploads) -> MaterialDesc {
     let mut first: Option<gltf::TextureRef> = None;
     let mut key = String::from(if srgb { "srgb " } else { "" });
@@ -874,8 +880,8 @@ fn sampler_of(gpu: &Gpu, label: str, doc: &Document, r: gltf::TextureRef, upload
     which
 }
 
-/// `desc` with the texture `r` reads as its texture number `slot`, uploaded the first
-/// time: an sRGB texture for colours (`srgb`), else as stored. Left as it is when there is
+/// Returns `desc` with the texture of `r` in slot `slot`. The texture is uploaded at its first use,
+/// as sRGB if `srgb` is set and as linear data otherwise. `desc` is returned unchanged if there is
 /// no such texture or its image cannot be decoded.
 fn with_map(desc: MaterialDesc, slot: usize, gpu: &Gpu, label: str, doc: &Document, r: Option<gltf::TextureRef>, srgb: bool, uploads: &mut Uploads) -> MaterialDesc {
     let Some(r) = r else { return desc };

@@ -1,19 +1,55 @@
-//! Box3D bodies over `netcode`, for a server that simulates the world and clients that
-//! predict their own bodies and show the rest as the server had them a moment ago.
+//! Replication of Box3D bodies over `netcode`, for a server that simulates the physics world
+//! and clients that predict their own bodies and show the rest as the server had them.
 //!
-//! - [write_state] and [read_state] put a `box3d::BodyState` in 17 to 29 bytes: the
-//!   position whole, the rotation in 4 bytes, the velocities quantized as a [StateFormat]
-//!   says.
-//! - On the server, a [Replicator] names bodies by [NetId] and writes snapshots of them,
+//! Start with these:
+//!
+//! - [write_state] and [read_state]: encode a `box3d::BodyState` in a few bytes, with the
+//!   precision that a [StateFormat] sets.
+//! - [Replicator]: on the server, names bodies by [NetId] and writes snapshots of them,
 //!   split to fit datagrams.
-//! - On a client, a [Mirror] reads them: bodies it [Role::Interpolated] are placed where the
-//!   server had them a moment ago, blended between snapshots; for bodies it
-//!   [Role::Predicted] it hands over the server's states for a [Rewinder].
-//! - A [Rewinder] keeps the states of the client's simulated bodies tick by tick, and when
-//!   the server disagrees puts them back to that tick, so the game can step the world
-//!   again with the inputs since.
-//! - A [CorrectionBlend] hides the jump a rollback makes: what is drawn slides to the
-//!   corrected place over a fraction of a second, or snaps when it is far.
+//! - [Mirror]: on a client, reads the snapshots into the client's world. Each body has a
+//!   [Role]: interpolated or predicted.
+//! - [Rewinder]: keeps the client's predicted bodies tick by tick and rolls them back when
+//!   the server disagrees.
+//! - [CorrectionBlend]: smooths the visible jump that a rollback causes.
+//!
+//! ```ebe
+//! use box3d::{BodyState, Quat, Vec3};
+//! use netcode::Writer;
+//! use netcode_box3d::{StateFormat, write_state};
+//!
+//! let mut state = BodyState { position: Vec3::new(1.0, 2.0, 3.0), rotation: Quat::identity(), linear_velocity: Vec3::zero(), angular_velocity: Vec3::zero(), awake: false };
+//! let mut w = Writer::new();
+//! write_state(&mut w, &state, &StateFormat::DEFAULT);
+//! w.len()        // => 17
+//! state.linear_velocity = Vec3::new(4.0, 0.0, 0.0);
+//! let mut w = Writer::new();
+//! write_state(&mut w, &state, &StateFormat::DEFAULT);
+//! w.len()        // => 29
+//! ```
+//!
+//! ## Body states
+//!
+//! [write_state] writes a flags byte, the position as three `f32`s and the rotation in 4
+//! bytes. A moving body also gets its velocities, quantized to the range and bits of the
+//! [StateFormat]. So a body takes 17 bytes at rest, 29 bytes when moving with
+//! [StateFormat::DEFAULT], and at most 41 bytes with 32-bit velocities.
+//!
+//! ## Interpolated and predicted bodies
+//!
+//! A [Mirror] places each body with [Role::Interpolated] where the server had it a moment
+//! ago, blended between snapshots. For each body with [Role::Predicted], it returns the
+//! server's states for a [Rewinder]. The [Rewinder] records the states of the client's
+//! simulated bodies on each tick. When the server's state disagrees, it puts the bodies back
+//! to that tick, and the game steps the world again with the inputs since then.
+//!
+//! A [CorrectionBlend] hides the jump of a rollback. The drawn body slides to the corrected
+//! position over a fraction of a second, or snaps to it when the distance is large.
+//!
+//! ## Rollback
+//!
+//! On a client, each snapshot from the server goes through the [Mirror], the [Rewinder] and
+//! the [CorrectionBlend]:
 //!
 //! ```
 //! # use box3d::{BodyDef, Vec3, World, WorldDef};

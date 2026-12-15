@@ -1,18 +1,38 @@
-//! Sharing between threads: values that several threads read and change at once, and
-//! values handed from one thread to another.
+//! Shares values between threads, and passes values from one thread to another.
 //!
-//! [Arc] gives a value several owners on any thread. What has to change while it is shared
-//! goes in a [Mutex] (one thread at a time), an [RwLock] (many readers or one writer) or,
-//! for a single number, `bool` or pointer, an [Atomic]. [Condvar] lets a thread sleep until
-//! another says something has changed, and [Once] runs something once whichever thread
-//! gets there first. [channel] and [bounded] make a [Sender] and [Receiver] pair that hand
-//! values from thread to thread without sharing them at all.
+//! Start with these:
 //!
-//! Starting threads is [core::thread]; this package is what they share. The compiler keeps
-//! the two honest with the traits [core::Send] and [core::Sync]: only what is `Send` moves
-//! to another thread, and only what is `Sync` is reached from several through a `&`. The
-//! locks are those of the operating system (pthreads, or Windows' slim reader/writer
-//! locks). A [Mutex] is not re-entrant: a thread that locks it twice waits for itself.
+//! * [Arc] lets several owners, on any threads, share one value.
+//! * [Mutex] lets one thread at a time change a shared value. [RwLock] allows many readers
+//!   or one writer.
+//! * [Atomic] holds a single number, `bool` or pointer that threads change without a lock.
+//! * [channel] and [bounded] create a [Sender] and [Receiver] pair, which pass values from
+//!   thread to thread without sharing them at all.
+//! * [Condvar] lets a thread sleep until another thread signals a change. [Once] runs code
+//!   once, on whichever thread gets there first.
+//!
+//! ```
+//! use core::sync::{Arc, Mutex};
+//! use core::thread;
+//!
+//! let counter = Arc::new(Mutex::new(0));
+//! let mut workers = Vec::new();
+//! for _ in 0..4 {
+//!     workers.push(thread::spawn_with(counter.clone(), |c| { *c.lock() += 1; }));
+//! }
+//! while let Some(worker) = workers.pop() {
+//!     worker.join();
+//! }
+//! *counter.lock()       // => 4
+//! ```
+//!
+//! [core::thread] starts threads, and this package holds what they share. The compiler
+//! checks both with the traits [core::Send] and [core::Sync]. Only a `Send` value moves to
+//! another thread, and only a `Sync` value is reached from several threads through a `&`.
+//!
+//! The locks are those of the operating system: pthreads, or slim reader/writer locks on
+//! Windows. A [Mutex] is not reentrant, so a thread that locks it twice waits for itself
+//! forever.
 
 /// A number, a `bool` or a raw pointer that several threads may read and change at the
 /// same time. Every operation happens as one step: no thread ever sees it half done, and
@@ -45,19 +65,19 @@ impl<T> Atomic<T> {
         unchecked { atomic_load(&self.value as *T) }
     }
 
-    /// Replace the value with `value`, for every thread at once.
+    /// Replaces the value with `value`, for every thread at once.
     pub fn store(&self, value: T) {
         unchecked {
             atomic_store(&self.value as *T, value);
         }
     }
 
-    /// Store a value and get the one that was there.
+    /// Stores a value and gets the one that was there.
     pub fn swap(&self, value: T) -> T {
         unchecked { atomic_swap(&self.value as *T, value) }
     }
 
-    /// Store `new` if the value is `expected`. `Ok` with the value from before when it was
+    /// Stores `new` if the value is `expected`. `Ok` with the value from before when it was
     /// stored, `Err` with the value found instead when it was not.
     pub fn compare_exchange(&self, expected: T, new: T) -> Result<T, T> {
         unchecked {
@@ -76,7 +96,7 @@ impl<T> Atomic<T> {
         unchecked { atomic_add(&self.value as *T, value) }
     }
 
-    /// Subtract from an integer and get the value from before. Wraps on overflow.
+    /// Subtracts from an integer and gets the value from before. Wraps on overflow.
     pub fn fetch_sub(&self, value: T) -> T {
         unchecked { atomic_sub(&self.value as *T, value) }
     }

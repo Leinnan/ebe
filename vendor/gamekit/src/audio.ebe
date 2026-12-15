@@ -7,8 +7,8 @@ use core::rand::Rng;
 use raylib;
 use raylib::{Music, Sound};
 
-/// Which group a sound plays in. Each bus has a volume of its own under the master volume, so
-/// a settings menu has a slider for each.
+/// A group of sounds. Each bus has a separate volume under the master volume, so a settings menu
+/// can have a slider for each.
 #[copy]
 #[reflect]
 pub enum Bus {
@@ -254,9 +254,9 @@ struct Track {
     seconds: f32,
 }
 
-/// Plays sounds on buses through pools of voices, places them around a [Listener], and
-/// crossfades music. Make one after `raylib::init_audio_device`, call `update` once a frame,
-/// and `unload` it before `close_audio_device`.
+/// A sound mixer. It plays sounds on buses through pools of voices, places them around a
+/// [Listener], and crossfades music. Create one after `raylib::init_audio_device`, call `update`
+/// once per frame, and `unload` it before `close_audio_device`.
 pub struct Mixer {
     /// The volume of everything, from 0 to 1.
     pub master: f32,
@@ -289,13 +289,15 @@ impl Mixer {
         }
     }
 
-    /// Load the sound at `path` onto `bus`, with `voices` playings of it at once.
+    /// Loads the sound at `path` onto `bus`, with a pool of `voices` voices, the number of copies
+    /// that can play at once.
     pub fn load(&mut self, path: str, bus: Bus, voices: usize) -> Result<SoundId, String> {
         let sound = raylib::load_sound(path)?;
         Ok(self.add(sound, bus, voices))
     }
 
-    /// Take a loaded sound onto `bus`, with `voices` playings of it at once. The mixer frees it.
+    /// Adds a loaded sound to `bus`, with a pool of `voices` voices, the number of copies that can
+    /// play at once. The mixer frees the sound.
     pub fn add(&mut self, sound: Sound, bus: Bus, voices: usize) -> SoundId {
         let mut pool = Vec::new();
         for _ in 0..voices.max(1) {
@@ -305,17 +307,17 @@ impl Mixer {
         SoundId { index: self.entries.len() - 1 }
     }
 
-    /// Play a sound once, at full volume, in the middle.
+    /// Plays a sound once, at full volume, in the middle.
     pub fn play(&mut self, id: SoundId) -> VoiceId {
         self.play_with(id, Play::new())
     }
 
-    /// Play a sound once at `position` in the world.
+    /// Plays a sound once at `position` in the world.
     pub fn play_at(&mut self, id: SoundId, position: Vec3) -> VoiceId {
         self.play_with(id, Play::new().at(position))
     }
 
-    /// Play a sound as `play` says, on a free voice of its pool or else the oldest.
+    /// Plays a sound as `play` specifies, on a free voice of its pool or else the oldest.
     pub fn play_with(&mut self, id: SoundId, play: Play) -> VoiceId {
         self.plays += 1;
         let jitter = if play.pitch_jitter > 0.0 { self.rng.range_f32(-play.pitch_jitter, play.pitch_jitter) } else { 0.0 };
@@ -343,7 +345,7 @@ impl Mixer {
         voice
     }
 
-    /// Whether a playing has not ended or been stopped.
+    /// Returns whether a voice is still playing: its sound has not ended or been stopped.
     pub fn is_playing(&self, voice: VoiceId) -> bool {
         match self.voice(voice) {
             Some(v) => v.playing && (v.looped || raylib::is_sound_playing(v.alias)),
@@ -351,7 +353,7 @@ impl Mixer {
         }
     }
 
-    /// Stop a playing.
+    /// Stops a voice.
     pub fn stop(&mut self, voice: VoiceId) {
         if let Some(v) = self.voice_mut(voice) {
             v.playing = false;
@@ -359,7 +361,7 @@ impl Mixer {
         }
     }
 
-    /// Change a playing's volume, as an engine's with its throttle.
+    /// Sets the volume of a voice, for example to follow an engine's throttle.
     pub fn set_volume(&mut self, voice: VoiceId, volume: f32) {
         if let Some(v) = self.voice_mut(voice) {
             v.volume = volume;
@@ -367,7 +369,7 @@ impl Mixer {
         self.apply(voice);
     }
 
-    /// Change a playing's pitch, as an engine's with its speed.
+    /// Sets the pitch of a voice, for example to follow an engine's speed.
     pub fn set_pitch(&mut self, voice: VoiceId, pitch: f32) {
         if let Some(v) = self.voice_mut(voice) {
             v.pitch = pitch;
@@ -375,7 +377,7 @@ impl Mixer {
         self.apply(voice);
     }
 
-    /// Move a playing in the world.
+    /// Sets the position of a voice in the world.
     pub fn set_position(&mut self, voice: VoiceId, position: Vec3) {
         if let Some(v) = self.voice_mut(voice) {
             v.position = Some(position);
@@ -383,12 +385,12 @@ impl Mixer {
         self.apply(voice);
     }
 
-    /// Set a bus's volume.
+    /// Sets a bus's volume.
     pub fn set_bus_volume(&mut self, bus: Bus, volume: f32) {
         self.buses[bus.index()] = volume.clamp(0.0, 1.0);
     }
 
-    /// Play `music` from its start, fading it in over `seconds` while what played before fades
+    /// Plays `music` from its start, fading it in over `seconds` while what played before fades
     /// out. The mixer frees each track once it has faded out.
     pub fn play_music(&mut self, music: Music, seconds: f32) {
         self.fade_out_music(seconds);
@@ -398,7 +400,7 @@ impl Mixer {
         self.update_music(0.0);
     }
 
-    /// Fade the music out over `seconds`.
+    /// Fades the music out over `seconds`.
     pub fn fade_out_music(&mut self, seconds: f32) {
         if let Some(old) = self.music.take() {
             // it fades from where it is now
@@ -407,8 +409,8 @@ impl Mixer {
         }
     }
 
-    /// Bring every playing up to date: restart looped sounds that ended, follow the listener,
-    /// apply the volumes and step the music. Call once a frame.
+    /// Updates every voice: restarts looped sounds that ended, follows the listener, applies the
+    /// volumes and advances the music. Call it once per frame.
     pub fn update(&mut self, dt: f32) {
         for s in 0..self.entries.len() {
             for k in 0..self.entries[s].voices.len() {
@@ -431,7 +433,7 @@ impl Mixer {
         self.update_music(dt);
     }
 
-    /// Free every sound and track.
+    /// Frees every sound and track.
     pub fn unload(self) {
         let Mixer { entries, music, leaving, .. } = self;
         for e in entries.iter() {
@@ -475,7 +477,7 @@ impl Mixer {
         }
     }
 
-    /// Set a voice's volume, pitch and pan in raylib from its own, its bus's and its place.
+    /// Sets a voice's volume, pitch and pan in raylib from its own, its bus's and its place.
     fn apply(&mut self, voice: VoiceId) {
         let listener = self.listener;
         let falloff = self.falloff;

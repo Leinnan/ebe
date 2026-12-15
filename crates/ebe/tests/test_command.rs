@@ -148,6 +148,60 @@ fn renaming_a_program_to_the_previous_test_name_runs_the_program() {
 }
 
 #[test]
+fn a_skip_does_not_hide_a_failure() {
+    let p = Project::new("skip");
+    std::fs::write(
+        p.root.join("src/main_test.ebe"),
+        "use core::testing::Test;\n\n\
+         #[test]\nfn error_then_skip(t: &mut Test) {\n    t.error(\"this check failed\");\n    t.skip(\"the rest needs a network\");\n}\n\n\
+         #[test]\nfn failed_subtest_then_skip(t: &mut Test) {\n    t.run(\"first\", |t| { t.error(\"first failed\"); });\n    t.run(\"second\", |t| { t.skip(\"not today\"); });\n}\n\n\
+         #[test]\nfn only_skips(t: &mut Test) {\n    t.run(\"fine\", |_t| {});\n    t.skip(\"nothing to do here\");\n}\n",
+    )
+    .unwrap();
+
+    let out = p.ebe(&["test"]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        "running 3 tests\n\
+         test error_then_skip ... FAILED\n\
+         test failed_subtest_then_skip ... FAILED\n\
+         \x20   failed_subtest_then_skip/first ... FAILED\n\
+         test only_skips ... skipped, nothing to do here\n\
+         \n---- error_then_skip ----\n\
+         src/main_test.ebe:5: this check failed\n\
+         skipped after a failure: the rest needs a network\n\
+         \n---- failed_subtest_then_skip ----\n\
+         src/main_test.ebe:11: first failed\n\
+         skipped after a failure: not today\n\
+         \ntest result: FAILED. 0 passed; 2 failed; 1 skipped\n"
+    );
+
+    let out = p.ebe(&["test", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let events: Vec<serde_json::Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let of = |kind: &str, name: &str| events.iter().find(|e| e["type"] == kind && e["name"] == name).unwrap()["event"].clone();
+    assert_eq!(of("test", "error_then_skip"), "failed");
+    assert_eq!(of("test", "failed_subtest_then_skip"), "failed");
+    assert_eq!(of("subtest", "failed_subtest_then_skip/first"), "failed");
+    // the subtest that skipped did not fail: it is where the test stopped
+    assert_eq!(of("subtest", "failed_subtest_then_skip/second"), "skipped");
+    assert_eq!(of("test", "only_skips"), "skipped");
+    let suite = events.last().unwrap();
+    assert_eq!(suite["type"], "suite");
+    assert_eq!(suite["event"], "failed");
+    assert_eq!((suite["failed"].as_u64(), suite["skipped"].as_u64()), (Some(2), Some(1)));
+
+    // a skip with nothing failed is still a skip, and the run passes
+    let out = p.ebe(&["test", "only"]);
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        "running 1 test\ntest only_skips ... skipped, nothing to do here\n\ntest result: ok. 0 passed; 0 failed; 1 skipped; 2 filtered out\n"
+    );
+}
+
+#[test]
 fn a_slow_test_is_stopped() {
     let p = Project::new("slow");
     std::fs::write(

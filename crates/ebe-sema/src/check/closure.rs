@@ -38,7 +38,11 @@ impl<'a> Checker<'a> {
         let outer_ret = std::mem::replace(&mut self.ret_ty, ret.clone());
         let outer_loops = std::mem::take(&mut self.loops);
         let outer_defer = std::mem::replace(&mut self.in_defer, 0);
-        let body = self.expr_opt(c.body(), span);
+        // a result that was written is what the body is expected to be
+        let body = match c.body() {
+            Some(body) if c.ret().is_some() => self.expr_expecting(&body, Some(&ret)),
+            body => self.expr_opt(body, span),
+        };
         self.ret_ty = outer_ret;
         self.loops = outer_loops;
         self.in_defer = outer_defer;
@@ -107,6 +111,13 @@ impl<'a> Checker<'a> {
             other => other,
         };
         let call = self.alloc(call, ret.clone(), span);
+        // a method named through its trait (`Shape::sides`) is settled once the type it is
+        // for is known: the call inside the closure is what is settled now
+        for settled in &mut self.trait_calls {
+            if *settled == id {
+                *settled = call;
+            }
+        }
         let made = self.finish_closure(call, env, env_ty, locals, params, Vec::new(), ret, span);
         // the closure takes the place of the function reference
         let kind = self.exprs[made as usize].kind.clone();
@@ -191,6 +202,9 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                         .collect(),
                     tail: tail.map(|t| self.expr(t)),
                 },
+                ExprKind::ConstBlock(inner) => ExprKind::ConstBlock(self.expr(inner)),
+                ExprKind::ConstBlockRef(def) => ExprKind::ConstBlockRef(def),
+                ExprKind::GenericConst(def, targs) => ExprKind::GenericConst(def, targs),
                 ExprKind::If { cond, then, els } => ExprKind::If {
                     cond: self.expr(cond),
                     then: self.expr(then),
@@ -331,4 +345,42 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
         has_proj: parent.has_proj,
         closure: Some(ClosureBody { owner: parent.def, env, captures }),
     }
+}
+
+/// Compact a `const { ... }` block into a self-contained zero-argument `Body` with `def`.
+pub(super) fn extract_const_block_body(parent: &Body, root_expr: ExprId, def: DefId, index: usize) -> Body {
+    let ret_ty = parent.expr(root_expr).ty.clone();
+    let span = parent.expr(root_expr).span;
+    if parent.locals.is_empty() {
+        // No locals exist in parent; build a minimal body with a dummy parent local only if needed.
+        let mut temp_parent = parent.clone();
+        temp_parent.locals.push(Local {
+            name: String::new(),
+            ty: Ty::Unit,
+            mutable: false,
+            span: (0, 0),
+        });
+        let mut b = extract_closure_body(
+            &temp_parent,
+            Lifted { env: 0, params: Vec::new(), captures: Vec::new(), root: root_expr, ret: ret_ty.clone(), span },
+            ret_ty,
+            index,
+        );
+        b.def = def;
+        b.name = format!("{}::const{index}", parent.name);
+        b.params.clear();
+        b.closure = None;
+        return b;
+    }
+    let mut b = extract_closure_body(
+        parent,
+        Lifted { env: 0, params: Vec::new(), captures: Vec::new(), root: root_expr, ret: ret_ty.clone(), span },
+        ret_ty,
+        index,
+    );
+    b.def = def;
+    b.name = format!("{}::const{index}", parent.name);
+    b.params.clear();
+    b.closure = None;
+    b
 }

@@ -1,12 +1,13 @@
-//! Colour tables: the colours of a finished picture looked up in a table a colourist made
-//! ([GradingTable]), as films are graded.
+//! Color lookup tables for color grading ([GradingTable]). A colorist creates the table, and the
+//! post-processing replaces each color of the image with the table's color.
 //!
-//! A table holds, for colours spread evenly over the cube of display colours, the colour
-//! each becomes; colours between are mixed from the eight around them. Colourists make
-//! them in a grading tool and keep them as `.cube` files ([parse_cube]); a game's artists
-//! often paint them as a strip of slices over a screenshot ([GradingTable::from_strip]).
-//! [Post::set_grading_table] gives one to the post-processing, which looks the picture's
-//! colours up in it after the tone map, as much as [PostSettings::graded] says.
+//! A table holds a new color for each point of an even grid over the cube of display colors. Colors
+//! between the points are interpolated from the eight points around them.
+//!
+//! Colorists create tables in grading tools and save them as `.cube` files ([parse_cube]). Artists
+//! of games often paint them as a strip of slices over a screenshot ([GradingTable::from_strip]).
+//! [Post::set_grading_table] sets the table of the post-processing. It is applied after tone
+//! mapping with the strength [PostSettings::graded].
 //!
 //! ```ebe no_run
 //! # use core::fs;
@@ -26,20 +27,20 @@ use core::math3d::Vec3;
 use ebegine::gpu::{Format, Gpu, Texture, TextureDesc};
 use ebegine::render;
 
-/// The most texels to a side a [GradingTable] has.
+/// The maximum size of a [GradingTable] per side.
 pub const MOST_TABLE_SIZE: u32 = 64;
 
-/// A table of colours: for each of `size` x `size` x `size` display colours spread evenly
-/// from black to white, red fastest, then green, then blue, the colour it becomes.
+/// A color lookup table with a color for each of `size` x `size` x `size` display colors. These are
+/// spread evenly from black to white. Red changes fastest, then green, then blue.
 pub struct GradingTable {
-    /// How many colours to a side, 2 to [MOST_TABLE_SIZE].
+    /// The number of colors per side, 2 to [MOST_TABLE_SIZE].
     pub size: u32,
-    /// The colours, `size` cubed of them, each part from 0 to 1.
+    /// The `size` x `size` x `size` colors, with each component from 0 to 1.
     pub colors: Vec<Vec3>,
 }
 
 impl GradingTable {
-    /// The table that leaves every colour as it is, of `size` colours to a side.
+    /// Returns a table with `size` colors per side that does not change any color.
     pub fn identity(size: u32) -> GradingTable {
         let n = size.clamp(2, MOST_TABLE_SIZE);
         let step = 1.0 / (n - 1) as f32;
@@ -54,10 +55,12 @@ impl GradingTable {
         GradingTable { size: n, colors }
     }
 
-    /// The table painted as a strip: `size` squares of `size` by `size` texels side by
-    /// side, the first for no blue and the last for all of it, red growing to the right
-    /// within each and green downwards, as the strips of 256 by 16 that many tools paint.
-    /// `rgba` is the strip's bytes, four a texel, rows from the top.
+    /// Creates a table from an image of a strip, such as the 256 by 16 strips that many tools use.
+    ///
+    /// The strip has `size` squares of `size` by `size` texels side by side. Blue increases from 0
+    /// in the first square to its maximum in the last one. Within each square, red increases to the
+    /// right and green downward. `rgba` holds the bytes of the image, four per texel, with rows
+    /// from the top.
     pub fn from_strip(width: u32, height: u32, rgba: [u8]) -> Result<GradingTable, String> {
         let n = height;
         if n < 2 || n > MOST_TABLE_SIZE || width != n * n {
@@ -84,8 +87,8 @@ impl GradingTable {
         self.colors[((b * n + g) * n + r) as usize]
     }
 
-    /// What `color` (each part from 0 to 1) becomes: mixed from the eight colours of the
-    /// table around it.
+    /// Returns the new color for `color`, whose components are from 0 to 1. It is interpolated from
+    /// the eight nearest colors of the table.
     pub fn look_up(&self, color: Vec3) -> Vec3 {
         let last = (self.size - 1) as f32;
         let at = Vec3::new(color.x.clamp(0.0, 1.0), color.y.clamp(0.0, 1.0), color.z.clamp(0.0, 1.0)) * last;
@@ -134,10 +137,6 @@ fn cube_numbers(words: [str], count: usize, line: usize) -> Result<Vec<f32>, Str
     Ok(out)
 }
 
-/// The table of a `.cube` file, as Resolve, Photoshop and the other grading tools write
-/// them: `LUT_3D_SIZE n`, then n cubed lines of red, green and blue, red fastest;
-/// `TITLE`, `DOMAIN_MIN` and `DOMAIN_MAX` where they are, and `#` before what is not
-/// read. A table over other colours than 0 to 1 is made one over 0 to 1. Tables of one
 // whether `word` starts with a capital letter, as the words of a .cube header do
 fn starts_upper(word: str) -> bool {
     match word.chars().next() {
@@ -146,7 +145,12 @@ fn starts_upper(word: str) -> bool {
     }
 }
 
-/// dimension (`LUT_1D_SIZE`) are not taken.
+/// Parses the text of a `.cube` file, as Resolve, Photoshop and other grading tools write them.
+///
+/// The file contains `LUT_3D_SIZE n`, followed by n x n x n lines with red, green and blue, where
+/// red changes fastest. `TITLE`, `DOMAIN_MIN` and `DOMAIN_MAX` are optional, and `#` starts a
+/// comment. A table for a range of colors other than 0 to 1 is resampled to 0 to 1. Returns an
+/// error for one-dimensional tables (`LUT_1D_SIZE`).
 pub fn parse_cube(text: str) -> Result<GradingTable, String> {
     let mut size = 0u32;
     let (mut low, mut high) = (Vec3::ZERO, Vec3::ONE);
@@ -210,8 +214,9 @@ fn push_color(out: &mut Vec<u8>, c: Vec3) {
     }
 }
 
-/// The texture `table` is looked up in: a block of `size` cubed texels where `volume`,
-/// else its slices of blue side by side in one image `size` squared wide.
+/// Creates the texture of `table`. With `volume`, it is a 3D texture of `size` x `size` x `size`
+/// texels. Otherwise, it is a 2D texture with the slices of blue side by side, `size` x `size`
+/// texels wide.
 pub fn table_texture(gpu: &Gpu, table: &GradingTable, volume: bool) -> Texture {
     let n = table.size;
     if volume {

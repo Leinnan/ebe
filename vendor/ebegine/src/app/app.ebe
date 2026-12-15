@@ -1,11 +1,24 @@
-//! The window, the frame loop and the screen.
+//! The window, the frame loop and the screen that a game draws to.
+//!
+//! Start with these items:
+//!
+//! - [App]: owns the window, the GPU device and the event queue. [App::new] opens the
+//!   window described by an [AppDesc].
+//! - [App::frame]: reads the system's events, measures the time since the last frame, and
+//!   returns the [Frame] to draw. It returns `None` when the window was closed or
+//!   [App::quit] was called.
+//! - [Frame]: the command encoder for the frame's render passes ([Frame::encoder]) and the
+//!   texture view of the screen ([Frame::view]).
+//! - [App::finish]: submits the frame's render passes and presents the frame.
+//! - [ebegine::app::web]: functions for a game that runs in a browser page, such as
+//!   fullscreen and saves.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec4;
 //! # use ebegine::gpu::{ColorAttachment, PassDesc};
 //! # let sky = Vec4::new(0.45, 0.65, 0.9, 1.0);
 //! let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
-//! // .. make pipelines for app.format() with app.gpu() ..
+//! // .. create pipelines for app.format() with app.gpu() ..
 //! loop {
 //!     let frame = match app.frame() {
 //!         Some(frame) => frame,
@@ -19,17 +32,24 @@
 //! }
 //! ```
 //!
-//! [App::frame] reads the system's events, measures the time since the last frame and gives
-//! the [Frame] to draw: an encoder for its passes and the view of the screen. [App::finish]
-//! submits the passes and shows the frame. The loop ends when the window is closed or
-//! [App::quit] is called. In a browser the same loop runs on the page's canvas, and
-//! `finish` gives the page its turn.
+//! In a browser the same loop runs on the page's canvas, and `finish` returns control to
+//! the page until the next frame.
 //!
-//! A frame always has something to draw to. When the window is hidden, covered or
-//! minimised, the system gives no texture of the window, and the frame draws to a texture
-//! of the app's own that nobody sees, so that the game goes on as before. The same texture
-//! is what an app without a window ([AppDesc::headless]) draws every frame to and what a
-//! screenshot is read from ([App::screenshot], [App::captured]).
+//! # Frames that are not on the screen
+//!
+//! A frame always has a texture to draw to. When the window is hidden, covered or
+//! minimized, the system provides no texture for the window. The frame then draws to an
+//! offscreen texture that the app owns, so the game keeps running. An app without a window
+//! ([AppDesc::headless]) draws every frame to the same texture, and screenshots are read
+//! from it ([App::screenshot], [App::captured]).
+//!
+//! # Other parts
+//!
+//! - Displays and their modes ([displays], [DisplayInfo]), fullscreen modes
+//!   ([FullscreenMode]) and cursors ([Cursor]).
+//! - Extra windows for tools ([App::open_window], [SecondaryWindow]).
+//! - On phones: the safe area that no notch or system bar covers ([App::safe_area]), and
+//!   the app being suspended and resumed ([App::suspending], [App::resumed]).
 
 use ebegine::gpu;
 use ebegine::app::web;
@@ -39,10 +59,20 @@ use core::io;
 use core::math3d::Vec2;
 use gfx_core::Image;
 use sdl3;
-use sdl3::{Accessibility, Event, Haptic, ScreenEdges, Window};
+use sdl3::{Event, Window};
+
+/// Haptic impact feedback strength, re-exported from SDL3.
+pub type Haptic = sdl3::Haptic;
+
+/// System accessibility settings, re-exported from SDL3.
+pub type Accessibility = sdl3::Accessibility;
+
+/// System screen-edge report on iOS, re-exported from SDL3.
+pub type ScreenEdges = sdl3::ScreenEdges;
 
 /// The runtime target of an application.
 #[copy]
+#[reflect]
 pub enum Platform {
     /// Native desktop application.
     Desktop,
@@ -52,6 +82,120 @@ pub enum Platform {
     Ios,
     /// Android application.
     Android,
+}
+
+impl Platform {
+    /// Returns the runtime platform of the current build.
+    pub fn current() -> Platform {
+        platform()
+    }
+
+    /// Returns whether this platform is a mobile phone target (`Ios` or `Android`).
+    pub fn is_phone(self) -> bool {
+        match self {
+            Platform::Ios | Platform::Android => true,
+            _ => false,
+        }
+    }
+
+    /// Returns whether this platform is a native desktop target.
+    pub fn is_desktop(self) -> bool {
+        match self {
+            Platform::Desktop => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the lowercase platform name (`desktop`, `web`, `ios`, or `android`).
+    pub fn name(self) -> str {
+        match self {
+            Platform::Desktop => "desktop",
+            Platform::Web => "web",
+            Platform::Ios => "ios",
+            Platform::Android => "android",
+        }
+    }
+
+    /// Parses a lowercase platform name (`desktop`, `web`, `ios`, or `android`).
+    pub fn from_name(name: str) -> Option<Platform> {
+        if name == "desktop" {
+            Some(Platform::Desktop)
+        } else if name == "web" {
+            Some(Platform::Web)
+        } else if name == "ios" {
+            Some(Platform::Ios)
+        } else if name == "android" {
+            Some(Platform::Android)
+        } else {
+            None
+        }
+    }
+}
+
+/// Safe-area insets on each edge of the screen, in logical UI units.
+///
+/// Zero on all edges on desktop and web platforms. On phones, the insets reserve space for
+/// camera cutouts, notches, rounded corners and system gesture bars.
+#[copy]
+#[reflect]
+pub struct SafeAreaInsets {
+    /// Inset from the top edge, in logical UI units.
+    pub top: f32,
+    /// Inset from the bottom edge, in logical UI units.
+    pub bottom: f32,
+    /// Inset from the left edge, in logical UI units.
+    pub left: f32,
+    /// Inset from the right edge, in logical UI units.
+    pub right: f32,
+}
+
+impl Default for SafeAreaInsets {
+    fn default() -> SafeAreaInsets {
+        SafeAreaInsets { top: 0.0, bottom: 0.0, left: 0.0, right: 0.0 }
+    }
+}
+
+impl SafeAreaInsets {
+    /// Returns insets with all edges set to zero.
+    pub fn zero() -> SafeAreaInsets {
+        SafeAreaInsets::default()
+    }
+
+    /// Returns whether every edge inset is zero.
+    pub fn is_zero(&self) -> bool {
+        self.top == 0.0 && self.bottom == 0.0 && self.left == 0.0 && self.right == 0.0
+    }
+
+    /// Converts a safe-area pixel rectangle `(x, y, width, height)` inside a frame of
+    /// `frame_width` by `frame_height` pixels into logical UI units at `scale` pixels per unit.
+    pub fn from_pixels(safe_rect: (u32, u32, u32, u32), frame_width: u32, frame_height: u32, scale: f32) -> SafeAreaInsets {
+        let s = if scale > 0.0 { scale } else { 1.0 };
+        let (x, y, w, h) = safe_rect;
+        let right_px = frame_width.saturating_sub(x.saturating_add(w));
+        let bottom_px = frame_height.saturating_sub(y.saturating_add(h));
+        SafeAreaInsets {
+            top: y as f32 / s,
+            bottom: bottom_px as f32 / s,
+            left: x as f32 / s,
+            right: right_px as f32 / s,
+        }
+    }
+
+    /// Parses comma-separated `top,bottom,left,right` insets in logical UI units.
+    pub fn parse(text: str) -> Option<SafeAreaInsets> {
+        let parts: Vec<str> = text.split(",").collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let top = parts[0].trim().parse_float().ok()? as f32;
+        let bottom = parts[1].trim().parse_float().ok()? as f32;
+        let left = parts[2].trim().parse_float().ok()? as f32;
+        let right = parts[3].trim().parse_float().ok()? as f32;
+        if top < 0.0 || bottom < 0.0 || left < 0.0 || right < 0.0 {
+            return None;
+        }
+        Some(SafeAreaInsets { top, bottom, left, right })
+    }
 }
 
 #[cfg(arch = "wasm32")]
@@ -72,7 +216,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// What went wrong.
+    /// Returns the error's message.
     pub fn message(&self) -> str {
         match self {
             Error::Window(text) => text.as_str(),
@@ -90,39 +234,41 @@ pub struct AppDesc {
     pub width: i32,
     /// The window's height in the system's units.
     pub height: i32,
-    /// The user can resize the window.
+    /// Whether the user can resize the window.
     pub resizable: bool,
-    /// Draw every pixel of a dense screen. Without it the frame has the window's size in
-    /// units and the system scales it up.
+    /// Whether frames use every physical pixel of a high-density screen. When false, the frame has
+    /// the window's size in system units and the system scales it up.
     pub high_dpi: bool,
-    /// Frames wait for the display.
+    /// Whether frames wait for the display's refresh (vsync).
     pub vsync: bool,
-    /// The screen encodes what passes write to it, so they write linear colours. False for
-    /// a game that works in sRGB bytes throughout.
+    /// Whether the screen's texture has an sRGB format, so that the GPU encodes the linear colors
+    /// that passes write. Set it to false for a game that computes in sRGB values throughout.
     pub srgb: bool,
-    /// The most frames a second, on top of vsync; 0 for no cap. Not in a browser, which
-    /// paces frames itself.
+    /// The maximum number of frames per second, in addition to vsync, or 0 for no cap. Ignored in
+    /// a browser, which paces frames itself.
     pub fps_cap: u32,
-    /// No window: every frame draws to a texture ([App::captured] reads it). For tests and
-    /// tools.
+    /// Whether the app runs without a window. Every frame then draws to a texture that
+    /// [App::captured] reads. For tests and tools.
     pub headless: bool,
-    /// In a browser: the canvas fills the page and follows its size.
+    /// Whether the canvas fills the page and follows its size, in a browser.
     pub fill_page: bool,
-    /// The highest tier the GPU device is used at ([gpu::GpuDesc::max_tier]):
-    /// [Tier::Baseline] runs the engine as it runs on the plainest GPUs.
+    /// The highest feature tier the GPU device uses ([gpu::GpuDesc::max_tier]). [Tier::Baseline]
+    /// runs the engine as it runs on the least capable GPUs.
     pub max_tier: Tier,
-    /// A file where the GPU's pipeline cache is kept between runs, empty for none: read
-    /// before the first pipeline is made and written when the app leaves the screen, at
-    /// its end and now and then while it runs ([App::save_pipeline_cache]). Where the GPU
-    /// keeps such a cache (Vulkan: Android, Linux, Windows) the driver then does not
-    /// compile every shader again at each start, which on a phone is seconds. Put it where
-    /// the program keeps its own files: [sdl3::pref_path].
+    /// The file that keeps the GPU's pipeline cache between runs, or an empty string for none. Put
+    /// it in the program's own directory ([sdl3::pref_path]).
+    ///
+    /// The app reads the file before it creates the first pipeline. It writes the file when the
+    /// app leaves the screen, when it ends and occasionally while it runs
+    /// ([App::save_pipeline_cache]). With Vulkan (Android, Linux, Windows) the driver then does
+    /// not compile every shader again at each start, which takes seconds on a phone.
     pub pipeline_cache: str,
-    /// The window opens covering the display, as [App::set_fullscreen] makes it, rather
-    /// than as a window that is made fullscreen after. On Android this is the usual phone
-    /// game: SDL's switch to or from it waits until the system resized the window, up to
-    /// half a second, and a window drawn edge to edge never resizes, so a window opened as
-    /// a plain one waits that long at its start.
+    /// Whether the window opens in fullscreen, as with [App::set_fullscreen], instead of switching
+    /// to it later.
+    ///
+    /// Set it for an Android game. There, SDL's switch to or from fullscreen waits up to half a
+    /// second for the system to resize the window. A window drawn edge to edge never resizes, so a
+    /// window that opens as a normal one waits that long at the start.
     pub fullscreen: bool,
     /// Open the window without OS title bar or border.
     pub borderless: bool,
@@ -130,15 +276,21 @@ pub struct AppDesc {
     pub min_size: Option<(i32, i32)>,
     /// Prevent the OS screensaver / display sleep while the game runs.
     pub disable_screensaver: bool,
-    /// Milliseconds to sleep each frame when the window does not have focus (0 for no
-    /// throttling; MonoGame `InactiveSleepTime` parity).
+    /// The number of milliseconds to sleep each frame while the window does not have focus, or 0
+    /// for no throttling. It corresponds to MonoGame's `InactiveSleepTime`.
     pub inactive_sleep_ms: u32,
     /// Optional display id from [displays] to open the window on.
     pub display: Option<u32>,
+    /// Intercept Android's system Back button as `input::KEY_BACK` instead of closing the app.
+    pub trap_back_button: bool,
+    /// Optional override for [App::display_scale], in pixels per logical UI unit.
+    pub override_scale: Option<f32>,
+    /// Optional override for [App::safe_area_insets], in logical UI units.
+    pub override_safe_area: Option<SafeAreaInsets>,
 }
 
 impl AppDesc {
-    /// A resizable window that draws every pixel, with vsync and an sRGB screen.
+    /// Describes a resizable, high-density window with vsync and an sRGB screen.
     pub fn new(title: str, width: i32, height: i32) -> AppDesc {
         AppDesc {
             title,
@@ -159,19 +311,23 @@ impl AppDesc {
             disable_screensaver: false,
             inactive_sleep_ms: 0,
             display: None,
+            trap_back_button: false,
+            override_scale: None,
+            override_safe_area: None,
         }
     }
 
-    /// No window: frames of `width` by `height` pixels drawn to a texture.
+    /// Describes an app without a window, whose frames of `width` by `height` pixels are drawn to
+    /// a texture.
     pub fn headless(width: i32, height: i32) -> AppDesc {
         AppDesc { headless: true, ..AppDesc::new("", width, height) }
     }
 }
 
-/// One frame: where its passes are recorded and what they draw to.
+/// One frame: the encoder that records its passes and the texture view they draw to.
 pub struct Frame {
-    /// Seconds since the frame before, at most a quarter of a second (a pause, a debugger
-    /// or a hidden tab does not become one huge step).
+    /// Seconds since the previous frame, at most a quarter of a second, so that a pause, a
+    /// debugger or a hidden tab does not cause one huge step.
     pub dt: f32,
     /// Seconds since the app started.
     pub time: f64,
@@ -186,13 +342,14 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Where the frame's passes are recorded. [App::finish] submits it.
+    /// Returns the command encoder that records the frame's passes. [App::finish] submits it.
     pub fn encoder(&self) -> &Encoder {
         &self.encoder
     }
 
-    /// What the last pass of the frame draws to: the window, or the app's own texture when
-    /// there is no window to draw to. Its format is [App::format].
+    /// Returns the texture view that the last pass of the frame draws to. It shows the window, or
+    /// the app's offscreen texture when the window has no texture for this frame. Its format is
+    /// [App::format].
     pub fn view(&self) -> &TextureView {
         match &self.screen {
             Some(frame) => frame.view(),
@@ -213,54 +370,57 @@ impl Frame {
         self.height
     }
 
-    /// The width over the height, for a projection.
+    /// Returns the frame's width divided by its height, for a projection matrix.
     pub fn aspect(&self) -> f32 {
         self.width as f32 / self.height as f32
     }
 
-    /// Whether the frame will be seen: false when it draws to the app's own texture.
+    /// Returns whether the frame is drawn to the window. False when it is drawn to the app's
+    /// offscreen texture.
     pub fn on_screen(&self) -> bool {
         self.screen.is_some()
     }
 }
 
-/// The program's window, its GPU and its frame loop. One a program, on its main thread.
+/// The program's window, its GPU device and its frame loop. A program has one `App`, on its main
+/// thread.
 pub struct App {
     window: Option<Window>,
     device: Gpu,
     screen: Option<Screen>,
-    /// What frames draw to when there is no texture of the window.
+    /// The texture that frames draw to when the window provides none.
     offscreen: Option<Texture>,
     format: Format,
     events: Vec<Event>,
     raw: Vec<sdl3::sys::SDL_Event>,
     running: bool,
     started: u64,
-    /// When the frame before began, in SDL's nanoseconds; 0 before the first.
+    /// When the previous frame began, in SDL's nanoseconds; 0 before the first.
     last: u64,
     number: u64,
     fps_cap: u32,
-    /// What the display is asked for, in frames a second; 0 for nothing.
+    /// The frame rate requested from the display, in frames per second, or 0 for no request.
     display_rate: f32,
     fps: f32,
     size: (u32, u32),
-    /// Where the next frame is saved, when a screenshot was asked for.
+    /// The path to save the next frame to, when a screenshot was requested.
     shot: Option<String>,
-    /// The next frame draws to the app's texture.
+    /// Whether the next frame draws to the app's offscreen texture.
     capture: bool,
-    /// The pointer is hidden and only its movement told.
+    /// Whether the pointer is hidden and only its movement is reported.
     mouse_locked: bool,
     /// Where the pipeline cache is kept ([AppDesc::pipeline_cache]), empty for nowhere.
     cache_path: String,
-    /// How many bytes of the cache the file has, to write it only when it grew.
+    /// The size in bytes of the cache in the file. The file is written again only when the cache
+    /// has grown.
     cache_saved: usize,
-    /// The system took the program off the screen: no frame until it is back.
+    /// Whether the system took the program off the screen. No frame starts until it is back.
     suspended: bool,
     /// Whether the window currently has OS input focus.
     focused: bool,
     /// Milliseconds to sleep per frame while unfocused (0 for none).
     inactive_sleep_ms: u32,
-    /// What the system said before the frame that is being drawn: see [App::suspending],
+    /// The system notifications received since the previous frame. See [App::suspending],
     /// [App::resumed] and [App::low_memory].
     leaving: bool,
     returned: bool,
@@ -269,6 +429,8 @@ pub struct App {
     srgb: bool,
     max_tier: Tier,
     next_window_id: u32,
+    override_scale: Option<f32>,
+    override_safe_area: Option<SafeAreaInsets>,
 }
 
 #[cfg(arch = "wasm32")]
@@ -296,7 +458,7 @@ impl App {
         }
     }
 
-    /// Starts SDL, opens the window and makes the GPU device that draws to it.
+    /// Starts SDL, opens the window and creates the GPU device that draws to it.
     pub fn new(desc: &AppDesc) -> Result<App, Error> {
         let started = sdl3::ticks_ns();
         if desc.headless {
@@ -333,6 +495,8 @@ impl App {
                 srgb: desc.srgb,
                 max_tier: desc.max_tier,
                 next_window_id: 2,
+                override_scale: desc.override_scale,
+                override_safe_area: desc.override_safe_area,
             });
         }
         // fullscreen at once, not in a Space of its own with its animation
@@ -340,6 +504,9 @@ impl App {
         // an Android app waits in [App::frame] while it is off the screen, after a frame in
         // which the game is told: SDL would hold it at once, inside its reading of events
         sdl3::set_hint(sdl3::HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+        if desc.trap_back_button {
+            sdl3::set_hint(sdl3::HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+        }
         match sdl3::init(sdl3::INIT_VIDEO | sdl3::INIT_EVENTS) {
             Ok(_) => {}
             Err(why) => return Err(Error::Window(why)),
@@ -420,13 +587,17 @@ impl App {
             srgb: desc.srgb,
             max_tier: desc.max_tier,
             next_window_id: 2,
+            override_scale: desc.override_scale,
+            override_safe_area: desc.override_safe_area,
         })
     }
 
-    /// Writes the GPU's pipeline cache to [AppDesc::pipeline_cache] when it holds more than
-    /// the file does. The app does it by itself when it leaves the screen, at its end and
-    /// at a few frames while it runs; a game may call it after it made many pipelines at
-    /// once. Nothing without a file or a cache.
+    /// Writes the GPU's pipeline cache to [AppDesc::pipeline_cache] when the cache has grown since
+    /// the file was written.
+    ///
+    /// The app calls it when it leaves the screen, when it ends and at a few frames while it runs.
+    /// A game can also call it after it creates many pipelines at once. Does nothing without a
+    /// file or a cache.
     pub fn save_pipeline_cache(&mut self) {
         if self.cache_path.is_empty() {
             return;
@@ -445,31 +616,33 @@ impl App {
         }
     }
 
-    /// The GPU device: what makes textures, buffers, shaders and pipelines.
+    /// Returns the GPU device, which creates textures, buffers, shaders and pipelines.
     pub fn gpu(&self) -> &Gpu {
         &self.device
     }
 
-    /// The format of what frames draw to: what pipelines of a frame's last pass name as
-    /// their target.
+    /// Returns the texture format that frames are drawn in. A pipeline used in a frame's last pass
+    /// must have it as its target format.
     pub fn format(&self) -> Format {
         self.format
     }
 
-    /// The size of the frames in pixels, as of the last frame begun.
+    /// Returns the size of the most recent frame in pixels, as `(width, height)`.
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
 
-    /// The window; `None` for an app without one.
+    /// Returns the window, or `None` for an app without one.
     pub fn window(&self) -> Option<Window> {
         self.window
     }
 
-    /// How many pixels of the frame one of the system's units is across: 2 on most dense
-    /// screens for a window that draws every pixel, 1 otherwise, and 1 on Android, whose
-    /// units are pixels. What the system's coordinates (the mouse's) are multiplied by. For
-    /// how big to draw, see [App::display_scale].
+    /// Returns the number of frame pixels per system unit. Multiply coordinates from the system,
+    /// such as the mouse position, by it to get frame pixels.
+    ///
+    /// It is 2 on most high-density screens when the window uses every pixel
+    /// ([AppDesc::high_dpi]), and 1 otherwise. On Android it is 1, because the system's units are
+    /// pixels. To choose how large to draw, use [App::display_scale].
     pub fn scale(&self) -> f32 {
         match self.window {
             Some(window) => {
@@ -481,11 +654,17 @@ impl App {
         }
     }
 
-    /// How many pixels of the frame something a pixel big on an ordinary screen is to be
-    /// drawn across, to be as big to the eye and under a finger: 1 on an ordinary screen, 2
-    /// on most dense ones, 2 to 4 on phones, and what the user set where a system lets
-    /// text be made bigger. A UI laid out in such units multiplies by it (`Ui::set_scale`).
+    /// Returns the factor to multiply sizes by so that they look equally large on every screen,
+    /// for example for text and touch targets. Pass it to `Ui::set_scale` to scale a UI.
+    ///
+    /// It is 1 on an ordinary screen, 2 on most high-density screens and 2 to 4 on phones. It
+    /// includes the user's text size setting on systems that have one.
     pub fn display_scale(&self) -> f32 {
+        if let Some(forced) = self.override_scale {
+            if forced > 0.0 {
+                return forced;
+            }
+        }
         match self.window {
             Some(window) => {
                 let scale = window.display_scale();
@@ -495,55 +674,96 @@ impl App {
         }
     }
 
-    /// Gives the window another size, in the system's units; in a browser, the canvas.
-    /// Frames have the new size from the next one on.
+    /// Overrides [App::display_scale], or restores the platform's scale when `None`.
+    pub fn set_override_scale(&mut self, scale: Option<f32>) {
+        self.override_scale = scale.map(|s| s.clamp(0.5, 8.0));
+    }
+
+    /// Overrides [App::safe_area_insets], or restores the platform's safe area when `None`.
+    pub fn set_override_safe_area(&mut self, insets: Option<SafeAreaInsets>) {
+        self.override_safe_area = insets;
+    }
+
+    /// Returns the safe-area insets in logical UI units at `scale` pixels per unit.
+    pub fn safe_area_insets(&self, scale: f32) -> SafeAreaInsets {
+        if let Some(forced) = self.override_safe_area {
+            return forced;
+        }
+        let (width, height) = self.size;
+        SafeAreaInsets::from_pixels(self.safe_area(), width, height, scale)
+    }
+
+    /// Opens `url` in the platform's default browser or handler.
+    pub fn open_url(url: str) -> Result<(), String> {
+        sdl3::open_url(url)
+    }
+
+    /// Enables or disables the OS screensaver and display sleep at runtime.
+    pub fn set_screensaver_enabled(&mut self, enabled: bool) {
+        if self.window.is_none() {
+            return;
+        }
+        unchecked {
+            if enabled {
+                let _ = sdl3::sys::SDL_EnableScreenSaver();
+            } else {
+                let _ = sdl3::sys::SDL_DisableScreenSaver();
+            }
+        }
+    }
+
+    /// Sets the window's size in system units, or the canvas size in a browser. The next frame has
+    /// the new size.
     pub fn set_size(&mut self, width: i32, height: i32) {
         if let Some(window) = self.window {
             window.set_size(width, height);
         }
     }
 
-    /// Gives the window another title.
+    /// Sets the window's title.
     pub fn set_title(&mut self, title: str) {
         if let Some(window) = self.window {
             window.set_title(title);
         }
     }
 
-    /// The events the system sent since the frame before, in order.
+    /// The events the system sent since the previous frame, in order.
     pub fn events(&self) -> [Event] {
         self.events.as_slice()
     }
 
-    /// The same events as SDL's own structs, for code that reads what [sdl3::Event] leaves
-    /// out (touches, pens) or hands them on (ImGui's SDL backend).
+    /// Returns the same events as SDL's own structs. Use it to read events that [sdl3::Event]
+    /// leaves out (touches, pens) or to pass them to another library, such as ImGui's SDL backend.
     pub fn raw_events(&self) -> [sdl3::sys::SDL_Event] {
         self.raw.as_slice()
     }
 
-    /// True in the one frame in which the system takes the program off the screen: the
-    /// home button of a phone, another app, a call. Save now what must not be lost. No
-    /// frame comes until the program is back ([App::frame] waits for that), and the system
-    /// may end the program meanwhile without another word. Never true on a desktop.
+    /// Returns whether the system is taking the program off the screen, for example because the
+    /// user pressed the home button, switched apps or received a call. True for one frame.
+    ///
+    /// Save unsaved state in this frame. [App::frame] does not return again until the program is
+    /// back on the screen, and the system may end the program in the meantime without another
+    /// notification. Never true on a desktop.
     pub fn suspending(&self) -> bool {
         self.leaving
     }
 
-    /// True in the first frame after the program came back to the screen.
+    /// Returns whether this is the first frame after the program came back to the screen.
     pub fn resumed(&self) -> bool {
         self.returned
     }
 
-    /// True in a frame before which the system said it is short of memory, as a phone's
-    /// does before it ends programs: let go of what can be loaded again.
+    /// Returns whether the system reported low memory since the previous frame. A phone reports it
+    /// before it ends programs, so free data that can be loaded again.
     pub fn low_memory(&self) -> bool {
         self.short_of_memory
     }
 
-    /// The part of the frame nothing of the device covers: not the notch, the rounded
-    /// corners or the system's bars of a phone. `(x, y, width, height)` in the frame's
-    /// pixels; the whole frame on a desktop and for an app without a window. Keep what is
-    /// to be read or touched inside it, and let the picture fill the frame.
+    /// Returns the safe area: the part of the frame that a phone's notch, rounded corners and
+    /// system bars do not cover. The result is `(x, y, width, height)` in frame pixels.
+    ///
+    /// It is the whole frame on a desktop and for an app without a window. Keep text and controls
+    /// inside the safe area, and let the image fill the frame.
     pub fn safe_area(&self) -> (u32, u32, u32, u32) {
         let (width, height) = self.size;
         let window = match self.window {
@@ -563,22 +783,22 @@ impl App {
         (left, top, right - left, bottom - top)
     }
 
-    /// Ends the loop: the next [App::frame] gives `None`.
+    /// Ends the loop, so the next [App::frame] returns `None`.
     pub fn quit(&mut self) {
         self.running = false;
     }
 
-    /// Whether the loop goes on.
+    /// Returns whether the loop is still running.
     pub fn is_running(&self) -> bool {
         self.running
     }
 
-    /// Frames a second, smoothed over the last few.
+    /// Returns the frame rate in frames per second, smoothed over the last few frames.
     pub fn fps(&self) -> f32 {
         self.fps
     }
 
-    /// Whether frames wait for the display.
+    /// Returns whether frames wait for the display's refresh (vsync).
     pub fn vsync(&self) -> bool {
         match &self.screen {
             Some(screen) => screen.vsync(),
@@ -586,7 +806,7 @@ impl App {
         }
     }
 
-    /// Makes frames wait for the display, or not, from the next frame on.
+    /// Turns vsync on or off from the next frame on.
     pub fn set_vsync(&mut self, vsync: bool) {
         match &mut self.screen {
             Some(screen) => screen.set_vsync(vsync),
@@ -594,35 +814,39 @@ impl App {
         }
     }
 
-    /// The most frames a second, on top of vsync; 0 for no cap.
+    /// Sets the maximum number of frames per second, in addition to vsync, or 0 for no cap.
     pub fn set_fps_cap(&mut self, fps: u32) {
         self.fps_cap = fps;
     }
 
-    /// Asks the display for `fps` frames a second, 0 for whatever it likes: an Android phone
-    /// whose display does 90 or 120 is kept at 60 this way, which a cap alone
-    /// ([App::set_fps_cap]) does not do evenly. Android 11 and later; nothing elsewhere.
+    /// Requests a display refresh rate of `fps` frames per second, or 0 for no preference. It
+    /// works on Android 11 and later and does nothing on other systems.
+    ///
+    /// Use it to run a phone with a 90 Hz or 120 Hz display at an even 60 frames per second. A cap
+    /// alone ([App::set_fps_cap]) spaces the frames unevenly.
     pub fn set_display_rate(&mut self, fps: f32) {
         self.display_rate = if fps > 0.0 { fps } else { 0.0 };
     }
 
-    /// Taps the phone's motor once; nothing on a device without one. An Android app needs
-    /// the `VIBRATE` permission for it (`[metadata.android] permissions`).
+    /// Plays one haptic tap on the phone's vibration motor. Does nothing on a device without one.
+    /// An Android app needs the `VIBRATE` permission (`[metadata.android] permissions`).
     pub fn haptic(&self, strength: Haptic) {
         sdl3::haptic(strength);
     }
 
-    /// The accessibility settings of the system as they are now (Reduce Motion, bold text,
-    /// a screen reader running): `None` on a desktop and in a browser. They change while
-    /// the program runs, and asking costs a call into the system: ask about once a second,
-    /// not every frame.
+    /// Returns the system's current accessibility settings (Reduce Motion, bold text, a running
+    /// screen reader), or `None` on a desktop and in a browser.
+    ///
+    /// The settings can change while the program runs. Each call queries the system, so call it
+    /// about once per second, not every frame.
     pub fn accessibility(&self) -> Option<Accessibility> {
         sdl3::accessibility()
     }
 
-    /// What UIKit says of the window's edges: the safe area in points, the edges whose
-    /// system gestures the app puts off, whether the home indicator hides itself. `None`
-    /// off iOS. For where to draw, see [App::safe_area].
+    /// Returns UIKit's information about the window's edges, or `None` on systems other than iOS.
+    /// It holds the safe area in points, the edges whose system gestures the app defers, and
+    /// whether the home indicator hides itself. For the area to draw controls in, use
+    /// [App::safe_area].
     pub fn screen_edges(&self) -> Option<ScreenEdges> {
         match self.window {
             Some(window) => sdl3::screen_edges(window),
@@ -630,7 +854,7 @@ impl App {
         }
     }
 
-    /// Whether the window covers its display.
+    /// Returns whether the window is in fullscreen.
     pub fn is_fullscreen(&self) -> bool {
         match self.window {
             Some(window) => window.is_fullscreen(),
@@ -638,8 +862,8 @@ impl App {
         }
     }
 
-    /// Makes the window cover its display, without a border and at the desktop's
-    /// resolution, or puts it back.
+    /// Switches the window to borderless fullscreen at the desktop's resolution, or back to a
+    /// window.
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
         self.set_fullscreen_mode(if fullscreen { FullscreenMode::Borderless } else { FullscreenMode::Windowed });
     }
@@ -800,10 +1024,12 @@ impl App {
         self.mouse_locked
     }
 
-    /// Locks the pointer to the window (hides it and tells only how the mouse moves, as
-    /// far as it moves, which is what turns a camera) or frees it. In a browser the page
-    /// may lock the pointer only while a key or a button is being handled, and Escape
-    /// frees it. An app without a window only remembers what was asked.
+    /// Locks the pointer to the window, or releases it. While locked, the pointer is hidden and
+    /// only its movement is reported, without stopping at the screen's edges. Use it to rotate a
+    /// camera with the mouse.
+    ///
+    /// In a browser, the page can lock the pointer only while it handles a key or button press,
+    /// and Escape releases it. An app without a window only stores the setting.
     pub fn set_mouse_locked(&mut self, locked: bool) {
         self.mouse_locked = locked;
         if let Some(window) = self.window {
@@ -811,23 +1037,22 @@ impl App {
         }
     }
 
-    /// Saves the next frame as a PNG file. That frame is drawn to the app's texture and not
-    /// shown, which nobody notices of a single one. A failure to save is reported on the
-    /// standard error.
+    /// Saves the next frame as a PNG file at `path`. That frame is drawn to the app's offscreen
+    /// texture and is not shown in the window. Errors are printed to standard error.
     pub fn screenshot(&mut self, path: str) {
         self.shot = Some(String::from(path));
         self.capture = true;
     }
 
-    /// Has the next frame draw to the app's texture, for [App::captured] to read after it
-    /// is finished. An app without a window always draws there.
+    /// Makes the next frame draw to the app's offscreen texture, so that [App::captured] can read
+    /// it after the frame is finished. An app without a window always draws there.
     pub fn capture_next(&mut self) {
         self.capture = true;
     }
 
-    /// The last frame that was drawn to the app's texture, as an image: every frame of an
-    /// app without a window, else the one after [App::capture_next]. This waits for the
-    /// GPU.
+    /// Returns the last frame that was drawn to the app's offscreen texture, as an image. That is
+    /// the latest frame for an app without a window, and otherwise the frame after
+    /// [App::capture_next]. Waits for the GPU.
     pub fn captured(&self) -> Result<Image, Error> {
         let texture = match &self.offscreen {
             Some(texture) => texture,
@@ -893,8 +1118,8 @@ impl App {
         }
     }
 
-    /// Reads the system's events into [App::events], after those already there, and ends
-    /// the loop on a request to close.
+    /// Appends the system's pending events to [App::events], and ends the loop when one requests
+    /// to close the window or quit.
     fn pump(&mut self) {
         if self.window.is_none() {
             return;
@@ -927,9 +1152,9 @@ impl App {
         self.told();
     }
 
-    /// Takes in what the system said of the program as a whole, which a phone's does: it
-    /// leaves the screen, it is back, memory is short, it is about to be ended. SDL does
-    /// not queue these with the events: it notes them as the system says them.
+    /// Handles the system's notifications about the whole program, which phones send: it left the
+    /// screen, it is back, memory is low, or it is about to be ended. SDL does not queue these
+    /// with the other events. It records them as the system sends them.
     fn told(&mut self) {
         let said = sdl3::take_lifecycle();
         if said.terminating {
@@ -954,8 +1179,9 @@ impl App {
         }
     }
 
-    /// Waits until the program is back on the screen, or over, with its sound stopped. iOS
-    /// stops the whole program a moment after it left, and this is where it finds it again.
+    /// Stops the sound and waits until the program is back on the screen or has ended. iOS
+    /// suspends the whole program shortly after it leaves the screen, and execution continues here
+    /// afterwards.
     #[cfg(any(os = "ios", os = "android"))]
     fn wait_for_return(&mut self) {
         sdl3::pause_audio_off_screen(true);
@@ -973,7 +1199,8 @@ impl App {
     #[cfg(not(any(os = "ios", os = "android")))]
     fn wait_for_return(&mut self) {}
 
-    /// The app's own texture at the size frames have now, made anew when the size changed.
+    /// Returns the app's offscreen texture at the current frame size, and creates it again when
+    /// the size has changed.
     fn offscreen_view(&mut self) -> TextureView {
         let (width, height) = self.size;
         let fits = match &self.offscreen {
@@ -989,12 +1216,12 @@ impl App {
         }
     }
 
-    /// Begins a frame: reads the events, measures the time and gives what to draw to.
-    /// `None` when the loop has ended.
+    /// Begins a frame: reads the events, measures the elapsed time and returns the [Frame] to draw
+    /// to. Returns `None` when the loop has ended.
     ///
-    /// On a phone this is also where the program waits while it is off the screen: the
-    /// frame in which [App::suspending] is true is the last before the wait, and the first
-    /// after it has [App::resumed] true and the events of the time between.
+    /// On a phone, this call waits while the program is off the screen. [App::suspending] is true
+    /// in the last frame before the wait. [App::resumed] is true in the first frame after it,
+    /// which also has the events that arrived during the wait.
     pub fn frame(&mut self) -> Option<Frame> {
         self.events.clear();
         self.raw.clear();
@@ -1060,7 +1287,7 @@ impl App {
         Some(frame)
     }
 
-    /// Ends a frame: submits its passes and shows it.
+    /// Ends a frame: submits its passes and presents it.
     pub fn finish(&mut self, frame: Frame) {
         let Frame { dt: _, time: _, number: _, trace, encoder, screen: on_screen, offscreen, width: _, height: _ } = frame;
         self.device.submit(encoder);
@@ -1123,9 +1350,9 @@ impl App {
 const CACHE_FIRST_SAVE: u64 = 600;
 const CACHE_SAVE_EVERY: u64 = 18000;
 
-/// Gives the device the pipeline cache kept at `path`, a new one when there is none yet,
-/// and says how many bytes the file had. Nothing for an empty path or a GPU without such a
-/// cache.
+/// Loads the pipeline cache at `path` into the device, or an empty cache when the file does not
+/// exist. Returns the file's size in bytes. Does nothing for an empty path or a GPU without a
+/// pipeline cache.
 #[cfg(not(arch = "wasm32"))]
 fn load_pipeline_cache(device: &Gpu, path: str) -> usize {
     if path.is_empty() {
@@ -1143,7 +1370,7 @@ fn load_pipeline_cache(_device: &Gpu, _path: str) -> usize {
     0
 }
 
-/// Writes the cache whole or not at all: a program ended halfway leaves the old file.
+/// Writes the cache file atomically, so a program that ends halfway leaves the old file intact.
 #[cfg(not(arch = "wasm32"))]
 fn write_pipeline_cache(path: str, data: [u8]) -> Result<(), io::Error> {
     fs::write_atomic(path, data)

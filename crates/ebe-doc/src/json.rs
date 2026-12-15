@@ -78,7 +78,7 @@ pub fn render_json(docs: &Docs, options: &JsonOptions) -> (Vec<Page>, Vec<String
     let manifest = serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n";
     pages.insert(0, Page { path: "manifest.json".to_string(), contents: manifest });
     pages.push(Page { path: "symbols.json".to_string(), contents: compact(&Value::Array(symbols)) });
-    (pages, linker.take_warnings())
+    (pages, linker.take_warnings(docs))
 }
 
 /// An example of a library: its id (`ebe:raylib/example.flappy` without `ebe:`), what it

@@ -140,6 +140,14 @@ struct Builder<'a> {
     /// In a `#[track_caller]` function: the hidden parameter that holds where it was called
     /// from.
     caller: Option<LocalIdx>,
+    /// Where the source moves each local: the expression that names it. The move checker
+    /// uses it to point at the operands of one statement that move the same local twice.
+    moves: Vec<(LocalIdx, Span)>,
+    /// The variables of a `let` without a value that are not `mut`: assigned once.
+    once: Vec<LocalIdx>,
+    /// Where the source assigns to one of them: the place in the body where the statements
+    /// of the assignment begin, and the assignment's span.
+    once_assigned: Vec<OnceAssign>,
 }
 
 pub fn lower_body(hir: &hir::Body, env: &Env, source: &Source) -> (Body, Vec<Diagnostic>) {
@@ -153,6 +161,32 @@ pub fn lower_body_with_lang(
     source: &Source,
     lang: Option<&LangItems>,
 ) -> (Body, Vec<Diagnostic>) {
+    let (body, diags, _, _) = lower_body_with_moves(hir, env, source, lang);
+    (body, diags)
+}
+
+/// An assignment to a variable that can be assigned once (see
+/// [crate::analysis::analyze_with_moves]).
+pub(crate) struct OnceAssign {
+    pub local: LocalIdx,
+    pub block: BlockIdx,
+    /// How many statements of the block come before the assignment's.
+    pub stmt: usize,
+    pub span: Span,
+}
+
+/// What [lower_body_with_moves] gives: the body, what was found wrong, where the source
+/// moves each local, and the assignments to locals that may be assigned once.
+pub(crate) type LoweredWithMoves = (Body, Vec<Diagnostic>, Vec<(LocalIdx, Span)>, Vec<OnceAssign>);
+
+/// As [lower_body_with_lang], and also where the source moves each local (see
+/// [crate::analysis::analyze_with_moves]).
+pub(crate) fn lower_body_with_moves(
+    hir: &hir::Body,
+    env: &Env,
+    source: &Source,
+    lang: Option<&LangItems>,
+) -> LoweredWithMoves {
     let mut b = Builder {
         const_data: std::collections::HashSet::new(),
         env,
@@ -169,6 +203,9 @@ pub fn lower_body_with_lang(
         diags: Vec::new(),
         span: hir.span,
         caller: None,
+        moves: Vec::new(),
+        once: Vec::new(),
+        once_assigned: Vec::new(),
     };
     b.locals.push(LocalDecl { ty: hir.ret_ty.clone(), name: None, span: hir.span });
     for &param in &hir.params {
@@ -219,7 +256,7 @@ pub fn lower_body_with_lang(
         lines: source.lines(hir.span),
         c_abi: false,
     };
-    (body, b.diags)
+    (body, b.diags, b.moves, b.once_assigned)
 }
 
 impl<'a> Builder<'a> {
@@ -391,6 +428,7 @@ impl<'a> Builder<'a> {
             return Operand::Copy(place);
         }
         if place.proj.is_empty() {
+            self.moves.push((place.local, span));
             return Operand::Move(place);
         }
         let msg = if place.proj.iter().any(|p| matches!(p, Proj::Deref | Proj::Index(_))) {
@@ -717,6 +755,27 @@ impl<'a> Builder<'a> {
                 self.const_data.insert(address);
                 Place::local(address).with(Proj::Deref)
             }
+            ExprKind::ConstBlockRef(def) => {
+                let targs: Vec<Ty> = (0..self.hir.generics.len() as u32).map(Ty::Param).collect();
+                let address = self.raw_local(Ty::ptr(ty.clone()));
+                self.span = span;
+                self.assign(
+                    Place::local(address),
+                    Rvalue::Use(Operand::Const(Const::ConstBlock(*def, targs))),
+                );
+                self.const_data.insert(address);
+                Place::local(address).with(Proj::Deref)
+            }
+            ExprKind::GenericConst(def, targs) => {
+                let address = self.raw_local(Ty::ptr(ty.clone()));
+                self.span = span;
+                self.assign(
+                    Place::local(address),
+                    Rvalue::Use(Operand::Const(Const::ConstBlock(*def, targs.clone()))),
+                );
+                self.const_data.insert(address);
+                Place::local(address).with(Proj::Deref)
+            }
             ExprKind::Index { base, index } => {
                 let base_ty = self.ety(*base);
                 let p = self.place(*base);
@@ -763,11 +822,14 @@ impl<'a> Builder<'a> {
                 let op = self.operand(e);
                 self.assign(dest.clone(), Rvalue::Use(op));
             }
-            ExprKind::Local(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) | ExprKind::ConstData(_) => {
+            ExprKind::Local(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) | ExprKind::ConstData(_) | ExprKind::ConstBlockRef(_) | ExprKind::GenericConst(..) => {
                 let p = self.place(e);
                 self.span = span;
                 let op = self.consume(p, &ty, span);
                 self.assign(dest.clone(), Rvalue::Use(op));
+            }
+            ExprKind::ConstBlock(inner) => {
+                self.expr_into(*inner, dest);
             }
             ExprKind::Adt { variant, fields, .. } => {
                 let ops: Vec<Operand> = fields.iter().map(|f| self.operand(*f)).collect();
@@ -1087,6 +1149,10 @@ impl<'a> Builder<'a> {
                 let tmp = self.operand_local(*value);
                 let p = self.place(*place);
                 self.span = span;
+                if p.proj.is_empty() && self.once.contains(&p.local) {
+                    let at = self.blocks[self.cur as usize].stmts.len();
+                    self.once_assigned.push(OnceAssign { local: p.local, block: self.cur, stmt: at, span });
+                }
                 if self.droppable(&vty) {
                     self.emit_drop(p.clone());
                     self.assign(p, Rvalue::Use(Operand::Move(Place::local(tmp))));
@@ -1276,6 +1342,11 @@ impl<'a> Builder<'a> {
                     self.diags.push(Diagnostic::error(span, "internal error: a static without the core library"));
                     return;
                 };
+                if sig.const_promoted {
+                    self.span = span;
+                    self.assign(dest.clone(), Rvalue::Use(Operand::Const(Const::StaticData(*id))));
+                    return;
+                }
                 let getter = if sig.thread_local { lang.thread_local_get } else { lang.static_get };
                 self.span = span;
                 self.call(
@@ -1382,6 +1453,9 @@ impl<'a> Builder<'a> {
                 match (&p.kind, init) {
                     (PatKind::Bind { local, by_ref: None }, _) => {
                         let l = self.declare_local(*local);
+                        if init.is_none() && !self.hir.local(*local).mutable {
+                            self.once.push(l);
+                        }
                         if let Some(init) = init {
                             if short {
                                 self.scopes.push(Vec::new());
@@ -1562,6 +1636,14 @@ impl<'a> Builder<'a> {
     fn builtin(&mut self, builtin: Builtin, targ: Ty, args: &[ExprId], dest: &Place, span: Span) {
         let konst = |c: Const| Rvalue::Use(Operand::Const(c));
         match builtin {
+            Builtin::ConstAssert => {
+                let mut ops = Vec::with_capacity(args.len());
+                for a in args {
+                    ops.push(self.operand(*a));
+                }
+                self.span = span;
+                self.call(Callee::ConstAssert, ops, dest.clone(), false);
+            }
             Builtin::SizeOf => self.assign(dest.clone(), konst(Const::SizeOf(targ))),
             Builtin::DebugAssertions => self.assign(dest.clone(), konst(Const::DebugAssertions)),
             Builtin::DevelopmentBuild => self.assign(dest.clone(), konst(Const::DevelopmentBuild)),
@@ -1584,6 +1666,116 @@ impl<'a> Builder<'a> {
             Builtin::NeedsDrop => self.assign(dest.clone(), konst(Const::NeedsDrop(targ))),
             Builtin::IsCopy => self.assign(dest.clone(), konst(Const::IsCopy(targ))),
             Builtin::TypeInfo => self.assign(dest.clone(), konst(Const::TypeInfo(targ))),
+            Builtin::SchemaInfo => self.assign(dest.clone(), konst(Const::SchemaInfo(targ))),
+            Builtin::OpenApiJson => {
+                let json = match &targ {
+                    Ty::Adt(id, _) => ebe_sema::schema_check::export_api_doc(self.env, *id)
+                        .map(|doc| ebe_openapi::emit::emit_json_compact(&doc))
+                        .unwrap_or_else(|| "{}".to_string()),
+                    _ => "{}".to_string(),
+                };
+                self.assign(dest.clone(), konst(Const::Str(json)));
+            }
+            Builtin::ApiInfo => {
+                if let Ty::Adt(id, _) = targ {
+                    self.assign(dest.clone(), konst(Const::ApiInfo(id)));
+                }
+            }
+            Builtin::SchemaParse | Builtin::SchemaFromStr => {
+                // Validate `raw` against `schema_info::<T>()` via `core::schema::check_newtype::<Base>`
+                // and build `Result::Ok(T { value: raw })` or `Result::Err(err)`.
+                let base_ty = match &targ {
+                    Ty::Adt(id, _) => self
+                        .env
+                        .adt(*id)
+                        .and_then(|a| a.schema_newtype_inner().cloned())
+                        .unwrap_or(Ty::Error),
+                    _ => Ty::Error,
+                };
+                let val_local = self.raw_local(base_ty.clone());
+                if builtin == Builtin::SchemaFromStr {
+                    let s_op = self.operand(args[0]);
+                    if let Some(str_adt) = self.env.core_type("String")
+                        && let Some(from_fn) = self.env.method(str_adt, "from")
+                    {
+                        self.call(Callee::Fn(from_fn, Vec::new()), vec![s_op], Place::local(val_local), false);
+                    }
+                } else {
+                    self.expr_into(args[0], &Place::local(val_local));
+                }
+                let val_ref = self.raw_local(Ty::reference(base_ty.clone(), false));
+                self.assign(Place::local(val_ref), Rvalue::Ref(Place::local(val_local)));
+                let err_ty = self
+                    .env
+                    .schema_type("ValidationError")
+                    .map(|id| Ty::Adt(id, Vec::new()))
+                    .unwrap_or(Ty::Error);
+                let opt_ty = self
+                    .env
+                    .core_type("Option")
+                    .map(|id| Ty::Adt(id, vec![err_ty.clone()]))
+                    .unwrap_or(Ty::Error);
+                let opt_local = self.raw_local(opt_ty);
+                if let Some(check_fn) = self.env.schema_fn("check_newtype") {
+                    self.call(
+                        Callee::Fn(check_fn, vec![base_ty.clone()]),
+                        vec![
+                            Operand::Const(Const::SchemaInfo(targ.clone())),
+                            Operand::Copy(Place::local(val_ref)),
+                        ],
+                        Place::local(opt_local),
+                        false,
+                    );
+                }
+                let discr = self.raw_local(DISCR_TY);
+                self.assign(Place::local(discr), Rvalue::Discriminant(Place::local(opt_local)));
+                let res_ty = place_ty(&self.locals, dest, self.env);
+                let ok_bb = self.new_block();
+                let err_bb = self.new_block();
+                let join_bb = self.new_block();
+                // Option::Some is variant 0, Option::None is variant 1
+                self.terminate(Term::Switch {
+                    value: Operand::Copy(Place::local(discr)),
+                    cases: vec![(1, ok_bb)],
+                    default: err_bb,
+                });
+                // Ok branch: wrap val_local in newtype struct, then Result::Ok (variant 0)
+                self.start(ok_bb);
+                let wrapped = self.raw_local(targ.clone());
+                let val_op = if self.env.is_copy(&base_ty) {
+                    Operand::Copy(Place::local(val_local))
+                } else {
+                    Operand::Move(Place::local(val_local))
+                };
+                self.assign(
+                    Place::local(wrapped),
+                    Rvalue::Aggregate { ty: targ.clone(), variant: None, fields: vec![val_op] },
+                );
+                let wrap_op = if self.env.is_copy(&targ) {
+                    Operand::Copy(Place::local(wrapped))
+                } else {
+                    Operand::Move(Place::local(wrapped))
+                };
+                self.assign(
+                    dest.clone(),
+                    Rvalue::Aggregate { ty: res_ty.clone(), variant: Some(0), fields: vec![wrap_op] },
+                );
+                self.terminate(Term::Goto(join_bb));
+                // Err branch: drop rejected `val_local`, extract err from Option::Some (variant 0, field 0), wrap in Result::Err (variant 1)
+                self.start(err_bb);
+                self.emit_drop(Place::local(val_local));
+                let err_place = Place::local(opt_local).with(Proj::VariantField(0, 0));
+                self.assign(
+                    dest.clone(),
+                    Rvalue::Aggregate {
+                        ty: res_ty,
+                        variant: Some(1),
+                        fields: vec![Operand::Move(err_place)],
+                    },
+                );
+                self.terminate(Term::Goto(join_bb));
+                self.start(join_bb);
+            }
             Builtin::Null => self.assign(dest.clone(), konst(Const::Null(Ty::ptr(targ)))),
             Builtin::CallerLocation => {
                 let at = self.location();

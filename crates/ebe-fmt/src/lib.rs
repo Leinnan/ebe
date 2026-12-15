@@ -44,7 +44,7 @@ fn is_unary(tok: &Tok) -> bool {
             PREFIX_EXPR | REF_EXPR | REF_TYPE | PTR_TYPE | SELF_PARAM | LITERAL_PAT | NEVER_TYPE
         )
         // the sign of a number among the arguments of an attribute: `#[range(min = -1)]`
-        || (tok.kind == MINUS && tok.parent == ATTR)
+        || (tok.kind == MINUS && matches!(tok.parent, ATTR | SCHEMA_CONSTRAINT))
         // `impl !Sync for Cell<T> {}`
         || (tok.kind == BANG && tok.parent == IMPL)
         // `&&x` and `&&T`, a reference to a reference, which the lexer reads as one token
@@ -58,13 +58,28 @@ fn is_line_comment(tok: &Tok) -> bool {
 /// A `;` that ends a statement or item (as opposed to the one in `[T; N]`).
 fn is_stmt_semi(tok: &Tok) -> bool {
     tok.kind == SEMI
-        && matches!(tok.parent, LET_STMT | EXPR_STMT | DEFER_STMT | USE | CONST | STATIC | FN | ASSOC_TYPE)
+        && matches!(
+            tok.parent,
+            LET_STMT
+                | EXPR_STMT
+                | DEFER_STMT
+                | USE
+                | CONST
+                | STATIC
+                | FN
+                | ASSOC_TYPE
+                | TYPE_ALIAS
+                | SCHEMA_NEWTYPE
+                | OPENAPI_IMPORT
+                | API_SECURITY
+                | API_ROUTE
+        )
 }
 
 /// A `}` that ends an item.
 fn is_item_end(tok: &Tok) -> bool {
     tok.kind == R_BRACE
-        && (matches!(tok.parent, IMPL | TRAIT | EXTERN_BLOCK | VARIANT_LIST)
+        && (matches!(tok.parent, IMPL | TRAIT | EXTERN_BLOCK | VARIANT_LIST | API_DECL | API_INFO)
             || (tok.parent == BLOCK_EXPR && tok.grandparent == FN)
             || (tok.parent == FIELD_LIST && tok.grandparent == STRUCT))
 }
@@ -79,6 +94,13 @@ fn collect(root: &SyntaxNode) -> (Vec<Tok>, bool) {
                 | IMPL
                 | TRAIT
                 | ASSOC_TYPE
+                | TYPE_ALIAS
+                | SCHEMA_NEWTYPE
+                | API_DECL
+                | API_INFO
+                | API_SECURITY
+                | API_ROUTE
+                | OPENAPI_IMPORT
                 | CONST
                 | STATIC
                 | USE
@@ -213,8 +235,12 @@ pub fn format(root: &SyntaxNode) -> String {
                 partner[i] = open;
             }
     }
+    // From the innermost outwards: a group that holds one that spans lines spans them too,
+    // whether the lines are the author's or the formatter's own. Judged from the source
+    // alone, `for i in 0..3 { if i == 1 { continue; } }` had its inner block opened and its
+    // outer one left on the line, and a second run opened that.
     let mut multiline = vec![false; n];
-    for open in 0..n {
+    for open in (0..n).rev() {
         let close = partner[open];
         if !is_open(toks[open].kind) || close == usize::MAX {
             continue;
@@ -222,8 +248,10 @@ pub fn format(root: &SyntaxNode) -> String {
         let inner = &toks[open + 1..=close];
         let mut depth = 0usize;
         let mut has_stmt = false;
-        for t in &toks[open + 1..close] {
+        let mut holds_lines = false;
+        for (t, &opened) in toks[open + 1..close].iter().zip(&multiline[open + 1..close]) {
             if is_open(t.kind) {
+                holds_lines |= opened;
                 depth += 1;
             } else if is_close(t.kind) {
                 depth = depth.saturating_sub(1);
@@ -233,7 +261,8 @@ pub fn format(root: &SyntaxNode) -> String {
         }
         let spans_lines = inner.iter().any(|t| t.newlines > 0)
             || toks[open + 1..close].iter().any(is_line_comment)
-            || has_stmt;
+            || has_stmt
+            || holds_lines;
         multiline[open] = spans_lines;
         multiline[close] = spans_lines;
     }
@@ -560,6 +589,126 @@ fn f() {
             checked += 1;
         }
         assert!(checked > 100);
+    }
+
+    /// One run reaches the form a second run leaves alone, whatever lines the author used:
+    /// every shipped file is formatted with its line breaks taken out (those after a line
+    /// comment stay, which ends at one), with each second one taken out, and with a break
+    /// after every opening bracket, and the result is formatted again.
+    #[test]
+    fn sources_on_other_lines_format_to_a_fixed_point() {
+        let mut checked = 0;
+        for file in shipped_sources() {
+            let src = std::fs::read_to_string(&file).unwrap();
+            for variant in 0..3 {
+                let toks = ebe_syntax::lex(&src);
+                let mut changed = String::with_capacity(src.len());
+                let mut offset = 0;
+                let mut after_line_comment = false;
+                let mut breaks = 0;
+                for tok in &toks {
+                    let piece = &src[offset..offset + tok.len as usize];
+                    offset += tok.len as usize;
+                    if tok.kind != WHITESPACE {
+                        after_line_comment = tok.kind == COMMENT && piece.starts_with("//");
+                        changed.push_str(piece);
+                        if variant == 2 && is_open(tok.kind) {
+                            changed.push('\n');
+                        }
+                        continue;
+                    }
+                    breaks += piece.contains('\n') as usize;
+                    let keep = after_line_comment || !piece.contains('\n') || (variant == 1 && breaks % 2 == 0) || variant == 2;
+                    changed.push_str(if keep { piece } else { " " });
+                }
+                assert_eq!(significant(&src), significant(&changed), "{}", file.display());
+                let parsed = ebe_syntax::parse(&changed);
+                assert!(parsed.errors.is_empty(), "{}: {:?}", file.display(), parsed.errors);
+                let once = format(&parsed.syntax());
+                let reparsed = ebe_syntax::parse(&once);
+                assert!(reparsed.errors.is_empty(), "{}: formatting broke the syntax", file.display());
+                assert_eq!(significant(&src), significant(&once), "{}", file.display());
+                let twice = format(&reparsed.syntax());
+                if twice != once {
+                    let at = once.lines().zip(twice.lines()).position(|(a, b)| a != b).unwrap_or(0);
+                    let show = |text: &str| text.lines().skip(at.saturating_sub(3)).take(8).collect::<Vec<_>>().join("\n");
+                    panic!(
+                        "{} (variant {variant}) changes when formatted a second time, at line {}:\n{}\n--- then ---\n{}",
+                        file.display(), at + 1, show(&once), show(&twice)
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 100);
+    }
+
+    /// Blocks written on one line, inside each other: the outer ones open with the inner.
+    #[test]
+    fn nested_one_line_blocks_open_in_one_run() {
+        assert_eq!(fmt("fn main() {\n    for i in 0..3 { if i == 1 { continue; } }\n}\n"), "\
+fn main() {
+    for i in 0..3 {
+        if i == 1 {
+            continue;
+        }
+    }
+}
+");
+        assert_eq!(fmt("fn main() { while a { for i in 0..3 { if i == 1 { continue; } } } }\n"), "\
+fn main() {
+    while a {
+        for i in 0..3 {
+            if i == 1 {
+                continue;
+            }
+        }
+    }
+}
+");
+        assert_eq!(fmt("fn f(q: i32) {\n    match q { 1 => a(), 2 => { b(); }, _ => {} }\n}\n"), "\
+fn f(q: i32) {
+    match q {
+        1 => a(), 2 => {
+            b();
+        }, _ => {}
+    }
+}
+");
+        assert_eq!(fmt("fn f(q: i32) { loop { match q { 1 => if c { d(); }, _ => {} } } }\n"), "\
+fn f(q: i32) {
+    loop {
+        match q {
+            1 => if c {
+                d();
+            }, _ => {}
+        }
+    }
+}
+");
+        // a block with no statement stays on its line, and so does what is around it
+        assert_eq!(fmt("fn f() { let v = xs.map(|x| { x + 1 }); g(|| { h() }, [S { a: 1 }]) }\n"), "\
+fn f() {
+    let v = xs.map(|x| { x + 1 });
+    g(|| { h() }, [S { a: 1 }])
+}
+");
+        // a call that holds a block with statements spans lines from the first run on
+        assert_eq!(fmt("fn f() { run(1, || { a(); b() }, 2); }\n"), "\
+fn f() {
+    run(1, || {
+        a();
+        b()
+    }, 2);
+}
+");
+    }
+
+    /// The byte order mark a file may start with is not written back.
+    #[test]
+    fn a_byte_order_mark_is_dropped() {
+        assert_eq!(fmt("\u{feff}fn main(){}\r\n"), "fn main() {}\r\n");
+        assert_eq!(fmt("\u{feff}// first\nfn main() {}\n"), "// first\nfn main() {}\n");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Scoped, deduplicated asset cache with bulk unloading, background async decoding, and
-//! desktop hot-reloading (MonoGame `ContentManager` parity).
+//! hot reload on desktop systems, like MonoGame's `ContentManager`.
 //!
 //! ```ebe no_run
 //! # use ebegine::app::{App, AppDesc};
@@ -23,7 +23,8 @@ use ebegine::shader::Library;
 use gfx_core::Image;
 use gltf::Document;
 
-/// A lightweight generational handle to a cached [gpu::Texture].
+/// A generational handle to a cached [gpu::Texture]. It becomes invalid when the texture is
+/// unloaded.
 #[copy]
 pub struct TextureHandle {
     index: u32,
@@ -36,7 +37,8 @@ impl Eq for TextureHandle {
     }
 }
 
-/// A lightweight generational handle to a cached [gfx_core::Image].
+/// A generational handle to a cached [gfx_core::Image]. It becomes invalid when the image is
+/// unloaded.
 #[copy]
 pub struct ImageHandle {
     index: u32,
@@ -49,7 +51,7 @@ impl Eq for ImageHandle {
     }
 }
 
-/// A lightweight generational handle to cached raw bytes.
+/// A generational handle to cached raw bytes. It becomes invalid when the bytes are unloaded.
 #[copy]
 pub struct BytesHandle {
     index: u32,
@@ -62,7 +64,7 @@ impl Eq for BytesHandle {
     }
 }
 
-/// A lightweight generational handle to cached UTF-8 text.
+/// A generational handle to cached UTF-8 text. It becomes invalid when the text is unloaded.
 #[copy]
 pub struct TextHandle {
     index: u32,
@@ -75,7 +77,7 @@ impl Eq for TextHandle {
     }
 }
 
-/// A lightweight generational handle to a cached [PackedAtlas].
+/// A generational handle to a cached [PackedAtlas]. It becomes invalid when the atlas is unloaded.
 #[copy]
 pub struct AtlasHandle {
     index: u32,
@@ -88,7 +90,8 @@ impl Eq for AtlasHandle {
     }
 }
 
-/// A lightweight generational handle to a cached glTF [Document].
+/// A generational handle to a cached glTF [Document]. It becomes invalid when the document is
+/// unloaded.
 #[copy]
 pub struct GltfHandle {
     index: u32,
@@ -103,7 +106,7 @@ impl Eq for GltfHandle {
 
 /// Lifecycle state of an asset requested asynchronously.
 pub enum LoadState {
-    /// Decoding in the background; call [AssetCache::poll] each frame.
+    /// The asset is being decoded in the background. Call [AssetCache::poll] each frame.
     Pending,
     /// Uploaded and ready to borrow.
     Ready,
@@ -151,7 +154,7 @@ struct TextureSlot {
     failed: Option<String>,
 }
 
-/// An image decoded off the main thread, for [AssetCache::poll] to file.
+/// An image that was decoded off the main thread and that [AssetCache::poll] stores in the cache.
 struct AsyncImageResult {
     index: u32,
     gen: u32,
@@ -199,7 +202,7 @@ struct GltfSlot {
 /// A scoped, deduplicating cache over a [Source]: caches loaded assets by key, supports
 /// bulk scoped unloading ([AssetCache::unload_all]), background async decoding
 /// ([AssetCache::load_texture_async], [AssetCache::load_image_async] and [AssetCache::poll]),
-/// and desktop hot-reloading
+/// and hot reload on desktop systems
 /// ([AssetCache::watch_changes]).
 pub struct AssetCache {
     source: Source,
@@ -306,9 +309,9 @@ impl AssetCache {
         Ok(TextureHandle { index: idx, gen: self.textures[idx as usize].gen })
     }
 
-    /// Queues `name` to be read and decoded off the main thread; call [AssetCache::poll]
-    /// each frame to upload ready textures to the GPU. Duplicate requests return the same
-    /// handle.
+    /// Queues `name` to be read and decoded off the main thread, and returns its handle. Call
+    /// [AssetCache::poll] each frame to upload decoded textures to the GPU. Duplicate requests
+    /// return the same handle.
     pub fn load_texture_async(&mut self, name: str, options: &TextureOptions) -> TextureHandle {
         let key = texture_cache_key(name, options);
         if let Some(idx) = self.texture_keys.get(&key) {
@@ -353,9 +356,10 @@ impl AssetCache {
         let _ = sender.send(AsyncTextureResult { index: idx, gen, name, options: opts, payload });
     }
 
-    /// Uploads up to `max_uploads` (0 for unlimited) asynchronously decoded textures onto
-    /// `gpu`, and files every image decoded in the background ([AssetCache::load_image_async]),
-    /// which `max_uploads` does not count. Returns how many loads completed this call.
+    /// Uploads up to `max_uploads` textures that were decoded in the background to `gpu` (0 for no
+    /// limit). It also stores every decoded image ([AssetCache::load_image_async]) in the cache,
+    /// and these do not count toward `max_uploads`. Returns the number of loads completed by this
+    /// call.
     pub fn poll(&mut self, gpu: &Gpu, max_uploads: usize) -> usize {
         let images = self.poll_images();
         let mut done = 0usize;
@@ -401,8 +405,9 @@ impl AssetCache {
         done + images
     }
 
-    /// Files the images decoded in the background since the last call, without a GPU (which
-    /// [AssetCache::poll] also does). Returns how many it filed.
+    /// Stores the images decoded in the background since the last call in the cache, and returns
+    /// their number. It needs no GPU. [AssetCache::poll] does the same work, and uploads textures
+    /// too.
     pub fn poll_images(&mut self) -> usize {
         let mut done = 0usize;
         loop {
@@ -495,8 +500,8 @@ impl AssetCache {
         self.textures[i].gen += 1;
     }
 
-    /// Unloads one image from the cache, invalidating its handle: its pixels are freed, and
-    /// one still decoding in the background is dropped when it is done.
+    /// Unloads one image from the cache, which frees its pixels and invalidates its handle. An
+    /// image that is still being decoded in the background is discarded when decoding finishes.
     pub fn unload_image(&mut self, handle: ImageHandle) {
         let i = handle.index as usize;
         if i >= self.images.len() || self.images[i].gen != handle.gen {
@@ -513,9 +518,9 @@ impl AssetCache {
         self.images[i].gen += 1;
     }
 
-    /// Loads `name` as an [gfx_core::Image] in memory, or returns the cached handle. An image
-    /// still decoding in the background ([AssetCache::load_image_async]) is decoded now
-    /// under the handle it has.
+    /// Loads `name` as an [gfx_core::Image] in memory, or returns the cached handle. If the image
+    /// is still being decoded in the background ([AssetCache::load_image_async]), this call
+    /// decodes it immediately and returns the same handle.
     pub fn image(&mut self, name: str) -> Result<ImageHandle, Error> {
         let key = String::from(name);
         if let Some(idx) = self.image_keys.get(&key) {
@@ -540,11 +545,12 @@ impl AssetCache {
         Ok(ImageHandle { index: idx, gen: 1 })
     }
 
-    /// Queues `name` to be read now and decoded into an [gfx_core::Image] off the main
-    /// thread, on the workers that decode textures; [AssetCache::poll] (or
-    /// [AssetCache::poll_images]) files it, after which [AssetCache::get_image] has it.
-    /// A request for an image loaded or on its way returns the same handle. In a browser
-    /// it is decoded at once.
+    /// Reads `name` now, queues it to be decoded into an [gfx_core::Image] on a worker thread, and
+    /// returns its handle.
+    ///
+    /// [AssetCache::poll] or [AssetCache::poll_images] stores the decoded image, and
+    /// [AssetCache::get_image] then returns it. A request for an image that is loaded or being
+    /// decoded returns the same handle. In a browser the image is decoded during this call.
     ///
     /// ```ebe no_run
     /// # let mut cache = AssetCache::resources();
@@ -752,8 +758,8 @@ impl AssetCache {
         self.source.shaders(library, dir)
     }
 
-    /// Frees every asset loaded into this cache (MonoGame `ContentManager.Unload()`),
-    /// invalidating all previously handed-out handles from this scope.
+    /// Frees every asset loaded into this cache and invalidates all of its handles. It corresponds
+    /// to MonoGame's `ContentManager.Unload()`.
     pub fn unload_all(&mut self) {
         for slot in self.textures.iter_mut() {
             slot.texture = None;

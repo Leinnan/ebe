@@ -1,6 +1,6 @@
 /**
- * Build-time benchmark loader: reads the real measurement JSON files from `benchmarks/results/`
- * so the landing page and `/benchmarks/` explorer always stay faithful to `docs/benchmarks.md`.
+ * Reads the measurement files in `benchmarks/results/` at build time, so the figures on the home
+ * page and on `/benchmarks/` are the ones `docs/benchmarks.md` reports.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -74,7 +74,13 @@ export interface HeroMetric {
   unit?: string;
   label: string;
   detail: string;
-  badge: string;
+  badge?: string;
+}
+
+export interface Headline {
+  checkMs: string;
+  rebuildMs: string;
+  lines: string;
 }
 
 export interface BenchmarkBundle {
@@ -83,6 +89,7 @@ export interface BenchmarkBundle {
   scenarios: ScenarioDataset[];
   runtime: RuntimeRow[];
   heroMetrics: HeroMetric[];
+  headline: Headline;
   editorMetrics: Array<{ label: string; value: string; detail: string }>;
 }
 
@@ -164,7 +171,7 @@ export const RUNTIME_BENCHMARKS: RuntimeRow[] = [
   {
     id: 'map',
     label: 'Hash map (1M keys)',
-    detail: '1,000,000 key insertions & lookups',
+    detail: 'Inserts and looks up 1,000,000 keys',
     craneliftMs: 182.7,
     llvmMs: 57.7,
     rustMs: 55.8,
@@ -173,7 +180,7 @@ export const RUNTIME_BENCHMARKS: RuntimeRow[] = [
   {
     id: 'vec3',
     label: 'Vec3 math',
-    detail: 'Frame-style 3D vector algebra via core::math3d',
+    detail: 'Per-frame 3D vector math with core::math3d',
     craneliftMs: 1105.3,
     llvmMs: 325.6,
     rustMs: 283.0,
@@ -182,7 +189,7 @@ export const RUNTIME_BENCHMARKS: RuntimeRow[] = [
   {
     id: 'vec3a',
     label: 'Vec3A (SIMD)',
-    detail: 'Aligned SIMD-backed 3D vector kernel',
+    detail: 'The same math with 16-byte aligned SIMD vectors',
     craneliftMs: 1176.4,
     llvmMs: 329.8,
     rustMs: 282.7,
@@ -191,7 +198,7 @@ export const RUNTIME_BENCHMARKS: RuntimeRow[] = [
   {
     id: 'push',
     label: 'Vec::push (50M)',
-    detail: 'Pushing 50 million u32 values into a Vec',
+    detail: 'Pushes 50 million u32 values onto a Vec',
     craneliftMs: 323.5,
     llvmMs: 59.6,
     rustMs: 39.2,
@@ -200,7 +207,7 @@ export const RUNTIME_BENCHMARKS: RuntimeRow[] = [
   {
     id: 'physics',
     label: 'Physics loop',
-    detail: 'Fixed-step simulation over 8 rigid bodies',
+    detail: 'Fixed-step simulation of 8 rigid bodies',
     craneliftMs: 200.6,
     llvmMs: 13.0,
     rustMs: 7.0,
@@ -209,7 +216,7 @@ export const RUNTIME_BENCHMARKS: RuntimeRow[] = [
   {
     id: 'mesh',
     label: 'Terrain mesh (256²)',
-    detail: 'Procedural 256×256 vertex & index mesh generation',
+    detail: 'Generates the vertices and indices of a 256×256 grid',
     craneliftMs: 85.1,
     llvmMs: 30.1,
     rustMs: 11.1,
@@ -237,8 +244,8 @@ export function loadBenchmarks(): BenchmarkBundle {
     {
       id: 'rebuild-dev',
       label: 'Rebuild after edit',
-      shortLabel: 'Dev Rebuild',
-      subtitle: 'Change a constant inside one function, compile with debug info, and re-link.',
+      shortLabel: 'Rebuild',
+      subtitle: 'Change a constant inside one function, then compile with debug info and link.',
       ebeCommand: 'ebe build',
       cargoCommand: 'cargo build',
       sourceDate: latest.meta.date,
@@ -247,8 +254,8 @@ export function loadBenchmarks(): BenchmarkBundle {
     {
       id: 'check-edit',
       label: 'Check after edit',
-      shortLabel: 'Incremental Check',
-      subtitle: 'Parse, resolve, type-check, and move-check after editing a function body.',
+      shortLabel: 'Check',
+      subtitle: 'Parse, resolve names, type-check and move-check after editing a function body.',
       ebeCommand: 'ebe check',
       cargoCommand: 'cargo check',
       sourceDate: latest.meta.date,
@@ -257,8 +264,8 @@ export function loadBenchmarks(): BenchmarkBundle {
     {
       id: 'cold-dev',
       label: 'Cold build from scratch',
-      shortLabel: 'Cold Build',
-      subtitle: 'Fresh workspace with no prior cache, including DWARF debug info.',
+      shortLabel: 'Cold build',
+      subtitle: 'Build a fresh workspace with no cache, including DWARF debug info.',
       ebeCommand: 'ebe build',
       cargoCommand: 'cargo build',
       sourceDate: latest.meta.date,
@@ -267,8 +274,8 @@ export function loadBenchmarks(): BenchmarkBundle {
     {
       id: 'check-cold',
       label: 'Cold check from scratch',
-      shortLabel: 'Cold Check',
-      subtitle: 'Read, parse, type-check, and move-check the entire project from nothing.',
+      shortLabel: 'Cold check',
+      subtitle: 'Read, parse, type-check and move-check the whole project with no cache.',
       ebeCommand: 'ebe check',
       cargoCommand: 'cargo check',
       sourceDate: latest.meta.date,
@@ -278,7 +285,7 @@ export function loadBenchmarks(): BenchmarkBundle {
       id: 'noop-dev',
       label: 'No-op rebuild',
       shortLabel: 'Unchanged',
-      subtitle: 'Run build again with zero modified files.',
+      subtitle: 'Build again with no files changed.',
       ebeCommand: 'ebe build',
       cargoCommand: 'cargo build',
       sourceDate: latest.meta.date,
@@ -286,9 +293,9 @@ export function loadBenchmarks(): BenchmarkBundle {
     },
     {
       id: 'release-rebuild',
-      label: 'LLVM O3 release rebuild',
-      shortLabel: 'Release Rebuild',
-      subtitle: 'Incremental LLVM O3 optimised build after an edit vs cargo build --release.',
+      label: 'Release rebuild after edit',
+      shortLabel: 'Release rebuild',
+      subtitle: 'Optimized LLVM build after an edit, against cargo build --release.',
       ebeCommand: 'ebe build --release --backend llvm',
       cargoCommand: 'cargo build --release',
       sourceDate: llvmRun.meta.date,
@@ -296,9 +303,9 @@ export function loadBenchmarks(): BenchmarkBundle {
     },
     {
       id: 'release-cold',
-      label: 'LLVM O3 cold release',
-      shortLabel: 'Release Cold',
-      subtitle: 'Optimised LLVM O3 build from scratch vs cargo build --release.',
+      label: 'Cold release build',
+      shortLabel: 'Cold release',
+      subtitle: 'Optimized LLVM build with no cache, against cargo build --release.',
       ebeCommand: 'ebe build --release --backend llvm',
       cargoCommand: 'cargo build --release',
       sourceDate: llvmRun.meta.date,
@@ -309,53 +316,63 @@ export function loadBenchmarks(): BenchmarkBundle {
   const wideCheck = checkEdit.find((r) => r.project === 'gen-wide-l');
   const wideRebuild = rebuildDev.find((r) => r.project === 'gen-wide-l');
 
+  const wideLines = wideCheck ? wideCheck.lines : 234_000;
+  const linesShort = `${Math.round(wideLines / 1000)},000`;
+  const headline: Headline = {
+    checkMs: wideCheck ? formatDurationMs(wideCheck.ebeMs) : '13.3 ms',
+    rebuildMs: wideRebuild ? formatDurationMs(wideRebuild.ebeMs) : '78.4 ms',
+    lines: linesShort,
+  };
+  const runtimeRatios = RUNTIME_BENCHMARKS.map((row) => row.ratio);
+  const bestRatio = Math.min(...runtimeRatios);
+  const worstRatio = Math.max(...runtimeRatios);
+
   const heroMetrics: HeroMetric[] = [
     {
-      value: wideCheck ? formatDurationMs(wideCheck.ebeMs) : '13.3 ms',
-      label: 'Incremental check',
-      detail: '234k LOC after an edit',
-      badge: wideCheck ? `${formatSpeedup(wideCheck.speedup)} faster than cargo` : '123× faster',
+      value: headline.checkMs,
+      label: 'Check after an edit',
+      detail: `ebe check on a ${linesShort}-line project`,
+      badge: wideCheck ? `${formatSpeedup(wideCheck.speedup)} faster than cargo check` : undefined,
     },
     {
-      value: wideRebuild ? formatDurationMs(wideRebuild.ebeMs) : '78.4 ms',
-      label: 'Incremental rebuild',
-      detail: '234k LOC compiled & linked',
-      badge: wideRebuild ? `${formatSpeedup(wideRebuild.speedup)} faster than cargo` : '29.2× faster',
+      value: headline.rebuildMs,
+      label: 'Rebuild after an edit',
+      detail: `Compile and link the same project`,
+      badge: wideRebuild ? `${formatSpeedup(wideRebuild.speedup)} faster than cargo build` : undefined,
     },
     {
-      value: '48 ms',
-      label: 'Live hot-patch',
-      detail: 'ebe watch --hot in a running app',
-      badge: '100–120 ms on 168k LOC',
+      value: '100–120 ms',
+      label: 'Hot patch',
+      detail: 'Replace one function in a running 168,000-line game',
     },
     {
-      value: '1.03×',
-      label: 'LLVM O3 vs Rust',
-      detail: 'Hash map & 3D vector kernels',
-      badge: '1.03×–1.17× native speed',
+      value: `${bestRatio.toFixed(2)}×`,
+      label: 'Run time against Rust',
+      detail: 'Hash map benchmark, LLVM release build',
+      badge: `${worstRatio.toFixed(1)}× on the slowest of six benchmarks`,
     },
   ];
 
   const editorMetrics = [
     {
-      label: 'LSP hover, go-to-def & completion',
+      label: 'Hover, go to definition and completion',
       value: '0.3 ms',
-      detail: 'Warm daemon on a 168k-line game codebase (gen-game)',
+      detail: 'In a 168,000-line game, with the compiler process running',
     },
     {
-      label: 'Hover immediately after an edit',
+      label: 'Hover right after an edit',
       value: '2 ms',
-      detail: 'Unsaved buffers analysed in memory without touching disk',
+      detail: 'Unsaved files are analyzed in memory',
     },
     {
-      label: 'Find all references across project',
+      label: 'Find all references',
       value: '7 ms',
       detail: 'Across 20 packages and 240 source files',
     },
     {
-      label: 'Live hot-patch (ebe watch --hot)',
+      label: 'Hot patch with ebe watch --hot',
       value: '100–120 ms',
-      detail: 'Patches changed function slots inside a running 168k-line game',
+      detail: 'Replaces the changed functions in the running game',
     },
   ];
 
@@ -365,6 +382,7 @@ export function loadBenchmarks(): BenchmarkBundle {
     scenarios,
     runtime: RUNTIME_BENCHMARKS,
     heroMetrics,
+    headline,
     editorMetrics,
   };
   return cached;

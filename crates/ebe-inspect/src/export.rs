@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use ebe_inspect_model::{
     CallKind, CfgEdgeKind, ChangeKind, ErrorFlowGraph, ErrorFlowKind, FunctionFlow, SemanticDiff,
-    SymbolKind, TypeEdgeKind, WorkspaceGraph,
+    SymbolKind, SymbolNode, TypeEdgeKind, WorkspaceGraph,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,6 +45,56 @@ pub fn to_json(graph: &WorkspaceGraph) -> String {
     serde_json::to_string_pretty(graph).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// What a diagram of calls shows, whatever it is drawn with.
+struct CallDiagram<'a> {
+    /// The functions and methods that are not tests, and the statics that calls go through,
+    /// each with the number of its calls through closures and function pointers, which
+    /// have no arrow as what they call is not known.
+    nodes: Vec<(&'a SymbolNode, usize)>,
+    edges: Vec<DiagramEdge<'a>>,
+}
+
+/// One arrow for all the edges from one node to another.
+struct DiagramEdge<'a> {
+    from: &'a str,
+    to: &'a str,
+    /// How many places in `from` the edges are at.
+    sites: usize,
+    /// None of them is a call written in `from` that runs `to` for certain: a call through
+    /// a trait, an impl of a trait's method, a drop, a function used as a value, a static.
+    dashed: bool,
+}
+
+fn call_diagram(graph: &WorkspaceGraph) -> CallDiagram<'_> {
+    let through: HashSet<&str> = graph.call_edges.iter().filter(|e| e.kind.followed())
+        .flat_map(|e| [e.from.as_str(), e.to.as_str()])
+        .collect();
+    let nodes: Vec<&SymbolNode> = graph.symbols.iter().filter(|sym| !sym.is_test && match sym.kind {
+        SymbolKind::Fn | SymbolKind::Method | SymbolKind::ExternFn => true,
+        SymbolKind::Static => through.contains(sym.id.as_str()),
+        _ => false,
+    }).collect();
+    let declared: HashSet<&str> = nodes.iter().map(|sym| sym.id.as_str()).collect();
+    let mut indirect: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut edges: BTreeMap<(&str, &str), (usize, bool)> = BTreeMap::new();
+    for edge in &graph.call_edges {
+        if edge.kind == CallKind::ClosureOrDyn {
+            *indirect.entry(edge.from.as_str()).or_default() += 1;
+        }
+        if !edge.kind.followed() || !declared.contains(edge.from.as_str()) || !declared.contains(edge.to.as_str()) {
+            continue;
+        }
+        let certain = edge.kind.written_call() && !edge.kind.dispatched();
+        let entry = edges.entry((edge.from.as_str(), edge.to.as_str())).or_insert((0, true));
+        entry.0 += 1;
+        entry.1 &= !certain;
+    }
+    CallDiagram {
+        nodes: nodes.into_iter().map(|sym| (sym, indirect.get(sym.id.as_str()).copied().unwrap_or(0))).collect(),
+        edges: edges.into_iter().map(|((from, to), (sites, dashed))| DiagramEdge { from, to, sites, dashed }).collect(),
+    }
+}
+
 /// Mermaid diagram export (`flowchart TD` for packages/calls, `classDiagram` for types).
 pub fn to_mermaid(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
     let mut out = String::new();
@@ -78,27 +128,23 @@ pub fn to_mermaid(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
         }
         DiagramLevel::Calls => {
             out.push_str("flowchart LR\n");
-            let mut declared = HashSet::new();
-            for sym in &graph.symbols {
-                if matches!(sym.kind, SymbolKind::Fn | SymbolKind::Method | SymbolKind::ExternFn)
-                    && !sym.is_test
-                {
-                    let id = mermaid_id(&sym.id);
-                    declared.insert(sym.id.as_str());
-                    out.push_str(&format!("    {id}[\"{}\"]\n", escape_label(&sym.qualified)));
-                }
-            }
-            for edge in &graph.call_edges {
-                if !declared.contains(edge.from.as_str()) || !declared.contains(edge.to.as_str()) {
-                    continue;
-                }
-                let from = mermaid_id(&edge.from);
-                let to = mermaid_id(&edge.to);
-                let arrow = match edge.kind {
-                    CallKind::TraitDispatch | CallKind::ClosureOrDyn => "-.->",
-                    _ => "-->",
+            let diagram = call_diagram(graph);
+            for (sym, indirect) in &diagram.nodes {
+                let id = mermaid_id(&sym.id);
+                let label = match indirect {
+                    0 => sym.qualified.clone(),
+                    n => format!("{} ({n} indirect)", sym.qualified),
                 };
-                out.push_str(&format!("    {from} {arrow} {to}\n"));
+                out.push_str(&format!("    {id}[\"{}\"]\n", escape_label(&label)));
+            }
+            for edge in &diagram.edges {
+                let from = mermaid_id(edge.from);
+                let to = mermaid_id(edge.to);
+                let arrow = if edge.dashed { "-.->" } else { "-->" };
+                match edge.sites {
+                    1 => out.push_str(&format!("    {from} {arrow} {to}\n")),
+                    n => out.push_str(&format!("    {from} {arrow}|\"{n}\"| {to}\n")),
+                }
             }
         }
         DiagramLevel::Types => {
@@ -163,26 +209,37 @@ pub fn to_dot(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
             }
         }
         DiagramLevel::Calls => {
-            for sym in &graph.symbols {
-                if matches!(sym.kind, SymbolKind::Fn | SymbolKind::Method | SymbolKind::ExternFn)
-                    && !sym.is_test
-                {
-                    out.push_str(&format!(
-                        "    \"{}\" [label=\"{}\\ncc={}\"];\n",
-                        escape_label(&sym.id),
-                        escape_label(&sym.qualified),
-                        sym.cyclomatic
-                    ));
-                }
+            let diagram = call_diagram(graph);
+            for (sym, indirect) in &diagram.nodes {
+                let indirect = match indirect {
+                    0 => String::new(),
+                    n => format!("\\n{n} indirect"),
+                };
+                // a static has no complexity
+                let cc = match sym.kind {
+                    SymbolKind::Static => String::new(),
+                    _ => format!("\\ncc={}", sym.cyclomatic),
+                };
+                out.push_str(&format!(
+                    "    \"{}\" [label=\"{}{cc}{indirect}\"];\n",
+                    escape_label(&sym.id),
+                    escape_label(&sym.qualified),
+                ));
             }
-            for edge in &graph.call_edges {
-                if matches!(edge.kind, CallKind::Direct | CallKind::TraitDispatch | CallKind::ExternC) {
-                    out.push_str(&format!(
-                        "    \"{}\" -> \"{}\";\n",
-                        escape_label(&edge.from),
-                        escape_label(&edge.to)
-                    ));
+            for edge in &diagram.edges {
+                let mut attributes = Vec::new();
+                if edge.sites > 1 {
+                    attributes.push(format!("label=\"{}\"", edge.sites));
                 }
+                if edge.dashed {
+                    attributes.push("style=dashed".to_string());
+                }
+                let attributes = if attributes.is_empty() { String::new() } else { format!(" [{}]", attributes.join(" ")) };
+                out.push_str(&format!(
+                    "    \"{}\" -> \"{}\"{attributes};\n",
+                    escape_label(edge.from),
+                    escape_label(edge.to)
+                ));
             }
         }
         DiagramLevel::Types => {
@@ -326,7 +383,10 @@ pub fn error_flow_to_mermaid(graph: &ErrorFlowGraph) -> String {
         let to = mermaid_id(&edge.to);
         let label = match edge.kind {
             ErrorFlowKind::Constructs => format!("Err({}) L{}", edge.error_type, edge.line),
-            ErrorFlowKind::Propagates => format!("? ({}) L{}", edge.error_type, edge.line),
+            ErrorFlowKind::Propagates => match &edge.into {
+                Some(into) => format!("? ({} into {into}) L{}", edge.error_type, edge.line),
+                None => format!("? ({}) L{}", edge.error_type, edge.line),
+            },
             ErrorFlowKind::Handles => format!("handles L{}", edge.line),
             ErrorFlowKind::Discards => format!("discards L{}", edge.line),
             ErrorFlowKind::Unresolved => format!("unresolved L{}", edge.line),
@@ -344,7 +404,7 @@ pub fn error_flow_to_mermaid(graph: &ErrorFlowGraph) -> String {
 pub fn diff_to_markdown(diff: &SemanticDiff) -> String {
     let mut out = format!("# Semantic Diff: `{}` -> `{}`\n\n", diff.base_ref, diff.head_ref);
     out.push_str(&format!(
-        "Base commit `{}`, saved revision `{}`, scope `{:?}`. Impact follows resolved static calls in both snapshots ({} indirect or trait-dispatch sites across both snapshots).\n\n",
+        "Base commit `{}`, saved revision `{}`, scope `{:?}`. Impact follows direct calls and calls through traits, to every impl, in both snapshots ({} indirect call sites of closures and function pointers across both snapshots are not followed).\n\n",
         diff.base_commit.as_deref().unwrap_or(&diff.base_ref), diff.head_revision, diff.scope, diff.unresolved_calls
     ));
     let meaningful: Vec<_> = diff
@@ -372,14 +432,9 @@ pub fn diff_to_markdown(diff: &SemanticDiff) -> String {
 
     if !diff.review_clusters.is_empty() {
         out.push_str("## Suggested Review Order\n\n");
+        out.push_str("Priority: 1 for each changed symbol, 5 for each changed signature, 10 for each symbol that adds `unchecked` code, 15 for each new rule violation, 2 for each unchanged function that reaches the change.\n\n");
         for (i, cl) in diff.review_clusters.iter().enumerate() {
-            out.push_str(&format!(
-                "{}. **{}** — blast radius: {}, priority: {}\n",
-                i + 1,
-                cl.title,
-                cl.blast_radius_count,
-                cl.priority
-            ));
+            out.push_str(&format!("{}. **{}** — {} (priority {})\n", i + 1, cl.title, cl.reasons.join(", "), cl.priority));
             for sym in &cl.symbols {
                 out.push_str(&format!("   - `{sym}`\n"));
             }

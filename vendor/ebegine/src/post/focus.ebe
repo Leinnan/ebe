@@ -1,22 +1,26 @@
-//! What a lens does: only what is as far away as it is set to is sharp ([Focus]).
+//! Depth of field: only objects at the focus distance are sharp, as with a camera lens ([Focus]).
 //!
-//! A camera with a hole for a lens draws every point as a point. One with a lens that
-//! lets in light draws a point as a point only at the distance it is focused on; nearer
-//! or farther, the point is a circle on the film, the wider the further from that
-//! distance, the wider the lens is open and the longer it is. [circle_of] says how wide,
-//! from the numbers a photographer knows ([FocusSettings]): the distance in focus, the
-//! stop (f/2.8), and how big the film is. How long the lens is follows from the film and
-//! the view's angle, so the picture's blur is the one a camera with that view would have.
+//! A real lens focuses a point sharply only at one distance. Nearer or farther points appear as
+//! discs, called circles of confusion. A disc is larger the farther the point is from the focus
+//! distance, the wider the aperture is open, and the longer the focal length is.
 //!
-//! [Focus::blur] draws it in four passes: the scene at half its size with each texel's
-//! circle beside its light (`focus circles`); every texel there gathering the light of
-//! those around it whose circles reach it, what is behind the sharp distance and what is
-//! in front of it apart, so that neither bleeds over something sharp it is behind and
-//! what is in front spreads over what is sharp (`focus gather`); that smoothed
-//! (`focus smooth`); and the picture at its full size, sharp where the circle is under a
-//! texel and from the blurred one where it is not (`focus`).
+//! [circle_of] computes the radius of the disc from photographic values ([FocusSettings]): the
+//! focus distance, the f-number (such as f/2.8) and the height of the film. The focal length
+//! follows from the film and the field of view of the view. The blur therefore matches that of a
+//! real camera with the same field of view.
 //!
-//! It goes by the depth a prepass leaves, so it is of the High tier.
+//! [Focus::blur] draws the effect in four passes:
+//!
+//! 1. `focus circles` draws the scene at half size and stores the radius of each texel's disc.
+//! 2. `focus gather` collects, for each texel, the light of the surrounding texels whose discs
+//!    reach it. It handles the foreground and the background separately. The background does not
+//!    bleed over sharp objects in front of it, and a blurred foreground does spread over sharp
+//!    objects behind it.
+//! 3. `focus smooth` smooths the result.
+//! 4. `focus` combines the images at full size. It keeps the sharp image where the disc is smaller
+//!    than a texel, and uses the blurred one elsewhere.
+//!
+//! It reads the depth from a depth prepass, so it requires the High tier.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -51,47 +55,49 @@ use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachm
 use ebegine::render::{Error, FrameGraph, SceneTargets, View, ViewId};
 use ebegine::shader::Library;
 
-/// A lens, as [Focus::blur] draws through it.
+/// The lens settings of [Focus::blur].
 #[copy]
 pub struct FocusSettings {
-    /// How far in front of the camera what is sharp is, in the world's units (metres).
+    /// The focus distance: the distance from the camera at which objects are sharp, in world units
+    /// (meters).
     pub distance: f32,
-    /// How far the lens is open, as photographers count it: its length over its width
-    /// (f/2.8 is 2.8). Less is wider, and blurs more.
+    /// The f-number of the lens: the focal length divided by the diameter of the aperture. f/2.8 is
+    /// 2.8. A lower number is a wider aperture and blurs more.
     pub stop: f32,
-    /// How tall the film is, in the world's units: 0.024 is the 24 mm of the film most
-    /// lenses are spoken of for. Bigger blurs more, as a bigger camera does.
+    /// The height of the film, in world units. 0.024 is the 24 mm of 35 mm film, to which focal
+    /// lengths usually refer. Larger film blurs more.
     pub film: f32,
-    /// The widest a point is drawn: the radius of its circle as a part of the picture's
-    /// height. What costs time is this many texels squared.
+    /// The largest radius of a disc, as a fraction of the image's height. The cost grows with the
+    /// square of this radius in texels.
     pub most: f32,
 }
 
 impl FocusSettings {
-    /// A lens at f/2.8 before film of 24 mm, sharp `distance` in front of the camera,
-    /// no point drawn wider than a fiftieth of the picture's height to each side.
+    /// Returns the settings for a lens at f/2.8 and 24 mm high film, focused at `distance`. The
+    /// radius of the discs is at most 2% of the image's height.
     pub fn new(distance: f32) -> FocusSettings {
         FocusSettings { distance, stop: 2.8, film: 0.024, most: 0.02 }
     }
 
-    /// The lens open to f/`stop`.
+    /// Returns the settings with the f-number `stop`.
     pub fn with_stop(self, stop: f32) -> FocusSettings {
         FocusSettings { stop, ..self }
     }
 
-    /// The lens before film `film` tall.
+    /// Returns the settings with film of the height `film`.
     pub fn with_film(self, film: f32) -> FocusSettings {
         FocusSettings { film, ..self }
     }
 
-    /// No point drawn wider than `most` of the picture's height to each side.
+    /// Returns the settings with `most` as the largest radius of a disc, as a fraction of the
+    /// image's height.
     pub fn with_most(self, most: f32) -> FocusSettings {
         FocusSettings { most, ..self }
     }
 }
 
-/// How long the lens of `view` is before film `film` tall: what gives that film the
-/// view's angle. Nothing for a view without perspective.
+/// Returns the focal length at which film of the height `film` has the field of view of `view`.
+/// Returns 0 for a view without perspective.
 pub fn lens_length(view: &View, film: f32) -> f32 {
     if view.clip_from_view.w_axis.w != 0.0 {
         return 0.0;
@@ -113,10 +119,11 @@ fn far_circle(view: &View, settings: &FocusSettings) -> (f32, f32) {
     (0.5 * length * length / (settings.stop * settings.film * (sharp - length)), sharp)
 }
 
-/// The radius of the circle that a point `away` in front of the camera of `view` is drawn
-/// as through the lens of `settings`, as a part of the picture's height: less than
-/// nothing for a point nearer than what is sharp, and no more than
-/// [FocusSettings::most] either way. Nothing for a view without perspective.
+/// Returns the radius of the disc (circle of confusion) of a point at the distance `away` in front
+/// of the camera of `view`, as a fraction of the image's height.
+///
+/// The radius is negative for points nearer than the focus distance. Its absolute value is at most
+/// [FocusSettings::most]. Returns 0 for a view without perspective.
 pub fn circle_of(away: f32, view: &View, settings: &FocusSettings) -> f32 {
     let (far, sharp) = far_circle(view, settings);
     let most = settings.most.max(0.0);
@@ -142,13 +149,13 @@ struct FocusView {
     groups: Vec<FocusGroups>,
 }
 
-/// Draws a view as through a lens ([FocusSettings]): sharp at one distance, and blurred
-/// before and behind it. The pictures it works in are kept in the [FrameGraph] it is
-/// given (`focus circles`, `focus gathered`, `focus smoothed` and `focus`, and
-/// `focus 1` and so on for the other views).
+/// Draws a view with depth of field ([FocusSettings]): sharp at the focus distance, and blurred in
+/// front of it and behind it. The [FrameGraph] stores its textures (`focus circles`,
+/// `focus gathered`, `focus smoothed` and `focus` for the main view, `focus 1` and so on for the
+/// others).
 ///
-/// It needs the depth a prepass leaves, so on a device of the Baseline tier, and for a
-/// view of several samples a texel, [Focus::blur] gives the light back as it is.
+/// It needs the depth from a depth prepass. On a device of the Baseline tier, and for a view with
+/// several samples per texel, [Focus::blur] returns the light unchanged.
 pub struct Focus {
     sharp_layout: BindLayout,
     soft_layout: BindLayout,
@@ -181,8 +188,8 @@ fn focus_name(name: str, id: ViewId) -> String {
 }
 
 impl Focus {
-    /// What blurs, whose shader is put together in `library`, which gets the module
-    /// `post_focus`.
+    /// Creates a depth of field effect. It composes its shader in `library`, to which it adds the
+    /// module `post_focus`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Focus, Error> {
         let sharp_layout = gpu.bind_layout("focus circles", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float), LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Depth)].as_slice());
         let soft_layout = gpu.bind_layout("focus gather", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::texture(3, 4)].as_slice());
@@ -211,22 +218,23 @@ impl Focus {
         Ok(Focus { sharp_layout, soft_layout, whole_layout, circles, gather, smooth, whole, linear: gpu.sampler(&SamplerDesc::linear()), views: Vec::new() })
     }
 
-    /// Whether [Focus::blur] would blur `scene` as `view` saw it through the lens of
-    /// `settings`, and not give its light back: it was drawn after a prepass, the view
-    /// has perspective, and the lens blurs at all.
+    /// Returns whether [Focus::blur] would blur `scene`, instead of returning its light unchanged.
+    /// The scene must have been drawn after a depth prepass, `view` must have perspective, and the
+    /// lens of `settings` must produce a blur.
     pub fn blurs(scene: &SceneTargets, view: &View, settings: &FocusSettings) -> bool {
         scene.motion.is_some() && settings.most > 0.0 && far_circle(view, settings).0 > 0.0
     }
 
-    /// Blurs `light`, the light of the view `id` this frame, by how far what each texel
-    /// shows is from the distance that is sharp, in four passes on `encoder` (`focus
-    /// circles`, `focus gather`, `focus smooth`, `focus`), and gives the result: light as
-    /// half floats of the size of `light`, for the post-processing to take in its place.
-    /// `scene` is what [Renderer::render_view] drew the view into and `view` what it saw;
-    /// `light` is `scene.color` or what [Taa::resolve] made of it. Once a frame for each
-    /// view.
+    /// Blurs `light`, the linear color of the view `id` in this frame, according to the distance of
+    /// each texel from the focus distance, and returns the result.
     ///
-    /// Where there is nothing to go by ([Focus::blurs]), `light` comes back.
+    /// `scene` is the result of [Renderer::render_view] for `view`. `light` is `scene.color`, or
+    /// the result of [Taa::resolve] for it. The returned image has the size of `light` and the
+    /// format [Format::Rgba16Float]. Pass it to the post-processing in place of `light`. The four
+    /// passes on `encoder` are `focus circles`, `focus gather`, `focus smooth` and `focus`. Call it
+    /// once per frame and view.
+    ///
+    /// Returns `light` itself if [Focus::blurs] is false.
     pub fn blur(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, scene: &SceneTargets, view: &View, settings: &FocusSettings) -> Texture {
         if !Focus::blurs(scene, view, settings) {
             return light.clone();
@@ -319,7 +327,7 @@ impl Focus {
     }
 }
 
-/// The module `post_focus`: a picture as a lens draws it, sharp at one distance.
+/// The module `post_focus`, which draws an image with depth of field.
 pub const FOCUS_WGSL: str = "
 // What blurring by distance goes by.
 struct Focus {

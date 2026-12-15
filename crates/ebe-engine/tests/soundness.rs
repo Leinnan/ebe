@@ -199,6 +199,99 @@ fn main() {
     assert_contains(&out, ":5: Error: calling unchecked function `extend_copy`");
 }
 
+#[test]
+fn a_value_cannot_be_moved_twice_in_one_statement() {
+    let out = errors(
+        r#"
+struct D { id: i32, name: String }
+struct Pair { a: D, b: D }
+enum E { Two(D, D) }
+fn make(id: i32) -> D { D { id, name: String::new() } }
+fn take2(_a: D, _b: D) {}
+fn take_id(_a: D, id: i32) -> i32 { id }
+fn dupe<T>(t: T) -> (T, T) { (t, t) }
+
+fn main() {
+    let a = make(1);
+    take2(a, a);
+    let b = make(2);
+    let _t = (b, b);
+    let c = make(3);
+    let _p = Pair { a: c, b: c };
+    let d = make(4);
+    let _e = E::Two(d, d);
+    let e = make(5);
+    let _arr = [e, e];
+    let f = make(6);
+    let other = make(7);
+    let _three = [f, other, f];
+    let g = [make(8)];
+    let _nested = [g, g];
+    let h = make(9);
+    let _id = take_id(h, h.id);
+    let call = |x: D, y: D| x.id + y.id;
+    let i = make(10);
+    let _sum = call(i, i);
+    let _pair = dupe(String::new());
+}
+"#,
+    );
+    for (line, name) in [(8, "t"), (12, "a"), (14, "b"), (16, "c"), (18, "d"), (20, "e"), (23, "f"), (25, "g"), (27, "h"), (30, "i")] {
+        assert_contains(
+            &out,
+            &format!(
+                "src/main.ebe:{line}: Error: use of moved value `{name}`\n\
+                 \x20 note at line {line}: the value was moved here\n"
+            ),
+        );
+    }
+    assert_eq!(out.matches("Error").count(), 10, "{out}");
+}
+
+#[test]
+fn copies_and_single_moves_in_one_statement_are_accepted() {
+    let out = common::run(
+        r#"
+#[copy]
+struct C { id: i32 }
+struct D { id: i32, name: String }
+struct Pair<T> { a: T, b: T }
+enum E<T> { Two(T, T) }
+fn make(id: i32) -> D { D { id, name: String::new() } }
+fn take2<T>(_a: T, _b: T) {}
+fn first(a: D, _b: D) -> D { a }
+fn take_id(_a: D, id: i32) -> i32 { id }
+
+fn main() {
+    let c = C { id: 1 };
+    take2(c, c);
+    let _t = (c, c);
+    let _p = Pair { a: c, b: c };
+    let _e = E::Two(c, c);
+    let _arr = [c, c, c];
+    let mut d = make(1);
+    let other = make(2);
+    d = first(d, other);
+    let d2 = make(3);
+    let both = (d, d2);
+    let e = make(4);
+    // the read comes before the move
+    let id = take_id(e, 7) + both.0.id + both.1.id;
+    let s = String::from("abc");
+    let with_len = (s.len(), s);
+    let mut i = 0;
+    while i < 2 {
+        let each = make(i);
+        take2(each, make(9));
+        i += 1;
+    }
+    println("{} {} {}", id, with_len.0, with_len.1);
+}
+"#,
+    );
+    assert_eq!(out.stdout, "11 3 abc\n");
+}
+
 // --- compiler crashes and hangs ---------------------------------------------------------------
 
 #[test]
@@ -218,6 +311,126 @@ fn main() {}
     assert_contains(&out, ":2: Error: type `Node` contains itself by value");
     assert_contains(&out, ":5: Error: type `Tree` contains itself by value");
     assert_eq!(out.matches("Error").count(), 2, "{out}");
+}
+
+/// Run `work`, and end the whole test program if it has not finished in time: a compiler
+/// that loops on these programs takes gigabytes of memory every few seconds.
+fn within<T: Send + 'static>(seconds: u64, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(work());
+    });
+    match wait.recv_timeout(std::time::Duration::from_secs(seconds)) {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the compiler panicked"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("the compiler did not finish in {seconds} seconds: stopping the tests");
+            std::process::abort();
+        }
+    }
+}
+
+#[test]
+fn a_type_holding_itself_with_a_larger_type_argument_is_rejected() {
+    const MESSAGE: &str = "holds itself with a larger type argument each time";
+    let out = within(60, || {
+        errors(
+            r#"
+enum L<T> { N(T, Box<L<Vec<T>>>), E }
+
+fn main() {
+    let l: L<i32> = L::E;
+    match l {
+        L::E => println("e"),
+        L::N(_, _) => println("n"),
+    }
+}
+"#,
+        )
+    });
+    assert_contains(&out, &format!("src/main.ebe:2: Error: type `L` {MESSAGE}, in variant `N`"));
+    assert_eq!(out.matches("Error").count(), 1, "{out}");
+
+    let out = within(60, || {
+        errors(
+            r#"
+struct S<T> { v: T, next: Option<Box<S<Option<T>>>> }
+
+fn main() {
+    let s = S { v: 1, next: None };
+    println("{}", s.v);
+}
+"#,
+        )
+    });
+    assert_contains(&out, &format!("src/main.ebe:2: Error: type `S` {MESSAGE}, in field `next`"));
+    assert_eq!(out.matches("Error").count(), 1, "{out}");
+
+    let out = within(60, || {
+        errors(
+            r#"
+struct S<T> { v: T, next: Vec<S<(T, T)>> }
+
+fn main() {
+    let s = S { v: 1, next: Vec::new() };
+    println("{}", s.v);
+}
+"#,
+        )
+    });
+    assert_contains(&out, &format!("src/main.ebe:2: Error: type `S` {MESSAGE}, in field `next`"));
+    assert_eq!(out.matches("Error").count(), 1, "{out}");
+
+    // through another type: the step that wraps the parameter is the one reported
+    let out = within(60, || {
+        errors(
+            r#"
+struct A<T> { b: Option<Box<B<T>>>, v: T }
+struct B<T> { a: Vec<A<Option<T>>> }
+
+fn main() {
+    let a: A<i32> = A { b: None, v: 1 };
+    println("{}", a.v);
+}
+"#,
+        )
+    });
+    assert_contains(&out, &format!("src/main.ebe:3: Error: type `B` {MESSAGE}, in field `a`"));
+    assert_eq!(out.matches("Error").count(), 1, "{out}");
+}
+
+#[test]
+fn types_that_hold_themselves_with_the_same_arguments_are_accepted() {
+    let out = within(120, || {
+        common::run(
+            r#"
+enum List<T> { End, Node(T, Box<List<T>>) }
+struct A<T> { b: Option<Box<B<T>>>, v: T }
+struct B<T> { a: Vec<A<T>> }
+// the parameters change places, and no argument grows
+struct Two<X, Y> { x: X, y: Y, flip: Option<Box<Two<Y, X>>> }
+// other types may be given larger arguments, and a function is not a part of the value
+struct Tree<T> { kids: Vec<Tree<T>>, wrapped: Vec<Option<T>>, visit: fn(Tree<Vec<T>>) -> usize }
+
+fn count(t: Tree<Vec<i32>>) -> usize { t.kids.len() + t.wrapped.len() }
+fn deeper(_t: Tree<Vec<Vec<i32>>>) -> usize { 0 }
+
+fn main() {
+    let list = List::Node(1, Box::new(List::Node(2, Box::new(List::End))));
+    let a: A<i32> = A { b: Some(Box::new(B { a: Vec::new() })), v: 3 };
+    let two = Two { x: 4, y: "five", flip: Some(Box::new(Two { x: "six", y: 7, flip: None })) };
+    let tree: Tree<i32> = Tree { kids: Vec::new(), wrapped: Vec::new(), visit: count };
+    let inner: Tree<Vec<i32>> = Tree { kids: Vec::new(), wrapped: Vec::new(), visit: deeper };
+    let first = match list {
+        List::Node(v, _) => v,
+        List::End => 0,
+    };
+    println("{} {} {} {} {}", first, a.v, two.x, two.y, (tree.visit)(inner));
+}
+"#,
+        )
+    });
+    assert_eq!(out.stdout, "1 3 4 five 0\n");
 }
 
 #[test]

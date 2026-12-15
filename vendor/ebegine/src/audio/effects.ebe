@@ -2,7 +2,7 @@
 // filter and a limiter. Each works on interleaved floats, so a game can run them on
 // samples of its own too.
 
-/// Freeverb's numbers, from Jezar's public domain original.
+/// The Freeverb constants, from Jezar's public domain original.
 const COMBS: usize = 8;
 const ALLPASSES: usize = 4;
 const FIXED_GAIN: f32 = 0.015;
@@ -15,46 +15,49 @@ const STEREO_SPREAD: usize = 23;
 const COMB_TUNING: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
 const ALLPASS_TUNING: [usize; 4] = [556, 441, 341, 225];
 
-/// The most channels a filter keeps a state for; channels past these pass through.
+/// The maximum number of channels that a filter processes. Further channels pass through
+/// unchanged.
 pub const MAX_CHANNELS: usize = 8;
 
-/// How a [Freeverb] sounds: the size of the room, how dark its walls are, how wide it is
-/// and how much of the reverberation and of the sound going in come out.
+/// The settings of a [Freeverb]: the room's size and damping, the stereo width, and the levels of
+/// the wet and dry signals.
 #[copy]
 #[reflect]
 pub struct Reverb {
-    /// From 0 (a cupboard) to 1 (a cathedral): how long the tail rings.
+    /// The room size from 0 (a cupboard) to 1 (a cathedral), which sets the length of the reverb
+    /// tail.
     pub room_size: f32,
-    /// From 0 to 1: how much the walls swallow the highs. Higher is darker.
+    /// The absorption of high frequencies by the walls, from 0 to 1. Higher values sound darker.
     pub damping: f32,
-    /// From 0 (mono) to 1: how wide the reverberation is.
+    /// The stereo width of the reverb, from 0 (mono) to 1.
     pub width: f32,
-    /// How much reverberation comes out, from 0 to 1.
+    /// The level of the wet signal (the reverb) in the output, from 0 to 1.
     pub wet: f32,
-    /// How much of the sound going in comes out as it was, from 0 to 1.
+    /// The level of the dry signal (the unprocessed input) in the output, from 0 to 1.
     pub dry: f32,
 }
 
 impl Reverb {
-    /// A middling room that gives reverberation only: what a send bus of a graph has, so
-    /// that the dry sound is heard once, through its own bus.
+    /// Creates a medium room that outputs only the wet signal. Use it on a send bus, where the dry
+    /// signal is already heard through its own bus.
     pub fn new() -> Reverb {
         Reverb { room_size: 0.5, damping: 0.5, width: 1.0, wet: 1.0, dry: 0.0 }
     }
 
-    /// A room of `room_size`, `damping` and `width`, giving reverberation only.
+    /// Creates a reverb with the given room size, damping and width that outputs only the wet
+    /// signal.
     pub fn room(room_size: f32, damping: f32, width: f32) -> Reverb {
         Reverb { room_size, damping, width, wet: 1.0, dry: 0.0 }
     }
 
-    /// This reverb with `wet` reverberation and `dry` of the sound going in.
+    /// Returns the settings with the given wet and dry levels.
     pub fn mix(self, wet: f32, dry: f32) -> Reverb {
         Reverb { wet, dry, ..self }
     }
 }
 
-/// Freeverb: Schroeder and Moorer's reverberator of eight comb filters and four all-pass
-/// filters a side, as Jezar wrote it, at any sample rate.
+/// The Freeverb reverberator by Jezar, for any sample rate. It is a Schroeder-Moorer design with
+/// eight comb filters and four all-pass filters per channel.
 pub struct Freeverb {
     settings: Reverb,
     rate: f32,
@@ -74,7 +77,7 @@ pub struct Freeverb {
 }
 
 impl Freeverb {
-    /// A reverberator at `rate` frames a second, sounding as `settings` say, silent.
+    /// Creates a silent reverberator with `settings` at a sample rate of `rate` Hz.
     pub fn new(settings: Reverb, rate: f32) -> Freeverb {
         let mut verb = Freeverb {
             settings,
@@ -98,12 +101,12 @@ impl Freeverb {
         verb
     }
 
-    /// How it sounds.
+    /// Returns the current settings.
     pub fn settings(&self) -> Reverb {
         self.settings
     }
 
-    /// Changes how it sounds, keeping the tail that rings now.
+    /// Changes the settings and keeps the current reverb tail.
     pub fn set(&mut self, settings: Reverb) {
         self.settings = settings;
         self.feedback = settings.room_size.clamp(0.0, 1.0) * SCALE_ROOM + OFFSET_ROOM;
@@ -115,12 +118,12 @@ impl Freeverb {
         self.dry = settings.dry.max(0.0) * SCALE_DRY;
     }
 
-    /// The frames a second it works at.
+    /// Returns the sample rate in Hz.
     pub fn rate(&self) -> f32 {
         self.rate
     }
 
-    /// Works at `rate` frames a second from now: its delays are made again, silent.
+    /// Sets the sample rate in Hz. This creates the delay lines again, which silences the tail.
     pub fn set_rate(&mut self, rate: f32) {
         let rate = rate.max(8000.0);
         if rate == self.rate {
@@ -164,7 +167,8 @@ impl Freeverb {
         }
     }
 
-    /// One frame: the left and right of what goes in, and of what comes out.
+    /// Processes one frame: takes the left and right input samples and returns the left and right
+    /// output samples.
     pub fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
         let input = (left + right) * FIXED_GAIN;
         let mut out = [0.0, 0.0];
@@ -199,8 +203,9 @@ impl Freeverb {
         (out[0] * self.wet1 + out[1] * self.wet2 + left * self.dry, out[1] * self.wet1 + out[0] * self.wet2 + right * self.dry)
     }
 
-    /// Runs `samples` of `channels` interleaved channels through it in place: the first two
-    /// channels are its left and right (one channel is both), and any others pass through.
+    /// Processes `samples` of `channels` interleaved channels in place. The first two channels are
+    /// left and right, and a single channel is used for both. Further channels pass through
+    /// unchanged.
     pub fn process_buffer(&mut self, samples: [mut f32], channels: usize) {
         if channels == 0 {
             return;
@@ -221,8 +226,8 @@ impl Freeverb {
     }
 }
 
-/// A low-pass filter of two poles (12 dB an octave): what is heard through a wall, under
-/// water or from far away. Its cutoff can move while it plays.
+/// A second-order low-pass filter (12 dB per octave), for sounds heard through a wall, under water
+/// or from far away. The cutoff can change while a sound plays.
 #[copy]
 pub struct LowPass {
     cutoff: f32,
@@ -237,24 +242,25 @@ pub struct LowPass {
 }
 
 impl LowPass {
-    /// A filter that lets everything through until [LowPass::set] gives it a cutoff.
+    /// Creates an inactive filter, which passes every frequency until [LowPass::set] sets a
+    /// cutoff.
     pub fn new() -> LowPass {
         LowPass { cutoff: 0.0, rate: 0.0, b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: [0.0; 8], z2: [0.0; 8] }
     }
 
-    /// The cutoff in hertz, 0 for none.
+    /// Returns the cutoff in hertz, or 0 for none.
     pub fn cutoff(&self) -> f32 {
         self.cutoff
     }
 
-    /// Whether it changes what goes through: it has a cutoff below the highest frequency
-    /// `rate` can carry.
+    /// Returns whether the filter changes the signal, which needs a cutoff above 0 and below 45%
+    /// of the sample rate.
     pub fn is_active(&self) -> bool {
         self.cutoff > 0.0 && self.rate > 0.0 && self.cutoff < self.rate * 0.45
     }
 
-    /// Lets through what is below `cutoff` hertz at `rate` frames a second; a cutoff of 0, or
-    /// at or above half the rate, lets everything through.
+    /// Sets the cutoff to `cutoff` hertz at a sample rate of `rate` Hz. A cutoff of 0, or of 45%
+    /// of the sample rate or more, passes every frequency.
     pub fn set(&mut self, cutoff: f32, rate: f32) {
         if cutoff == self.cutoff && rate == self.rate {
             return;
@@ -280,7 +286,7 @@ impl LowPass {
         self.a2 = (1.0 - alpha) / a0;
     }
 
-    /// Runs `samples` of `channels` interleaved channels through it in place.
+    /// Processes `samples` of `channels` interleaved channels in place.
     pub fn process_buffer(&mut self, samples: [mut f32], channels: usize) {
         if !self.is_active() || channels == 0 {
             return;
@@ -300,26 +306,26 @@ impl LowPass {
     }
 }
 
-/// How a [PeakLimiter] keeps a bus under a level.
+/// The settings of a [PeakLimiter].
 #[copy]
 #[reflect]
 pub struct Limiter {
-    /// The highest a sample may be, as a gain (1 is full scale).
+    /// The highest output level of a sample, as a gain (1 is full scale).
     pub ceiling: f32,
-    /// Seconds the gain takes to come back up after a peak.
+    /// The time in seconds in which the gain recovers after a peak.
     pub release: f32,
 }
 
 impl Limiter {
-    /// A ceiling a little under full scale and a tenth of a second's release: what keeps a
-    /// master bus from clipping.
+    /// Creates settings that keep a master bus from clipping: a ceiling slightly below full scale
+    /// and a release of 0.1 seconds.
     pub fn new() -> Limiter {
         Limiter { ceiling: 0.98, release: 0.1 }
     }
 }
 
-/// A limiter with an instant attack: no sample comes out above its ceiling, and the gain
-/// it took away comes back over its release.
+/// A peak limiter without attack time. No output sample exceeds the ceiling, and the gain recovers
+/// over the release time.
 #[copy]
 pub struct PeakLimiter {
     settings: Limiter,
@@ -328,31 +334,31 @@ pub struct PeakLimiter {
 }
 
 impl PeakLimiter {
-    /// A limiter as `settings` say, at rest.
+    /// Creates a limiter with `settings`.
     pub fn new(settings: Limiter) -> PeakLimiter {
         PeakLimiter { settings, envelope: 0.0, least: 1.0 }
     }
 
-    /// How it limits.
+    /// Returns the current settings.
     pub fn settings(&self) -> Limiter {
         self.settings
     }
 
-    /// Changes how it limits.
+    /// Changes the settings.
     pub fn set(&mut self, settings: Limiter) {
         self.settings = settings;
     }
 
-    /// The least gain it gave since the last time this was asked, from 0 to 1: 1 when it
-    /// did not limit.
+    /// Returns the lowest gain applied since the last call, from 0 to 1, and resets it. 1 means
+    /// that the limiter did nothing.
     pub fn take_reduction(&mut self) -> f32 {
         let least = self.least;
         self.least = 1.0;
         least
     }
 
-    /// Runs `samples` of `channels` interleaved channels at `rate` frames a second through
-    /// it in place.
+    /// Processes `samples` of `channels` interleaved channels at a sample rate of `rate` Hz in
+    /// place.
     pub fn process_buffer(&mut self, samples: [mut f32], channels: usize, rate: f32) {
         if channels == 0 {
             return;
@@ -378,18 +384,19 @@ impl PeakLimiter {
     }
 }
 
-/// The gain of `db` decibels: 0 dB is 1, -6 dB about a half.
+/// Converts decibels to a gain: 0 dB is 1, and -6 dB is about 0.5.
 pub fn db_to_gain(db: f32) -> f32 {
     (10.0 as f32).powf(db / 20.0)
 }
 
-/// The decibels of `gain`, very low for silence.
+/// Converts a gain to decibels. Silence gives a very low value.
 pub fn gain_to_db(gain: f32) -> f32 {
     20.0 * gain.max(0.000001).log10()
 }
 
-/// The gain of a volume slider at `value`, from 0 to 1, on a curve that sounds even: the
-/// cube of it, so a half way slider is about -18 dB, and 0 is silence.
+/// Converts the position of a volume slider, from 0 to 1, to a gain, with a curve that sounds
+/// even. The gain is the cube of `value`, so the middle of the slider is about -18 dB and 0 is
+/// silence.
 pub fn slider_gain(value: f32) -> f32 {
     let v = value.clamp(0.0, 1.0);
     v * v * v
@@ -561,7 +568,9 @@ pub struct Delay {
 }
 
 impl Delay {
-    /// Slapback/echo preset: 250 ms, 35% feedback, 35% wet, 100% dry.
+    /// Creates an echo with a delay of `seconds`, the given feedback and wet level, a dry level of
+    /// 1 and no ping-pong. For a slapback echo, use a delay of 0.25 seconds, a feedback of 0.35
+    /// and a wet level of 0.35.
     pub fn new(seconds: f32, feedback: f32, wet: f32) -> Delay {
         Delay { seconds, feedback, wet, dry: 1.0, ping_pong: false }
     }
@@ -681,7 +690,8 @@ pub struct CompressorSettings {
 }
 
 impl CompressorSettings {
-    /// Standard bus compressor (`-12 dB`, `4:1`, 10 ms attack, 150 ms release).
+    /// Creates compressor settings with an attack of 10 ms, a release of 150 ms and no makeup
+    /// gain. A threshold of `-12.0` dB and a ratio of `4.0` suit most buses.
     pub fn new(threshold_db: f32, ratio: f32) -> CompressorSettings {
         CompressorSettings { threshold_db, ratio, attack: 0.01, release: 0.15, makeup_db: 0.0 }
     }

@@ -1,6 +1,6 @@
-//! Bytes for the wire: a [Writer] that appends numbers, text and quantized values to a
-//! buffer, and a [Reader] that takes them back out and fails, rather than panicking, on a
-//! message that is short or malformed, as one from the network may be.
+//! Encoding for the wire. A [Writer] appends numbers, text and quantized values to a buffer.
+//! A [Reader] reads them back and returns an error, rather than panicking, on a message that
+//! is short or malformed, as one from the network may be.
 
 /// Why a [Reader] could not read what was asked of it.
 pub enum CodecError {
@@ -64,7 +64,7 @@ impl Writer {
         buffer
     }
 
-    /// Forget what was written, keeping the room.
+    /// Forgets what was written, keeping the room.
     pub fn clear(&mut self) {
         self.buffer.clear();
     }
@@ -124,7 +124,7 @@ impl Writer {
         self.write_u8(if v { 1 } else { 0 });
     }
 
-    /// An unsigned number in as few bytes as it needs: seven bits a byte, the high bit set
+    /// An unsigned number in as few bytes as it needs: seven bits per byte, the high bit set
     /// on all but the last (LEB128). Numbers below 128 take one byte.
     pub fn write_varint(&mut self, v: u64) {
         let mut rest = v;
@@ -141,7 +141,7 @@ impl Writer {
         self.write_varint(((v << 1) ^ (v >> 63)) as u64);
     }
 
-    /// Bytes as they are, with nothing to say how many.
+    /// Raw bytes, without a length.
     pub fn write_raw(&mut self, bytes: [u8]) {
         self.buffer.extend_from_slice(bytes);
     }
@@ -167,10 +167,11 @@ impl Writer {
         self.write_bits_whole(q, bits);
     }
 
-    /// A rotation as a unit quaternion in four bytes: the largest component is left out
-    /// and worked out again, the other three take ten bits each. The rotation read back is
-    /// within about 0.1 degrees of this one. `q` and `-q` are the same rotation; the one
-    /// read back may be either.
+    /// Writes a rotation, a unit quaternion, in four bytes. The largest component is left out and
+    /// computed again when reading, and the other three take ten bits each.
+    ///
+    /// The rotation read back is within about 0.1 degrees of this one. It may be `-q` instead of
+    /// `q`, which is the same rotation.
     pub fn write_quat(&mut self, x: f32, y: f32, z: f32, w: f32) {
         let c = [x, y, z, w];
         let mut largest = 0usize;
@@ -238,14 +239,14 @@ impl Reader {
         self.pos
     }
 
-    /// The bytes not read yet, all of them; the reader is then at the end.
+    /// Returns all the bytes that have not been read yet and moves the reader to the end.
     pub fn read_rest(&mut self) -> [u8] {
         let rest = self.bytes[self.pos..];
         self.pos = self.bytes.len();
         rest
     }
 
-    /// `n` bytes as they are.
+    /// Reads `n` bytes without decoding them.
     pub fn read_raw(&mut self, n: usize) -> Result<[u8], CodecError> {
         if self.remaining() < n {
             return Err(CodecError::Truncated);

@@ -7,7 +7,7 @@ whose bodies are all kinematic or static: there is no solver, and nothing is pus
 
 ```toml
 [dependencies]
-collide2d = { path = "../../vendor/collide2d" }
+collide2d = { vendor = true }
 ```
 
 ```rust

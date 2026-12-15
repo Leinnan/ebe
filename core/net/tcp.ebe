@@ -4,12 +4,12 @@
 use core::io::{AsFd, Error, ErrorKind, Read, Write};
 use core::time::{Duration, Instant};
 
-/// Bind a socket of `kind` to the first of `addresses` that takes it.
+/// Binds a socket of `kind` to the first of `addresses` that takes it.
 fn bound(addresses: Vec<SocketAddr>, what: str, kind: i32) -> Result<Socket, Error> {
     bound_with(addresses, what, kind, false)
 }
 
-/// Bind a socket of `kind` to the first of `addresses` that takes it, letting other sockets
+/// Binds a socket of `kind` to the first of `addresses` that takes it, letting other sockets
 /// share the port when `shared`.
 fn bound_with(addresses: Vec<SocketAddr>, what: str, kind: i32, shared: bool) -> Result<Socket, Error> {
     first_working(addresses, what, |address| {
@@ -51,9 +51,9 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
-    /// Listen on a port of this machine. `host` says which of its addresses: `"127.0.0.1"`
+    /// Listen on a port of this machine. `host` selects which of its addresses: `"127.0.0.1"`
     /// for programs on this machine only, `""` for all of them, IPv4 and IPv6. Port 0 lets
-    /// the system pick a free one, which `port()` then tells.
+    /// the system pick a free one, which `port()` then returns.
     pub fn bind(host: str, port: u16) -> Result<TcpListener, Error> {
         let what = format("{}:{}", host, port);
         let socket = bound(bind_addresses(host, port)?, what.as_str(), STREAM)?;
@@ -92,13 +92,13 @@ impl TcpListener {
         Ok(TcpStream { socket, peer })
     }
 
-    /// The connections as they come, for a `for` loop. It never ends by itself.
+    /// Returns an iterator over the incoming connections, for a `for` loop. It never ends.
     pub fn incoming(&self) -> Incoming {
         Incoming { listener: self }
     }
 
-    /// Whether `accept` fails with `ErrorKind::WouldBlock` instead of waiting, when no
-    /// connection is there; for a `Poller`.
+    /// Sets whether the listener is non-blocking, as a `Poller` needs. When `on` is `true` and no
+    /// connection is waiting, `accept` fails with `ErrorKind::WouldBlock` instead of waiting.
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
         self.socket.set_nonblocking(on)
     }
@@ -115,7 +115,8 @@ impl AsFd for TcpListener {
     }
 }
 
-/// What `TcpListener::incoming` gives: each connection, or why one failed.
+/// An iterator over the incoming connections of a listener, returned by `TcpListener::incoming`.
+/// Each item is a connection, or the error that `accept` returned.
 pub struct Incoming {
     listener: &TcpListener,
 }
@@ -127,18 +128,18 @@ impl Iterator for Incoming {
     }
 }
 
-/// A TCP connection: bytes that arrive in the order they were sent, in both directions.
-/// It reads and writes with the traits `Read` and `Write` of `core::io`; `BufReader` gives
-/// it `read_line`, and can still be written through. It is closed when it is dropped.
+/// A TCP connection, which transfers bytes in order in both directions. It implements the traits
+/// `Read` and `Write` of `core::io`. Wrap it in a `BufReader` for `read_line`. You can still write
+/// to the connection through the `BufReader`. Dropping the stream closes the connection.
 pub struct TcpStream {
     socket: Socket,
-    /// The other side, as the connection was made: what errors are about.
+    /// The address of the other side when the connection was made, which error messages contain.
     peer: SocketAddr,
 }
 
 impl TcpStream {
-    /// Connect to a port of a host, given by name or by number. Each address the name
-    /// stands for is tried in turn.
+    /// Connect to a port of a host, given by name or by number. Each address the name resolves to
+    /// is tried in turn.
     pub fn connect(host: str, port: u16) -> Result<TcpStream, Error> {
         let what = format("{}:{}", host, port);
         first_working(resolve(host, port)?, what.as_str(), |address| TcpStream::connect_addr(address))
@@ -192,19 +193,19 @@ impl TcpStream {
         Ok(SocketAddr::from_raw(&raw).unwrap())
     }
 
-    /// Close one direction or both. `Shutdown::Write` says that nothing more will be sent
+    /// Closes one direction or both. `Shutdown::Write` signals that nothing more will be sent
     /// while the answer is still read.
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> {
         self.socket.shutdown(how)
     }
 
-    /// Give up on a read that takes longer than `limit`, with `ErrorKind::TimedOut` (or
+    /// Gives up on a read that takes longer than `limit`, with `ErrorKind::TimedOut` (or
     /// `WouldBlock`). `None` waits for as long as it takes, which is how a connection starts.
     pub fn set_read_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
         self.socket.set_timeouts(true, false, limit)
     }
 
-    /// Give up on a write that takes longer than `limit`.
+    /// Gives up on a write that takes longer than `limit`.
     pub fn set_write_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
         self.socket.set_timeouts(false, true, limit)
     }
@@ -214,7 +215,7 @@ impl TcpStream {
         self.socket.set_timeouts(true, true, limit)
     }
 
-    /// Send small writes at once instead of gathering them (Nagle's algorithm off): for
+    /// Sends small writes at once instead of gathering them (Nagle's algorithm off): for
     /// conversations of short messages.
     pub fn set_nodelay(&self, on: bool) -> Result<(), Error> {
         self.socket.set_flag(IPPROTO_TCP, TCP_NODELAY, on)
@@ -225,7 +226,7 @@ impl TcpStream {
         Ok(self.socket.get_int(IPPROTO_TCP, TCP_NODELAY)? != 0)
     }
 
-    /// Have the system check now and then that the other side is still there.
+    /// Makes the system check now and then that the other side is still there.
     pub fn set_keepalive(&self, on: bool) -> Result<(), Error> {
         self.socket.set_flag(SOL_SOCKET, SO_KEEPALIVE, on)
     }
@@ -238,13 +239,13 @@ impl TcpStream {
         self.socket.set_int(IPPROTO_IP, IP_TTL, hops as i32)
     }
 
-    /// Whether a read or write that cannot be done right away fails with
-    /// `ErrorKind::WouldBlock` instead of waiting; for a `Poller`.
+    /// Sets whether the stream is non-blocking, as a `Poller` needs. When `on` is `true`, a read or
+    /// write that cannot proceed right away fails with `ErrorKind::WouldBlock` instead of waiting.
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
         self.socket.set_nonblocking(on)
     }
 
-    /// Look at what has arrived without taking it.
+    /// Looks at what has arrived without taking it.
     pub fn peek(&self, buffer: [mut u8]) -> Result<usize, Error> {
         match self.socket.recv(buffer, MSG_PEEK) {
             Ok(count) => Ok(count),
@@ -265,7 +266,7 @@ impl TcpStream {
 }
 
 impl Read for TcpStream {
-    /// Receive into `buffer`, waiting until there is something. Zero means the other side
+    /// Receives into `buffer`, waiting until there is something. Zero means the other side
     /// has closed the connection.
     fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
         match self.socket.recv(buffer, 0) {

@@ -1,7 +1,13 @@
 # Threads
 
+This chapter covers running code on several threads at once: starting threads, the `Send`
+and `Sync` traits that control what may cross between them, and the shared values, locks,
+channels, pools and atomics of `core::thread` and `core::sync`.
+
+## Starting a thread
+
 A thread runs a closure at the same time as the rest of the program. `core::thread` starts
-one on a thread of the operating system:
+each one on a thread of the operating system:
 
 ```ebe
 use core::thread;
@@ -13,23 +19,26 @@ fn main() {
 }
 ```
 
-* `thread::spawn(f)` takes a `send` closure (see *Closures that cross threads*): everything
-  the thread starts with is `Send`. What the closure returns has to be `Send` as well, and
-  is what `join()` gives back.
-* **A handle that is dropped waits for its thread.** Work is never cut off because nobody
-  asked for the result, and a thread that was given a reference is done before the variable
-  behind it goes away, as long as the handle was declared after the variable.
-  `handle.detach()` lets a thread run on by itself; when `main` returns while it still
-  runs, it ends with the program wherever it is.
-* A closure may be called again, so it cannot give away a variable it captured. What the
-  thread is to own and pass on goes to it as an argument, with `spawn_with`:
+* `thread::spawn(f)` takes a `send` closure (see
+  [Closures that cross threads](#closures-that-cross-threads)), so every value the thread
+  starts with is `Send`. The closure's return value must be `Send` as well, and `join()`
+  returns it.
+* Dropping a `JoinHandle` waits for its thread to finish. So work is never cut off because
+  no code asked for the result. A thread that was given a reference also finishes before
+  the variable behind the reference goes away, as long as the handle was declared after the
+  variable.
+* `handle.detach()` lets a thread run independently. If `main` returns while a detached
+  thread still runs, that thread ends with the program, wherever it is.
+* A closure may be called more than once, so it cannot move out a variable it captured.
+  Pass a value that the thread should own, and perhaps pass on, as an argument with
+  `spawn_with`:
 
   ```ebe
   let lines: Vec<String> = read_lines();
   let worker = thread::spawn_with(lines, |lines| count_words(lines));
   ```
-* A thread shares a variable of the code that started it by capturing a reference, which
-  works when the variable is `Sync`:
+* A thread can share a variable of the code that started it by capturing a reference to
+  the variable. This works when the variable's type is `Sync`:
 
   ```ebe
   let hits: Atomic<u64> = Atomic::new(0);
@@ -40,50 +49,55 @@ fn main() {
   }
   for worker in workers.into_iter() { worker.join(); }
   ```
-* **A panic in any thread ends the whole program**, as a panic does everywhere in Ebe:
-  there is nothing to catch.
-* `thread::yield_now()` lets other threads run, `thread::current_id()` tells threads apart,
-  `thread::available_parallelism()` is the number of processors, and `handle.is_finished()`
-  says whether a thread is done without waiting for it. `core::time::sleep(duration)`
-  pauses the thread that calls it.
-* Every thread gets a stack of 8 MB, as the main thread has.
+* A panic in any thread ends the whole program, as a panic does everywhere in Ebe. There is
+  no way to catch it.
+* `thread::yield_now()` lets other threads run. `thread::current_id()` returns an id that
+  tells threads apart, and `thread::available_parallelism()` returns the number of
+  processors. `handle.is_finished()` returns whether a thread is done, without waiting for
+  it. `core::time::sleep(duration)` pauses the thread that calls it.
+* Every thread gets a stack of 8 MiB, the same size as the main thread's stack.
 * `thread::spawn` panics when the system will not start another thread. A
-  `thread::Builder` says so instead, and can name the thread and size its stack:
+  `thread::Builder` returns an `io::Error` instead, and can also name the thread and set
+  the size of its stack:
 
   ```ebe
   let worker = thread::Builder::new().name("indexer").stack_size(64 << 20).spawn(|| index(root))?;
   ```
 
-  `thread::current_name()` gives the name inside the thread.
+  The stack size is rounded up to a multiple of 64 KiB, which is also the smallest stack a
+  thread gets. Inside the thread, `thread::current_name()` returns its name.
 
 ## `Send` and `Sync`
 
-Two traits in `core` say what may cross between threads. They have no methods:
+Two traits in `core` control which values may cross between threads. They have no methods:
 
-* A type is **`Send`** when a value of it can be handed to another thread.
-* A type is **`Sync`** when several threads can use one value of it at once through `&`.
+* A type is **`Send`** when a value of it can be moved to another thread.
+* A type is **`Sync`** when several threads can use one value of it at the same time,
+  through `&` references.
 
-The compiler works both out from what a type is made of. Numbers, `bool`, `char`, `str` and
-function pointers are both. A struct, an enum, a tuple or an array is what all of its parts
-are. `String`, `Vec<T>`, `Map<K, V>`, `Box<T>` and `Option<T>` are when what they hold is.
+The compiler works out both traits from the parts of a type. Numbers, `bool`, `char`, `str`
+and function pointers are both `Send` and `Sync`. A struct, an enum, a tuple or an array is
+`Send` when all of its parts are `Send`, and `Sync` when all of its parts are `Sync`. The
+same holds for `String`, `Vec<T>`, `Map<K, V>`, `Box<T>` and `Option<T>`: each is `Send` or
+`Sync` when the types it holds are.
 
 | Type | `Send` | `Sync` |
 |---|---|---|
 | `*T` | never | never |
 | `&T`, `[T]` | when `T` is `Sync` | when `T` is `Sync` |
 | `&mut T`, `[mut T]` | never | never |
-| `dyn Shape` | when the trait says `trait Shape: Send` | when it says `trait Shape: Sync` |
-| a type parameter `T` | when a bound says `T: Send` | when a bound says `T: Sync` |
+| `dyn Shape` | when the trait is declared `trait Shape: Send` | when the trait is declared `trait Shape: Sync` |
+| a type parameter `T` | when a bound requires `T: Send` | when a bound requires `T: Sync` |
 | a closure `\|A\| -> R` | never | never |
 | `send \|A\| -> R` | always | never |
 | `sync \|A\| -> R` | always | always |
 
-A `&mut` is never `Send` because it is copied, not moved: the thread that sent it would
-still have it, and both could write. A raw pointer is neither because nothing says who
-owns what it points at.
+A `&mut T` is never `Send` because references are copied, not moved. The thread that sent
+it would still hold it, and both threads could write through it. A raw pointer is neither
+`Send` nor `Sync`, because its type does not record who owns the memory it points to.
 
-A type that owns what its raw pointers point at promises so, which the compiler takes on
-trust, hence `unchecked`:
+A type whose raw pointers own the memory they point to can declare itself `Send` with an
+`unchecked impl`. The compiler cannot check this promise and trusts it:
 
 ```ebe
 struct Slot<T> { ptr: *T }
@@ -91,7 +105,8 @@ struct Slot<T> { ptr: *T }
 unchecked impl<T: Send> Send for Slot<T> {}
 ```
 
-A type that changes through `&self` without a lock takes itself out:
+A type that changes its contents through `&self` without a lock must opt out of `Sync`
+with a negative impl:
 
 ```ebe
 struct Counter { hits: i32 }           // changed through `&self` in unchecked code
@@ -99,10 +114,11 @@ struct Counter { hits: i32 }           // changed through `&self` in unchecked c
 impl !Sync for Counter {}
 ```
 
-Both are written where the type is declared, for the type as a whole, with an empty body.
-Bounds are allowed on a promise and not on a refusal.
+Both kinds of impl are written in the package that declares the type, for the type as a
+whole, with an empty body. An `unchecked impl` may have bounds, and a negative impl may not.
 
-Generic code asks with a bound, and unlike `Clone` a bare `T` is not taken to be `Send`:
+Generic code requires the traits with a bound. Unlike `Clone`, `Send` is not assumed for a
+bare type parameter `T`:
 
 ```ebe
 fn hand_over<T: Send>(value: T) { /* .. */ }
@@ -110,7 +126,7 @@ fn hand_over<T: Send>(value: T) { /* .. */ }
 trait Job: Send { fn run(&self); }     // every `Job`, also a `Box<dyn Job>`, is `Send`
 ```
 
-An error says which part of a type is in the way:
+The error message names the part of the type that is not `Send`:
 
 ```text
 `Window` is not `Send`, which `hand_over` asks of `T`: its field `handle.raw` holds a `*u8`,
@@ -119,16 +135,16 @@ which is not `Send`: a raw pointer says nothing of who owns what it points at; .
 
 ## Closures that cross threads
 
-The type of a closure, `|A| -> R`, says nothing of what it captured, so a closure is not
-`Send`. Two more closure types say what the plain one does not:
+The type of a plain closure, `|A| -> R`, does not record what the closure captured, so a
+plain closure is not `Send`. Two more closure types add that information:
 
-* **`send |A| -> R`**: everything the closure captured is `Send`. It can be handed to another
-  thread, kept in a `Vec`, sent over a channel.
-* **`sync |A| -> R`**: everything it captured is `Send` and `Sync`, and its body only reads
-  what it captured. Several threads can call it at once.
+* **`send |A| -> R`**: every value the closure captured is `Send`. The closure can be moved
+  to another thread, kept in a `Vec` or sent over a channel.
+* **`sync |A| -> R`**: every value the closure captured is `Send` and `Sync`, and its body
+  only reads what it captured. Several threads can call it at the same time.
 
-A closure is of one of these types where it is written for one, and that is where its
-captures are looked at:
+A closure gets one of these types when it is written where that type is expected. The
+compiler checks its captures at that point:
 
 ```ebe
 fn run_elsewhere(job: send || -> i32) { /* .. */ }
@@ -147,26 +163,26 @@ jobs.push(|| 7);
 its field `handle` holds a `*u8`, which is not `Send`: ...
 ```
 
-* A closure held in a variable of the plain type cannot be made `send` afterwards.
-* A `sync` closure serves as a `send` one, and both serve as a plain closure. A named
-  function serves as any of them.
-* Inside a `sync` closure a captured variable cannot be assigned to, and no `&mut self`
-  method can be called on it. Count with an `Atomic`, or lock a `Mutex`.
-* `send` and `sync` are not reserved: they mean this only before the `|` of a closure type,
-  and a method can still be called `send`.
+* A closure stored in a variable of the plain closure type cannot become `send` later.
+* A `sync` closure can be used where a `send` closure is expected, and both can be used
+  where a plain closure is expected. A named function can be used as any of the three.
+* Inside a `sync` closure, a captured variable cannot be assigned to, and no `&mut self`
+  method can be called on it. To count, use an `Atomic` or lock a `Mutex`.
+* `send` and `sync` are not reserved words. They have this meaning only before the `|` of a
+  closure type, and a method can still be named `send`.
 
-**What this does and does not give you.** These traits stop a value that is not made for it
-from reaching another thread by accident. They are not a proof that a program has no data
-race: Ebe does not track how long a reference is valid or who else holds one, so the owner
-of a value can still change it while another thread reads it through a `&`. Sharing a `&`
-between threads is, like every reference, yours to keep right.
+These traits stop a value that is not safe to share from reaching another thread by
+accident. They do not prove that a program has no data races. Ebe does not track how long a
+reference is valid or who else holds one, so the owner of a value can still change it while
+another thread reads it through a `&`. As with every reference, the programmer is
+responsible for using a `&` shared between threads correctly.
 
 ## Sharing a value: `Arc`
 
-A thread that captures a `&` shares a variable of the code that started it, and has to be
-done before that variable goes away. A value that no single thread outlives is shared with
-an `Arc<T>` from `core::sync`: a value on the heap with several owners, dropped when the
-last owner is.
+A thread that captures a `&` shares a variable of the code that started it, and must finish
+before that variable goes away. To share a value that must outlive any single thread, use
+an `Arc<T>` from `core::sync`. An `Arc` is a reference-counted pointer: a value on the heap
+with several owners, dropped when the last owner is dropped.
 
 ```ebe
 use core::sync::Arc;
@@ -177,19 +193,20 @@ let worker = thread::spawn(|| mine.len());
 println("{} {}", names.len(), worker.join());
 ```
 
-* What an `Arc` holds is read through it as through a `Box`. It cannot be changed through
-  it, since other owners may be reading: put a `Mutex` or an `Atomic` inside for that.
-* `clone()` (or `share()`) makes another owner, `strong_count()` says how many there are,
-  `ptr_eq` whether two own the same value.
-* An `Arc<T>` is `Send` and `Sync` when `T` is both. An `Arc<Circle>` becomes an
+* The value inside an `Arc` is read through it, as through a `Box`. It cannot be changed
+  through the `Arc`, because other owners may be reading it. To change it, put a `Mutex` or
+  an `Atomic` inside.
+* `clone()` (or `share()`) creates another owner. `strong_count()` returns the number of
+  owners, and `ptr_eq` returns whether two `Arc`s own the same value.
+* An `Arc<T>` is `Send` and `Sync` when `T` is both. An `Arc<Circle>` converts to an
   `Arc<dyn Shape>` wherever one is expected.
 * Two values that own each other through `Arc`s are never dropped.
 
 ## Locks
 
-A `Mutex<T>` holds a value that one thread at a time can use. `lock()` waits until no other
-thread holds the lock and gives a guard; the value is read and changed through the guard,
-and the lock is released when the guard is dropped:
+A `Mutex<T>` holds a value that only one thread at a time can use. `lock()` waits until no
+other thread holds the lock, then returns a guard. The value is read and changed through
+the guard, and the lock is released when the guard is dropped:
 
 ```ebe
 use core::sync::{Arc, Mutex};
@@ -207,22 +224,25 @@ for worker in workers.into_iter() { worker.join(); }
 println("{}", total.lock().len());                  // 4
 ```
 
-* A guard made in the middle of a statement lives to the end of that statement:
-  `total.lock().push(1);` locks, pushes and releases. Two `lock()` calls on one mutex in one
-  statement wait for each other forever, as does a thread that locks a mutex it holds.
-* `try_lock()` gives `None` in place of waiting, `with(|value| ..)` locks around a closure,
-  and `into_inner()` takes the value out.
-* A `Mutex<T>` is `Sync` when `T` is `Send`: it is what makes a value that is not `Sync`
-  shareable. A guard stays on the thread that took the lock.
-* A reference taken out of a guard is, like every reference, yours to stop using before the
-  guard is dropped.
+* A guard created in the middle of a statement lives until the end of that statement, so
+  `total.lock().push(1);` locks, pushes and releases. Two `lock()` calls on one mutex in
+  one statement wait for each other forever. So does a thread that locks a mutex it already
+  holds.
+* `try_lock()` returns `None` instead of waiting. `with(|value| ..)` holds the lock while a
+  closure runs, and `into_inner()` takes the value out.
+* A `Mutex<T>` is `Sync` when `T` is `Send`, which makes it the way to share a value that is
+  not `Sync`. A guard stays on the thread that took the lock.
+* A reference taken out of a guard must not be used after the guard is dropped. As with
+  every reference, the compiler does not check this.
 
-`RwLock<T>` lets any number of threads `read()` at once, or one thread `write()`. `Once`
-runs a closure once whichever thread gets to it first: `once.call(|| setup())`.
+`RwLock<T>` lets any number of threads `read()` at the same time, or one thread `write()`.
+`Once` runs a closure exactly once, on whichever thread reaches it first:
+`once.call(|| setup())`.
 
-A `Condvar` lets a thread sleep until another says that something changed. The thread
-waits with the guard of the mutex that guards what it waits for; `wait` releases that lock
-while it sleeps. A wait can end without anyone having notified, so it stands in a loop:
+A `Condvar` (condition variable) lets a thread sleep until another thread signals that
+something changed. The waiting thread passes the guard of the mutex that protects the
+shared data, and `wait` releases that lock while the thread sleeps. A wait can end without
+any notification, so call it in a loop that checks the condition:
 
 ```ebe
 let mut queue = jobs.lock();
@@ -232,34 +252,41 @@ while queue.is_empty() {
 let job = queue.pop();
 ```
 
-`wait_timeout(&mut guard, Duration::from_millis(20))` gives up after a while and says `false`.
+`wait_timeout(&mut guard, Duration::from_millis(20))` stops waiting after the given time
+and then returns `false`.
 
-A `Cell<T>` from `core` is the single-threaded counterpart: a value that is replaced
-through a `&` with `set` and read with `get`, with nothing guarding it. It is not `Sync`.
+A `Cell<T>` from `core` is the single-threaded counterpart. It holds a value that is
+replaced through a `&` with `set` and read with `get`, with no lock. It is not `Sync`.
 
-A value that the whole program shares, without handing it from function to function, is a
-`static` (see [*Statics*](basics.md#statics)): `static CACHE: Mutex<Map<String, i32>> = Mutex::new(Map::new());`.
-A value that every thread has one of is a `#[thread_local] static`.
+A value that the whole program shares, without passing it from function to function, is a
+`static` (see [Statics](basics.md#statics)):
+`static CACHE: Mutex<Map<String, i32>> = Mutex::new(Map::new());`. A value that each thread
+has its own copy of is a `#[thread_local] static`.
 
 ## Channels
 
-A channel is a queue that values are put into on one thread and taken out of on another,
-in the order they were sent. `core::sync::channel` makes its two ends:
+A channel is a queue: one thread puts values in, and another takes them out in the order
+they were sent. `core::sync::channel` creates its two ends, a `Sender` and a `Receiver`:
 
 ```ebe
 use core::thread;
 use core::sync::channel;
 
+// a value given to a function is dropped when the function ends: here, at once
+fn drop_it<T>(_value: T) {}
+
 fn main() {
     let (sender, receiver) = channel::<String>();
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
-    for id in 0..4 {
-        let mine = sender.clone();                  // one sender for each thread
-        workers.push(thread::spawn(|| {
-            mine.send(format("worker {} is done", id)).unwrap();
-        }));
+    {
+        let sender = sender;                        // moved into this block, dropped at its end
+        for id in 0..4 {
+            let mine = sender.clone();              // one sender for each thread
+            workers.push(thread::spawn(|| {
+                mine.send(format("worker {} is done", id)).unwrap();
+            }));
+        }
     }
-    drop_it(sender);                                // the last sender this thread holds
 
     for message in receiver {                       // until every sender is gone
         println("{}", message);
@@ -267,19 +294,21 @@ fn main() {
 }
 ```
 
-* `send(value)` hands the value over: it is moved, not copied, so a channel carries what
-  cannot be cloned, such as a `Box<dyn Job>` or a `send` closure. It gives the value back as
-  `Err(value)` when the receiver is gone.
-* `recv()` waits for the next value, and gives `None` once every sender is gone and nothing
-  is left. `try_recv()` does not wait, `recv_timeout(duration)` waits for a while, and a
-  receiver is an iterator, so `for value in receiver` takes values until the end.
-* A `Sender` can be cloned; there is one `Receiver`. Both are `Send` when what they carry is,
-  so the receiver can be handed to a thread with `spawn_with`.
-* The receiver only sees the end when **every** sender is dropped, also the one the thread
-  that made the channel still holds.
-* `bounded::<T>(n)` makes a channel that holds `n` values at most: `send` waits while it
-  is full, which keeps the threads that send from running ahead of the one that receives.
-  `bounded::<T>(0)` holds none: `send` waits until the receiver has taken the value, so
+* `send(value)` moves the value into the channel, without copying it. So a channel can
+  carry values that cannot be cloned, such as a `Box<dyn Job>` or a `send` closure. When the
+  receiver is gone, `send` returns the value as `Err(value)`.
+* `recv()` waits for the next value. It returns `None` once every sender is gone and the
+  channel is empty. `try_recv()` does not wait, and `recv_timeout(duration)` waits at most
+  `duration`. A receiver is an iterator, so `for value in receiver` takes values until the
+  end.
+* A `Sender` can be cloned, and there is only one `Receiver`. Both are `Send` when the type
+  they carry is, so the receiver can be moved to a thread with `spawn_with`.
+* The receiver sees the end only when **every** sender is dropped, including the one held by
+  the thread that created the channel. In the example, the inner block drops that sender
+  (see [Dropping a value early](ownership.md#dropping-a-value-early)).
+* `bounded::<T>(n)` creates a channel that holds at most `n` values. `send` waits while the
+  channel is full, which keeps the sending threads from running ahead of the receiving one.
+  `bounded::<T>(0)` holds no values: `send` waits until the receiver has taken the value, so
   the two threads meet at each value.
 
 ## Pools and parallel loops
@@ -300,10 +329,10 @@ println("{}", size.wait());
 ```
 
 `run` and `submit` take `send` closures. Dropping the pool waits until every job it was
-given has run. `Pool::for_all_processors()` makes one thread for each processor, and
-`run_with(value, |value| ..)` hands a value over to the job, as `spawn_with` does for a thread.
+given has run. `Pool::for_all_processors()` creates one thread for each processor.
+`run_with(value, |value| ..)` moves a value into the job, as `spawn_with` does for a thread.
 
-For a loop over data that is already there, three functions spread the work over every
+For a loop over data that already exists, three functions spread the work over every
 processor and return when all of it is done:
 
 ```ebe
@@ -317,17 +346,18 @@ thread::par_for_each(orders.as_slice(), |order| check(order));
 thread::par_chunks_mut(pixels.as_mut_slice(), 4096, |piece, number| shade(piece, number));
 ```
 
-They take `sync` closures, since several threads call the closure at once: it can read
-what it captured and cannot change it. A total is kept in an `Atomic`, a list of results
-is what `par_map` returns. They are worth it when one call does real work; for a cheap
-closure a plain loop is faster.
+They take `sync` closures, because several threads call the closure at the same time. The
+closure can read what it captured but cannot change it. Keep a running total in an
+`Atomic`, and collect a list of results as the return value of `par_map`. These functions
+pay off when each call does substantial work. For a cheap closure, a plain loop is faster.
 
-Each of the three starts its threads anew. A loop that runs often, every tick of a game,
-goes on a pool instead: `pool.for_each(items, |item| ..)` and
-`pool.chunks_mut(items, size, |piece, number| ..)` do what `par_for_each` and
-`par_chunks_mut` do on the pool's threads and the calling one, and return when every call
-has. Called from one of the pool's own jobs, they run the loop on that thread alone, since
-the others may all be waiting for it.
+Each of the three functions starts new threads every time it is called. A loop that runs
+often, such as once per tick of a game, belongs on a pool instead.
+`pool.for_each(items, |item| ..)` and `pool.chunks_mut(items, size, |piece, number| ..)` do
+what `par_for_each` and `par_chunks_mut` do, on the pool's threads and the calling thread.
+They return when every call has returned. Called from inside one of the pool's own jobs,
+they run the whole loop on that thread, because the other threads may all be waiting for
+it.
 
 ```ebe
 let pool = Pool::new(thread::available_parallelism() - 1);
@@ -338,16 +368,16 @@ pool.chunks_mut(forces.as_mut_slice(), 64, |piece, _| for force in piece.iter_mu
 ## Atomics
 
 An `Atomic<T>` from `core::sync` holds a number, a `bool` or a raw pointer that several
-threads may read and change at the same time. Each operation happens as one step: no
-thread sees it half done, and all threads agree on the order the operations happened in.
-The operations take `&self`, so a shared reference is enough to change the value:
+threads may read and change at the same time. Each operation happens as one step. No thread
+sees it half done, and all threads agree on the order in which the operations happened. The
+operations take `&self`, so a shared reference is enough to change the value:
 
 ```ebe
 use core::sync::Atomic;
 
 fn main() {
     let hits: Atomic<u64> = Atomic::new(0);
-    hits.fetch_add(1);                       // gives the value from before: 0
+    hits.fetch_add(1);                       // returns the value from before: 0
     hits.store(10);
     println("{}", hits.swap(20));            // 10
     println("{:?}", hits.compare_exchange(20, 30));   // Ok(20): it was 20, now it is 30
@@ -356,13 +386,13 @@ fn main() {
 }
 ```
 
-`fetch_add` and `fetch_sub` are for integers and wrap on overflow; `fetch_and`, `fetch_or`
-and `fetch_xor` also take a `bool`. An `Atomic` of any other type, such as a `String` or
-an `f64`, is an error where one of its operations is used.
+`fetch_add` and `fetch_sub` work on integers and wrap on overflow. `fetch_and`, `fetch_or`
+and `fetch_xor` also accept a `bool`. An `Atomic` of any other type, such as a `String` or
+an `f64`, is a compile error where one of its operations is used.
 
-Underneath are built-in functions on raw pointers, for the implementation of data
+`Atomic` is built on built-in functions that work on raw pointers, for implementing data
 structures: `atomic_load(p)`, `atomic_store(p, value)`, `atomic_swap(p, value)`,
-`atomic_cas(p, expected, new)` and `atomic_add`, `atomic_sub`, `atomic_and`, `atomic_or`,
-`atomic_xor(p, value)`. They are allowed in `unchecked` code, and all but `atomic_store`
-give back the value from before the operation. The pointer must be aligned as its type asks,
-which the address of a variable or a field always is.
+`atomic_cas(p, expected, new)`, and `atomic_add`, `atomic_sub`, `atomic_and`, `atomic_or` and
+`atomic_xor(p, value)`. They are allowed in `unchecked` code. All but `atomic_store` return
+the value from before the operation. The pointer must be aligned as its type requires. The
+address of a variable or a field always is.

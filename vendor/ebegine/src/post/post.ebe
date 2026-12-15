@@ -1,22 +1,23 @@
-//! What is done to a scene's picture after it is drawn: the glow of bright light, the tone
-//! map that makes light a display's colours, grading, and the look laid over it.
+//! Post-processing: the passes that turn a rendered scene into the final image, such as
+//! bloom, tone mapping, color grading and anti-aliasing.
 //!
-//! A scene drawn straight to the screen can only be as bright as white. Drawn into a
-//! target of half floats ([Format::Rgba16Float]), its light is what it is: a lamp ten times
-//! brighter than paper. [Post::apply] turns that into the picture:
+//! A scene drawn straight to the screen can be no brighter than white. Drawn into a high
+//! dynamic range (HDR) target of 16-bit floats ([Format::Rgba16Float]), its light keeps its
+//! real range: a lamp can be ten times brighter than paper. [Post::apply] turns that light
+//! into the displayed image.
 //!
-//! 1. the glow ([Bloom]): the scene blurred at smaller and smaller sizes, mixed in;
-//! 2. grading of the light ([Grading]): white balance, contrast, saturation;
-//! 3. the tone map ([Tonemap]), which fits all light into what a display shows;
-//! 4. the look, on the display's colours: a colourist's table ([GradingTable]), tints for
-//!    shadows and highlights, colour drained, a vignette, darkening, a flash, grain;
-//! 5. FXAA, where asked for;
-//! 6. sharpening, where asked for.
+//! Start with these items:
 //!
-//! Before all of it, on a device of the High tier, the frames of a view can be joined over
-//! time ([Taa]), which smooths every edge and what flickers within a surface, and drawn
-//! as through a lens, sharp only at one distance ([Focus]), and with what moves smeared
-//! as a shutter leaves it ([MotionBlur]).
+//! - [Post]: the post-processing passes. [Post::apply] runs them on a scene target and
+//!   writes the result to the screen.
+//! - [PostSettings]: the settings of every effect. [PostSettings::film] is a starting
+//!   point.
+//! - [Tonemap]: the tone mapping operator, which maps the scene's range of light into the
+//!   range a display shows.
+//! - [Taa]: temporal anti-aliasing (TAA), which blends each frame with the previous ones to
+//!   smooth edges and flicker inside surfaces.
+//! - [FullscreenPass]: a game's own full-screen pass over the scene's light, before
+//!   [Post::apply].
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -53,14 +54,42 @@
 //! post.apply(app.gpu(), frame.encoder(), &mut graph, &scene, frame.view(), &settings, time);
 //! ```
 //!
-//! With multisampling, the scene is drawn into a [FrameGraph::multisampled] target that
-//! resolves into `scene` ([ColorAttachment::resolved]). For a picture of big pixels, the
-//! scene is drawn smaller ([scaled]) and [PostSettings::pixelated] is set.
+//! # The order of the passes
 //!
-//! Between the view and [Post::apply], passes of a game's own work on the light
-//! ([FullscreenPass]): shafts of light from the sun through gaps against the sky
-//! ([GodRays]), the picture behind a menu blurred and toned ([Backdrop]), fog or the
-//! shadows of clouds of its own.
+//! [Post::apply] runs these steps in order:
+//!
+//! 1. Bloom ([Bloom]): the scene blurred at smaller and smaller sizes and added back, so
+//!    bright light glows.
+//! 2. Color grading of the light ([Grading]): white balance, contrast and saturation.
+//! 3. Tone mapping ([Tonemap]).
+//! 4. The look, applied to display colors: a color lookup table (LUT) made by a colorist
+//!    ([GradingTable]), tints for shadows and highlights, desaturation, a vignette,
+//!    darkening, a flash and film grain.
+//! 5. FXAA (fast approximate anti-aliasing), when enabled.
+//! 6. Sharpening, when enabled.
+//!
+//! Before these steps, on a device of the High tier, a view can use temporal anti-aliasing
+//! ([Taa]), depth of field ([Focus]) and motion blur ([MotionBlur]). Depth of field keeps
+//! only the focus distance sharp. These three need the view's depth prepass.
+//!
+//! # Other passes
+//!
+//! - [Smaa]: subpixel morphological anti-aliasing (SMAA), which finds edges in the final
+//!   image. It runs on every tier.
+//! - [AutoExposure] and [Meter]: automatic exposure, which adapts to the brightness of the
+//!   scene like an eye.
+//! - [LensFlare]: ghosts, a halo and lens dirt around bright lights.
+//! - [GodRays]: light shafts from the sun through gaps, against the sky.
+//! - [Backdrop]: the image behind a menu, blurred and toned.
+//!
+//! A game can add its own fog or cloud shadows as [FullscreenPass]es.
+//!
+//! # Multisampling and large pixels
+//!
+//! With multisample anti-aliasing (MSAA), draw the scene into a [FrameGraph::multisampled]
+//! target that resolves into `scene` ([ColorAttachment::resolved]). For an image made of
+//! large pixels, draw the scene at a smaller size ([scaled]) and set
+//! [PostSettings::pixelated].
 
 use ebegine::gpu;
 use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sampler, SamplerDesc, Shader, Texture, TextureDesc, TextureKind, TextureView, Tier, VertexLayout};
@@ -69,10 +98,10 @@ use ebegine::shader::Library;
 use core::math3d::{Vec3, Vec4};
 use gfx_core::Color;
 
-/// How many times the scene is halved for the glow at most.
+/// The maximum number of times the scene is halved for the bloom.
 pub const MAX_BLOOM_LEVELS: u32 = 8;
 
-/// The side of the tone map's table: [Post::set_lut] takes 48 x 48 x 48 texels.
+/// The size of the tone mapping table per side: [Post::set_lut] takes 48 x 48 x 48 texels.
 pub const LUT_SIZE: u32 = 48;
 
 // how many passes' values the buffer holds: three pictures a frame, with every pass
@@ -84,27 +113,28 @@ const SIZE: u64 = 208;
 // how many numbers that is
 const NUMBERS: usize = 52;
 
-/// How the scene's light becomes the colours a display shows.
+/// The tone mapping operator, which converts the scene's light to the colors of a display.
 #[copy]
 pub enum Tonemap {
-    /// Clamped: light past white is white. For a scene lit to look right as it is.
+    /// Light above white is clamped to white. Use it for a scene whose lighting already fits the
+    /// range of the display.
     Clamp,
-    /// AgX, which keeps bright colours from going flat, as film does.
+    /// AgX, which desaturates bright colors gradually, as film does.
     AgX,
     /// ACES filmic, with more contrast.
     Filmic,
-    /// Tony McMapface (Bevy's default): a table that keeps hues as light brightens and
-    /// fades the brightest to white. The table is a file the game brings
-    /// ([Post::set_lut]); without it, AgX.
+    /// Tony McMapface, the default of Bevy. It is a table that preserves hues as light gets
+    /// brighter and fades the brightest light to white. The game must supply the table
+    /// ([Post::set_lut]). Without it, AgX is used.
     TonyMcMapface,
-    /// Nothing: the scene already holds a display's colours, written by materials that
-    /// do their own mapping, and only the look is put on it. For a game that works in
-    /// sRGB bytes throughout and blends as a display does.
+    /// No tone mapping. The scene already holds display colors, because its materials do the
+    /// conversion. Only the later steps apply, such as the grading table and the tints. Use it for
+    /// a game that works in sRGB values throughout.
     Display,
 }
 
 impl Tonemap {
-    /// Its number in the shader's values.
+    /// Returns the number of the operator in the shader's parameters.
     pub fn code(self) -> f32 {
         match self {
             Tonemap::Clamp => 0.0,
@@ -116,138 +146,145 @@ impl Tonemap {
     }
 }
 
-/// The glow around bright parts of the scene, made by blurring it at smaller and smaller
-/// sizes and adding the blurs together.
+/// The settings of bloom, the glow around bright parts of the scene. Bloom blurs the scene at
+/// smaller and smaller sizes and adds the blurred images together.
 #[copy]
 pub struct Bloom {
-    /// Whether to draw it.
-    pub enabled: bool,
-    /// How much of the glow is in the picture, about 0.05 to 0.5.
+    /// The strength of the bloom in the image. Typical values are 0.05 to 0.5.
     pub intensity: f32,
-    /// How bright light must be to glow, after the exposure: 0 lets all light glow a
-    /// little, 1 only what is past white.
+    /// The brightness above which light glows, after the exposure. At 0 all light glows a little.
+    /// At 1 only light brighter than white glows.
     pub threshold: f32,
-    /// How gently light starts to glow around the threshold, 0 to 1.
+    /// The softness of the transition around the threshold, 0 to 1.
     pub knee: f32,
-    /// How far the glow spreads, 0 to 1: how much each wider blur counts against the one
-    /// inside it.
+    /// The spread of the bloom, 0 to 1: the weight of each wider blur relative to the next narrower
+    /// one.
     pub radius: f32,
-    /// How many times the scene is halved for the blurs, 1 to [MAX_BLOOM_LEVELS]: more
-    /// spreads wider and costs more.
+    /// The number of times the scene is halved for the blurs, 1 to [MAX_BLOOM_LEVELS]. More levels
+    /// spread the bloom wider and cost more.
     pub levels: u32,
-    /// Add the glow to the light, instead of mixing it in: with mixing, which keeps the
-    /// picture's energy, the glow takes from the scene what it adds.
+    /// Whether bloom is drawn.
+    pub enabled: bool,
+    /// Whether the bloom is added to the light. If not, the image is mixed with the bloom, which
+    /// keeps its total brightness about the same.
     pub additive: bool,
 }
 
 impl Bloom {
-    /// A soft glow of all light, mixed in.
+    /// Returns settings for a soft bloom of all light, mixed with the image.
     pub fn new() -> Bloom {
         Bloom { enabled: true, intensity: 0.15, threshold: 0.0, knee: 0.5, radius: 0.7, levels: 5, additive: false }
     }
 
-    /// No glow.
+    /// Returns settings without bloom.
     pub fn off() -> Bloom {
         Bloom { enabled: false, ..Bloom::new() }
     }
 
-    /// Only what is brighter than `threshold` glows, added to the picture.
+    /// Returns settings in which only light brighter than `threshold` glows. The bloom is added to
+    /// the image.
     pub fn of_lights(threshold: f32, intensity: f32) -> Bloom {
         Bloom { intensity, threshold, additive: true, ..Bloom::new() }
     }
 }
 
-/// How the light is graded before the tone map. Each setting leaves the picture alone at
-/// its default.
+/// Color grading of the linear light before tone mapping. The default value of each setting has no
+/// effect.
 #[copy]
 pub struct Grading {
-    /// Warmer (towards 1) or cooler (towards -1).
+    /// The color temperature, from -1 (cooler) to 1 (warmer).
     pub temperature: f32,
-    /// Towards magenta (1) or green (-1).
+    /// The tint, from -1 (green) to 1 (magenta).
     pub tint: f32,
-    /// How far colours are from grey: 0 grey, 1 as they are, above 1 stronger.
+    /// The saturation. 0 is gray, 1 has no effect, and higher values give stronger colors.
     pub saturation: f32,
-    /// How far light is pushed from middle grey: 1 as it is.
+    /// The contrast around middle gray. 1 has no effect.
     pub contrast: f32,
-    /// Added to the dark parts, per channel: 0 as it is.
+    /// The value added to each channel, which mainly changes the dark parts. 0 has no effect.
     pub lift: Vec3,
-    /// The power of the middle tones, per channel: 1 as it is, above 1 brighter.
+    /// The gamma of each channel, which mainly changes the middle tones. 1 has no effect, and
+    /// higher values are brighter.
     pub gamma: Vec3,
-    /// What the light is multiplied by, per channel: 1 as it is.
+    /// The factor of each channel. 1 has no effect.
     pub gain: Vec3,
 }
 
 impl Grading {
-    /// No grading.
+    /// Returns settings that change nothing.
     pub fn new() -> Grading {
         Grading { temperature: 0.0, tint: 0.0, saturation: 1.0, contrast: 1.0, lift: Vec3::ZERO, gamma: Vec3::ONE, gain: Vec3::ONE }
     }
 
-    /// What white balance multiplies each channel by, from the temperature and the tint.
+    /// Returns the factor of each channel for the white balance, computed from the temperature and
+    /// the tint.
     pub fn white_balance(self) -> Vec3 {
         let t = self.temperature.clamp(-1.0, 1.0);
         let g = self.tint.clamp(-1.0, 1.0);
         Vec3::new(1.0 + 0.2 * t + 0.05 * g, 1.0 - 0.1 * g, 1.0 - 0.2 * t + 0.05 * g)
     }
 
-    /// Whether it leaves the light as it is.
+    /// Returns whether the grading has no effect.
     pub fn is_neutral(self) -> bool {
         let same = |v: Vec3, n: f32| -> bool { v.x == n && v.y == n && v.z == n };
         self.temperature == 0.0 && self.tint == 0.0 && self.saturation == 1.0 && self.contrast == 1.0 && same(self.lift, 0.0) && same(self.gamma, 1.0) && same(self.gain, 1.0)
     }
 }
 
-/// What [Post::apply] does to a scene.
+/// The settings of all the effects of [Post::apply].
 #[copy]
 pub struct PostSettings {
-    /// What the scene's light is multiplied by first: 1 as it is.
+    /// The exposure: the factor by which the scene's light is multiplied first. 1 has no effect.
     pub exposure: f32,
-    /// How light becomes a display's colours.
+    /// The tone mapping operator.
     pub tonemap: Tonemap,
-    /// The glow around bright parts.
+    /// The bloom around bright parts.
     pub bloom: Bloom,
-    /// The grading of the light.
+    /// The color grading before tone mapping.
     pub grading: Grading,
-    /// What black is lifted towards, by [PostSettings::tints].
+    /// The color that tints the dark parts by lifting black toward it. [PostSettings::tints] sets
+    /// the strength.
     pub shadow_tint: Color,
-    /// What bright parts are tinted with, by [PostSettings::tints].
+    /// The color that tints the bright parts. [PostSettings::tints] sets the strength.
     pub highlight_tint: Color,
-    /// How strongly the two tints apply, 0 to 1.
+    /// The strength of both tints, 0 to 1.
     pub tints: f32,
-    /// How much of the colour is drained, 0 to 1.
+    /// The desaturation of the image, 0 to 1.
     pub desaturate: f32,
-    /// How dark the corners get, 0 to 1.
+    /// The strength of the vignette, which darkens the corners, 0 to 1.
     pub vignette: f32,
-    /// How much darker the whole picture is, 0 to 1, as behind a menu.
+    /// The darkening of the whole image, 0 to 1, for example behind a menu.
     pub darken: f32,
-    /// A colour laid over the picture, by [PostSettings::flash_amount].
+    /// A color that covers the image, with the opacity [PostSettings::flash_amount].
     pub flash: Color,
-    /// How much of `flash` is laid over the picture, 0 to 1.
+    /// The opacity of `flash`, 0 to 1.
     pub flash_amount: f32,
-    /// How strong the film grain is, 0 to about 0.1. It changes with the time given to
-    /// [Post::apply] and is as coarse as the scene's texels.
+    /// The strength of the film grain, 0 to about 0.1. The grain changes with the time passed to
+    /// [Post::apply], and its size is one texel of the scene.
     pub grain: f32,
-    /// How far the red and blue channels part at the edges, in the scene's texels.
+    /// The chromatic aberration: the distance by which the red and blue channels are separated at
+    /// the edges of the image, in texels of the scene.
     pub aberration: f32,
-    /// Smooth edges in the finished picture (FXAA): one more pass.
+    /// Whether FXAA smooths the edges of the finished image. It takes one more pass.
     pub fxaa: bool,
-    /// How much the finished picture is sharpened, 0 to 1: one more pass, which takes from
-    /// each texel a part of the four around it, as much as the contrast there allows
-    /// without a halo. For a picture that joining frames over time ([Taa]) has softened;
-    /// about 0.5.
+    /// The strength of the sharpening of the finished image, 0 to 1. It takes one more pass.
+    ///
+    /// The pass increases the difference between each texel and its four neighbors, within the
+    /// limits that avoid halos. Use it at about 0.5 for an image that temporal anti-aliasing
+    /// ([Taa]) has softened.
     pub sharpen: f32,
-    /// Read the scene texel by texel, not smoothed: for a scene drawn smaller than the
-    /// target ([scaled]) that should show as big pixels.
+    /// Whether the scene is read without filtering. Use it for a scene that is drawn smaller than
+    /// the target ([scaled]) and should show large pixels.
     pub pixelated: bool,
-    /// Add noise of less than one step of a colour, against bands in dark gradients.
+    /// Whether to add noise of less than one color step (dithering), which prevents banding in dark
+    /// gradients.
     pub dither: bool,
-    /// How much of the colourist's table ([Post::set_grading_table]) the picture's
-    /// colours are looked up in, 0 to 1: nothing without a table.
+    /// The strength of the color lookup table ([Post::set_grading_table]), 0 to 1. It has no effect
+    /// without a table.
     pub graded: f32,
 }
 
 impl PostSettings {
-    /// The scene as it is: light past white clamped, nothing else.
+    /// Returns settings that only clamp light above white and change nothing else.
     pub fn new() -> PostSettings {
         PostSettings {
             exposure: 1.0,
@@ -272,7 +309,8 @@ impl PostSettings {
         }
     }
 
-    /// A scene of real light: the AgX tone map, a soft glow, and dither.
+    /// Returns settings for a scene in high dynamic range: AgX tone mapping, a soft bloom and
+    /// dithering.
     pub fn film() -> PostSettings {
         PostSettings { tonemap: Tonemap::AgX, bloom: Bloom::new(), dither: true, ..PostSettings::new() }
     }
@@ -284,14 +322,14 @@ impl Default for PostSettings {
     }
 }
 
-/// `size` texels divided by `scale`, at least one: the size of a scene drawn in big pixels
-/// (a `scale` of 2 or 3) for a target of `size`.
+/// Returns `size` divided by `scale`, at least 1. Use it for the size in texels of a scene that is
+/// drawn with large pixels (a `scale` of 2 or 3) for a target of `size`.
 pub fn scaled(size: u32, scale: u32) -> u32 {
     (size / scale.max(1)).max(1)
 }
 
-/// How many times a scene of `width` by `height` is halved for `bloom`: none when it is
-/// off, and no more than leave two texels a side.
+/// Returns the number of times a scene of `width` by `height` is halved for `bloom`. It is 0 if the
+/// bloom is off. The smallest image has at least two texels per side.
 pub fn bloom_levels(bloom: &Bloom, width: u32, height: u32) -> u32 {
     if !bloom.enabled || bloom.intensity <= 0.0 {
         return 0;
@@ -305,11 +343,12 @@ pub fn bloom_levels(bloom: &Bloom, width: u32, height: u32) -> u32 {
     levels
 }
 
-/// The table of [Tonemap::TonyMcMapface] laid out as [Post] reads it: `bytes` is
-/// 48 x 48 x 48 texels of RGB9E5 (the shared-exponent format, four bytes a texel), red
-/// fastest, then green, then blue, as Bevy's `tony_mc_mapface.ktx2` holds them
-/// uncompressed; what comes back is one image of 384 by 288 texels, the slices of blue
-/// side by side, eight a row.
+/// Converts the table of [Tonemap::TonyMcMapface] to the layout that [Post] reads.
+///
+/// `bytes` holds 48 x 48 x 48 texels in RGB9E5, a format with a shared exponent and four bytes per
+/// texel. Red changes fastest, then green, then blue, as in the uncompressed data of Bevy's
+/// `tony_mc_mapface.ktx2`. The result is one image of 384 by 288 texels, with the 48 slices of blue
+/// in rows of eight.
 pub fn lut_atlas(bytes: [u8]) -> Result<Vec<u8>, String> {
     let n = LUT_SIZE as usize;
     if bytes.len() != n * n * n * 4 {
@@ -377,9 +416,8 @@ const PLACE_PICTURE: usize = 9;
 const PLACE_SMOOTHED: usize = 10;
 const PLACES: usize = 11;
 
-/// The post-processing: its shaders and pipelines, and the targets of its passes, which
-/// it keeps in the [FrameGraph] it is given (`bloom 1` to `bloom 8`, `post picture`,
-/// `post smoothed`).
+/// The post-processing, with its shaders and pipelines. The [FrameGraph] passed to [Post::apply]
+/// stores the targets of its passes (`bloom 1` to `bloom 8`, `post picture`, `post smoothed`).
 pub struct Post {
     layout: BindLayout,
     composite_layout: BindLayout,
@@ -459,7 +497,7 @@ fn numbers_of(settings: &PostSettings, scene: (u32, u32), target: &TextureView, 
 }
 
 impl Post {
-    /// The post-processing, whose shaders are put together in `library`, which gets the
+    /// Creates the post-processing. It composes its shaders in `library`, to which it adds the
     /// modules `post`, `post_bloom`, `post_composite`, `post_fxaa` and `post_sharpen`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Post, Error> {
         let layout = gpu.bind_layout("post", [LayoutEntry::dynamic_uniform(0, gpu::FRAGMENT), LayoutEntry::texture(1, 2)].as_slice());
@@ -560,7 +598,7 @@ impl Post {
         })
     }
 
-    /// Gives it the table of [Tonemap::TonyMcMapface], as [lut_atlas] takes it.
+    /// Sets the table of [Tonemap::TonyMcMapface]. `bytes` has the format that [lut_atlas] takes.
     pub fn set_lut(&mut self, gpu: &Gpu, bytes: [u8]) -> Result<(), String> {
         let atlas = lut_atlas(bytes)?;
         if self.volumes {
@@ -580,36 +618,37 @@ impl Post {
         Ok(())
     }
 
-    /// Whether it has the table of [Tonemap::TonyMcMapface].
+    /// Returns whether the table of [Tonemap::TonyMcMapface] is set.
     pub fn has_lut(&self) -> bool {
         self.lut.is_some()
     }
 
-    /// Gives it a colourist's table, which the picture's colours are looked up in after
-    /// the tone map, as much as [PostSettings::graded] says: a block of texels on the High
-    /// tier, its slices side by side below it.
+    /// Sets the color lookup table that is applied after tone mapping, with the strength
+    /// [PostSettings::graded]. It is stored as a 3D texture on the High tier, and as a 2D texture
+    /// with its slices side by side on lower tiers.
     pub fn set_grading_table(&mut self, gpu: &Gpu, table: &GradingTable) {
         self.table = Some(table_texture(gpu, table, self.volumes));
         self.table_size = table.size;
         self.composite.clear();
     }
 
-    /// Takes the colourist's table away.
+    /// Removes the color lookup table.
     pub fn clear_grading_table(&mut self) {
         self.table = None;
         self.table_size = 0;
         self.composite.clear();
     }
 
-    /// Whether it has a colourist's table.
+    /// Returns whether a color lookup table is set.
     pub fn has_grading_table(&self) -> bool {
         self.table.is_some()
     }
 
-    /// Makes the pipelines that draw into targets of `format` now and says what the GPU
-    /// thinks of them. Without this they are made when first needed, and what is wrong
-    /// with them comes with [Post::take_errors]. Not for the middle of a frame in a
-    /// browser, where waiting for the GPU's answer loses the frame.
+    /// Creates the pipelines for targets of `format` now and returns the first error from the GPU.
+    ///
+    /// Without this call, the pipelines are created when they are first needed, and
+    /// [Post::take_errors] returns their errors. In a browser, do not call it in the middle of a
+    /// frame, because waiting for the GPU loses the frame.
     pub fn prepare(&mut self, gpu: &Gpu, format: Format) -> Result<(), Error> {
         for last in [LAST_COMPOSITE, LAST_FXAA, LAST_SHARPEN] {
             let key = format.number() * 4 + last;
@@ -627,10 +666,13 @@ impl Post {
         Ok(())
     }
 
-    /// Makes the picture of `scene` in `target`, as `settings` say, with passes on
-    /// `encoder`. `scene` is what was drawn, of any size, usually of half floats;
-    /// `target` is covered whole and may be the screen. `time` is in seconds and moves
-    /// the grain. The passes' own targets are `graph`'s. Up to three pictures a frame.
+    /// Draws the final image of `scene` into `target` with the effects of `settings`, in passes on
+    /// `encoder`.
+    ///
+    /// `scene` can have any size and usually has the format [Format::Rgba16Float]. The call
+    /// overwrites the whole of `target`, which can be the screen. `time` is in seconds and animates
+    /// the film grain. `graph` stores the targets of the passes. Call it at most three times per
+    /// frame.
     pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, scene: &Texture, target: &TextureView, settings: &PostSettings, time: f32) {
         let (width, height) = (scene.width(), scene.height());
         let levels = bloom_levels(&settings.bloom, width, height) as usize;
@@ -695,8 +737,8 @@ impl Post {
         }
     }
 
-    /// What went wrong since this was last asked: pipelines the GPU refused. Their passes
-    /// are left out.
+    /// Returns the errors since the last call and clears them. They come from pipelines that the
+    /// GPU rejected, whose passes are skipped.
     pub fn take_errors(&mut self) -> Vec<String> {
         let mut errors: Vec<String> = Vec::new();
         for error in self.errors.iter() {

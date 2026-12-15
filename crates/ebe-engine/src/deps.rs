@@ -209,6 +209,9 @@ pub struct SyncOptions {
     pub offline: bool,
     /// Fail when the lock file would change.
     pub locked: bool,
+    /// Hash the files of every checkout and compare with the lock file, instead of
+    /// trusting a checkout that was verified before; one that differs is checked out anew.
+    pub verify: bool,
     /// Resolve these dependencies again, ignoring their pins: `Some(empty)` for all of them.
     pub update: Option<Vec<String>>,
     /// Let git ask for a password or a passphrase on the terminal. Off under an editor,
@@ -221,6 +224,9 @@ pub struct SyncOptions {
 pub struct SyncReport {
     /// Dependencies newly checked out, as `name commit`.
     pub fetched: Vec<String>,
+    /// Checkouts whose files differed from the lock file and were checked out anew, as
+    /// `name commit`.
+    pub restored: Vec<String>,
     /// Pins that changed, as `name old -> new`.
     pub changed: Vec<String>,
     /// Whether the project has any git dependency.
@@ -246,6 +252,7 @@ fn resolve_project(
         old,
         pins: BTreeMap::new(),
         visiting: BTreeSet::new(),
+        chain: Vec::new(),
         report: SyncReport::default(),
         selected,
         git,
@@ -285,6 +292,9 @@ struct Sync<'a> {
     pins: BTreeMap<String, (Locked, PathBuf)>,
     /// Canonical directories currently on the recursion stack, to reject path-dep cycles.
     visiting: BTreeSet<PathBuf>,
+    /// The packages on the recursion stack, outermost first, each with its directory: what
+    /// a cycle is named by.
+    chain: Vec<(PathBuf, String)>,
     report: SyncReport,
     selected: Option<(&'a str, &'a GitCheckout)>,
     git: GitCache,
@@ -301,10 +311,18 @@ impl Sync<'_> {
         if self.project.as_ref() == Some(&canonical) {
             return Ok(());
         }
+        let name = manifest.package.name.clone();
         if !self.visiting.insert(canonical.clone()) {
-            return Err(format!("cyclic dependency involving `{}`", dir.display()));
+            // from the package that is met again, in the order they depend on each other,
+            // as the daemon and `ebe tree` say it
+            let from = self.chain.iter().position(|(dir, _)| *dir == canonical).unwrap_or(0);
+            let mut names: Vec<&str> = self.chain[from..].iter().map(|(_, name)| name.as_str()).collect();
+            names.push(&name);
+            return Err(format!("dependency cycle: {}", names.join(" -> ")));
         }
+        self.chain.push((canonical.clone(), name));
         let result = self.visit_deps(dir, &manifest.dependencies);
+        self.chain.pop();
         self.visiting.remove(&canonical);
         result
     }
@@ -375,7 +393,7 @@ impl Sync<'_> {
                     if fetched {
                         self.report.fetched.push(format!("{name} {}", short(&commit)));
                     }
-                    let verify = self.options.update.is_some() || selected.is_some()
+                    let verify = self.options.verify || self.options.update.is_some() || selected.is_some()
                         || std::env::var_os("EBE_VERIFY_DEPS").is_some();
                     let verified_pin = previous.filter(|pin| pin.commit == commit);
                     let tree = if !verify
@@ -390,7 +408,7 @@ impl Sync<'_> {
                             std::fs::remove_dir_all(&checkout).map_err(|e| format!("cannot remove {}: {e}", checkout.display()))?;
                             let (again, repaired) = self.git.check_out(&label, &url, &commit)?;
                             if repaired && !fetched {
-                                self.report.fetched.push(format!("{name} {}", short(&commit)));
+                                self.report.restored.push(format!("{name} {}", short(&commit)));
                             }
                             tree = tree_hash(&again)?;
                         }

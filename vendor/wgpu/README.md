@@ -10,7 +10,7 @@ the same C header, `webgpu.h`, so one program runs on both.
 
 ```toml
 [dependencies]
-wgpu = { path = "../../vendor/wgpu" }
+wgpu = { vendor = true }
 ```
 
 ```rust
@@ -85,7 +85,7 @@ desktop, on a phone and on a page.
 
 **Desktop.** wgpu-native is built from the Rust sources in `native/wgpu-native` the first
 time a project that uses the package is built, through `[native.desktop.cargo]` (see *Rust
-libraries through `cargo`* in `docs/packages-and-native.md`). That needs:
+libraries through `cargo`* in `docs/packages-and-native/native.md`). That needs:
 
 - Rust (https://rustup.rs) and, the first time, wgpu's dependencies from crates.io;
 - libclang, because the crate's build script reads the C headers with bindgen:

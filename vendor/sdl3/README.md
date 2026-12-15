@@ -9,7 +9,7 @@ there is nothing to install.
 
 ```toml
 [dependencies]
-sdl3 = { path = "../../vendor/sdl3" }
+sdl3 = { vendor = true }
 ```
 
 SDL's drivers and renderers are chosen at compile time, so each is a feature of the package.
@@ -18,7 +18,7 @@ names what it wants; its C library is compiled with just those drivers:
 
 ```toml
 [dependencies]
-sdl3 = { path = "../../vendor/sdl3", default-features = false, features = ["video-cocoa", "audio-coreaudio", "render"] }
+sdl3 = { vendor = true, default-features = false, features = ["video-cocoa", "audio-coreaudio", "render"] }
 ```
 
 `video-*` covers the windowing systems (`x11`, `wayland`, `cocoa`, `uikit`, `windows`,
@@ -118,7 +118,7 @@ same for audio. `Renderer::software(surface)` draws into a surface without any w
 ## In the browser
 
 `ebe run --target wasm32-emscripten` builds an SDL program for the browser and serves it
-(see [Building for the browser](../../docs/packages-and-native.md#building-for-the-browser)).
+(see [Building for the browser](../../docs/packages-and-native/shipping.md#building-for-the-browser)).
 SDL draws on the page's canvas with WebGL and plays sound with Web Audio. A `while` loop
 works as on the desktop: the package links with Emscripten's ASYNCIFY, and
 `Renderer::present` waits for the page's next frame, which gives the page its turn
@@ -131,7 +131,7 @@ project's `[native.emscripten]` section.
 
 `ebe run --target ios-sim` builds an SDL program for the iOS simulator, makes an app of it
 and starts it there; `ebe bundle --target ios-sim` (or `ios`) only makes the app (see
-[`ebe bundle`](../../docs/packages-and-native.md#ebe-bundle)). `fn main` and its loop are
+[`ebe bundle`](../../docs/packages-and-native/shipping.md#ebe-bundle)). `fn main` and its loop are
 what they are on a desktop: the app starts in a function of this package
 (`native/shim/ios.m`), which has SDL start the application and call `main` once it is up,
 and SDL gives the system its turn whenever the program polls for events. The process ends
@@ -232,4 +232,4 @@ the SDL packages without a display.
 * [`vendor/imgui_sdl3`](../imgui_sdl3): Dear ImGui in an SDL window.
 * [`vendor/imgui_sdl3/examples/sketch`](../imgui_sdl3/examples/sketch): a drawing program on all of them.
 
-SDL is under the zlib licence (`native/SDL/LICENSE.txt`).
+SDL is under the zlib license (`native/SDL/LICENSE.txt`).

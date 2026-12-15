@@ -1,19 +1,19 @@
-//! Mist that fills the air and is lit as the scene is: volumetric fog ([Mist]).
+//! Volumetric fog that the scene's lights illuminate: [Mist].
 //!
-//! [Fog] fades what is far into one colour. It knows nothing of where the light is: a
-//! lamp in fog has no glow around it, and no shafts fall between the columns of a hall.
-//! On [Tier::High], [Renderer::render_view] cuts what the camera sees into small cells
-//! (a cell for every eight pixels across and down, 64 deep, the thinner the nearer) and
-//! finds in a compute pass (`scene mist`) how thick the mist is in each and what light it
-//! scatters towards the camera: the sun's where the sun's shadow maps let it through, the
-//! lamps' of its cluster through theirs, and the light from all around, or the light a
-//! volume keeps for the place. A second pass (`scene mist gather`) adds the cells up from
-//! the camera outwards. Everything drawn then reads, for where it is, what the mist
-//! before it adds and how much it lets through; so does the sky.
+//! [Fog] blends distant objects into one color and ignores where the light is. A lamp in it has no
+//! glow, and no light shafts fall between the columns of a hall. Volumetric fog adds both. It needs
+//! [Tier::High].
 //!
-//! Each cell is looked at in one place a frame, another each frame, and joined with what
-//! the frame before found there ([Mist::blend]): the mist follows a light that moves a
-//! few frames late.
+//! [Renderer::render_view] divides the view frustum into a grid of cells, called froxels. There is
+//! one cell for every eight pixels across and down, with 64 depth slices that are thinner near the
+//! camera. The compute pass `scene mist` calculates the density of each cell and the light it
+//! scatters toward the camera. That light comes from the sun and the lamps, through their shadow
+//! maps, and from the ambient light or an irradiance volume. The pass `scene mist gather` then
+//! integrates the cells from the camera outward. Every surface and the sky read from the result how
+//! much light the fog in front of them adds and how much it lets through.
+//!
+//! Each frame samples every cell at a different point and blends the result with the previous frame
+//! ([Mist::blend]). The fog therefore follows a moving light with a delay of a few frames.
 //!
 //! ```ebe
 //! # use core::math3d::Vec3;
@@ -22,8 +22,8 @@
 //! light.mist_boxes.push(MistBox::clearing(Vec3::new(0.0, 2.0, 0.0), Vec3::new(4.0, 2.0, 4.0)));
 //! ```
 //!
-//! Below [Tier::High], and in a view drawn with [SceneSettings::mist] off, there is none:
-//! [Fog] is for every tier.
+//! There is no volumetric fog below [Tier::High], or in a view drawn with [SceneSettings::mist]
+//! off. [Fog] works on every tier.
 
 use core::replace;
 use core::math3d::{Mat4, Vec3};
@@ -32,106 +32,109 @@ use ebegine::gpu::{Access, Bind, BindGroup, BindLayout, Buffer, BufferKind, Comp
 use ebegine::shader::Library;
 use gfx_core::Color;
 
-/// How many [MistBox]es count: the first of [Lighting::mist_boxes].
+/// The maximum number of [MistBox]es that take effect: the first ones in [Lighting::mist_boxes].
 pub const MAX_MIST_BOXES: usize = 8;
 
-/// Mist in all of the air ([Lighting::mist]), lit by the scene's lights and shadowed by
-/// what stands in them. Only on [Tier::High].
+/// Volumetric fog in the whole scene ([Lighting::mist]), lit by the scene's lights and with light
+/// shafts where objects block the light. Requires [Tier::High].
 #[copy]
 pub struct Mist {
-    /// How thick it is at `base` and below: the part of the light it takes in a unit of
-    /// the way, where that is small. 0 for none.
+    /// The density at the height `base` and below, as the extinction per world unit. For small
+    /// values it is about the share of light lost per unit. 0 turns the fog off.
     pub density: f32,
-    /// The height it is thickest up to.
+    /// The height up to which the fog has its full density.
     pub base: f32,
-    /// How fast it thins above `base`: to a third in `1 / falloff` units. 0 for the same
-    /// at every height.
+    /// The rate at which the fog thins above `base`. The density falls to 1/e (about a third) over
+    /// `1 / falloff` units. 0 gives the same density at every height.
     pub falloff: f32,
-    /// Its colour: of the light it takes, the part it scatters.
+    /// The scattering color (albedo): the share of the light lost in the fog that it scatters.
     pub color: Color,
-    /// How much more of the light it scatters onwards than back, 0 to 0.95: with more, it
-    /// glows around a light that is looked towards, and shows less from behind.
+    /// The anisotropy of the scattering, 0 to 0.95. Higher values scatter more light forward, so
+    /// the fog glows when looking toward a light and is dimmer when looking away from it.
     pub forward: f32,
-    /// How bright it is, 1 as the lights make it.
+    /// The multiplier of the fog's brightness. 1 is physically consistent with the lights.
     pub brightness: f32,
-    /// How much of the light from all around lights it, 1 as it is.
+    /// The multiplier of the ambient light on the fog. 1 leaves it unchanged.
     pub ambient: f32,
-    /// How far from the camera it is drawn, in the world's units. What is further is
-    /// seen through as much mist as what is that far.
+    /// The distance from the camera up to which the fog is computed, in world units. Objects
+    /// farther away are seen through the fog up to that distance.
     pub reach: f32,
-    /// How much of what is shown is the frame's own answer, 0 to 1: less is smoother, and
-    /// slower to follow a light that moves. 1 remembers nothing.
+    /// The weight of the current frame when it is blended with the previous ones, 0 to 1. Lower
+    /// values are smoother and follow moving lights more slowly. 1 ignores previous frames.
     pub blend: f32,
 }
 
 impl Mist {
-    /// None.
+    /// Returns settings without fog.
     pub fn none() -> Mist {
         Mist { density: 0.0, base: 0.0, falloff: 0.0, color: Color::white(), forward: 0.6, brightness: 1.0, ambient: 1.0, reach: 64.0, blend: 0.1 }
     }
 
-    /// White mist as thick as `density` at every height.
+    /// Returns white fog of the given density at every height.
     pub fn new(density: f32) -> Mist {
         Mist { density, ..Mist::none() }
     }
 
-    /// Thickest up to the height `base`, thinning above it as fast as `falloff` says.
+    /// Returns the fog with its full density up to the height `base`, thinning above it at the rate
+    /// `falloff`.
     pub fn with_height(self, base: f32, falloff: f32) -> Mist {
         Mist { base, falloff, ..self }
     }
 
-    /// Of the colour `color`.
+    /// Returns the fog with the given color.
     pub fn with_color(self, color: Color) -> Mist {
         Mist { color, ..self }
     }
 
-    /// Drawn as far as `reach` from the camera.
+    /// Returns the fog computed up to the distance `reach` from the camera.
     pub fn with_reach(self, reach: f32) -> Mist {
         Mist { reach, ..self }
     }
 
-    /// Remembering nothing of the frames before: for a picture that is drawn once.
+    /// Returns the fog without blending with previous frames, for an image that is drawn once.
     pub fn still(self) -> Mist {
         Mist { blend: 1.0, ..self }
     }
 }
 
-/// A box of the world with mist of its own in it ([Lighting::mist_boxes]): smoke in a
-/// room, a bank of fog in a hollow. Or one that clears the mist: a house in a foggy
-/// street. The boxes count in order, so a clearing box clears what the ones before it and
-/// [Lighting::mist] put there, and not what comes after it.
+/// A box in the world that adds fog or removes it ([Lighting::mist_boxes]).
+///
+/// A box can add smoke in a room or a fog bank in a hollow. A clearing box removes the fog, for
+/// example inside a house on a foggy street. Boxes are applied in order. A clearing box removes the
+/// fog of [Lighting::mist] and of the boxes before it, but not of the boxes after it.
 #[copy]
 pub struct MistBox {
-    /// Its middle.
+    /// The center of the box.
     pub center: Vec3,
-    /// From its middle to its sides.
+    /// Half the size of the box: the distances from its center to its sides.
     pub extent: Vec3,
-    /// How thick the mist it adds is, as [Mist::density]. Less than 0 for a box that
-    /// clears.
+    /// The density of the fog the box adds, in the units of [Mist::density]. A negative value makes
+    /// the box clear the fog.
     pub density: f32,
-    /// The colour of what it adds.
+    /// The color of the fog the box adds.
     pub color: Color,
-    /// How far in from its sides it comes to its full thickness, in units.
+    /// The distance from the sides over which the box reaches its full effect, in world units.
     pub fade: f32,
 }
 
 impl MistBox {
-    /// White mist as thick as `density` in the box around `center`.
+    /// Returns a box around `center` that adds white fog of the given density. `extent` is half its
+    /// size.
     pub fn new(center: Vec3, extent: Vec3, density: f32) -> MistBox {
         MistBox { center, extent, density, color: Color::white(), fade: 0.5 }
     }
 
-    /// A box without mist in it.
+    /// Returns a box around `center` that removes the fog inside it. `extent` is half its size.
     pub fn clearing(center: Vec3, extent: Vec3) -> MistBox {
         MistBox { center, extent, density: -1.0, color: Color::white(), fade: 0.5 }
     }
 
-    /// Of the colour `color`.
+    /// Returns the box with the given fog color.
     pub fn with_color(self, color: Color) -> MistBox {
         MistBox { color, ..self }
     }
 
-    /// Coming to its full thickness `fade` units in from its sides.
+    /// Returns the box with its effect fading in over `fade` units from its sides.
     pub fn with_fade(self, fade: f32) -> MistBox {
         MistBox { fade, ..self }
     }
@@ -459,11 +462,12 @@ impl Renderer {
     }
 }
 
-/// The module `mist`: what the mist in each cell of a view scatters towards its camera
-/// and takes of the light that passes (`cs_light`), and the cells added up from the
-/// camera outwards (`cs_gather`), after Hillaire's "Physically Based and Unified
-/// Volumetric Rendering in Frostbite" (2015). It reads a scene's numbers, lamps and shadow
-/// maps as the module `scene` has them where lights are sorted into clusters.
+/// The shader module `mist`, after Hillaire's "Physically Based and Unified Volumetric Rendering in
+/// Frostbite" (2015).
+///
+/// `cs_light` computes the light that each cell scatters toward the camera and its extinction.
+/// `cs_gather` integrates the cells from the camera outward. The module reads the scene's values,
+/// lights and shadow maps in the layout of the module `scene` for clustered lighting.
 pub const MIST_WGSL: str = "
 // A box with mist of its own, or one that clears it.
 struct MistBox {

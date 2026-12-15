@@ -164,6 +164,21 @@ fn writing_to_a_freed_block_is_reported_when_it_leaves_the_quarantine() {
     assert!(stderr.contains("freed at:"), "{stderr}");
 }
 
+/// A program that never frees the 32 MiB that push a block out of the quarantine is told of
+/// the write when `main` returns.
+#[test]
+fn writing_to_a_freed_block_is_reported_when_main_returns() {
+    let stderr = heap_failure(
+        "use core::{alloc, dealloc};\n\
+         fn main() { unchecked {\n\
+             let p = alloc::<u8>(100);\n\
+             dealloc(p);\n\
+             p.add(50).write(7);\n\
+         } }\n",
+    );
+    assert!(stderr.contains("ebe: a block of 100 bytes was written to after it was freed"), "{stderr}");
+}
+
 #[test]
 fn fresh_and_freed_memory_have_recognisable_bytes() {
     let main = "use core::{alloc, dealloc, grow};\n\
@@ -487,4 +502,93 @@ fn a_fault_that_is_no_blocks_is_left_to_the_system() {
     let (_, stderr, status) = guarded("elsewhere");
     assert!(matches!(status.signal(), Some(11) | Some(10) | Some(7)), "{status:?} {stderr}");
     assert!(!stderr.contains("ebe:"), "{stderr}");
+}
+
+// A stack that is used up, in a development build: macOS and Linux.
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const DEEP: &str = r#"
+use core::thread;
+
+fn rec(n: i64) -> i64 { if n == 0 { 0 } else { 1 + rec(n - 1) } }
+fn ping(n: i64) -> i64 { if n == 0 { 0 } else { 1 + pong(n - 1) } }
+fn pong(n: i64) -> i64 { if n == 0 { 0 } else { 2 + ping(n - 1) } }
+
+fn main(args: Vec<String>) {
+    println("start");
+    let which = args[1].as_str();
+    if which == "main" {
+        println("{}", rec(100000000));
+    } else if which == "thread" {
+        let worker = thread::spawn(|| ping(100000000));
+        println("{}", worker.join());
+    } else if which == "null" {
+        let p: *i32 = null();
+        println("{}", unchecked { p.read() });
+    } else {
+        let worker = thread::spawn(|| ping(1000));
+        println("{} {}", worker.join(), rec(1000));
+    }
+}
+"#;
+
+/// Run the program above with an argument and what `EBE_ALLOC` is to be, built with
+/// `options`: what it printed to stdout and stderr, and how it ended.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn deep(which: &str, alloc: Option<&str>, options: BuildOptions) -> (String, String, std::process::ExitStatus) {
+    let ws = Workspace::single(DEEP);
+    let result = ws.engine().build_with(options);
+    let Some(exe) = result.output.clone() else { panic!("build failed:\n{}", render(&ws.root, &result)) };
+    let mut command = Command::new(exe);
+    command.arg(which).env("EBE_BACKTRACE", "1").env_remove("EBE_ALLOC").env_remove("EBE_LEAKS");
+    if let Some(alloc) = alloc {
+        command.env("EBE_ALLOC", alloc);
+    }
+    let out = command.output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (text(&out.stdout), text(&out.stderr), out.status)
+}
+
+/// A panic ends a program with SIGABRT, and so does a stack overflow.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SIGABRT: i32 = 6;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_stack_overflow_is_reported_after_what_was_printed() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut builds = vec![BuildOptions::default()];
+    if cfg!(feature = "llvm") {
+        builds.push(BuildOptions { backend: ebe_engine::Backend::Llvm, ..BuildOptions::default() });
+    }
+    for options in builds {
+        // in `main`, with each of the allocators a development build has
+        for alloc in [None, Some("system"), Some("guard")] {
+            let (stdout, stderr, status) = deep("main", alloc, options);
+            assert_eq!(stdout, "start\n", "{alloc:?} {stderr}");
+            assert!(stderr.starts_with("panic: stack overflow in `rec`: the calls are nested too deep"), "{alloc:?} {stderr}");
+            // the function that calls itself is listed once
+            assert!(stderr.contains("\nstack backtrace:\n   0: rec\n   ...\n"), "{alloc:?} {stderr}");
+            assert_eq!(status.signal(), Some(SIGABRT), "{alloc:?} {stderr}");
+        }
+        // in a thread, which has a stack of its own to report on
+        let (stdout, stderr, status) = deep("thread", None, options);
+        assert_eq!(stdout, "start\n", "{stderr}");
+        assert!(stderr.starts_with("panic: stack overflow in `p"), "{stderr}");
+        assert!(stderr.contains("ping\n") && stderr.contains("pong\n"), "{stderr}");
+        assert_eq!(status.signal(), Some(SIGABRT), "{stderr}");
+        // calls that are not too deep are none of its business
+        let (stdout, stderr, status) = deep("fine", None, options);
+        assert_eq!((stdout.as_str(), stderr.as_str()), ("start\n1500 1000\n", ""));
+        assert!(status.success());
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_fault_that_is_no_stack_overflow_is_left_to_the_system() {
+    use std::os::unix::process::ExitStatusExt;
+    let (_, stderr, status) = deep("null", None, BuildOptions::default());
+    assert!(matches!(status.signal(), Some(11) | Some(10) | Some(7)), "{status:?} {stderr}");
+    assert_eq!(stderr, "");
 }

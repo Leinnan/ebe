@@ -1,25 +1,40 @@
-//! The running program and the programs it starts.
+//! Runs other programs and controls the running program.
 //!
-//! [Command] says what to run and how: arguments, environment, working directory, standard
-//! streams, a time limit. It runs the program and waits ([Command::status],
-//! [Command::run], [Command::output], [Command::read]) or starts it and goes on
-//! ([Command::spawn]), which gives a [Child] to wait for. How a program ended is an
-//! [ExitStatus]; what it wrote, when it was gathered, is an [Output]. A [Pipeline] runs
-//! commands with each one's output the next one's input, as `a | b` does in a shell, and
-//! [pipe] makes a pipe to connect things by hand.
+//! Start with these:
 //!
-//! No shell is involved: each argument reaches the program exactly as it was given, with
-//! nothing split or expanded. [Command::from_line] splits a line of text first, as
-//! [core::shell::split] does. For this program itself there are [exit], [abort], [id],
-//! [kill] and [ExitCode], which `main` may return. Arguments and environment variables are
-//! a parameter of `main` and [core::env].
+//! * [Command] sets what to run and how: arguments, environment, working directory, standard
+//!   streams and a time limit.
+//! * [Command::run], [Command::status], [Command::output] and [Command::read] run the
+//!   program and wait for it to end. [Command::spawn] starts it and returns a [Child] to
+//!   wait for later.
+//! * [ExitStatus] records how a program ended, and [Output] holds what it wrote, when that
+//!   was collected.
+//! * [Pipeline] connects each command's output to the next command's input, as `a | b` does
+//!   in a shell. [pipe] creates a pipe to connect things by hand.
+//! * [exit], [abort] and [id] act on this program, and `main` may return an [ExitCode].
+//!   [kill] sends a signal to a process by its id.
 //!
-//! On Windows a program is started with `CreateProcessW` and gets its arguments as one line
-//! of text, written so that the usual C library splits it back into the arguments given.
-//! A batch file (`.bat`, `.cmd`) runs under `cmd.exe`, and an argument that `cmd.exe` could
-//! take for something other than text is refused. Windows has no signals to send: killing
-//! ends a program with exit code 1, and any signal but `Kill` and `Term` is
-//! `ErrorKind::Unsupported`.
+//! ```no_run
+//! use core::process::Command;
+//!
+//! Command::new("make").arg("-j8").run()?;
+//! let head = Command::new("git").args(["rev-parse", "HEAD"].as_slice()).read()?;
+//! println("built {}", head);
+//! ```
+//!
+//! No shell is involved. Each argument reaches the program exactly as given, with nothing
+//! split or expanded. [Command::from_line] splits a line of text into arguments first, as
+//! [core::shell::split] does. The program's own arguments are a parameter of `main`, and
+//! [core::env] holds its environment variables.
+//!
+//! ## Windows
+//!
+//! On Windows a program is started with `CreateProcessW` and receives its arguments as one
+//! line of text. That line is written so that the usual C library splits it back into the
+//! arguments given. A batch file (`.bat`, `.cmd`) runs under `cmd.exe`, and an argument that
+//! `cmd.exe` could interpret as something other than text is refused. Windows has no
+//! signals to send. Killing a program ends it with exit code 1, and any signal other than
+//! `Kill` and `Term` fails with `ErrorKind::Unsupported`.
 
 extern "C" {
     #[link_name("exit")]
@@ -28,7 +43,7 @@ extern "C" {
     fn c_abort() -> !;
 }
 
-/// What a program tells whoever started it when it ends: 0 for success, anything else up
+/// The status a program returns to the one that started it: 0 for success, anything else up
 /// to 255 for a failure. `main` may return one, or a `Result<ExitCode, E>`.
 ///
 /// ```no_run
@@ -75,28 +90,30 @@ impl ExitCode {
     }
 }
 
-/// End the program with `code`. What `print` and `println` gathered is written out, and so
-/// is what a build made to count coverage counted, but nothing else is cleaned up: values that are still alive are not dropped, so a
-/// `BufWriter` that was not flushed loses what it holds.
+/// Ends the program with `code`, or with 1 when `code` is 0 and standard output could not
+/// be written (see `core::stdout_failed`). The output buffered by `print` and `println` is
+/// written out, and so are the counts of a coverage build. Nothing else is cleaned up.
+/// Values that are still alive are not dropped, so a `BufWriter` that was not flushed loses
+/// its contents.
 pub fn exit(code: i32) -> ! {
     core::coverage_write();
     core::trace_write();
-    unchecked { c_exit(code) }
+    unchecked { c_exit(core::exit_status(code)) }
 }
 
-/// End the program at once, as a crash does: nothing is written out or cleaned up.
+/// Ends the program at once, as a crash does: nothing is written out or cleaned up.
 pub fn abort() -> ! {
     core::quiet_abort();
     unchecked { c_abort() }
 }
 
-/// Turn the `ExitCode` that `main` returned into the status of the process. Called by the
+/// Turns the `ExitCode` that `main` returned into the status of the process. Called by the
 /// program entry.
 pub fn report_exit_code(code: ExitCode) -> i32 {
     code.code()
 }
 
-/// Turn the `Result<ExitCode, E>` that `main` returned into the status of the process: an
+/// Turns the `Result<ExitCode, E>` that `main` returned into the status of the process: an
 /// error is printed and the status is 1. Called by the program entry.
 pub fn report_exit_result<E>(result: Result<ExitCode, E>) -> i32 {
     match result {

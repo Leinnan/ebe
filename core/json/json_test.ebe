@@ -2,6 +2,7 @@
 
 use core::reflect;
 use core::sync::Mutex;
+use core::{msgpack, ron};
 
 #[reflect]
 struct Inner {
@@ -207,7 +208,8 @@ struct Deep {
 fn outcome<T>(result: Result<T, Error>) -> String {
     match result {
         Ok(_) => String::from("ok"),
-        Err(e) => format("{}", e),
+        // the message and the byte, as errors were printed before they had lines
+        Err(e) => if e.offset == 0 { e.message.clone() } else { format("{} at byte {}", e.message, e.offset) },
     }
 }
 
@@ -479,6 +481,12 @@ fn reading_into_fails_on_text_that_is_not_json() {
     let mut value = settings();
     assert(read_into("{\"width\": 3", reflect::of_mut(&mut value)).is_err());
     assert(read_into("{} x", reflect::of_mut(&mut value)).is_err());
+    // nothing of text that is cut short or goes on is applied
+    let before = value.width;
+    assert(read_into("{\"width\": 31337, ", reflect::of_mut(&mut value)).is_err());
+    assert(read_into("{\"width\": 31337} x", reflect::of_mut(&mut value)).is_err());
+    assert(read_into("{\"width\": 31337, \"title\": tru}", reflect::of_mut(&mut value)).is_err());
+    assert_eq(value.width, before);
     let mut number = 5;
     assert(read_into("\"five\"", reflect::of_mut(&mut number)).is_err());
     read_into("7", reflect::of_mut(&mut number)).unwrap();
@@ -602,4 +610,219 @@ fn rename_all_renames_fields_of_a_struct_and_variants_of_an_enum() {
     // the fields of a variant keep their names
     assert_eq(to_string(&Tier::Custom { blade_count: 4 }).unwrap(), "{\"custom\":{\"blade_count\":4}}");
     assert(from_str::<Tier>("\"off\"").unwrap() == Tier::Off);
+}
+
+#[test]
+fn an_error_says_the_line_and_the_column() {
+    let text = "{\n    \"a\": 1,\n    \"b\": tru\n}";
+    let e = from_str::<Inner>(text).err().unwrap();
+    assert_eq(format("{}", e), "expected a number at line 3, column 10");
+    assert_eq((e.line, e.column, e.offset), (3, 10, 23));
+    // a column is counted in characters, and a line ends at its line feed
+    let e = from_str::<Vec<String>>("[\"żółw\", x]").err().unwrap();
+    assert_eq(format("{}", e), "expected a string at line 1, column 10");
+    assert_eq(e.offset, 12);
+    let e = from_str::<Vec<i32>>("[1,\r\n 2,\r\n").err().unwrap();
+    assert_eq(format("{}", e), "expected a number at line 3, column 1");
+    // the end of the text is a place too
+    assert_eq(format("{}", from_str::<Vec<i32>>("[1").err().unwrap()), "expected `,` or `]` at line 1, column 3");
+    assert_eq(format("{}", parse("{\"a\": [1, 2,\n]}").err().unwrap()), "expected a value at line 2, column 1");
+    // what cannot be written has no place
+    let e = to_string(&(0.0 / 0.0)).err().unwrap();
+    assert_eq((e.line, e.column), (0, 0));
+    assert(!format("{}", e).contains("line"));
+
+    let mut inner = Inner { a: 1, b: 2 };
+    let skipped = read_into("{\n  \"a\": \"x\",\n  \"b\": 5\n}", reflect::of_mut(&mut inner)).unwrap();
+    assert_eq(format("{:?}", skipped), "[\"a: expected a number at line 2, column 8\"]");
+    assert_eq(inner.b, 5);
+}
+
+#[reflect]
+struct Sheet {
+    name: String,
+    inner: Inner,
+    empty: Vec<i32>,
+    nothing: Map<String, i32>,
+    shapes: Vec<Shape>,
+    note: Option<String>,
+}
+
+#[test]
+fn pretty_text_is_the_same_value_over_lines() {
+    let sheet = Sheet {
+        name: String::from("a {tricky}, \"quoted\": [name]\\"),
+        inner: Inner { a: 1, b: -2 },
+        empty: Vec::new(),
+        nothing: Map::new(),
+        shapes: [Shape::Empty, Shape::Circle(1.5), Shape::Pair(1, String::from("x")), Shape::Rect { w: 2.0, h: 3.0 }].to_vec(),
+        note: None,
+    };
+    let pretty = to_string_pretty(&sheet).unwrap();
+    let expected = "{
+    \"name\": \"a {tricky}, \\\"quoted\\\": [name]\\\\\",
+    \"inner\": {
+        \"a\": 1,
+        \"b\": -2
+    },
+    \"empty\": [],
+    \"nothing\": {},
+    \"shapes\": [
+        \"Empty\",
+        {
+            \"Circle\": 1.5
+        },
+        {
+            \"Pair\": [
+                1,
+                \"x\"
+            ]
+        },
+        {
+            \"Rect\": {
+                \"w\": 2.0,
+                \"height\": 3.0
+            }
+        }
+    ],
+    \"note\": null
+}";
+    assert_eq(pretty, expected);
+    // it reads back as what the compact text reads back as
+    let back = from_str::<Sheet>(pretty.as_str()).unwrap();
+    assert_eq(to_string(&back).unwrap(), to_string(&sheet).unwrap());
+    assert_eq(to_string_pretty(&7).unwrap(), "7");
+    assert_eq(to_string_pretty(&Vec::<i32>::new()).unwrap(), "[]");
+    assert_eq(to_string_pretty(&[1, 2]).unwrap(), "[\n    1,\n    2\n]");
+    // an error leaves what was there
+    let mut out = String::from("kept");
+    assert(write_pretty(reflect::of(&[1.0, 0.0 / 0.0]), &mut out).is_err());
+    assert_eq(out, "kept");
+}
+
+#[reflect]
+struct Envelope {
+    id: i64,
+    payload: Value,
+    extra: Option<Value>,
+}
+
+#[test]
+fn text_of_any_shape_is_a_value() {
+    let text = "{\"id\": 7, \"ok\": true, \"ratio\": 0.5, \"big\": 1e3, \"name\": \"żółw\\n\", \"none\": null, \"items\": [1, [2, {\"deep\": \"x\"}], -3], \"empty\": {}}";
+    let value = parse(text).unwrap();
+    assert_eq(value.type_name(), "an object");
+    assert_eq(value.len(), 8);
+    assert_eq(value.get("id").unwrap().as_i64(), Some(7));
+    assert_eq(value.get("id").unwrap().as_f64(), Some(7.0));
+    assert_eq(value.get("ok").unwrap().as_bool(), Some(true));
+    assert_eq(value.get("ratio").unwrap().as_f64(), Some(0.5));
+    assert_eq(value.get("ratio").unwrap().as_i64(), None);
+    assert_eq(value.get("big").unwrap().as_i64(), Some(1000));
+    assert_eq(value.get("name").unwrap().as_str(), Some("żółw\n"));
+    assert(value.get("none").unwrap().is_null());
+    assert(value.get("missing").is_none());
+    assert(value.get("id").unwrap().as_str().is_none() && value.get("id").unwrap().get("x").is_none());
+    let items = value.get("items").unwrap();
+    assert_eq(items.len(), 3);
+    assert_eq(items.at(2).unwrap().as_i64(), Some(-3));
+    assert(items.at(3).is_none());
+    assert_eq(items.as_array().unwrap().len(), 3);
+    assert_eq(value.find("items[1][1].deep").unwrap().as_str(), Some("x"));
+    assert_eq(value.find("items[0]").unwrap().as_i64(), Some(1));
+    assert(value.find("items[9]").is_none() && value.find("items.deep").is_none() && value.find("items[x]").is_none());
+    assert_eq(value.find("").unwrap().len(), 8);
+    assert_eq(value.as_object().unwrap()[1]._0, "ok");
+    // the last of two members of one name
+    assert_eq(parse("{\"a\": 1, \"a\": 2}").unwrap().get("a").unwrap().as_i64(), Some(2));
+
+    // written as it was read, members in their order
+    let compact = "{\"id\":7,\"ok\":true,\"ratio\":0.5,\"big\":1000.0,\"name\":\"żółw\\n\",\"none\":null,\"items\":[1,[2,{\"deep\":\"x\"}],-3],\"empty\":{}}";
+    assert_eq(format("{}", value), compact);
+    assert_eq(to_string(&value).unwrap(), compact);
+    assert(parse(compact).unwrap() == value);
+    assert(parse("[1, 2]").unwrap() != parse("[1, 3]").unwrap());
+    assert_eq(to_string_pretty(&parse("{\"a\": [1, {}]}").unwrap()).unwrap(), "{\n    \"a\": [\n        1,\n        {}\n    ]\n}");
+    // numbers keep what they are
+    assert_eq(format("{}", parse("[9223372036854775807, 9223372036854775808, -0.0, 1.0]").unwrap()), "[9223372036854775807,9.223372036854776e18,-0.0,1.0]");
+    assert_eq(from_str::<Value>("  \"x\" ").unwrap().as_str(), Some("x"));
+
+    // the same text the typed reader refuses
+    assert_eq(outcome(parse("")), "expected a value");
+    assert_eq(outcome(parse("{\"a\": 1,}")), "expected a string at byte 8");
+    assert_eq(outcome(parse("[1, 2")), "expected `,` or `]` at byte 5");
+    assert_eq(outcome(parse("[1] x")), "unexpected text after the value at byte 4");
+    assert_eq(outcome(parse("[01]")), "expected `,` or `]` at byte 2");
+    assert_eq(outcome(parse("nul")), "expected a value");
+    let mut deep = String::new();
+    for _ in 0..300 {
+        deep.push_str("[");
+    }
+    assert_eq(outcome(parse(deep.as_str())), "the text is nested too deeply at byte 256");
+}
+
+#[test]
+fn a_value_is_a_field_of_a_type() {
+    let text = "{\"id\":3,\"payload\":{\"kind\":\"move\",\"to\":[1,2.5]},\"extra\":null}";
+    let envelope = from_str::<Envelope>(text).unwrap();
+    assert_eq(envelope.id, 3);
+    assert_eq(envelope.payload.find("to[1]").unwrap().as_f64(), Some(2.5));
+    assert(envelope.extra.is_none());
+    assert_eq(to_string(&envelope).unwrap(), text);
+    let other = from_str::<Envelope>("{\"id\": 1, \"payload\": null, \"extra\": [true]}").unwrap();
+    assert(other.payload.is_null());
+    assert_eq(other.extra.as_ref().unwrap().at(0).unwrap().as_bool(), Some(true));
+    // into a value that is already there
+    let mut held = from_str::<Envelope>(text).unwrap();
+    read_into("{\"payload\": \"text\"}", reflect::of_mut(&mut held)).unwrap();
+    assert_eq(held.payload.as_str(), Some("text"));
+    assert_eq(held.id, 3);
+    // the other formats write it as the enum it is, and read it back
+    let ron_text = ron::to_string(&envelope).unwrap();
+    assert(ron::from_str::<Envelope>(ron_text.as_str()).unwrap().payload == envelope.payload);
+    let bytes = msgpack::to_vec(&envelope).unwrap();
+    assert(msgpack::from_slice::<Envelope>(bytes.as_slice()).unwrap().payload == envelope.payload);
+}
+
+#[reflect]
+struct Singles {
+    x: f32,
+    y: f64,
+}
+
+#[test]
+fn an_f32_is_written_with_its_own_digits() {
+    // not with those of the `f64` it widens to, `0.10000000149011612`
+    assert_eq(to_string(&Singles { x: 0.1, y: 0.1 }).unwrap(), "{\"x\":0.1,\"y\":0.1}");
+    assert_eq(to_string(&(16777216.0 as f32)).unwrap(), "16777216.0");
+    assert_eq(to_string(&(1.0e-10 as f32)).unwrap(), "1.0e-10");
+    // every `f32` reads back as itself, from nine digits at most
+    let mut state: u64 = 0x2545F4914F6CDD1D;
+    let mut checked = 0;
+    while checked < 10000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let value = f32::from_bits((state >> 32) as u32);
+        if !value.is_finite() {
+            continue;
+        }
+        let text = to_string(&value).unwrap();
+        // the digits that matter: without the zeros that only place the point
+        let mut digits: Vec<u8> = Vec::new();
+        for b in text.as_str().bytes() {
+            if b == b'e' {
+                break;
+            }
+            if b >= b'0' && b <= b'9' && (b != b'0' || digits.len() > 0) {
+                digits.push(b);
+            }
+        }
+        while digits.len() > 0 && digits[digits.len() - 1] == b'0' {
+            digits.pop();
+        }
+        assert(digits.len() <= 9, "{} has {} digits", text, digits.len());
+        assert_eq(from_str::<f32>(text.as_str()).unwrap().to_bits(), value.to_bits());
+        checked += 1;
+    }
 }

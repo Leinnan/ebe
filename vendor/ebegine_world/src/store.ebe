@@ -1,0 +1,53 @@
+//! Persistence helpers bridging [ebegine::kit::Store] with `world` resources.
+
+use ebegine::kit::Store;
+use world::{Runner, Stage, World};
+
+/// Ensures a [Store] resource exists in `runner.world`, opening [Store::open] if missing.
+pub fn ensure_store(runner: &mut Runner) {
+    if !runner.world.has_resource::<Store>() {
+        runner.world.insert_resource(Store::open());
+    }
+}
+
+/// Flushes pending writes on the world's [Store] resource (persisting to browser storage on web).
+pub fn flush_store(w: &mut World) {
+    if let Some(store) = w.get_resource_mut::<Store>() {
+        store.flush();
+    }
+}
+
+/// Saves resource `T` under `type_name::<T>()` if it changed since the last tick.
+pub fn save_storable_resource<T>(w: &mut World) {
+    if !w.has_resource::<T>() || !w.has_resource::<Store>() {
+        return;
+    }
+    if !w.resource_changed::<T>() {
+        return;
+    }
+    let key = type_name::<T>();
+    let Some(value) = w.remove_resource::<T>() else {
+        return;
+    };
+    let _ = w.resource_mut::<Store>().save(key, &value);
+    w.insert_resource(value);
+}
+
+/// Loads resource `T` from the world's [Store] under `type_name::<T>()` (or inserts `T::default()`
+/// if absent) and registers a `Stage::Last` system that saves `T` whenever it changes.
+pub fn register_storable_resource<T: Default>(runner: &mut Runner) {
+    ensure_store(runner);
+    let key = type_name::<T>();
+    match runner.world.resource_mut::<Store>().load::<T>(key) {
+        Some(value) => {
+            runner.world.insert_resource(value);
+        }
+        None => {
+            if !runner.world.has_resource::<T>() {
+                runner.world.insert_resource(T::default());
+            }
+        }
+    }
+    let sys_name = format("ebegine_world::save {}", key);
+    let _ = runner.add(Stage::Last, sys_name.as_str(), |w: &mut World| save_storable_resource::<T>(w));
+}

@@ -6,9 +6,9 @@ window, makes ImGui's context and runs each frame:
 
 ```toml
 [dependencies]
-imgui = { path = "../../vendor/imgui" }
-imgui_sdl3 = { path = "../../vendor/imgui_sdl3" }
-sdl3 = { path = "../../vendor/sdl3" }
+imgui = { vendor = true }
+imgui_sdl3 = { vendor = true }
+sdl3 = { vendor = true }
 ```
 
 ```rust
@@ -29,7 +29,7 @@ fn main() {
   pixels of high-density screens, with a renderer that waits for the display. ImGui gets the
   dark style, keyboard and gamepad navigation, and sizes scaled to the display.
 * `begin_frame()` reads the input, hands it to ImGui and starts an ImGui frame. It returns
-  false when the window is to close; while the window is minimised it waits.
+  false when the window is to close; while the window is minimized it waits.
   `take_events()` gives the frame's events as `sdl3::Event`s, once: check
   `imgui::io().want_capture_mouse()` and `want_capture_keyboard()` before acting on them.
 * `end_frame(clear)` clears the window, draws the frame and shows it. To draw under ImGui,

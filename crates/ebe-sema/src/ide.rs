@@ -52,6 +52,7 @@ pub fn static_refs(file: FileId, source: &ast::SourceFile, env: &Env) -> Vec<Ide
                     | SyntaxKind::ENUM
                     | SyntaxKind::CONST
                     | SyntaxKind::STATIC
+                    | SyntaxKind::TYPE_ALIAS
                     | SyntaxKind::TRAIT => {
                         if let Some(id) = by_span.get(&nspan) {
                             push_ref(&mut out, nspan, Symbol::Def(*id), true);

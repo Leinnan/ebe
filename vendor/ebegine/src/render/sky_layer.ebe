@@ -1,18 +1,22 @@
-//! What a game lays over the sky ([Renderer::set_sky_layer]): clouds, stars, the moon's
-//! glow, drawn with the sky, behind everything see-through.
+//! A layer that a game draws over the sky, such as clouds, stars or the glow of the moon
+//! ([Renderer::set_sky_layer]). It is behind everything transparent.
 
 use core::math3d::Vec4;
 use ebegine::gpu;
 use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorTarget, Compare, Cull, DepthState, Gpu, LayoutEntry, Pipeline, PipelineDesc, RenderPass, Shader, VertexLayout};
 use ebegine::shader::Library;
 
-/// The module `sky_layer`: what a layer over the sky is drawn with. A layer's module
-/// imports it and has a function `sky_layer(d: vec3f, in: SkyLayerIn) -> vec4f` that gives
-/// the light it lays over the sky looking the way `d` (of length 1, in the world), with
-/// its colour already multiplied by how much of the sky it hides, which is the alpha:
-/// the sky behind is kept times `1 - alpha` and the colour added. Its values are a
-/// uniform at binding 0 of group 2; groups 0 and 1 are the view's and the scene's, as a
-/// kind's (`view`, `scene`, `sky_color`, `fog_color`).
+/// The module `sky_layer`, which a layer over the sky is drawn with.
+///
+/// The layer's module imports it and defines the function
+/// `sky_layer(d: vec3f, in: SkyLayerIn) -> vec4f`. The function returns the color of the layer in
+/// the direction `d`, a unit vector in world space. The alpha is the share of the sky that the
+/// layer hides, and the color must already be multiplied by it. The sky is multiplied by
+/// `1 - alpha` and the color is added.
+///
+/// The parameters of the layer are a uniform at binding 0 of group 2. Groups 0 and 1 hold the
+/// values of the view and the scene, as for a material kind (`view`, `scene`, `sky_color`,
+/// `fog_color`).
 pub const SKY_LAYER_WGSL: str = "
 #import scene
 
@@ -37,7 +41,7 @@ struct SkyLayerIn {
 }
 ";
 
-/// The most bytes a layer's values take.
+/// The maximum size of a layer's parameters, in bytes.
 pub const SKY_LAYER_BYTES: u64 = 256;
 
 // what the renderer keeps of a game's layer over the sky
@@ -52,10 +56,12 @@ struct SkyLayer {
 }
 
 impl Renderer {
-    /// Lays the light of `module`, a module of `library` the game added that imports
-    /// `sky_layer` (see [SKY_LAYER_WGSL]; added to `library` here if it is not there),
-    /// over the sky from the next view on: drawn after the sky in the same pass, where
-    /// nothing solid is, and before what is see-through. In place of any layer before.
+    /// Sets the layer over the sky, starting with the next view. It replaces the previous layer.
+    ///
+    /// `module` is a module that the game added to `library` and that imports `sky_layer`
+    /// ([SKY_LAYER_WGSL]). The call adds `sky_layer` to `library` if it is missing. The layer is
+    /// drawn after the sky in the same pass, where there is no opaque object, and before the
+    /// transparent objects.
     pub fn set_sky_layer(&mut self, gpu: &Gpu, library: &mut Library, module: str) -> Result<(), Error> {
         if !library.has("scene") {
             library.add("scene", SCENE_WGSL);
@@ -80,8 +86,9 @@ impl Renderer {
         Ok(())
     }
 
-    /// Sets the values of the layer over the sky, at most [SKY_LAYER_BYTES]: those the
-    /// views drawn after the frame's work is sent see.
+    /// Sets the parameters of the layer over the sky. Bytes past [SKY_LAYER_BYTES] are ignored. The
+    /// change applies to all work submitted to the GPU after the call, including views recorded
+    /// earlier in the frame. Does nothing if there is no layer.
     pub fn set_sky_layer_values(&mut self, gpu: &Gpu, values: [u8]) {
         match &self.sky_layer {
             Some(layer) => {
@@ -94,12 +101,12 @@ impl Renderer {
         }
     }
 
-    /// Takes the layer over the sky away.
+    /// Removes the layer over the sky.
     pub fn clear_sky_layer(&mut self) {
         self.sky_layer = None;
     }
 
-    /// The module of the layer over the sky, if there is one.
+    /// Returns the module name of the layer over the sky, or `None` if there is no layer.
     pub fn sky_layer(&self) -> Option<str> {
         match &self.sky_layer {
             Some(layer) => Some(layer.module.as_str()),

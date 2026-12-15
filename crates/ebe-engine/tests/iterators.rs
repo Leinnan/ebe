@@ -11,6 +11,8 @@ fn a_range_value_needs_both_bounds_and_integers() {
         r#"
 fn main() {
     let a = 3..;
+}
+fn floats() {
     let b = 1.5..2.5;
 }
 "#,

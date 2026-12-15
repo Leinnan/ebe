@@ -8,55 +8,60 @@ use sdl3;
 use sdl3_mixer;
 use sdl3_mixer::sys;
 
-/// Frames over which a change of a bus's gain or a send's level is heard, so that it does
-/// not click.
+/// The number of audio frames over which a change of a bus's gain or a send's level is smoothed,
+/// so that it does not click.
 pub const RAMP_FRAMES: usize = 256;
 
-/// Seconds of silence going into a reverb after which it stops working, its tail gone.
+/// The seconds of silent input after which a reverb stops processing, because its tail has faded.
 const TAIL_SECONDS: f32 = 4.0;
 
-/// A bus of a [Mixer]'s graph: the master bus, the four of [Bus], or one a game added.
+/// The ID of a bus in a [Mixer]'s graph: the master bus, one of the four of [Bus], or one that the
+/// game added.
 #[copy]
 pub struct BusId {
-    /// Its place among the mixer's buses, in the order they were added; the master is 0.
+    /// The bus's index in the mixer, in the order the buses were added. The master bus is 0.
     pub index: usize,
 }
 
 impl BusId {
-    /// The master bus, which every other bus feeds in the end.
+    /// Returns the ID of the master bus, which every other bus feeds directly or through other
+    /// buses.
     pub fn master() -> BusId {
         BusId { index: 0 }
     }
 }
 
-/// How sounds in the world lose their highs: with their distance, as air and walls swallow
-/// them, and behind the listener, as the head does. Each is a cutoff in hertz, 0 for none.
+/// The low-pass filtering of sounds in the world. High frequencies are cut with distance, as by
+/// air and walls, and behind the listener, as by the head. Each field is a cutoff in hertz, or 0
+/// for no filtering.
 #[copy]
 #[reflect]
 pub struct Muffle {
-    /// The cutoff of a sound at the [Falloff]'s far distance; it rises to no cutoff at its
-    /// near one.
+    /// The cutoff of a sound at the [Falloff]'s far distance. Between the far and the near
+    /// distance the cutoff rises, and at the near distance there is no filtering.
     pub far_hz: f32,
-    /// The cutoff of a sound straight behind the listener; it rises to no cutoff at its sides.
+    /// The cutoff of a sound directly behind the listener. It rises toward the listener's sides,
+    /// where there is no filtering.
     pub behind_hz: f32,
 }
 
 impl Muffle {
-    /// No muffling: what a mixer starts with.
+    /// Creates settings without filtering, which is the default of a mixer.
     pub fn none() -> Muffle {
         Muffle { far_hz: 0.0, behind_hz: 0.0 }
     }
 
-    /// Far sounds dull to 2 kHz, those behind to 7 kHz.
+    /// Creates settings with a cutoff of 2 kHz for distant sounds and 7 kHz for sounds behind the
+    /// listener.
     pub fn new() -> Muffle {
         Muffle { far_hz: 2000.0, behind_hz: 7000.0 }
     }
 }
 
-/// The highest cutoff that still counts as a cutoff.
+/// The cutoff in hertz from which no filter is applied.
 const OPEN_HZ: f32 = 20000.0;
 
-/// The low-pass cutoff of a sound at `position` for `listener`, in hertz; 0 for none.
+/// Returns the low-pass cutoff in hertz of a sound at `position` for `listener`, or 0 for none.
 pub fn muffle_cutoff(muffle: Muffle, falloff: Falloff, listener: Listener, position: Vec3) -> f32 {
     let offset = position - listener.position;
     let distance = offset.length();
@@ -73,14 +78,14 @@ pub fn muffle_cutoff(muffle: Muffle, falloff: Falloff, listener: Listener, posit
     if cutoff >= OPEN_HZ * 0.95 { 0.0 } else { cutoff }
 }
 
-/// A send of a bus into another, at a level.
+/// A connection that sends a bus's output to another bus at a given level.
 struct Send {
     to: usize,
     level: f32,
     heard: f32,
 }
 
-/// A bus as the audio thread runs it.
+/// The state of a bus on the audio thread.
 struct Node {
     name: String,
     parent: Option<usize>,
@@ -103,23 +108,25 @@ struct Node {
     input: Vec<f32>,
     peak: f32,
     reduction: f32,
-    /// Frames of silence that went in, in a row.
+    /// The number of consecutive silent input frames.
     quiet: usize,
-    /// The most playings of sounds on it at once, 0 for no limit.
+    /// The maximum number of voices on the bus, or 0 for no limit.
     voices: usize,
 }
 
-/// The graph of buses, kept where it does not move: the audio thread is handed its address.
+/// The graph of buses. It is stored at a fixed address, because the audio thread holds a pointer
+/// to it.
 struct Graph {
     nodes: Vec<Node>,
-    /// The buses in the order they are run: each before the buses it feeds.
+    /// The buses in processing order: each comes before the buses it feeds.
     order: Vec<usize>,
     work: Vec<f32>,
     rate: f32,
     channels: usize,
 }
 
-/// The state of a voice's filter, kept where it does not move for its track's callback.
+/// The state of a voice's filter. It is stored at a fixed address, because the track's callback
+/// holds a pointer to it.
 struct VoiceFilter {
     cutoff: f32,
     low_pass: LowPass,
@@ -157,8 +164,8 @@ fn free_filter(filter: *VoiceFilter) {
     }
 }
 
-/// A bus group has mixed its tracks: its mix is taken into the bus, and the group gives
-/// silence to SDL_mixer's own mix.
+/// Called when a bus group has mixed its tracks. Adds the mix to the bus, and silences the group
+/// in SDL_mixer's own mix.
 fn bus_mixed(userdata: *u8, group: *sys::MIX_Group, _spec: *sdl3::sys::SDL_AudioSpec, pcm: *f32, samples: i32) {
     if samples <= 0 {
         return;
@@ -170,7 +177,7 @@ fn bus_mixed(userdata: *u8, group: *sys::MIX_Group, _spec: *sdl3::sys::SDL_Audio
     }
 }
 
-/// Every group has mixed: the graph is run and its master bus becomes what is heard.
+/// Called when every group has been mixed. Runs the graph and outputs the master bus.
 fn all_mixed(userdata: *u8, _mixer: *sys::MIX_Mixer, spec: *sdl3::sys::SDL_AudioSpec, pcm: *f32, samples: i32) {
     if samples <= 0 {
         return;
@@ -184,7 +191,7 @@ fn all_mixed(userdata: *u8, _mixer: *sys::MIX_Mixer, spec: *sdl3::sys::SDL_Audio
     }
 }
 
-/// A voice's samples, before they are mixed: its muffling.
+/// Called with a voice's samples before they are mixed. Applies the voice's low-pass filter.
 fn voice_cooked(userdata: *u8, _track: *sys::MIX_Track, spec: *sdl3::sys::SDL_AudioSpec, pcm: *f32, samples: i32) {
     if samples <= 0 {
         return;
@@ -234,7 +241,7 @@ impl Graph {
         self.nodes.len() - 1
     }
 
-    /// The edges out of bus `b`: its parent and the buses it sends to.
+    /// Returns the buses that bus `b` feeds: its parent and the targets of its sends.
     fn feeds(&self, b: usize) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
         if let Some(p) = self.nodes[b].parent {
@@ -246,8 +253,8 @@ impl Graph {
         out
     }
 
-    /// Orders the buses so each runs before those it feeds; false, changing nothing, when
-    /// they feed each other in a circle.
+    /// Sorts the buses so that each runs before the buses it feeds. Returns `false` and changes
+    /// nothing when the graph has a cycle.
     fn relink(&mut self) -> bool {
         let n = self.nodes.len();
         let mut into: Vec<usize> = Vec::new();
@@ -441,8 +448,8 @@ impl Mixer {
         }
     }
 
-    /// Makes the graph's first buses, the master and those of [Bus], and hands SDL_mixer
-    /// its callbacks.
+    /// Creates the graph's first buses, the master and those of [Bus], and registers the callbacks
+    /// with SDL_mixer.
     fn build_graph(&mut self) {
         let _ = self.add_bus_under("master", None);
         for bus in Bus::all() {
@@ -480,7 +487,7 @@ impl Mixer {
         bus.index < self.bus_count()
     }
 
-    /// Puts a track on bus `bus`'s group.
+    /// Assigns a track to the group of bus `bus`.
     fn route(&self, track: sdl3_mixer::Track, bus: usize) {
         let group = self.group_of(bus);
         unchecked {
@@ -488,29 +495,30 @@ impl Mixer {
         }
     }
 
-    /// The master bus.
+    /// Returns the ID of the master bus.
     pub fn master(&self) -> BusId {
         BusId::master()
     }
 
-    /// The graph's bus of one of the four [Bus]es; they feed the master bus.
+    /// Returns the graph ID of one of the four [Bus]es, which feed the master bus.
     pub fn bus_id(&self, bus: Bus) -> BusId {
         BusId { index: bus.index() + 1 }
     }
 
-    /// How many buses the graph has.
+    /// Returns the number of buses in the graph.
     pub fn bus_count(&self) -> usize {
         unchecked { (*self.graph()).nodes.len() }
     }
 
-    /// Adds a bus called `name` feeding `parent`, at full gain with no effects: a pool of
-    /// sounds of its own, a group under one volume, a send's reverb.
+    /// Adds a bus called `name` that feeds `parent`, with a gain of 1 and no effects, and returns
+    /// its ID. Use a new bus to group sounds under one volume, to limit their voices, or to hold
+    /// the reverb of a send.
     pub fn add_bus(&mut self, name: str, parent: BusId) -> BusId {
         let parent = if self.has_bus(parent) { parent.index } else { 0 };
         self.add_bus_under(name, Some(parent))
     }
 
-    /// The bus called `name`, the first if there are several.
+    /// Returns the bus called `name`, or the first one if several have that name.
     pub fn find_bus(&self, name: str) -> Option<BusId> {
         let graph = self.graph();
         for b in 0..self.bus_count() {
@@ -529,7 +537,7 @@ impl Mixer {
         unchecked { (*self.graph()).nodes[bus.index].name.clone() }
     }
 
-    /// The bus `bus` feeds; `None` for the master.
+    /// Returns the bus that `bus` feeds, or `None` for the master bus.
     pub fn bus_parent(&self, bus: BusId) -> Option<BusId> {
         if !self.has_bus(bus) {
             return None;
@@ -540,8 +548,8 @@ impl Mixer {
         }
     }
 
-    /// Makes `bus` feed `parent`. An error, changing nothing, for the master bus and for a
-    /// parent fed by `bus` already.
+    /// Makes `bus` feed `parent`. Returns an error and changes nothing for the master bus, or when
+    /// `bus` already feeds `parent` directly or through other buses.
     pub fn set_bus_parent(&mut self, bus: BusId, parent: BusId) -> Result<(), String> {
         if !self.has_bus(bus) || !self.has_bus(parent) || bus.index == 0 {
             return Err(String::from("no such bus, or the master bus"));
@@ -561,7 +569,7 @@ impl Mixer {
         if ok { Ok(()) } else { Err(format("{} feeds {} already", self.bus_name(bus), self.bus_name(parent))) }
     }
 
-    /// A bus's gain, 1 as what comes into it.
+    /// Returns a bus's gain. 1 leaves its input unchanged.
     pub fn bus_gain(&self, bus: BusId) -> f32 {
         if !self.has_bus(bus) {
             return 0.0;
@@ -569,8 +577,8 @@ impl Mixer {
         unchecked { (*self.graph()).nodes[bus.index].gain }
     }
 
-    /// Sets a bus's gain; above 1 is louder. It is heard at once, smoothed over
-    /// [RAMP_FRAMES].
+    /// Sets a bus's gain, where values above 1 are louder. The change is heard at once, smoothed
+    /// over [RAMP_FRAMES].
     pub fn set_bus_gain(&mut self, bus: BusId, gain: f32) {
         if !self.has_bus(bus) {
             return;
@@ -582,10 +590,11 @@ impl Mixer {
         self.unlock();
     }
 
-    /// Sends what `from` gives out, after its effects and gain, into `to` too at `level`
-    /// (besides into the bus it feeds): as sounds in a room go into the room's reverb. A level
-    /// of 0 silences the send; changes are smoothed, so a game fades a send by setting it
-    /// each frame. An error, changing nothing, when `to` feeds `from` already.
+    /// Sends the output of `from`, after its effects and gain, to `to` at `level`, in addition to
+    /// the bus it feeds. For example, the sounds of a room can be sent to the room's reverb.
+    ///
+    /// A level of 0 silences the send. Changes are smoothed, so a game can fade a send by setting
+    /// it each frame. Returns an error and changes nothing when `to` already feeds `from`.
     pub fn set_send(&mut self, from: BusId, to: BusId, level: f32) -> Result<(), String> {
         if !self.has_bus(from) || !self.has_bus(to) || from.index == to.index {
             return Err(String::from("a send needs two buses"));
@@ -616,7 +625,7 @@ impl Mixer {
         if ok { Ok(()) } else { Err(format("{} feeds {} already", self.bus_name(to), self.bus_name(from))) }
     }
 
-    /// The level of the send from `from` into `to`, 0 for none.
+    /// Returns the level of the send from `from` to `to`, or 0 for none.
     pub fn send_level(&self, from: BusId, to: BusId) -> f32 {
         if !self.has_bus(from) {
             return 0.0;
@@ -632,8 +641,8 @@ impl Mixer {
         0.0
     }
 
-    /// Lets through a bus only what is below `cutoff` hertz: a muffled world under water or
-    /// behind a door. 0 takes the filter away.
+    /// Sets the cutoff in hertz of a bus's low-pass filter, or removes the filter with 0. Use it
+    /// to muffle the sounds of a world that is under water or behind a door.
     pub fn set_low_pass(&mut self, bus: BusId, cutoff: f32) {
         if !self.has_bus(bus) {
             return;
@@ -645,7 +654,7 @@ impl Mixer {
         self.unlock();
     }
 
-    /// The cutoff of a bus's low-pass filter, 0 for none.
+    /// Returns the cutoff of a bus's low-pass filter in hertz, or 0 for none.
     pub fn low_pass(&self, bus: BusId) -> f32 {
         if !self.has_bus(bus) {
             return 0.0;
@@ -653,9 +662,9 @@ impl Mixer {
         unchecked { (*self.graph()).nodes[bus.index].cutoff }
     }
 
-    /// Runs a bus through a [Freeverb] sounding as `reverb` says, or takes it away with
-    /// `None`. Changing the settings of a reverb a bus has keeps its tail ringing. A reverb
-    /// that has had nothing going in for a few seconds rests until something does.
+    /// Adds a [Freeverb] with the settings `reverb` to a bus, or removes it with `None`. Changing
+    /// the settings of an existing reverb keeps its tail. A reverb stops processing after a few
+    /// seconds of silent input and starts again when there is sound.
     pub fn set_reverb(&mut self, bus: BusId, reverb: Option<Reverb>) {
         if !self.has_bus(bus) {
             return;
@@ -686,7 +695,7 @@ impl Mixer {
         self.unlock();
     }
 
-    /// The settings of a bus's reverb, if it has one.
+    /// Returns the settings of a bus's reverb, or `None` if it has none.
     pub fn reverb(&self, bus: BusId) -> Option<Reverb> {
         if !self.has_bus(bus) {
             return None;
@@ -699,8 +708,8 @@ impl Mixer {
         }
     }
 
-    /// Keeps a bus under a level with a [PeakLimiter], after its gain, or takes it away with
-    /// `None`: on the master bus, what stops many loud sounds at once from clipping.
+    /// Limits a bus's output level with a [PeakLimiter] after its gain, or removes the limiter
+    /// with `None`. On the master bus it keeps many loud sounds at once from clipping.
     pub fn set_limiter(&mut self, bus: BusId, limiter: Option<Limiter>) {
         if !self.has_bus(bus) {
             return;
@@ -725,8 +734,8 @@ impl Mixer {
         self.unlock();
     }
 
-    /// The loudest sample a bus gave out since the last time this was asked, after its
-    /// effects and gain: what a meter shows.
+    /// Returns a bus's peak output level since the last call, after its effects and gain, and
+    /// resets it. Use it for a level meter.
     pub fn take_bus_peak(&mut self, bus: BusId) -> f32 {
         if !self.has_bus(bus) {
             return 0.0;
@@ -742,8 +751,8 @@ impl Mixer {
         peak
     }
 
-    /// The least gain a bus's limiter gave since the last time this was asked, 1 when it
-    /// did not limit.
+    /// Returns the lowest gain that a bus's limiter applied since the last call, and resets it. 1
+    /// means that the limiter did nothing.
     pub fn take_bus_reduction(&mut self, bus: BusId) -> f32 {
         if !self.has_bus(bus) {
             return 1.0;
@@ -759,10 +768,12 @@ impl Mixer {
         least
     }
 
-    /// Makes a bus a pool of at most `voices` playings at once (0 for no limit): a playing
-    /// more takes the voice of the lowest [Play::priority] there, the oldest of those, or is
-    /// left out when every playing is of a higher priority than it. Only the sounds put on
-    /// the bus itself count, not those of the buses that feed it.
+    /// Limits a bus to `voices` simultaneous voices, or removes the limit with 0.
+    ///
+    /// When the bus is full, a new sound replaces the voice with the lowest [Play::priority], and
+    /// the oldest of those. If every voice has a higher priority than the new sound, the new sound
+    /// is not played. Only sounds that play directly on the bus count, not those on buses that
+    /// feed it.
     pub fn set_bus_voices(&mut self, bus: BusId, voices: usize) {
         if self.has_bus(bus) {
             unchecked {
@@ -771,7 +782,7 @@ impl Mixer {
         }
     }
 
-    /// The most playings a bus may have at once, 0 for no limit.
+    /// Returns the maximum number of voices of a bus, or 0 for no limit.
     pub fn bus_voices(&self, bus: BusId) -> usize {
         if !self.has_bus(bus) {
             return 0;
@@ -779,7 +790,7 @@ impl Mixer {
         unchecked { (*self.graph()).nodes[bus.index].voices }
     }
 
-    /// Puts a sound on `bus` of the graph: its playings go into that bus.
+    /// Sets the graph bus that a sound plays on.
     pub fn set_sound_output(&mut self, id: SoundId, bus: BusId) {
         if id.index >= self.sounds.len() || !self.has_bus(bus) {
             return;
@@ -791,7 +802,7 @@ impl Mixer {
         }
     }
 
-    /// The bus a sound plays into.
+    /// Returns the bus that a sound plays on.
     pub fn sound_output(&self, id: SoundId) -> BusId {
         if id.index >= self.sounds.len() {
             return BusId::master();
@@ -799,7 +810,7 @@ impl Mixer {
         BusId { index: self.sounds[id.index].output }
     }
 
-    /// Puts the music on `bus` of the graph, rather than [Bus::Music]'s.
+    /// Sets the graph bus that the music plays on, instead of the one of [Bus::Music].
     pub fn set_music_output(&mut self, bus: BusId) {
         if !self.has_bus(bus) {
             return;
@@ -895,7 +906,7 @@ impl Mixer {
         self.unlock();
     }
 
-    /// Puts a stream on `bus` of the graph.
+    /// Sets the graph bus that a stream plays on.
     pub fn set_stream_output(&mut self, stream: StreamId, bus: BusId) {
         if !self.has_bus(bus) {
             return;

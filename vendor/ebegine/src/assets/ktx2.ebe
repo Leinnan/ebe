@@ -7,15 +7,16 @@ use ebegine::gpu;
 use gfx_core::Image;
 use ebegine::kit::LoadTimer;
 
-/// Whether `bytes` start as a KTX2 file does.
+/// Returns whether `bytes` start with the KTX2 file signature.
 pub fn is_ktx2(bytes: [u8]) -> bool {
     bytes.len() >= 12 && bytes[0] == 0xab && bytes[1] == 0x4b && bytes[2] == 0x54 && bytes[3] == 0x58 && bytes[4] == 0x20 && bytes[5] == 0x32 && bytes[6] == 0x30 && bytes[7] == 0xbb
 }
 
-/// What Basis data of `width` by `height` is best transcoded to on a GPU with `caps`, and
-/// the format of the texture it goes into (`srgb` for colours): BC7 where there is BC,
-/// else ASTC, else ETC2, else plain texels. Block formats need a first level of whole
-/// blocks; a picture of another size is given plain texels.
+/// Returns the best format to transcode Basis Universal data of `width` by `height` to on a GPU
+/// with `caps`, and the texture format that stores it. Set `srgb` to true for colors.
+///
+/// The order of preference is BC7, ASTC, ETC2 and uncompressed RGBA8. The block-compressed formats
+/// require a width and height that are multiples of 4, so an image of any other size uses RGBA8.
 pub fn ktx2_target(caps: &Caps, width: u32, height: u32, srgb: bool) -> (Target, Format) {
     let whole = width % 4 == 0 && height % 4 == 0;
     let (target, format) = if whole && caps.bc {
@@ -30,8 +31,8 @@ pub fn ktx2_target(caps: &Caps, width: u32, height: u32, srgb: bool) -> (Target,
     (target, if srgb { format.to_srgb() } else { format })
 }
 
-/// The format of a texture of Vulkan format number `vk` (`srgb` for colours), where it is one
-/// the GPU layer has; `None` else.
+/// Returns the texture format for the Vulkan format number `vk`, or `None` when the GPU layer does
+/// not have it. Set `srgb` to true for colors.
 pub fn format_of_vk(vk: u32, srgb: bool) -> Option<Format> {
     let format = match vk {
         37 => Format::Rgba8,
@@ -79,10 +80,13 @@ fn readable(caps: &Caps, format: Format) -> bool {
     }
 }
 
-/// A texture of a KTX2 file, with the levels the file has: Basis data transcoded to the
-/// best format the GPU reads ([ktx2_target]), other data as stored. `srgb` says the file
-/// holds colours (pictures do; normal maps and masks do not). A file of one level of plain
-/// texels gets its smaller levels made. Six faces make a cube, layers an array.
+/// Creates a texture from a KTX2 file with the mip levels that the file has. Basis Universal data
+/// is transcoded to the best format that the GPU supports ([ktx2_target]), and other data is
+/// uploaded as stored.
+///
+/// Set `srgb` to true when the file holds colors, and to false for normal maps and masks. Mipmaps
+/// are generated for a file with one level of uncompressed texels. Six faces become a cube
+/// texture, and layers become an array texture.
 pub fn texture_from_ktx2(gpu: &Gpu, label: str, bytes: [u8], srgb: bool) -> Result<Texture, String> {
     let timer = LoadTimer::start();
     let file = Ktx2::parse(bytes)?;
@@ -126,9 +130,9 @@ pub fn texture_from_ktx2(gpu: &Gpu, label: str, bytes: [u8], srgb: bool) -> Resu
     Ok(texture)
 }
 
-/// The first image of a KTX2 file as four bytes a texel: its Basis data transcoded, or its
-/// RGBA8 texels. For what reads texels on the CPU, such as packing channels of several
-/// pictures into one.
+/// Decodes the first image of a KTX2 file to four bytes per texel. The file must hold Basis
+/// Universal data, which is transcoded, or RGBA8 texels. Use it to read texels on the CPU, for
+/// example to pack channels of several images into one.
 pub fn image_from_ktx2(bytes: [u8]) -> Result<Image, String> {
     let file = Ktx2::parse(bytes)?;
     let texels = if file.is_basis() {

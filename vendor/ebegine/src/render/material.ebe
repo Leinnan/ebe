@@ -1,7 +1,8 @@
-//! Materials: what the surface of a mesh looks like.
+//! Materials, which define the surface appearance of meshes: kinds ([KindDesc]) and materials
+//! ([Material]).
 //!
-//! A **kind** of material is a piece of WGSL, registered once with [Renderer::kind]: a
-//! module of a [shader::Library] with the function
+//! A **kind** of material is a WGSL shader module, registered once with [Renderer::kind]. The
+//! module belongs to a [shader::Library] and defines the function `surface`:
 //!
 //! ```wgsl
 //! fn surface(in: SurfaceIn) -> Surface {
@@ -11,68 +12,78 @@
 //! }
 //! ```
 //!
-//! `SurfaceIn` is what the mesh gives the fragment: `position` and `normal` in the world,
-//! `tangent`, `uv`, `uv1`, `color` (the vertex's colour times the tint of the draw, in
-//! linear light), `custom` (four numbers of the draw, for the kind to read as it likes),
-//! `pixel` (the place on the target) and `front`. `Surface` is what the fragment is:
-//! `color`, `alpha`, `emissive`, `normal`, `roughness`, `metallic` and `occlusion`, and
-//! more that few surfaces set (a clear coat, sheen, light that passes through: see
-//! [SCENE_WGSL]); `surface_of(in)` fills all of it from the mesh alone, so a kind sets
-//! what it knows and keeps compiling when `Surface` grows. The module may declare
-//! `@group(2) @binding(0) var<uniform>` of a struct of its own, and after it textures with
-//! their samplers at bindings 1 and 2, 3 and 4 and so on. The module `render` it is put
-//! together with has the camera as `view` and the time as `view.position.w`.
+//! `SurfaceIn` holds the interpolated inputs of the fragment:
 //!
-//! A kind's textures are 2D images unless [KindDesc::with_slot] gives one another shape:
-//! a stack of layers (`texture_2d_array<f32>`, the layers of a terrain), a block
-//! (`texture_3d<f32>`) or a cube. [KindDesc::with_loaded_slot] makes one a texture read
-//! texel by texel with `textureLoad`, without a sampler (its sampler's binding is left
-//! unused): floats that are not filtered or whole numbers (`texture_2d<u32>`), on
-//! [Tier::High]. A slot a material gives nothing for reads a texture of its shape that is
-//! white, or zeros for whole numbers.
+//! - `position` and `normal` in world space, and `tangent`
+//! - `uv` and `uv1`, the two sets of texture coordinates
+//! - `color`, the vertex color times the tint of the draw, in linear color
+//! - `custom`, four values of the draw that the kind can use freely
+//! - `pixel`, the position on the target, and `front`, whether this is the front side
 //!
-//! A kind made with [KindDesc::displaced] also has
-//! `fn displace(v: Vertex) -> Vertex`, which moves the vertices (in the world) before they
-//! are drawn: grass in the wind, a flag. Shadows are drawn with it too. In a crowd
-//! ([DrawList::draw_crowd]) `v.copy` says which copy the vertex is of, for the kind to
-//! place each one from what it reads.
+//! `Surface` holds the properties of the fragment: `color`, `alpha`, `emissive`, `normal`,
+//! `roughness`, `metallic` and `occlusion`. It also has fields that few surfaces set, such as clear
+//! coat, sheen and transmission (see [SCENE_WGSL]). `surface_of(in)` fills all fields from the
+//! mesh. A kind then sets only the fields it needs, and still compiles when `Surface` gets new
+//! fields.
 //!
-//! A kind made with [KindDesc::lit] is lit by the scene ([Lighting]): the sun and the
-//! point lights with their shadows, the sky and the environment fall on its `Surface` as
-//! its `normal`, `roughness`, `metallic` and `occlusion` say. A surface whose `normal` is
-//! zero faces every light alike, as sprites and smoke do. Other kinds are drawn in their
-//! own colours. A material of a lit kind may come with light baked for what it is drawn
-//! on ([MaterialDesc::with_lightmap]): an image read with a mesh's second texture
-//! coordinates, in place of the light from all around. Either way the scene's fog is laid
-//! over, unless the kind was made with
-//! [KindDesc::with_fog] and has `fn fog(color: vec3f, in: SurfaceIn) -> vec3f` of its own
-//! (which may call `scene_fog(color, in.position)` and add to it). The module `scene` it
-//! is put together with also has the light as `scene`, and functions such as
-//! `sky_color`, `fog_amount`, `normal_of_map` and `shade`: see [SCENE_WGSL].
+//! The module may declare a uniform struct for its parameters at `@group(2) @binding(0)`. Textures
+//! and their samplers follow at bindings 1 and 2, 3 and 4, and so on. The module is combined with
+//! the module `render`, which provides the camera as `view` and the time as `view.position.w`.
 //!
-//! A see-through kind made with [KindDesc::reading_depth] knows how far the solid things
-//! behind each of its fragments are: `depth_behind(in)` is how much lies between the
-//! fragment and them along the view (the depth of water, for its colour and its foam), and
-//! `solid_distance(in.pixel)` how far they are from the camera; both less than 0 where it
-//! is not known, as on the Baseline tier, which a kind answers with a look of its own.
+//! The textures of a kind are 2D images by default. [KindDesc::with_slot] changes a texture to
+//! another type: an array (`texture_2d_array<f32>`, such as the layers of a terrain), a 3D texture
+//! (`texture_3d<f32>`) or a cube. [KindDesc::with_loaded_slot] declares a texture that the shader
+//! reads with `textureLoad`, without a sampler, whose binding then stays unused. Such a texture can
+//! hold unfilterable floats or integers (`texture_2d<u32>`) and needs [Tier::High]. If a material
+//! does not set a texture, the shader reads a white one of the same type, or zeros for integers.
 //!
-//! A lit kind made with [KindDesc::with_light] changes how the sun and the lamps light its
-//! surface with
-//! `fn light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f`: the light sent
-//! towards the eye along `v` of a light of `radiance` coming from `l` (both from the
-//! surface, of length 1), on both tiers. It may call `standard_light` (what other kinds
-//! have), `highlight_light` (only the highlight), `wrapped_light` (skin and wax: light that
-//! wraps past the edge by `s.subsurface` and shows through thin parts lit from behind) or
-//! `strand_light(s, l, v, radiance, shift)` (hair: Kajiya and Kay's highlights across
-//! strands along `s.anisotropy_direction`). What `fn surface` knows that `Surface` has no
-//! field for it can leave in a `var<private>` of the module for `fn light` to read. The
-//! light from all around is as for other kinds, and a glowing rectangle lights the
-//! surface as a point in its middle.
+//! A kind created with [KindDesc::displaced] also defines `fn displace(v: Vertex) -> Vertex`. It
+//! moves the vertices in world space before they are drawn, for example for grass in the wind or a
+//! flag. Shadow maps use it too. In a crowd ([DrawList::draw_crowd]) `v.copy` is the index of the
+//! copy that the vertex belongs to, so the function can position each copy.
 //!
-//! A kind made with [KindDesc::with_features] has switches of its own: names its module
-//! asks about with `#ifdef`, for parts only some materials pay for. A material turns them
-//! on with [MaterialDesc::with_features]; the shaders that takes are compiled by
-//! [Renderer::prepare], between frames.
+//! A kind created with [KindDesc::lit] is lit by the scene ([Lighting]): the sun and the lamps with
+//! their shadows, the sky and the environment. The `normal`, `roughness`, `metallic` and
+//! `occlusion` of its `Surface` control the result. If `normal` is zero, the surface receives the
+//! same light from every direction, which suits sprites and smoke. Other kinds are drawn unlit.
+//!
+//! A material of a lit kind can have a lightmap ([MaterialDesc::with_lightmap]): baked light in an
+//! image, read with the mesh's second texture coordinates, that replaces the ambient light.
+//!
+//! The scene's fog is applied to lit and unlit kinds. A kind created with [KindDesc::with_fog]
+//! defines `fn fog(color: vec3f, in: SurfaceIn) -> vec3f` instead, which may call
+//! `scene_fog(color, in.position)` and add to its result. The module `scene` provides the lights as
+//! `scene` and functions such as `sky_color`, `fog_amount`, `normal_of_map` and `shade`: see
+//! [SCENE_WGSL].
+//!
+//! A transparent kind created with [KindDesc::reading_depth] can read the depth of the opaque
+//! surfaces behind it. `depth_behind(in)` returns the distance along the view ray between the
+//! fragment and the opaque surface, for example the depth of water for its color and foam.
+//! `solid_distance(in.pixel)` returns the distance of the opaque surface from the camera. Both
+//! return a negative value where the depth is not available, as on the Baseline tier. The shader
+//! must handle that case.
+//!
+//! A lit kind created with [KindDesc::with_light] replaces the lighting function for the sun and
+//! the lamps with its own `fn light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f`. The
+//! function returns the light reflected toward the camera, for a light of brightness `radiance`.
+//! `l` and `v` are unit vectors from the surface to the light and to the camera. It works on both
+//! tiers and may call these functions:
+//!
+//! - `standard_light`: the lighting of other kinds.
+//! - `highlight_light`: the specular highlight only.
+//! - `wrapped_light`: wrap lighting for skin and wax. The light extends past the terminator by
+//!   `s.subsurface`, and thin parts lit from behind let light through.
+//! - `strand_light(s, l, v, radiance, shift)`: Kajiya-Kay highlights for hair, with the strands
+//!   along `s.anisotropy_direction`.
+//!
+//! To pass data that has no field in `Surface`, `fn surface` can write to a `var<private>` of the
+//! module that `fn light` reads. Ambient light works as for other kinds, and an area light lights
+//! the surface like a point light at its center.
+//!
+//! A kind created with [KindDesc::with_features] has optional features: names that its module tests
+//! with `#ifdef`, so that only the materials that use a feature pay for it. A material turns them
+//! on with [MaterialDesc::with_features]. [Renderer::prepare] compiles the shaders they need,
+//! between frames.
 //!
 //! ```ebe no_run
 //! # use ebegine::app::{App, AppDesc};
@@ -88,9 +99,9 @@
 //! renderer.prepare(gpu, &library)?;
 //! ```
 //!
-//! A **material** is a kind with its values: the bytes of the uniform struct and the
-//! textures, and how what is drawn with it meets what is already there (its [Queue], which
-//! sides are drawn, whether it leaves depth behind).
+//! A **material** is a kind with its parameters: the bytes of the uniform struct and the textures.
+//! It also defines how the mesh is drawn: the blending ([Queue]), which triangle sides are culled,
+//! and whether it writes depth.
 
 use core::Cell;
 use core::math3d::{Vec2, Vec3, Vec4};
@@ -99,16 +110,16 @@ use ebegine::gpu::{BindGroup, Buffer, Compare, Cull, Gpu, Sample, Sampler, Stenc
 use ebegine::shader;
 use gfx_core::Color;
 
-/// Why a kind of material could not be made.
+/// The reasons why creating a material kind can fail.
 pub enum Error {
-    /// The GPU refused something.
+    /// The GPU reported an error.
     Gpu(gpu::Error),
-    /// A kind's module is missing or does not compile.
+    /// The shader module is missing or does not compile.
     Shader(shader::Error),
 }
 
 impl Error {
-    /// What went wrong.
+    /// Returns the error message.
     pub fn message(&self) -> str {
         match self {
             Error::Gpu(error) => error.message(),
@@ -117,25 +128,24 @@ impl Error {
     }
 }
 
-/// How what a material draws meets what is already on the target, and when in a pass it
-/// is drawn.
+/// How a material is blended with the target, and at what point of a pass it is drawn.
 #[copy]
 pub enum Queue {
-    /// Solid: it replaces what is behind it. Drawn first.
+    /// Opaque: the material replaces what is behind it. Drawn first.
     Opaque,
-    /// Solid with holes: fragments whose alpha is under a half are left out. Cut-out
-    /// sprites, leaves, fences.
+    /// Opaque with holes (alpha test): fragments with an alpha below 0.5 are discarded. It suits
+    /// cut-out sprites, leaves and fences.
     Masked,
-    /// See-through: it covers what is behind by its alpha. Drawn after everything solid,
-    /// the farthest first, and leaves no depth behind.
+    /// Transparent: the material is blended over what is behind it by its alpha. Drawn after
+    /// everything opaque, from the farthest to the nearest, without writing depth.
     Transparent,
-    /// Light: it is added to what is behind, scaled by its alpha. Drawn with the
-    /// see-through things.
+    /// Additive: the color, scaled by its alpha, is added to what is behind it. Drawn together with
+    /// transparent materials.
     Additive,
 }
 
 impl Queue {
-    /// Whether it is blended with what is behind it.
+    /// Returns whether the material is blended with what is behind it.
     pub fn is_blended(self) -> bool {
         match self {
             Queue::Opaque => false,
@@ -155,32 +165,33 @@ impl Queue {
     }
 }
 
-/// How a texture of a material kind is read: its shape, and whether through a sampler.
+/// How a material kind reads one of its textures: the texture type, and whether it uses a sampler.
 #[copy]
 pub struct Slot {
-    /// The shape: `texture_2d`, `texture_2d_array`, `texture_3d`, `texture_cube` or
-    /// `texture_cube_array` in the module (the last only where [Caps::cube_arrays]).
+    /// The texture type: `texture_2d`, `texture_2d_array`, `texture_3d`, `texture_cube` or
+    /// `texture_cube_array` in the module (the last only with [Caps::cube_arrays]).
     pub kind: TextureKind,
-    /// [Sample::Filtered] for a texture read through its sampler; [Sample::Float] or
-    /// [Sample::Uint] for one read with `textureLoad` alone.
+    /// [Sample::Filtered] for a texture read through its sampler. [Sample::Float] or [Sample::Uint]
+    /// for a texture read only with `textureLoad`.
     pub sample: Sample,
 }
 
 impl Slot {
-    /// A 2D image read through its sampler: what a slot is unless a kind says otherwise.
+    /// A 2D image read through its sampler, the default for a slot.
     pub const IMAGE: Slot = Slot { kind: TextureKind::D2, sample: Sample::Filtered };
 
-    /// A texture of the shape `kind` read through its sampler.
+    /// Returns a slot for a texture of the type `kind` read through its sampler.
     pub fn sampled(kind: TextureKind) -> Slot {
         Slot { kind, sample: Sample::Filtered }
     }
 
-    /// A texture of the shape `kind` read with `textureLoad`, its texels `sample`.
+    /// Returns a slot for a texture of the type `kind` read with `textureLoad`, with texels of the
+    /// type `sample`.
     pub fn loaded(kind: TextureKind, sample: Sample) -> Slot {
         Slot { kind, sample }
     }
 
-    /// Whether it is read through a sampler.
+    /// Returns whether the texture is read through a sampler.
     pub fn is_sampled(self) -> bool {
         match self.sample {
             Sample::Filtered => true,
@@ -189,82 +200,88 @@ impl Slot {
     }
 }
 
-/// How many of a kind's first textures [KindDesc::with_slot] can shape; the rest are 2D
-/// images.
+/// The number of textures of a kind, from the first, whose type [KindDesc::with_slot] can change.
+/// Further textures are always 2D images.
 pub const MAX_SHAPED_SLOTS: u32 = 8;
 
-/// What [Renderer::kind] makes a kind of material from.
+/// The description of a material kind, for [Renderer::kind].
 #[copy]
 pub struct KindDesc {
-    /// The name of the module with `fn surface`.
+    /// The name of the shader module that defines `fn surface`.
     pub module: str,
-    /// The size in bytes of the module's uniform struct, 0 when it has none.
+    /// The size of the module's uniform struct in bytes, 0 when it has none.
     pub params_size: u64,
-    /// How many textures of its own it reads.
+    /// The number of textures the module declares.
     pub textures: u32,
-    /// How each of its first [MAX_SHAPED_SLOTS] textures is read: see [KindDesc::with_slot].
+    /// The types of the first [MAX_SHAPED_SLOTS] textures: see [KindDesc::with_slot].
     pub slots: [Slot; 8],
-    /// Whether the module has `fn displace`.
+    /// Whether the module defines `fn displace`.
     pub displace: bool,
-    /// Whether the scene's light falls on it: its `Surface` is shaded by the sun, the
-    /// lights and the sky. One that is not is drawn in its own colours.
+    /// Whether the kind is lit: the sun, the lamps and the sky shade its `Surface`. An unlit kind
+    /// is drawn in its plain color.
     pub lit: bool,
-    /// Whether the module has `fn fog`, in place of the scene's fog.
+    /// Whether the module defines `fn fog`, which replaces the scene's fog.
     pub fog: bool,
-    /// Whether the module has `fn light`, which says how the sun and the lamps light its
-    /// `Surface` (`LIGHT` in its shaders).
+    /// Whether the module defines `fn light`, which computes the light of the sun and the lamps on
+    /// its `Surface` (`LIGHT` in its shaders).
     pub light: bool,
-    /// Whether skins bend what it draws ([DrawList::draw_skinned]): six more shaders.
+    /// Whether the kind supports skinned meshes ([DrawList::draw_skinned]). This compiles six more
+    /// shaders.
     pub skinned: bool,
-    /// Whether it draws crowds ([DrawList::draw_crowd]): six more shaders, eight where
-    /// views have a prepass, made with the kind.
+    /// Whether the shaders for crowds ([DrawList::draw_crowd]) are compiled together with the kind.
+    /// These are six more shaders, or eight where views have a prepass.
     pub crowds: bool,
-    /// Whether the scene's light reads the layers of its `Surface`: highlights that
-    /// stretch, the colour and strength of what dielectrics mirror, sheen and a clear coat
-    /// (`LAYERED` in its shaders). Lit kinds without them pay nothing for them.
+    /// Whether lighting uses the layers of the `Surface`: anisotropic highlights, the color and
+    /// strength of dielectric reflections, sheen and clear coat (`LAYERED` in its shaders). Lit
+    /// kinds without layers do not pay for them.
     pub layered: bool,
-    /// The names of the switches of its own, with spaces between: each a `#define` its
-    /// module asks about with `#ifdef`, set by the materials that want it. At most
+    /// The names of the kind's optional features, separated by spaces. Each is a `#define` that the
+    /// module tests with `#ifdef` and that materials turn on. There are at most
     /// [Variant::MAX_FEATURES].
     pub features: str,
-    /// Whether its module reads a storage buffer of the material's ([MaterialDesc::with_storage]),
-    /// as `@group(2) @binding(28) var<storage, read>`, in its vertices and its fragments: on
-    /// [Tier::High].
+    /// Whether the module reads a storage buffer of the material ([MaterialDesc::with_storage]) in
+    /// its vertex and fragment shaders. It is declared as
+    /// `@group(2) @binding(28) var<storage, read>`. Requires [Tier::High].
     pub storage: bool,
-    /// Whether its see-through materials read how far the solid things behind them are
-    /// (`depth_behind`, `solid_distance`): water that is clearer where it is shallow,
-    /// foam where it meets the shore. A view that draws one keeps that depth, on
+    /// Whether transparent materials of the kind read the depth of the opaque surfaces behind them
+    /// (`depth_behind`, `solid_distance`). Water can then be clearer where it is shallow and have
+    /// foam at the shore. A view that draws such a material keeps this depth. Requires
     /// [Tier::High].
     pub depth_behind: bool,
 }
 
 impl KindDesc {
-    /// A kind of the module `module`, without values or textures of its own.
+    /// Returns a description of an unlit kind for the module `module`, without parameters and
+    /// textures.
     pub fn new(module: str) -> KindDesc {
         KindDesc { module, params_size: 0, textures: 0, slots: [Slot::IMAGE; 8], displace: false, lit: false, fog: false, light: false, skinned: false, crowds: false, layered: false, features: "", storage: false, depth_behind: false }
     }
 
-    /// The kind with a uniform struct of `params_size` bytes and `textures` textures.
+    /// Returns the description with a uniform struct of `params_size` bytes and `textures`
+    /// textures.
     pub fn with(self, params_size: u64, textures: u32) -> KindDesc {
         KindDesc { params_size, textures, ..self }
     }
 
-    /// The kind with its texture number `slot` (from 0) of the shape `kind`, read through
-    /// its sampler: `with_slot(0, TextureKind::Array)` for
-    /// `@group(2) @binding(1) var layers: texture_2d_array<f32>;`. Panics for a slot past
-    /// [MAX_SHAPED_SLOTS].
+    /// Returns the description with the texture `slot` (from 0) changed to the type `kind`, read
+    /// through its sampler. For example, `with_slot(0, TextureKind::Array)` matches
+    /// `@group(2) @binding(1) var layers: texture_2d_array<f32>;`.
+    ///
+    /// Panics if `slot` is not below [MAX_SHAPED_SLOTS].
     pub fn with_slot(self, slot: u32, kind: TextureKind) -> KindDesc {
         self.with_slot_read(slot, Slot::sampled(kind))
     }
 
-    /// The kind with its texture number `slot` (from 0) of the shape `kind`, read with
-    /// `textureLoad` alone, its texels `sample` ([Sample::Float] or [Sample::Uint]). Only
-    /// on [Tier::High]. Panics for a slot past [MAX_SHAPED_SLOTS].
+    /// Returns the description with the texture `slot` (from 0) changed to the type `kind`, read
+    /// only with `textureLoad`. `sample` is the type of its texels: [Sample::Float] or
+    /// [Sample::Uint]. Requires [Tier::High].
+    ///
+    /// Panics if `slot` is not below [MAX_SHAPED_SLOTS].
     pub fn with_loaded_slot(self, slot: u32, kind: TextureKind, sample: Sample) -> KindDesc {
         self.with_slot_read(slot, Slot::loaded(kind, sample))
     }
 
-    /// The kind with its texture number `slot` read as `read` says.
+    /// Returns the description with the texture `slot` (from 0) read as `read` specifies.
     pub fn with_slot_read(self, slot: u32, read: Slot) -> KindDesc {
         if slot >= MAX_SHAPED_SLOTS {
             panic("a kind shapes its first {} textures; {} is past them", MAX_SHAPED_SLOTS, slot);
@@ -274,71 +291,75 @@ impl KindDesc {
         desc
     }
 
-    /// How its texture number `slot` is read.
+    /// Returns how the texture `slot` is read.
     pub fn slot(&self, slot: u32) -> Slot {
         if slot < MAX_SHAPED_SLOTS { self.slots[slot as usize] } else { Slot::IMAGE }
     }
 
-    /// The kind with `fn displace`.
+    /// Returns the description for a module that defines `fn displace`.
     pub fn displaced(self) -> KindDesc {
         KindDesc { displace: true, ..self }
     }
 
-    /// The kind lit by the scene's light.
+    /// Returns the description of a lit kind.
     pub fn lit(self) -> KindDesc {
         KindDesc { lit: true, ..self }
     }
 
-    /// The kind lit with the layers of its `Surface`: see [KindDesc::layered].
+    /// Returns the description of a lit kind that uses the layers of its `Surface`: see
+    /// [KindDesc::layered].
     pub fn layered(self) -> KindDesc {
         KindDesc { layered: true, ..self }
     }
 
-    /// The kind lit by the scene with `fn light` of its own: see [KindDesc::light].
+    /// Returns the description of a lit kind whose module defines `fn light`: see
+    /// [KindDesc::light].
     pub fn with_light(self) -> KindDesc {
         KindDesc { light: true, lit: true, ..self }
     }
 
-    /// The kind with `fn fog` of its own.
+    /// Returns the description for a module that defines `fn fog`.
     pub fn with_fog(self) -> KindDesc {
         KindDesc { fog: true, ..self }
     }
 
-    /// The kind that reads a storage buffer of each material's: see [KindDesc::storage].
+    /// Returns the description of a kind that reads a storage buffer of each material: see
+    /// [KindDesc::storage].
     pub fn with_storage(self) -> KindDesc {
         KindDesc { storage: true, ..self }
     }
 
-    /// The kind that skins bend: for characters.
+    /// Returns the description of a kind that supports skinned meshes, such as characters.
     pub fn skinned(self) -> KindDesc {
         KindDesc { skinned: true, ..self }
     }
 
-    /// The kind that draws crowds: grass, pebbles. See [KindDesc::crowds].
+    /// Returns the description of a kind whose crowd shaders are compiled from the start, such as
+    /// for grass or pebbles. See [KindDesc::crowds].
     pub fn in_crowds(self) -> KindDesc {
         KindDesc { crowds: true, ..self }
     }
 
-    /// The kind with see-through materials that read how far the solid things behind
-    /// them are ([KindDesc::depth_behind]).
+    /// Returns the description of a kind whose transparent materials read the depth of the opaque
+    /// surfaces behind them ([KindDesc::depth_behind]).
     pub fn reading_depth(self) -> KindDesc {
         KindDesc { depth_behind: true, ..self }
     }
 
-    /// The kind with switches of its own, their names with spaces between:
-    /// `with_features("FLAKES WET")`. [Renderer::feature] gives the bit of each.
+    /// Returns the description with optional features, whose names are separated by spaces:
+    /// `with_features("FLAKES WET")`. [Renderer::feature] returns the bit of each feature.
     pub fn with_features(self, features: str) -> KindDesc {
         KindDesc { features, ..self }
     }
 }
 
-/// A kind of material a [Renderer] knows.
+/// The identifier of a material kind of a [Renderer].
 #[copy]
 pub struct KindId {
     index: usize,
 }
 
-/// The number the next material gets.
+/// The identifier that the next material gets.
 #[thread_local]
 static NEXT_MATERIAL: Cell<u64> = Cell::new(1);
 
@@ -348,8 +369,8 @@ fn next_material_id() -> u64 {
     id
 }
 
-/// What [Renderer::material] makes a material from: a kind, its values and textures, and
-/// how it is drawn.
+/// The description of a material, for [Renderer::material]: its kind, its parameters and textures,
+/// and how it is drawn.
 ///
 /// ```ebe no_run
 /// # use core::math3d::Vec4;
@@ -369,20 +390,20 @@ fn next_material_id() -> u64 {
 /// let material = renderer.material(app.gpu(), &desc);
 /// ```
 pub struct MaterialDesc {
-    /// The kind.
+    /// The kind of the material.
     pub kind: KindId,
-    /// The bytes of the kind's uniform struct, as WGSL lays it out. Zeros when too short.
+    /// The bytes of the kind's uniform struct, in WGSL layout. Missing bytes are zeros.
     pub params: Vec<u8>,
-    /// The kind's textures in order, each with its sampler. One not given is white.
+    /// The kind's textures in order, each with its sampler. A texture that is not set is white.
     pub textures: Vec<Option<(TextureView, Sampler)>>,
-    /// How it meets what is behind it.
+    /// How the material is blended with what is behind it.
     pub queue: Queue,
-    /// Which side of a triangle is left out.
+    /// The side of the triangles that is culled.
     pub cull: Cull,
-    /// Whether what is drawn leaves its depth behind; `None` is as the queue has it (solid
-    /// things do, see-through ones do not).
+    /// Whether the material writes depth. `None` uses the default of the queue: opaque materials
+    /// write depth, and transparent ones do not.
     pub depth_write: Option<bool>,
-    /// Whether what is nearer hides it.
+    /// Whether the depth test is on, so that nearer surfaces hide the material.
     pub depth_test: bool,
     /// Optional comparison on the stored depth values, including in reversed-Z views.
     pub depth_compare: Option<Compare>,
@@ -390,37 +411,38 @@ pub struct MaterialDesc {
     pub stencil: Option<StencilState>,
     /// Value compared by or written into the stencil buffer.
     pub stencil_reference: u32,
-    /// When it is drawn among the others of its queue: lower first. Marks on the ground
-    /// that lie over each other are told apart by it.
+    /// The draw order within the queue, lower first. Use it for marks on the ground that overlap.
     pub order: i32,
-    /// Whether what is drawn with it casts shadows. See-through things never do.
+    /// Whether the material casts shadows. Transparent materials never do.
     pub shadows: bool,
-    /// Which of the kind's features are on: the bits [Renderer::feature] gives, or-ed.
+    /// The kind's features that are on: the bits from [Renderer::feature], combined with bitwise
+    /// or.
     pub features: u32,
-    /// Light baked for what is drawn with it: see [MaterialDesc::with_lightmap].
+    /// The lightmap of the material: see [MaterialDesc::with_lightmap].
     pub lightmap: Option<(TextureView, Sampler)>,
-    /// Whether it shows what is behind it bent: see [MaterialDesc::with_refraction].
+    /// Whether the material refracts what is behind it: see [MaterialDesc::with_refraction].
     pub refraction: bool,
-    /// The buffer a kind that reads one ([KindDesc::storage]) reads; a small one of zeros
-    /// when not given.
+    /// The storage buffer for a kind that reads one ([KindDesc::storage]). Without one, the shader
+    /// reads a small buffer of zeros.
     pub storage: Option<Buffer>,
 }
 
 impl MaterialDesc {
-    /// A solid material of `kind`, back faces left out, its values zero and its textures
-    /// white.
+    /// Returns a description of an opaque material of `kind`, with back faces culled, parameters of
+    /// zero and white textures.
     pub fn new(kind: KindId) -> MaterialDesc {
         MaterialDesc { kind, params: Vec::new(), textures: Vec::new(), queue: Queue::Opaque, cull: Cull::Back, depth_write: None, depth_test: true, depth_compare: None, stencil: None, stencil_reference: 0, order: 0, shadows: true, features: 0, lightmap: None, refraction: false, storage: None }
     }
 
-    /// With `bytes` as the kind's uniform struct.
+    /// Returns the description with `bytes` as the kind's uniform struct.
     pub fn with_params(self, bytes: [u8]) -> MaterialDesc {
         let mut params: Vec<u8> = Vec::with_capacity(bytes.len());
         params.extend_from_slice(bytes);
         MaterialDesc { params, ..self }
     }
 
-    /// With `view` read through `sampler` as the kind's texture number `slot`, from 0.
+    /// Returns the description with `view` as the kind's texture `slot` (from 0), read through
+    /// `sampler`.
     pub fn with_texture(self, slot: usize, view: &TextureView, sampler: &Sampler) -> MaterialDesc {
         let mut desc = self;
         while desc.textures.len() <= slot {
@@ -430,27 +452,28 @@ impl MaterialDesc {
         desc
     }
 
-    /// With `buffer` as what its kind reads in storage ([KindDesc::storage]).
+    /// Returns the description with `buffer` as the storage buffer its kind reads
+    /// ([KindDesc::storage]).
     pub fn with_storage(self, buffer: &Buffer) -> MaterialDesc {
         MaterialDesc { storage: Some(buffer.clone()), ..self }
     }
 
-    /// In `queue`.
+    /// Returns the description with the given queue.
     pub fn with_queue(self, queue: Queue) -> MaterialDesc {
         MaterialDesc { queue, ..self }
     }
 
-    /// Leaving out `cull`'s side of each triangle.
+    /// Returns the description with `cull` as the culled side of the triangles.
     pub fn with_cull(self, cull: Cull) -> MaterialDesc {
         MaterialDesc { cull, ..self }
     }
 
-    /// Leaving depth behind or not, whatever its queue.
+    /// Returns the description with depth writes turned on or off, whatever its queue.
     pub fn with_depth_write(self, write: bool) -> MaterialDesc {
         MaterialDesc { depth_write: Some(write), ..self }
     }
 
-    /// Drawn over whatever is nearer.
+    /// Returns the description without a depth test, so the material is drawn over nearer surfaces.
     pub fn without_depth_test(self) -> MaterialDesc {
         MaterialDesc { depth_test: false, depth_compare: None, ..self }
     }
@@ -470,58 +493,65 @@ impl MaterialDesc {
         MaterialDesc { stencil_reference: reference, ..self }
     }
 
-    /// Drawn at `order` among the others of its queue.
+    /// Returns the description with the draw order `order` within its queue.
     pub fn with_order(self, order: i32) -> MaterialDesc {
         MaterialDesc { order, ..self }
     }
 
-    /// Casting no shadows: marks on the ground, glows, what lies flat anyway.
+    /// Returns the description without shadows, for marks on the ground, glows and other flat
+    /// objects.
     pub fn without_shadows(self) -> MaterialDesc {
         MaterialDesc { shadows: false, ..self }
     }
 
-    /// With these of the kind's features on, beside those already on: the bits
-    /// [Renderer::feature] gives. Until [Renderer::prepare] has compiled the shaders that
-    /// takes, the material is drawn without them.
+    /// Returns the description with more of the kind's features turned on. `features` holds bits
+    /// from [Renderer::feature]. The material is drawn without these features until
+    /// [Renderer::prepare] has compiled their shaders.
     pub fn with_features(self, features: u32) -> MaterialDesc {
         MaterialDesc { features: self.features | features, ..self }
     }
 
-    /// With light baked ahead of time for what it is drawn on: `view` is read through
-    /// `sampler` with a mesh's second texture coordinates (`uv1`; the first where a mesh
-    /// has no second), and a texel is the light that falls there from all around, over
-    /// pi: what a white surface would give back. It takes the place of
-    /// [Lighting::ambient], the sky's light, the environment's soft light and what the
-    /// scene's volumes keep; the sun and the lamps still light the surface, and it still
-    /// mirrors what is around it. For kinds that are lit; others are drawn as they are,
-    /// and so are kinds with too many textures to read one more beside the scene's
-    /// ([Renderer::takes_lightmap]: `layered` on the High tier).
+    /// Returns the description with a lightmap, an image of light baked ahead of time.
     ///
-    /// A draw reads the whole of the image, or the part of an atlas its
-    /// [Instance::custom] names: `uv1 * custom.xy + custom.zw`
-    /// ([Instance::with_lightmap_part]; zeros are the whole). So a kind that reads
-    /// `in.custom` for something else shares those numbers with it.
+    /// `view` is read through `sampler` with the mesh's second texture coordinates (`uv1`), or the
+    /// first if it has no second. A texel holds the irradiance divided by pi, which is the light a
+    /// white surface would reflect.
     ///
-    /// Any texture a shader can read smoothed will do; [HdrImage::lightmap] makes one of
-    /// a Radiance picture. Until [Renderer::prepare] has compiled the shader that takes
-    /// (tell it with [Renderer::want]), the material is drawn without the baked light.
+    /// The lightmap replaces all ambient light: [Lighting::ambient], the sky, the diffuse light of
+    /// the environment, and the irradiance volumes. The sun and the lamps still light the surface,
+    /// and it still shows reflections.
+    ///
+    /// Only lit kinds use a lightmap. Kinds with too many textures to read one more ignore it too
+    /// ([Renderer::takes_lightmap]). `layered` is such a kind on the High tier.
+    ///
+    /// A draw reads the whole image, or a region of an atlas given by its [Instance::custom]:
+    /// `uv1 * custom.xy + custom.zw` ([Instance::with_lightmap_part]). Zeros select the whole
+    /// image. A kind that uses `in.custom` for another purpose shares these values with the
+    /// lightmap.
+    ///
+    /// The texture may have any filterable format. [HdrImage::lightmap] creates one from a Radiance
+    /// image. The material is drawn without the lightmap until [Renderer::prepare] has compiled the
+    /// shader for it (request it with [Renderer::want]).
     pub fn with_lightmap(self, view: &TextureView, sampler: &Sampler) -> MaterialDesc {
         MaterialDesc { lightmap: Some((view.clone(), sampler.clone())), ..self }
     }
 
-    /// Drawn after everything else solid and the sky, so that light passing through it
-    /// shows them bent ([Layered::transmission]): where a view is drawn after a prepass on
-    /// the High tier, the picture of what was drawn before it is kept for its shader to
-    /// read. Elsewhere it is drawn with the other solid things and shows the
-    /// surroundings bent in place of what is behind it. It leaves no depth in the
-    /// prepass, so the pictures found from that (corners, mirrors) do not see it.
+    /// Returns the description with refraction: the material shows what is behind it, distorted by
+    /// the light that passes through it ([Layered::transmission]).
+    ///
+    /// On the High tier, in a view with a prepass, the material is drawn after the sky and
+    /// everything else opaque. Its shader then reads a copy of the image drawn so far. Elsewhere it
+    /// is drawn with the other opaque materials and refracts the environment instead.
+    ///
+    /// It writes no depth in the prepass, so screen-space ambient occlusion and reflections ignore
+    /// it.
     pub fn with_refraction(self) -> MaterialDesc {
         MaterialDesc { refraction: true, ..self }
     }
 }
 
-/// A material: a kind with its values. Copies of one (`material.clone()`) are the same
-/// material, and its memory is freed with the last of them.
+/// A kind with its parameters. Copies (`material.clone()`) are the same material, and its memory is
+/// freed with the last copy.
 pub struct Material {
     id: u64,
     kind: usize,
@@ -549,56 +579,54 @@ pub struct Material {
 }
 
 impl Material {
-    /// A number no other material has had, the same for the copies of this one.
+    /// Returns the material's unique identifier, which its copies share.
     pub fn id(&self) -> u64 {
         self.id
     }
 
-    /// Its kind.
+    /// Returns the material's kind.
     pub fn kind(&self) -> KindId {
         KindId { index: self.kind }
     }
 
-    /// How it meets what is behind it.
+    /// Returns how the material is blended with what is behind it.
     pub fn queue(&self) -> Queue {
         self.queue
     }
 
-    /// When it is drawn among the others of its queue.
+    /// Returns the draw order of the material within its queue.
     pub fn order(&self) -> i32 {
         self.order
     }
 
-    /// Whether what is drawn with it casts shadows.
+    /// Returns whether the material casts shadows.
     pub fn casts_shadows(&self) -> bool {
         self.shadows && !self.queue.is_blended()
     }
 
-    /// Which of its kind's features are on.
+    /// Returns the bits of the kind's features that are on.
     pub fn features(&self) -> u32 {
         self.features
     }
 
-    /// Whether it shows what is behind it bent ([MaterialDesc::with_refraction]).
+    /// Returns whether the material refracts what is behind it ([MaterialDesc::with_refraction]).
     pub fn refracts(&self) -> bool {
         self.refracts
     }
 
-    /// Whether its kind reads how far the solid things behind it are
+    /// Returns whether the material's kind reads the depth of the opaque surfaces behind it
     /// ([KindDesc::reading_depth]).
     pub fn reads_depth(&self) -> bool {
         self.reads_depth
     }
 
-    /// Whether it has light baked for what it is drawn on
-    /// ([MaterialDesc::with_lightmap]).
+    /// Returns whether the material has a lightmap ([MaterialDesc::with_lightmap]).
     pub fn is_lightmapped(&self) -> bool {
         self.lightmapped
     }
 
-    /// Writes the kind's uniform struct again: `bytes` as WGSL lays it out. Everything
-    /// drawn with the material in a frame reads the values last written before the frame
-    /// is finished.
+    /// Replaces the kind's uniform struct with `bytes`, in WGSL layout. All draws of a frame use
+    /// the values written last before the frame is submitted, including draws recorded earlier.
     pub fn set_params(&self, gpu: &Gpu, bytes: [u8]) {
         match &self.params {
             Some(buffer) => {
@@ -609,13 +637,14 @@ impl Material {
         }
     }
 
-    /// The same values and textures (shared: [Material::set_params] of either changes
-    /// both) drawn in another queue.
+    /// Returns a material with the same parameters and textures in another queue. The two share
+    /// their parameters, so [Material::set_params] on either changes both.
     pub fn in_queue(&self, queue: Queue) -> Material {
         Material { id: next_material_id(), queue, depth_write: !queue.is_blended(), ..self.clone() }
     }
 
-    /// The same values and textures drawn at another `order` among its queue.
+    /// Returns a material with the same parameters and textures, and the draw order `order` in its
+    /// queue.
     pub fn at_order(&self, order: i32) -> Material {
         Material { id: next_material_id(), order, ..self.clone() }
     }
@@ -662,23 +691,31 @@ fn stencil_face_key(face: StencilFace) -> u64 {
     (face.compare as u64) | ((face.fail as u64) << 3) | ((face.depth_fail as u64) << 6) | ((face.pass as u64) << 9)
 }
 
-/// The uniform struct of the built-in kind `unlit` ([Renderer::unlit]): a colour in linear
-/// light that multiplies the texture and the mesh's colours, with texture coordinates as
-/// the mesh has them.
+/// Returns the uniform struct of the built-in kind `unlit` ([Renderer::unlit]). `color` is a linear
+/// color that multiplies the texture and the mesh's colors. Texture coordinates are used unchanged.
 pub fn unlit_params(color: Vec4) -> [f32; 8] {
     [color.x, color.y, color.z, color.w, 1.0, 1.0, 0.0, 0.0]
 }
 
-/// As [unlit_params], with the texture coordinates scaled by `scale` and then moved by
-/// `offset`: a part of an atlas, a texture that repeats.
+/// Returns the uniform struct of the kind `unlit` with a color, like [unlit_params]. Texture
+/// coordinates are multiplied by `scale`, then moved by `offset`, to select a region of an atlas or
+/// to repeat a texture.
 pub fn unlit_params_uv(color: Vec4, scale: Vec2, offset: Vec2) -> [f32; 8] {
     [color.x, color.y, color.z, color.w, scale.x, scale.y, offset.x, offset.y]
 }
 
-/// The values of a material of the built-in kind `pbr` ([Renderer::pbr]): a lit surface
-/// as glTF describes one. Its textures, in order: the colour (sRGB, its alpha the
-/// material's), metalness in blue with roughness in green, a normal map, occlusion in red,
-/// and the light given off (sRGB). Each multiplies the value beside it.
+/// The parameters of a material of the built-in kind `pbr` ([Renderer::pbr]): a lit surface with
+/// the metallic-roughness model of glTF.
+///
+/// Its textures, in order:
+///
+/// - the base color (sRGB), with the material's alpha
+/// - metalness in blue and roughness in green
+/// - a normal map
+/// - ambient occlusion in red
+/// - the emitted light (sRGB)
+///
+/// Each texture multiplies the matching parameter.
 ///
 /// ```ebe no_run
 /// # use ebegine::app::{App, AppDesc};
@@ -693,69 +730,72 @@ pub fn unlit_params_uv(color: Vec4, scale: Vec2, offset: Vec2) -> [f32; 8] {
 /// ```
 #[copy]
 pub struct Pbr {
-    /// The colour, in linear light, and the alpha.
+    /// The base color, in linear color, and the alpha.
     pub color: Vec4,
-    /// The light it gives off, in linear light.
+    /// The light the surface emits, in linear color.
     pub emissive: Vec3,
-    /// 0 for a dielectric such as plastic or snow, 1 for metal.
+    /// The metalness: 0 for a dielectric such as plastic or snow, 1 for metal.
     pub metallic: f32,
-    /// 0 for a mirror, 1 for chalk.
+    /// The roughness: 0 for a mirror, 1 for chalk.
     pub roughness: f32,
-    /// How much the normal map bends the light: 0 when the material has none.
+    /// The strength of the normal map: 0 when the material has none.
     pub normal_scale: f32,
-    /// How much the occlusion texture dims the light from around: 0 when it has none.
+    /// The strength of the occlusion texture, which darkens the ambient light: 0 when it has none.
     pub occlusion: f32,
-    /// Texture coordinates are scaled by this,
+    /// The scale that multiplies the texture coordinates.
     pub uv_scale: Vec2,
-    /// and then moved by this.
+    /// The offset added to the texture coordinates after scaling.
     pub uv_offset: Vec2,
-    /// How far below the surface the lowest of the relief in the normal map's alpha lies,
-    /// in the world's units: 0 for a flat surface ([Pbr::with_parallax]).
+    /// The depth of the relief stored in the normal map's alpha, in world units: 0 for a flat
+    /// surface ([Pbr::with_parallax]).
     pub parallax: f32,
-    /// Whether the relief shades itself from the sun.
+    /// Whether the relief casts shadows on itself in the light of the sun.
     pub relief_shadows: bool,
 }
 
 impl Pbr {
-    /// A plain material of `color`, not metallic, of roughness 0.8.
+    /// Returns a non-metallic material of the given color, with a roughness of 0.8.
     pub fn new(color: Color) -> Pbr {
         let c = color.linear();
         Pbr { color: Vec4::new(c.x, c.y, c.z, color.a as f32 / 255.0), emissive: Vec3::ZERO, metallic: 0.0, roughness: 0.8, normal_scale: 0.0, occlusion: 0.0, uv_scale: Vec2::ONE, uv_offset: Vec2::ZERO, parallax: 0.0, relief_shadows: false }
     }
 
-    /// With `metallic` and `roughness` instead.
+    /// Returns the material with the given metalness and roughness.
     pub fn with_metal(self, metallic: f32, roughness: f32) -> Pbr {
         Pbr { metallic, roughness, ..self }
     }
 
-    /// Giving off light of `color`, `strength` times as bright.
+    /// Returns the material emitting light of `color`, multiplied by `strength`.
     pub fn with_emissive(self, color: Color, strength: f32) -> Pbr {
         Pbr { emissive: color.linear() * strength, ..self }
     }
 
-    /// With a normal map (the material's third texture) that bends the light `scale` times
-    /// as much as it says. Meshes drawn with it need tangents
-    /// ([MeshBuilder::compute_tangents]).
+    /// Returns the material with a normal map (the third texture) of strength `scale`: 1 uses its
+    /// values unchanged. Meshes drawn with it need tangents ([MeshBuilder::compute_tangents]).
     pub fn with_normal_map(self, scale: f32) -> Pbr {
         Pbr { normal_scale: scale, ..self }
     }
 
-    /// With an occlusion texture (the material's fourth) that counts this much.
+    /// Returns the material with an occlusion texture (the fourth) of the given strength.
     pub fn with_occlusion(self, strength: f32) -> Pbr {
         Pbr { occlusion: strength, ..self }
     }
 
-    /// With texture coordinates scaled by `scale` and then moved by `offset`.
+    /// Returns the material with its texture coordinates multiplied by `scale`, then moved by
+    /// `offset`.
     pub fn with_uv(self, scale: Vec2, offset: Vec2) -> Pbr {
         Pbr { uv_scale: scale, uv_offset: offset, ..self }
     }
 
-    /// With relief: the normal map's alpha is a height, 1 at the surface and 0 `depth`
-    /// below it in the world's units, and what is seen of the textures moves with it as the
-    /// view slants (parallax occlusion mapping). With `shadows` the relief shades itself
-    /// from the sun. The surface stays flat to everything but its textures: its outline,
-    /// its depth and the shadows it throws do not change. Meshes need no tangents for the
-    /// relief alone.
+    /// Returns the material with parallax occlusion mapping, which makes a flat surface look like a
+    /// relief.
+    ///
+    /// The normal map's alpha is a height: 1 at the surface, and 0 at `depth` world units below it.
+    /// The textures shift with the view angle as if the relief were real. With `shadows` the relief
+    /// also casts shadows on itself in the light of the sun.
+    ///
+    /// The geometry stays flat: the outline, the depth and the shadows on other surfaces do not
+    /// change. The relief alone does not need tangents in the mesh.
     pub fn with_parallax(self, depth: f32, shadows: bool) -> Pbr {
         Pbr { parallax: depth.abs(), relief_shadows: shadows, ..self }
     }
@@ -765,7 +805,7 @@ impl Pbr {
         if self.relief_shadows { -self.parallax } else { self.parallax }
     }
 
-    /// The kind's uniform struct.
+    /// Returns the kind's uniform struct.
     pub fn params(self) -> [f32; 16] {
         [
             self.color.x,
@@ -791,20 +831,21 @@ impl Pbr {
 /// The size in bytes of the uniform struct of the kind `layered`.
 pub const LAYERED_SIZE: u64 = 208;
 
-/// What the sixth texture of a material of the kind `layered` holds ([Layered::lobe]).
+/// The contents of the sixth texture of a material of the kind `layered` ([Layered::lobe]).
 #[copy]
 pub enum Lobe {
-    /// Nothing: it is not read.
+    /// No contents: the texture is not read.
     Nothing,
-    /// The way highlights stretch, as glTF's anisotropy texture has it: red and green the
-    /// way in the frame of the tangent (0.5 for none), blue how much.
+    /// The anisotropy of highlights, in the format of glTF's anisotropy texture. Red and green hold
+    /// the direction in tangent space (0.5 for none), and blue holds the strength.
     Stretch,
-    /// The sheen's colour, times [Layered::sheen].
+    /// The sheen color, multiplied by [Layered::sheen].
     SheenColor,
 }
 
-/// The values of a material of the built-in kind `layered` ([Renderer::add_layered]): a
-/// [Pbr] with layers over it. With none of them set it looks as the [Pbr] does.
+/// The parameters of a material of the built-in kind `layered` ([Renderer::add_layered]): a [Pbr]
+/// surface with extra layers such as clear coat, sheen and transmission. Without any layers it
+/// looks like the [Pbr] surface.
 ///
 /// ```ebe no_run
 /// # use ebegine::app::{App, AppDesc};
@@ -821,119 +862,127 @@ pub enum Lobe {
 /// ```
 #[copy]
 pub struct Layered {
-    /// What is under the layers.
+    /// The base surface under the layers.
     pub pbr: Pbr,
-    /// The texture coordinates turned by this many radians, after they are scaled and
-    /// before they are moved (`KHR_texture_transform`).
+    /// The rotation of the texture coordinates in radians, applied after the scale and before the
+    /// offset (`KHR_texture_transform`).
     pub uv_turn: f32,
-    /// Whether the textures are read with the mesh's second texture coordinates.
+    /// Whether the textures use the mesh's second texture coordinates.
     pub second_uv: bool,
-    /// How much of a clear coat there is over it, 0 to 1.
+    /// The strength of the clear coat, 0 to 1.
     pub clearcoat: f32,
-    /// How rough the clear coat is, 0 to 1.
+    /// The roughness of the clear coat, 0 to 1.
     pub clearcoat_roughness: f32,
-    /// The colour of the soft light at the edges of cloth, in linear light (black for none).
+    /// The sheen color, in linear color: the soft light at the edges of cloth. Black turns it off.
     pub sheen: Vec3,
-    /// How rough the cloth is, 0 to 1.
+    /// The roughness of the sheen, 0 to 1.
     pub sheen_roughness: f32,
-    /// How much highlights stretch, -1 to 1: 0 for not at all, more than 0 along the way
-    /// `anisotropy_turn` gives, less across it.
+    /// The anisotropy of the highlights, -1 to 1. 0 turns it off. A positive value stretches
+    /// highlights along the direction of `anisotropy_turn`, and a negative value across it.
     pub anisotropy: f32,
-    /// The way highlights stretch, in radians from the tangent.
+    /// The direction of the anisotropy, in radians from the tangent.
     pub anisotropy_turn: f32,
-    /// How much dielectrics mirror: 0.5 keeps what the index of refraction gives
-    /// (`KHR_materials_specular`).
+    /// The strength of dielectric reflections. 0.5 keeps the reflectance that the index of
+    /// refraction defines (`KHR_materials_specular`).
     pub specular: f32,
-    /// The colour dielectrics mirror, in linear light.
+    /// The color of dielectric reflections, in linear color.
     pub specular_color: Vec3,
-    /// The index of refraction of what it is made of (1.5 for most).
+    /// The index of refraction, 1.5 for most materials.
     pub ior: f32,
-    /// What its sixth texture holds.
+    /// The contents of the sixth texture.
     pub lobe: Lobe,
-    /// How much light passes through it, 0 to 1, in place of what it would scatter
-    /// (`KHR_materials_transmission`): glass, water, thin plastic. Its colour tints it.
+    /// The share of light that passes through the surface instead of being scattered, 0 to 1
+    /// (`KHR_materials_transmission`), for glass, water or thin plastic. The base color tints it.
     pub transmission: f32,
-    /// How thick what light passes through is, in the world's units: 0 for a thin
-    /// surface, which bends nothing (`KHR_materials_volume`).
+    /// The thickness of the volume that light passes through, in world units. With 0 the surface is
+    /// thin and does not refract (`KHR_materials_volume`).
     pub thickness: f32,
-    /// The colour (linear) left of light that goes `attenuation_distance` through it.
+    /// The color that white light has after it travels `attenuation_distance` through the volume,
+    /// in linear color.
     pub attenuation_color: Vec3,
-    /// How far light goes through it to keep only `attenuation_color`; 0 for light that
-    /// loses nothing.
+    /// The distance through the volume after which white light has the color `attenuation_color`.
+    /// With 0 the volume absorbs nothing.
     pub attenuation_distance: f32,
-    /// How much of what it scatters comes out of its other side, 0 to 1: leaves, paper,
-    /// lampshades (`KHR_materials_diffuse_transmission`).
+    /// The share of scattered light that leaves through the other side, 0 to 1
+    /// (`KHR_materials_diffuse_transmission`), for leaves, paper or lampshades.
     pub diffuse_transmission: f32,
-    /// The colour (linear) of what comes out of its other side.
+    /// The color of the light that leaves through the other side, in linear color.
     pub diffuse_transmission_color: Vec3,
-    /// How far round light is carried under the surface past where it reaches, 0 to 1:
-    /// skin, wax, marble.
+    /// The strength of subsurface scattering, 0 to 1: how far light extends past the lit part of
+    /// the surface. Use it for skin, wax or marble.
     pub subsurface: f32,
-    /// The colour (linear) of the light carried under the surface.
+    /// The color of the light scattered under the surface, in linear color.
     pub subsurface_color: Vec3,
 }
 
 impl Layered {
-    /// `pbr` with no layers over it.
+    /// Returns the surface `pbr` without extra layers.
     pub fn of(pbr: Pbr) -> Layered {
         Layered { pbr, uv_turn: 0.0, second_uv: false, clearcoat: 0.0, clearcoat_roughness: 0.03, sheen: Vec3::ZERO, sheen_roughness: 0.5, anisotropy: 0.0, anisotropy_turn: 0.0, specular: 0.5, specular_color: Vec3::ONE, ior: 1.5, lobe: Lobe::Nothing, transmission: 0.0, thickness: 0.0, attenuation_color: Vec3::ONE, attenuation_distance: 0.0, diffuse_transmission: 0.0, diffuse_transmission_color: Vec3::ONE, subsurface: 0.0, subsurface_color: Vec3::ONE }
     }
 
-    /// With `amount` of light passing through it (0 to 1). Draw it with a material made
-    /// [MaterialDesc::with_refraction], so that the High tier shows what is behind it.
+    /// Returns the material with the share `amount` (0 to 1) of light passing through it. On the
+    /// High tier, create its material with [MaterialDesc::with_refraction] to show what is behind
+    /// it.
     pub fn with_transmission(self, amount: f32) -> Layered {
         Layered { transmission: amount, ..self }
     }
 
-    /// With a volume `thickness` thick, through which light keeps `color` after going
-    /// `distance` (0 for all of it).
+    /// Returns the material with a volume of the given thickness. White light has the color `color`
+    /// after it travels `distance` through the volume. With a distance of 0 the volume absorbs
+    /// nothing.
     pub fn with_volume(self, thickness: f32, color: Color, distance: f32) -> Layered {
         Layered { thickness, attenuation_color: color.linear(), attenuation_distance: distance, ..self }
     }
 
-    /// With `amount` of what it scatters coming out of its other side, tinted `color`.
+    /// Returns the material with the share `amount` of its scattered light leaving through the
+    /// other side, tinted by `color`.
     pub fn with_diffuse_transmission(self, amount: f32, color: Color) -> Layered {
         Layered { diffuse_transmission: amount, diffuse_transmission_color: color.linear(), ..self }
     }
 
-    /// With light carried `reach` round under the surface (0 to 1), in `color`.
+    /// Returns the material with subsurface scattering of strength `reach` (0 to 1) in the color
+    /// `color`.
     pub fn with_subsurface(self, reach: f32, color: Color) -> Layered {
         Layered { subsurface: reach, subsurface_color: color.linear(), ..self }
     }
 
-    /// With a clear coat of `strength` (0 to 1) and `roughness` over it.
+    /// Returns the material with a clear coat of the given strength (0 to 1) and roughness.
     pub fn with_clearcoat(self, strength: f32, roughness: f32) -> Layered {
         Layered { clearcoat: strength, clearcoat_roughness: roughness, ..self }
     }
 
-    /// With sheen of `color` and `roughness`: velvet, cloth, dust.
+    /// Returns the material with a sheen of the given color and roughness, for velvet, cloth or
+    /// dust.
     pub fn with_sheen(self, color: Color, roughness: f32) -> Layered {
         Layered { sheen: color.linear(), sheen_roughness: roughness, ..self }
     }
 
-    /// With highlights that stretch `strength` (-1 to 1) along the way `turn` radians from
-    /// the tangent: brushed metal, hair. Meshes drawn with it need tangents.
+    /// Returns the material with anisotropic highlights of the given strength (-1 to 1), in the
+    /// direction `turn` radians from the tangent. Use it for brushed metal or hair. Meshes need
+    /// tangents.
     pub fn with_anisotropy(self, strength: f32, turn: f32) -> Layered {
         Layered { anisotropy: strength, anisotropy_turn: turn, ..self }
     }
 
-    /// With dielectrics mirroring `strength` as much (1 keeps it) in `color`.
+    /// Returns the material with dielectric reflections multiplied by `strength` (1 leaves them
+    /// unchanged) and tinted by `color`.
     pub fn with_specular(self, strength: f32, color: Color) -> Layered {
         Layered { specular: strength * 0.5, specular_color: color.linear(), ..self }
     }
 
-    /// With the index of refraction `ior`: 1.33 for water, 1.5 for glass and most
-    /// plastics, 2.4 for diamond.
+    /// Returns the material with the index of refraction `ior`: 1.33 for water, 1.5 for glass and
+    /// most plastics, 2.4 for diamond.
     pub fn with_ior(self, ior: f32) -> Layered {
         Layered { ior, ..self }
     }
 
-    /// With the sixth texture holding `lobe`.
+    /// Returns the material with `lobe` as the contents of its sixth texture.
     pub fn with_lobe(self, lobe: Lobe) -> Layered {
         Layered { lobe, ..self }
     }
 
-    /// The kind's uniform struct.
+    /// Returns the kind's uniform struct.
     pub fn params(self) -> [f32; 52] {
         let p = self.pbr;
         let holds = match self.lobe {

@@ -8,7 +8,7 @@ decoded).
 
 - `nodes`: the node tree (name, parent, children, local transform, mesh, skin); `world(node)`
   works out a node's place in the scene.
-- `meshes`: each primitive's positions, normals, tangents, both UV sets, colours, joints,
+- `meshes`: each primitive's positions, normals, tangents, both UV sets, colors, joints,
   weights and indices, decoded to floats and 32-bit indices whatever the file stores, and its
   material; its morph targets (`Primitive::targets`: how far each position and normal
   moves) and the mesh's default `weights`.
@@ -31,7 +31,7 @@ more than one buffer, and buffers or images inside the file (`data:` URIs).
 `Skin`, `Animation`, `Image`), each numbered as it is added: positions get their bounds,
 indices are 32-bit, joints 16-bit; images go in the buffer or stay files (`image_uri`, KTX2
 too); materials get the `KHR_materials_*` extensions their layers need, and an emissive
-colour brighter than 1 is split into a colour and `KHR_materials_emissive_strength`.
+color brighter than 1 is split into a color and `KHR_materials_emissive_strength`.
 Anything else is JSON text: `extras(part, index, json)` on any part, `extension(material,
 name, json)`, `use_extension`. `Document::to_glb(generator)` writes a document read whole
 (without what it does not keep: extras, cameras, lights), and `glb_parts(bytes)` /
@@ -59,7 +59,7 @@ fs::write("house.glb", w.to_glb().as_slice())?;
 
 ```toml
 [dependencies]
-gltf = { path = "../../vendor/gltf" }
+gltf = { vendor = true }
 ```
 
 [`engine3d_sdl`](../engine3d_sdl)'s `Model` puts a `Document` on the GPU.

@@ -7,9 +7,9 @@ program runs there.
 
 ```toml
 [dependencies]
-sdl3 = { path = "../../vendor/sdl3" }
-wgpu = { path = "../../vendor/wgpu" }
-wgpu_sdl3 = { path = "../../vendor/wgpu_sdl3" }
+sdl3 = { vendor = true }
+wgpu = { vendor = true }
+wgpu_sdl3 = { vendor = true }
 ```
 
 ```rust
@@ -82,9 +82,9 @@ fn main() {
 - **`WindowSurface::new(surface, &adapter, &device, window, srgb)`** configures the surface
   at the window's size in pixels, with vsync, in the system's 8-bit format (BGRA or RGBA:
   `format()` says which, and pipelines name it as their target). With `srgb` the views are
-  sRGB, so a pass writes linear colours; without, colours are stored as written.
+  sRGB, so a pass writes linear colors; without, colors are stored as written.
 - **`acquire()`** gives the `Frame` to draw (`frame.view` to attach to a pass, `frame.texture`
-  behind it), or `None` when there is nothing to draw to: the window is minimised, hidden or
+  behind it), or `None` when there is nothing to draw to: the window is minimized, hidden or
   covered (macOS gives a window nobody can see no frames), or the system was late. A surface
   that no longer fits its window, or was lost, is configured again on the way. Wait a little
   on `None`, as nothing else paces the loop then.

@@ -1,31 +1,76 @@
-//! Cloth on the ebegine engine: capes, banners, skirts, flags.
+//! Cloth simulation for ebegine: capes, banners, skirts and flags made from a mesh and
+//! drawn as a mesh that changes every frame.
 //!
-//! A [Cloth] is made from a mesh's vertices and triangles ([Cloth::new], or [Cloth::of] a
-//! `MeshBuilder`). Vertices at the same place (the seams of texture coordinates) are welded
-//! into one point; each edge of the triangles becomes a stick, which keeps its two points as
-//! far apart as they started ([StickMode::Fixed]) or within a range of that
-//! ([StickMode::Spring]). [Sticks::Quads] leaves out the diagonal of each pair of triangles
-//! for cloth that shears; [Sticks::Triangles] keeps it.
+//! The solver uses Verlet integration: points joined by sticks (distance constraints),
+//! stepped at a fixed rate. It is a port of
+//! [bevy_silk](https://github.com/ManevilleF/bevy_silk), with fixed steps, welding, soft
+//! and skinned pins, and capsule colliders added. Start with these items:
 //!
-//! Some vertices are pinned ([Pin]): held at the cloth's own place (its `transform`), at a
-//! target the game moves (a hand), or where a skinned pose puts them ([Anchor::skinned],
-//! with a [ClothSkin]). A pin of weight 1 holds its point there; a lighter one pulls it that
-//! far toward there each step. [pins_from_colors] reads the weights from a channel of the
-//! vertex colours, as painted in Blender.
+//! - [Cloth]: the points and sticks. [Cloth::of] creates a cloth from a `MeshBuilder`, and
+//!   [Cloth::update] advances it.
+//! - [Pin]: a vertex held at a place, at a target that the game moves, or where a skinned
+//!   pose puts it ([Anchor]).
+//! - [ClothConfig]: gravity, friction, stiffness and the fixed time step.
+//! - [ClothFrame]: where the cloth and its pin targets are this frame, and the wind.
+//! - [ClothMesh]: the cloth's mesh on the GPU, updated every frame.
+//! - [sheet]: a rectangular grid mesh to hang by its first row.
 //!
-//! Each frame [Cloth::update] steps it at a fixed rate ([ClothConfig::time_step]), moving
-//! its pins from last frame's places to this frame's across the steps, and pushing its
-//! points out of [ClothColliders] (tapered capsules round a character's limbs). A pin that
-//! jumps further than [ClothConfig::teleport] moves the whole cloth with it ([Cloth::snap]).
-//! A new cloth can settle at rest for some steps before it is first drawn
-//! ([Cloth::settle_steps]).
+//! ```ebe
+//! use core::math3d::{Mat4, Vec3};
 //!
-//! A [ClothMesh] draws it: the mesh's vertices put where the points are, smooth normals and
-//! tangents worked out again, and optionally a lining (the other side, facing the other way),
-//! sent as a `DynamicMesh`; [ClothShape] does the same into a `MeshBuilder` without a GPU.
+//! let banner = sheet(4, 4, Vec3::new(0.25, 0.0, 0.0), Vec3::new(0.0, -0.25, 0.0));
+//! let mut pins: Vec<Pin> = Vec::new();
+//! for column in 0..4 {
+//!     pins.push(Pin::new(column));
+//! }
+//! let mut cloth = Cloth::of(&banner, pins.as_slice(), Sticks::Quads, Mat4::IDENTITY);
+//! let config = ClothConfig::new();
+//! let frame = ClothFrame::at(Mat4::IDENTITY).with_wind(Vec3::new(0.0, 0.0, 4.0));
+//! for _ in 0..60 {
+//!     cloth.update(1.0 / 60.0, &config, &frame, None);
+//! }
+//! cloth.vertex_position(0).distance(Vec3::ZERO) < 0.001   // => true
+//! cloth.vertex_position(12).z > 0.0                       // => true
+//! ```
 //!
-//! The solver is a port of [bevy_silk](https://github.com/ManevilleF/bevy_silk) with fixed
-//! steps, welding, soft and skinned pins, and capsules.
+//! The pinned top row stays in place, and the wind blows the bottom row forward.
+//!
+//! # Building a cloth
+//!
+//! [Cloth::new] creates a cloth from vertices and triangles, and [Cloth::of] from a
+//! `MeshBuilder`. Vertices at the same position (the seams of texture coordinates) are
+//! welded into one point. Each edge of the triangles becomes a stick. A stick keeps its two
+//! points at their starting distance ([StickMode::Fixed]) or within a range of it
+//! ([StickMode::Spring]). [Sticks::Quads] leaves out the diagonal of each pair of
+//! triangles, so the cloth shears freely. [Sticks::Triangles] keeps it.
+//!
+//! # Pins
+//!
+//! A pin holds a vertex at one of three places ([Anchor]):
+//!
+//! - the cloth's own transform,
+//! - a target that the game moves, such as a hand ([Anchor::to_target]),
+//! - where a skinned pose puts the vertex ([Anchor::skinned], with a [ClothSkin]).
+//!
+//! A pin of weight 1 holds its point there. A pin with a lower weight pulls its point that
+//! fraction of the way there on each step. [pins_from_colors] reads the weights from a
+//! channel of the vertex colors, for example as painted in Blender.
+//!
+//! # Stepping
+//!
+//! [Cloth::update] steps the cloth at a fixed rate ([ClothConfig::time_step]). Across the
+//! steps it moves the pins from last frame's positions to this frame's, and pushes the
+//! points out of [ClothColliders] (tapered capsules around a character's limbs). When a pin
+//! jumps farther than [ClothConfig::teleport], the whole cloth moves with it
+//! ([Cloth::snap]). A new cloth can settle at rest for a number of steps before it is first
+//! drawn ([Cloth::settle_steps]).
+//!
+//! # Drawing
+//!
+//! A [ClothMesh] moves the mesh's vertices to the points, computes smooth normals and
+//! tangents again, and optionally adds a lining (the back side, facing the other way). It
+//! uploads the result as a `DynamicMesh`. [ClothShape] does the same into a `MeshBuilder`,
+//! without a GPU.
 
 use core::math3d::{Mat4, Vec3};
 use ebegine::render::MeshBuilder;
@@ -102,8 +147,9 @@ pub struct Anchor {
     pub offset: Vec3,
     /// Whether the vertex's own place is left out: held at the target itself, plus `offset`.
     pub at_target: bool,
-    /// Whether it is held where the cloth's [ClothSkin] puts it with
-    /// [ClothFrame::skin]; when the frame has no skin matrices it follows the target.
+    /// Whether the vertex is held at its skinned position, computed by the cloth's [ClothSkin] from
+    /// [ClothFrame::skin]. When the frame has no skin matrices, the vertex follows the target
+    /// instead.
     pub skinned: bool,
 }
 
@@ -190,18 +236,18 @@ pub fn pins_from_colors(colors: [Color], channel: usize, anchor: Anchor) -> Vec<
     pins
 }
 
-/// Where a cloth is held this frame: its own place in the world, the places of the targets
+/// Where a cloth is held this frame: its own transform in the world, the positions of the targets
 /// its pins follow, the skinning matrices of its pose and the wind.
 pub struct ClothFrame {
     /// The cloth's place in the world: where its mesh is drawn from, and what pins without
     /// a target follow.
     pub transform: Mat4,
-    /// The places of the targets pins follow ([Anchor::to_target]).
+    /// The positions of the targets pins follow ([Anchor::to_target]).
     pub targets: Vec<Mat4>,
     /// The skinning matrices of the pose, in the world (see [world_matrices]): empty for a
     /// cloth without a skin.
     pub skin: Vec<Mat4>,
-    /// The wind, added to gravity, in units a second squared.
+    /// The wind, added to gravity, in units per second squared.
     pub wind: Vec3,
 }
 
@@ -319,11 +365,16 @@ fn cell_key(x: i64, y: i64, z: i64) -> u64 {
 }
 
 impl Cloth {
-    /// A cloth of the vertices `positions` (in the cloth's space, put in the world by
-    /// `transform`) and the triangles `indices`, three a triangle, with `pins`. Each point
-    /// takes the strongest pin of its vertices; a pin of weight 1 holds its point fast.
-    /// `world`, when not empty, is where each vertex starts in the world instead (a skinned
-    /// cloth's skinned pose).
+    /// Creates a cloth from the vertices `positions`, the triangles `indices` (three indices per
+    /// triangle) and `pins`. `positions` are in the cloth's space, and `transform` places them in
+    /// the world.
+    ///
+    /// Vertices at the same position share one point. A point uses the strongest pin of its
+    /// vertices, and a pin of weight 1 holds its point exactly. When `world` is not empty, it holds
+    /// the start position of each vertex in the world, for example the skinned pose of a skinned
+    /// cloth.
+    ///
+    /// Panics if a pin's vertex is out of range.
     pub fn new(positions: [Vec3], indices: [u32], pins: [Pin], sticks: Sticks, length: StickLength, mode: StickMode, transform: Mat4, world: [Vec3]) -> Cloth {
         let (point_of_vertex, vertex_of_point) = weld(positions);
         let mut points: Vec<Vec3> = Vec::with_capacity(vertex_of_point.len());
@@ -486,12 +537,16 @@ impl Cloth {
         out
     }
 
-    /// Moves the cloth on by `dt` seconds in `frame`: whole fixed steps of
-    /// [ClothConfig::time_step] (at most [ClothConfig::max_steps]; the rest of the time is
-    /// kept for the next frame), its pins moving from where they were held last frame to
-    /// where `frame` holds them across the steps, pushed out of `colliders`. A pin that
-    /// moved further than [ClothConfig::teleport] snaps the whole cloth instead
-    /// ([Cloth::snap]). Pending [Cloth::settle_steps] are taken first, with the pins still.
+    /// Advances the cloth by `dt` seconds.
+    ///
+    /// The cloth moves in whole steps of [ClothConfig::time_step]. Time shorter than a step is kept
+    /// for the next frame, and time beyond [ClothConfig::max_steps] steps is dropped. Over the
+    /// steps, the pins move from their positions in the previous frame to the positions that
+    /// `frame` sets. Points are pushed out of `colliders`.
+    ///
+    /// When a pin moved further than [ClothConfig::teleport], the whole cloth moves to the pins
+    /// with [Cloth::snap], and no steps run. When [Cloth::settle_steps] are pending, the call runs
+    /// only those steps, with the pins at their new positions.
     pub fn update(&mut self, dt: f32, config: &ClothConfig, frame: &ClothFrame, colliders: Option<&ClothColliders>) {
         let targets = self.pin_places(frame);
         let mut jumped = false;
@@ -533,7 +588,7 @@ impl Cloth {
         self.targets = targets;
     }
 
-    /// Moves the whole cloth to `targets`, the places of its pins, with no speed: to where
+    /// Moves the whole cloth to `targets`, the positions of its pins, with no speed: to where
     /// the skin puts it, when it has one and `frame` has skin matrices, else by the mean of
     /// how far its pins moved.
     pub fn snap(&mut self, targets: [Vec3], frame: &ClothFrame) {
@@ -568,10 +623,12 @@ impl Cloth {
         self.accumulator = 0.0;
     }
 
-    /// One step: the points move on with what is left of their speed after `friction` (the
-    /// fraction kept) and with `acceleration` (already times the step squared), the pins
-    /// hold theirs at `targets`, then `depth` times the sticks are solved and the points
-    /// pushed out of `colliders`, and the pins hold again.
+    /// Runs one simulation step. First, each free point moves by its velocity times `friction` (the
+    /// fraction kept) plus `acceleration`, which is already multiplied by the step squared. The
+    /// pins are then moved to `targets`.
+    ///
+    /// Next, `depth` solver passes correct the stick lengths and push the points out of
+    /// `colliders`. Finally, the pins are moved to `targets` again.
     pub fn step(&mut self, targets: [Vec3], friction: f32, acceleration: Vec3, depth: u32, colliders: Option<&ClothColliders>) {
         self.move_points(friction, acceleration);
         self.hold(targets);

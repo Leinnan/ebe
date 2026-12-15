@@ -1,0 +1,205 @@
+//! Multi-source breadth-first search (BFS) flow field ([FlowField]) for O(1)-per-agent crowd
+//! steering toward shared goals on a [BlockGrid].
+
+use core::Deque;
+
+/// Packed 8-connected step direction (`-1`, `0`, or `1` per axis).
+#[copy]
+#[reflect]
+pub struct Dir {
+    /// Step delta along X.
+    pub dx: i8,
+    /// Step delta along Z.
+    pub dz: i8,
+}
+
+impl Default for Dir {
+    fn default() -> Dir {
+        Dir::ZERO
+    }
+}
+
+impl Dir {
+    /// Zero direction `(0, 0)` for goal or unreachable cells.
+    pub const ZERO: Dir = Dir { dx: 0, dz: 0 };
+
+    /// Returns `true` when both components are zero.
+    pub fn is_zero(self) -> bool {
+        self.dx == 0 && self.dz == 0
+    }
+}
+
+const FLOW_UNREACHABLE: u32 = u32::MAX;
+
+/// Direction vector field computed from one or more goal cells on a [BlockGrid].
+///
+/// Every reachable cell stores a [Dir] pointing to the next cell on a shortest path to the
+/// nearest goal, along with its BFS cell distance.
+#[reflect]
+pub struct FlowField {
+    origin_x: i32,
+    origin_z: i32,
+    width: u32,
+    depth: u32,
+    cost: Vec<u32>,
+    dirs: Vec<Dir>,
+}
+
+impl FlowField {
+    /// Creates an empty flow field whose buffers can be reused by [FlowField::compute_into].
+    pub fn new() -> FlowField {
+        FlowField { origin_x: 0, origin_z: 0, width: 0, depth: 0, cost: Vec::new(), dirs: Vec::new() }
+    }
+
+    /// Recomputes `self` in place toward `goals` using a reusable BFS `queue`.
+    pub fn compute_into(&mut self, grid: &BlockGrid, goals: [(i32, i32)], queue: &mut Deque<(i32, i32)>) {
+        let w = grid.width;
+        let d = grid.depth;
+        let n = (w * d) as usize;
+        self.origin_x = grid.origin_x;
+        self.origin_z = grid.origin_z;
+        self.width = w;
+        self.depth = d;
+        self.cost.clear();
+        self.cost.resize(n, FLOW_UNREACHABLE);
+        self.dirs.clear();
+        self.dirs.resize(n, Dir::ZERO);
+        queue.clear();
+
+        let ox = grid.origin_x;
+        let oz = grid.origin_z;
+        let wi = w as i32;
+        let di = d as i32;
+        let wu = w as usize;
+
+        for (gx, gz) in goals {
+            let lx = gx - ox;
+            let lz = gz - oz;
+            if lx < 0 || lx >= wi || lz < 0 || lz >= di {
+                continue;
+            }
+            let i = lz as usize * wu + lx as usize;
+            if !grid.cell_at_index(i).walkable() {
+                continue;
+            }
+            if self.cost[i] == FLOW_UNREACHABLE {
+                self.cost[i] = 0;
+                queue.push_back((lx, lz));
+            }
+        }
+
+        while let Some((lx, lz)) = queue.pop_front() {
+            let lxu = lx as usize;
+            let lzu = lz as usize;
+            let ci = lzu * wu + lxu;
+            let current_cost = self.cost[ci];
+
+            for (dx, dz) in OFFSETS {
+                let nlx = lx + dx;
+                let nlz = lz + dz;
+                if nlx < 0 || nlx >= wi || nlz < 0 || nlz >= di {
+                    continue;
+                }
+                let nlxu = nlx as usize;
+                let nlzu = nlz as usize;
+                let ni = nlzu * wu + nlxu;
+                if self.cost[ni] != FLOW_UNREACHABLE || !grid.can_step_local(lxu, lzu, nlxu, nlzu, ci, ni) {
+                    continue;
+                }
+                self.cost[ni] = current_cost + 1;
+                self.dirs[ni] = Dir { dx: -dx as i8, dz: -dz as i8 };
+                queue.push_back((nlx, nlz));
+            }
+        }
+    }
+
+    /// Computes a new flow field guiding toward `goals`.
+    pub fn compute(grid: &BlockGrid, goals: [(i32, i32)]) -> FlowField {
+        let mut field = FlowField::new();
+        let mut queue: Deque<(i32, i32)> = Deque::with_capacity(((grid.width * grid.depth) as usize) / 4);
+        field.compute_into(grid, goals, &mut queue);
+        field
+    }
+
+    /// Computes a flow field guiding away from `sources`.
+    pub fn compute_flee(grid: &BlockGrid, sources: [(i32, i32)]) -> FlowField {
+        let toward = FlowField::compute(grid, sources);
+        let n = toward.cost.len();
+        let w = toward.width;
+        let d = toward.depth;
+        let mut dirs: Vec<Dir> = nav_filled(n, Dir::ZERO);
+
+        for i in 0..n {
+            let cell_cost = toward.cost[i];
+            if cell_cost == FLOW_UNREACHABLE || cell_cost == 0 {
+                continue;
+            }
+            let lx = (i as u32) % w;
+            let lz = (i as u32) / w;
+            let x = toward.origin_x + lx as i32;
+            let z = toward.origin_z + lz as i32;
+
+            let mut best_cost = cell_cost;
+            let mut best_dir = Dir::ZERO;
+            for (dx, dz) in OFFSETS {
+                let nx = x + dx;
+                let nz = z + dz;
+                if let Some(ni) = FlowField::idx(nx, nz, toward.origin_x, toward.origin_z, w, d) {
+                    let nc = toward.cost[ni];
+                    if nc != FLOW_UNREACHABLE && nc > best_cost {
+                        best_cost = nc;
+                        best_dir = Dir { dx: dx as i8, dz: dz as i8 };
+                    }
+                }
+            }
+            dirs[i] = best_dir;
+        }
+        let FlowField { origin_x, origin_z, cost, .. } = toward;
+        FlowField { origin_x, origin_z, width: w, depth: d, cost, dirs }
+    }
+
+    /// Returns the step direction at a pre-validated flat cell index (`0..width * depth`).
+    pub fn direction_at(&self, i: usize) -> Option<(i32, i32)> {
+        let d = self.dirs[i];
+        if d.is_zero() && self.cost[i] != 0 {
+            return None;
+        }
+        Some((d.dx as i32, d.dz as i32))
+    }
+
+    /// Returns the BFS distance at a pre-validated flat cell index (`0..width * depth`).
+    pub fn distance_at(&self, i: usize) -> Option<u32> {
+        let c = self.cost[i];
+        if c == FLOW_UNREACHABLE { None } else { Some(c) }
+    }
+
+    /// Returns the step direction from `(x, z)` toward the nearest goal, `(0, 0)` at a goal, or
+    /// `None` when out of bounds or unreachable.
+    pub fn direction(&self, x: i32, z: i32) -> Option<(i32, i32)> {
+        let i = FlowField::idx(x, z, self.origin_x, self.origin_z, self.width, self.depth)?;
+        self.direction_at(i)
+    }
+
+    /// Returns the BFS cell distance from `(x, z)` to the nearest goal, or `None` when unreachable.
+    pub fn distance(&self, x: i32, z: i32) -> Option<u32> {
+        let i = FlowField::idx(x, z, self.origin_x, self.origin_z, self.width, self.depth)?;
+        self.distance_at(i)
+    }
+
+    /// Returns `true` when `(x, z)` is at a goal or adjacent to one (distance `<= 1`).
+    pub fn at_goal(&self, x: i32, z: i32) -> bool {
+        match self.distance(x, z) {
+            Some(d) => d <= 1,
+            None => false,
+        }
+    }
+
+    fn idx(x: i32, z: i32, origin_x: i32, origin_z: i32, width: u32, depth: u32) -> Option<usize> {
+        let lx = x - origin_x;
+        let lz = z - origin_z;
+        if lx < 0 || lz < 0 || lx >= width as i32 || lz >= depth as i32 {
+            return None;
+        }
+        Some((lz as u32 * width + lx as u32) as usize)
+    }
+}

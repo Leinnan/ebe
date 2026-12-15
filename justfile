@@ -129,6 +129,12 @@ bench-quick *args:
     cargo build --release -p ebe
     cargo run --release -p ebe-bench -- --quick --variants ebe-check,ebe-cranelift {{args}}
 
+# Check the website's text, guides and doc comments against STYLE.md
+[group('test')]
+[working-directory('site')]
+prose *args:
+    node scripts/prose-lint.mjs {{args}}
+
 # Run what CI's main job runs: clippy, then the tests
 [group('test')]
 ci: lint test

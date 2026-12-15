@@ -1,18 +1,17 @@
-//! What a camera's lens does with a bright light: the glints it throws back between its
-//! glasses ([LensFlare]).
+//! Lens flare: the reflections of bright lights between the glass elements of a camera lens
+//! ([LensFlare]).
 //!
-//! Light that reaches a lens is mostly let through, and a little is thrown back from each
-//! glass to the one before and forward again. A bright light in view leaves, along the line
-//! from it through the middle of the picture, faint copies of itself (ghosts) and a ring
-//! round the middle (the halo), its colours parted a little, as each glass bends each
-//! colour its own way; and what lies on the front glass (dust, smears: the dirt) lights up
-//! where the glints cross it.
+//! A lens lets most light through, but each glass surface reflects a little of it. A bright light
+//! in view leaves faint copies of itself (ghosts) along the line from the light through the middle
+//! of the image, and a ring around the middle (the halo). Their colors are slightly separated
+//! (chromatic aberration), because glass bends each color differently. Dust and smears on the front
+//! of the lens (lens dirt) light up where the flare crosses them.
 //!
-//! [LensFlare::apply] draws them from the picture itself (after John Chapman, 2013): its
-//! bright parts at a quarter of its size (`flare bright`), the ghosts and the halo of
-//! each (`flare ghosts`), smoothed (`flare smooth`), and laid over the light, brighter
-//! where the dirt is ([LensFlare::set_dirt]) (`flare`). It is all passes of pictures, of
-//! every tier.
+//! [LensFlare::apply] computes the flare from the image itself, after John Chapman (2013), in four
+//! passes. `flare bright` extracts the bright parts at a quarter of the size, `flare ghosts` draws
+//! their ghosts and halo, and `flare smooth` blurs them. `flare` adds the result to the light,
+//! stronger where there is dirt ([LensFlare::set_dirt]). It uses only fullscreen passes and works
+//! on every tier.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -46,41 +45,43 @@ use ebegine::render::{Error, FrameGraph, ViewId};
 use ebegine::shader::Library;
 use gfx_core::Image;
 
-/// The glints of a lens, as [LensFlare::apply] draws them.
+/// The settings of a lens flare ([LensFlare::apply]).
 #[copy]
 pub struct FlareSettings {
-    /// How bright the glints are, as a part of the light they come from: a few hundredths.
+    /// The brightness of the flare, as a share of the light that causes it. A few hundredths are
+    /// typical.
     pub intensity: f32,
-    /// The light past which a part of the picture throws glints: 1 is white paper in
-    /// light the exposure makes white.
+    /// The brightness above which a part of the image causes a flare. 1 is the light of white paper
+    /// at the correct exposure.
     pub threshold: f32,
-    /// How many ghosts each bright part leaves along the line through the middle.
+    /// The number of ghosts for each bright part, at most 8.
     pub ghosts: u32,
-    /// How far apart the ghosts are, as a part of the way from the light to its mirror
-    /// across the middle.
+    /// The distance between the ghosts, as a share of the distance from the light to its mirror
+    /// image on the other side of the middle.
     pub spacing: f32,
-    /// How wide the halo is, as a part of the picture's height from the middle; 0 for none.
+    /// The radius of the halo, as a fraction of the image's height. 0 turns it off.
     pub halo: f32,
-    /// How far the colours of each glint part, as a part of the picture.
+    /// The distance by which the colors of the flare are separated, as a fraction of the image's
+    /// size.
     pub aberration: f32,
-    /// How much brighter the glints are where the dirt is: 0 without dirt.
+    /// The extra brightness of the flare where there is lens dirt. 0 ignores the dirt.
     pub dirt: f32,
 }
 
 impl FlareSettings {
-    /// Glints of three hundredths of the light past 1.5, four ghosts a third of the way
-    /// apart, a halo half the picture's height across, colours parted by half of a
-    /// hundredth, and the dirt doubling them where it is thickest.
+    /// Returns the default settings: a flare with 3% of the light above 1.5, and four ghosts with a
+    /// spacing of 0.33. The halo has a diameter of half the image's height, and the colors are
+    /// separated by 0.005. The thickest dirt doubles the brightness.
     pub fn new() -> FlareSettings {
         FlareSettings { intensity: 0.03, threshold: 1.5, ghosts: 4, spacing: 0.33, halo: 0.25, aberration: 0.005, dirt: 1.0 }
     }
 
-    /// Glints `intensity` as bright.
+    /// Returns the settings with the brightness `intensity`.
     pub fn with_intensity(self, intensity: f32) -> FlareSettings {
         FlareSettings { intensity, ..self }
     }
 
-    /// Glints from light past `threshold`.
+    /// Returns the settings with a flare for light above `threshold`.
     pub fn with_threshold(self, threshold: f32) -> FlareSettings {
         FlareSettings { threshold, ..self }
     }
@@ -105,9 +106,9 @@ struct FlareView {
     groups: Vec<FlareGroups>,
 }
 
-/// Draws the glints of a lens over a view's light ([FlareSettings]). The pictures it works
-/// in are kept in the [FrameGraph] it is given (`flare bright`, `flare ghosts`, `flare
-/// smoothed` and `flare`, and `flare 1` and so on for the other views).
+/// Draws a lens flare over the light of a view ([FlareSettings]). The [FrameGraph] stores its
+/// textures (`flare bright`, `flare ghosts`, `flare smoothed` and `flare` for the main view,
+/// `flare 1` and so on for the others).
 pub struct LensFlare {
     layout: BindLayout,
     bright: Pipeline,
@@ -154,8 +155,8 @@ fn flare_name(name: str, id: ViewId) -> String {
 }
 
 impl LensFlare {
-    /// What draws the glints, whose shader is put together in `library`, which gets the
-    /// module `post_flare`. Its lens is clean until [LensFlare::set_dirt].
+    /// Creates a lens flare. It composes its shader in `library`, to which it adds the module
+    /// `post_flare`. The lens has no dirt until [LensFlare::set_dirt].
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<LensFlare, Error> {
         // every pass reads one picture, and the last the light and the dirt besides
         let layout = gpu.bind_layout("flare", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::texture(1, 2), LayoutEntry::texture(3, 4), LayoutEntry::texture(5, 6)].as_slice());
@@ -175,9 +176,8 @@ impl LensFlare {
         Ok(LensFlare { layout, bright, ghosts, smooth, whole, linear: gpu.sampler(&SamplerDesc::linear()), dirt: clean, views: Vec::new() })
     }
 
-    /// Puts dirt on the lens: `image`, stretched over the picture, is how much there is at
-    /// each place (its brightness), the glints there as much brighter as
-    /// [FlareSettings::dirt] says.
+    /// Sets the lens dirt. The brightness of `image`, stretched over the whole frame, is the amount
+    /// of dirt at each point. [FlareSettings::dirt] sets how much it brightens the flare.
     pub fn set_dirt(&mut self, gpu: &Gpu, image: &Image) {
         self.dirt = gpu.texture_from_rgba("lens dirt", image.width.max(1) as u32, image.height.max(1) as u32, image.pixels.as_slice(), false, true);
         for view in self.views.iter_mut() {
@@ -185,11 +185,13 @@ impl LensFlare {
         }
     }
 
-    /// Lays the glints of `light`, the light of the view `id` this frame, over it, in four
-    /// passes on `encoder` (`flare bright`, `flare ghosts`, `flare smooth`, `flare`), and
-    /// gives the result: light as half floats of the size of `light`, for the
-    /// post-processing to take in its place. Once a frame for each view. Glints of no
-    /// brightness give `light` back.
+    /// Adds a lens flare to `light`, the linear color of the view `id` in this frame, and returns
+    /// the result.
+    ///
+    /// The result has the size of `light` and the format [Format::Rgba16Float]. Pass it to the
+    /// post-processing in place of `light`. The four passes on `encoder` are `flare bright`,
+    /// `flare ghosts`, `flare smooth` and `flare`. Call it once per frame and view. Returns `light`
+    /// itself if the intensity is 0, or if there are neither ghosts nor a halo.
     pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, settings: &FlareSettings) -> Texture {
         if settings.intensity <= 0.0 || settings.ghosts == 0 && settings.halo <= 0.0 {
             return light.clone();
@@ -252,7 +254,7 @@ impl LensFlare {
     }
 }
 
-/// The module `post_flare`: the glints of a lens, from the picture itself.
+/// The module `post_flare`, which computes a lens flare from the image itself.
 pub const FLARE_WGSL: str = "
 // What the glints go by.
 struct Flare {

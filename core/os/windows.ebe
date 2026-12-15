@@ -58,7 +58,7 @@ extern "C" {
 #[cfg(os = "windows")]
 static WINSOCK_STARTED: usize = 0;
 
-/// Start Winsock, once, before the first call that needs it.
+/// Starts Winsock, once, before the first call that needs it.
 #[cfg(os = "windows")]
 pub fn winsock_startup() {
     unchecked {
@@ -130,13 +130,20 @@ pub fn socket_pair() -> Result<(Fd, Fd), i32> {
     }
 }
 
+/// Returns the system's message for an error code. It is always empty on Windows, because
+/// Ebe does not look up the messages of Windows error codes yet.
+#[cfg(os = "windows")]
+pub fn error_text(_code: i32) -> String {
+    String::new()
+}
+
 /// The error code of the last call into the system that failed, on this thread.
 #[cfg(os = "windows")]
 pub fn errno() -> i32 {
     unchecked { errno_location().read() }
 }
 
-/// Set the error code, for calls that only report a failure through it.
+/// Sets the error code, for calls that only report a failure through it.
 #[cfg(os = "windows")]
 pub fn set_errno(code: i32) {
     unchecked {
@@ -161,7 +168,7 @@ pub fn last_socket_error() -> i32 {
     code
 }
 
-/// The Unix error code a Windows error code stands for. A code with no counterpart comes
+/// The Unix error code a Windows error code represents. A code with no counterpart comes
 /// back negated, so that it shows as itself and is never taken for a Unix code.
 #[cfg(os = "windows")]
 pub fn error_code(windows: u32) -> i32 {
@@ -400,7 +407,7 @@ fn chunk(len: usize) -> u32 {
     if len > 0x40000000 { 0x40000000 } else { len as u32 }
 }
 
-/// Write some of `bytes` to a file, a pipe or a console. A console gets them as UTF-16, so
+/// Writes some of `bytes` to a file, a pipe or a console. A console gets them as UTF-16, so
 /// that text shows as it is whatever the console's code page.
 #[cfg(os = "windows")]
 pub fn write_handle(handle: isize, bytes: [u8]) -> Result<usize, i32> {
@@ -427,7 +434,7 @@ pub fn write_handle(handle: isize, bytes: [u8]) -> Result<usize, i32> {
     Ok(wrote as usize)
 }
 
-/// Read into `buffer` from a file, a pipe or a console. A pipe whose other end is closed
+/// Reads into `buffer` from a file, a pipe or a console. A pipe whose other end is closed
 /// reads as its end, as on Unix.
 #[cfg(os = "windows")]
 pub fn read_handle(handle: isize, buffer: [mut u8]) -> Result<usize, i32> {
@@ -485,17 +492,17 @@ pub struct Fd {
 
 #[cfg(os = "windows")]
 impl Fd {
-    /// Own a handle that the system handed out, as its 32 bits. Nothing else may close it.
+    /// Owns a handle that the system returned, as its 32 bits. Nothing else may close it.
     pub fn from_raw(raw: i32) -> Fd {
         Fd { raw, flags: 0 }
     }
 
-    /// Own a handle that the system handed out.
+    /// Owns a handle that the system returned.
     pub fn from_handle(handle: isize) -> Fd {
         Fd { raw: handle as i32, flags: 0 }
     }
 
-    /// Own a socket that the system handed out.
+    /// Owns a socket that the system returned.
     pub fn from_socket(socket: isize) -> Fd {
         Fd { raw: socket as i32, flags: FD_SOCKET }
     }
@@ -520,7 +527,7 @@ impl Fd {
         unchecked { atomic_load(&self.flags as *usize) }
     }
 
-    /// Give up ownership: the handle stays open and is the caller's to close.
+    /// Gives up ownership: the handle stays open and is the caller's to close.
     pub fn into_raw(self) -> i32 {
         let mut fd = self;
         let raw = fd.raw;
@@ -574,7 +581,8 @@ impl Fd {
         set_inherit(self.handle(), !on)
     }
 
-    /// Read into `buffer`. Zero is the end; an error is the code.
+    /// Reads into `buffer` and returns the number of bytes read, which is zero at the end of the
+    /// input. The error is the system's error code.
     pub fn read(&self, buffer: [mut u8]) -> Result<usize, i32> {
         if buffer.len() == 0 {
             return Ok(0);
@@ -590,7 +598,7 @@ impl Fd {
         Ok(got as usize)
     }
 
-    /// Write some of `bytes`. The result is how many were written.
+    /// Writes some of `bytes`. The result is how many were written.
     pub fn write(&self, bytes: [u8]) -> Result<usize, i32> {
         if bytes.len() == 0 {
             return Ok(0);
@@ -606,7 +614,7 @@ impl Fd {
         Ok(sent as usize)
     }
 
-    /// Write all of `bytes`.
+    /// Writes all of `bytes`.
     pub fn write_all(&self, bytes: [u8]) -> Result<(), i32> {
         let mut done = 0;
         while done < bytes.len() {
@@ -619,7 +627,7 @@ impl Fd {
         Ok(())
     }
 
-    /// Close the handle now and say whether the system reported an error.
+    /// Closes the handle now and returns whether the system reported an error.
     pub fn close(self) -> Result<(), i32> {
         let socket = self.is_socket();
         let handle = self.into_raw() as isize;

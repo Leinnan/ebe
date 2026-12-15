@@ -14,5 +14,5 @@ Only the Regular weight is here.
 
 ```toml
 [dependencies]
-phosphor = { path = "../../vendor/phosphor" }
+phosphor = { vendor = true }
 ```

@@ -1,16 +1,16 @@
-//! Many textured quads as one mesh: the floors and walls of a tile map, sprites that stand
-//! in the world, particles that face the camera.
+//! Many textured quads combined into one mesh, for the floors and walls of a tile map, sprites in
+//! the world, or camera-facing particles.
 
 use core::math3d::{Aabb3, Quat, Vec2, Vec3};
 use ebegine::gpu::Gpu;
 use gfx_core::{Color, Rect};
 
-/// Quads collected on the CPU and drawn as one mesh with one material.
+/// A collection of quads on the CPU that is drawn as one mesh with one material.
 ///
-/// For quads that stay as they are (a level), collect them once and [QuadBatch::build] a
-/// [Mesh]. For quads that change every frame (sprites, particles), [QuadBatch::clear],
-/// push them again and [QuadBatch::upload]: [QuadBatch::mesh] is then the mesh to draw.
-/// Quads that face the camera face one camera: a batch a view.
+/// For quads that do not change, such as a level, collect them once and create a [Mesh] with
+/// [QuadBatch::build]. For quads that change every frame, such as sprites or particles, call
+/// [QuadBatch::clear], add them again and call [QuadBatch::upload]. Then draw [QuadBatch::mesh].
+/// Billboards face one camera, so use a separate batch for each view.
 ///
 /// ```ebe no_run
 /// # use core::math3d::{Mat4, Vec2, Vec3};
@@ -48,47 +48,46 @@ pub struct QuadBatch {
 }
 
 impl QuadBatch {
-    /// No quads yet. `label` names its mesh in error messages and GPU debuggers.
+    /// Creates an empty batch. `label` names its mesh in error messages and GPU debuggers.
     pub fn new(label: str) -> QuadBatch {
         QuadBatch { words: Vec::new(), indices: Vec::new(), low: Vec3::ZERO, high: Vec3::ZERO, data: Vec2::ZERO, mesh: None, label: String::from(label) }
     }
 
-    /// How many quads have been pushed.
+    /// Returns the number of quads.
     pub fn len(&self) -> usize {
         self.indices.len() / 6
     }
 
-    /// Whether no quads have been pushed.
+    /// Returns whether the batch has no quads.
     pub fn is_empty(&self) -> bool {
         self.indices.len() == 0
     }
 
-    /// Forgets the quads, keeping the room they took.
+    /// Removes all quads and keeps the allocated memory.
     pub fn clear(&mut self) {
         self.words.clear();
         self.indices.clear();
         self.data = Vec2::ZERO;
     }
 
-    /// Two numbers the quads pushed from now on carry, which a material's kind reads as
-    /// `in.uv1`: how much a sprite is seen, the frame of an animation. Zero after
-    /// [QuadBatch::clear].
+    /// Sets two values for the quads added from now on, which a material's shader reads as
+    /// `in.uv1`, for example an opacity or an animation frame. [QuadBatch::clear] resets them to
+    /// zero.
     pub fn set_data(&mut self, data: Vec2) {
         self.data = data;
     }
 
-    /// A quad of the four `corners`, counterclockwise seen from the front: the top left,
-    /// the bottom left, the bottom right and the top right of `uv`, a part of a texture in
-    /// texture coordinates. `color` tints it.
+    /// Adds a quad with the given `corners`, in counterclockwise order seen from the front. They
+    /// get the top left, bottom left, bottom right and top right of `uv`, a rectangle in texture
+    /// coordinates. `color` tints the quad.
     pub fn quad(&mut self, corners: [Vec3; 4], normal: Vec3, uv: Rect, color: Color) {
         let uvs = [Vec2::new(uv.x, uv.y), Vec2::new(uv.x, uv.y + uv.height), Vec2::new(uv.x + uv.width, uv.y + uv.height), Vec2::new(uv.x + uv.width, uv.y)];
         let d = self.data;
         self.quad_with(corners, normal, uvs, [color, color, color, color], [d, d, d, d]);
     }
 
-    /// A quad of the four `corners`, as [QuadBatch::quad], with texture coordinates, a
-    /// colour and two numbers (`in.uv1`) of each corner's own: strips whose colour
-    /// changes along them.
+    /// Adds a quad like [QuadBatch::quad], with separate texture coordinates, colors and data
+    /// values (`in.uv1`) for each corner. Use it for strips whose color changes along their length.
     pub fn quad_with(&mut self, corners: [Vec3; 4], normal: Vec3, uvs: [Vec2; 4], colors: [Color; 4], data: [Vec2; 4]) {
         let first = (self.words.len() / VERTEX_WORDS) as u32;
         let along = (corners[3] - corners[0]).normalize_or(Vec3::X);
@@ -120,21 +119,21 @@ impl QuadBatch {
         self.indices.extend_from_slice([first, first + 1, first + 2, first, first + 2, first + 3].as_slice());
     }
 
-    /// A quad `size` big centred on `center`, lying along `right` and `up` (each of length
-    /// 1), its front towards `right` cross `up`.
+    /// Adds a quad of `size` centered on `center`. `right` and `up` are unit vectors along its
+    /// sides, and its front faces toward `right` cross `up`.
     pub fn push_along(&mut self, center: Vec3, right: Vec3, up: Vec3, size: Vec2, uv: Rect, color: Color) {
         let (dx, dy) = (right * (size.x * 0.5), up * (size.y * 0.5));
         self.quad([center - dx + dy, center - dx - dy, center + dx - dy, center + dx + dy], right.cross(up), uv, color);
     }
 
-    /// A quad `size` big centred on `center`. Unturned it lies in the XY plane facing +Z,
-    /// its top towards +Y; `rotation` turns it.
+    /// Adds a quad of `size` centered on `center` and rotated by `rotation`. Without rotation it
+    /// lies in the XY plane, facing +Z with its top toward +Y.
     pub fn push(&mut self, center: Vec3, rotation: Quat, size: Vec2, uv: Rect, color: Color) {
         self.push_along(center, rotation * Vec3::X, rotation * Vec3::Y, size, uv, color);
     }
 
-    /// A quad that faces the camera of `view`, turned by `rotation` radians in the plane
-    /// of the screen: a particle.
+    /// Adds a quad that faces the camera of `view`, such as a particle. `rotation` rotates it in
+    /// the plane of the screen, in radians.
     pub fn billboard(&mut self, view: &View, center: Vec3, size: Vec2, rotation: f32, uv: Rect, color: Color) {
         let (c, s) = (rotation.cos(), rotation.sin());
         let right = view.right * c + view.up * s;
@@ -142,25 +141,25 @@ impl QuadBatch {
         self.push_along(center, right, up, size, uv, color);
     }
 
-    /// A quad that stands upright (its top towards +Y) and turns about that to face the
-    /// camera of `view`: a character or a tree in a world seen from above.
+    /// Adds an upright quad (its top toward +Y) that rotates around the vertical axis to face the
+    /// camera of `view`. Use it for characters or trees in a world seen from above.
     pub fn billboard_upright(&mut self, view: &View, center: Vec3, size: Vec2, uv: Rect, color: Color) {
         let right = Vec3::new(view.right.x, 0.0, view.right.z).normalize_or(Vec3::X);
         self.push_along(center, right, Vec3::Y, size, uv, color);
     }
 
-    /// The box around the quads.
+    /// Returns the bounding box of the quads.
     pub fn bounds(&self) -> Aabb3 {
         if self.is_empty() { Aabb3::new(Vec3::ZERO, Vec3::ZERO) } else { Aabb3::new(self.low, self.high) }
     }
 
-    /// The quads as a mesh of their own on the GPU, for quads that stay as they are.
+    /// Creates a separate [Mesh] from the quads, for quads that do not change.
     pub fn build(&self, gpu: &Gpu) -> Mesh {
         Mesh::from_packed(gpu, self.label.as_str(), self.words.as_slice(), self.indices.as_slice(), self.bounds())
     }
 
-    /// Sends the quads to the batch's own mesh ([QuadBatch::mesh]): once a frame, after
-    /// the last quad is pushed.
+    /// Uploads the quads to the batch's mesh ([QuadBatch::mesh]). Call it once per frame, after the
+    /// last quad is added.
     pub fn upload(&mut self, gpu: &Gpu) {
         let bounds = self.bounds();
         match &mut self.mesh {
@@ -173,8 +172,8 @@ impl QuadBatch {
         }
     }
 
-    /// The batch's own mesh as last sent by [QuadBatch::upload], or `None` before the
-    /// first time.
+    /// Returns the batch's mesh from the last [QuadBatch::upload], or `None` before the first
+    /// upload.
     pub fn mesh(&self) -> Option<&Mesh> {
         match &self.mesh {
             Some(mesh) => Some(mesh.mesh()),

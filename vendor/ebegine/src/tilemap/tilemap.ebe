@@ -1,7 +1,45 @@
-//! Multi-layer, chunked 2D tilemaps rendered via [ebegine::sprite::Scene2d] (Godot
-//! `TileMapLayer` parity): 16×16 dirty-tracked chunks cached as GPU [Mesh2d]s, frustum
-//! culling against [View2d::visible], per-tile flip/rotation flags, animated tiles,
-//! parallax layers, greedy collision-rectangle extraction, and Tiled/LDtk importers.
+//! 2D tilemaps with several layers, stored in chunks and drawn through an
+//! [ebegine::sprite::Scene2d].
+//!
+//! Start with these items:
+//!
+//! - [TileMap]: the map: a tile size and a list of [TileLayer]s. [TileMap::set_tile] and
+//!   [TileMap::tile_at] write and read cells.
+//! - [TileSet]: the tiles of one texture, numbered from 1, each with its texture region,
+//!   whether it is solid, a tag and optional animation frames.
+//! - [TileMap::draw]: draws the visible parts of every visible layer into a scene.
+//! - [TileMap::solid_rects]: merges the solid tiles of a layer into collision rectangles.
+//! - [parse_tiled_json] and [parse_ldtk_level]: import maps from Tiled (`.tmj`) and LDtk
+//!   (`.ldtk`) JSON files.
+//!
+//! ```ebe
+//! use core::math3d::Vec2;
+//! use ebegine::sprite::TextureId;
+//!
+//! let mut tiles = TileSet::from_grid(TextureId::white(), 16.0, 16.0, 4, 4);
+//! tiles.set_solid(1, true);
+//! let mut map = TileMap::new(16.0, 16.0);
+//! let walls = map.add_layer("walls", 1.0);
+//! for x in 0..3 {
+//!     map.set_tile(walls, x, 0, 1, 0);
+//! }
+//! map.tile_at(walls, 2, 0).id                  // => 1
+//! map.world_to_cell(Vec2::new(40.0, 8.0))      // => (2, 0)
+//! let rects = map.solid_rects(walls, &tiles);  // => [Rect { x: 0.0, y: 0.0, width: 48.0, height: 16.0 }]
+//! ```
+//!
+//! # Chunks and drawing
+//!
+//! Each layer is divided into chunks of [CHUNK_SIZE] × [CHUNK_SIZE] tiles. A chunk is built
+//! into a GPU mesh ([ebegine::sprite::Mesh2d]) once and rebuilt only after one of its tiles
+//! changes. [TileMap::draw] culls chunks against the area that the view shows
+//! ([ebegine::sprite::View2d::visible]), so only visible chunks are drawn.
+//!
+//! Each layer has a depth `z`, an offset, a parallax factor, a tint, a visibility flag and
+//! a material. Each cell can be flipped horizontally, vertically and diagonally
+//! ([TILE_FLIP_H], [TILE_FLIP_V], [TILE_FLIP_D]), which together give every rotation by 90
+//! degrees. Animated tiles change their texture region over time
+//! ([TileSet::set_animation]).
 
 use core::math3d::{Vec2, Vec4};
 use ebegine::gpu::Gpu;
@@ -9,14 +47,14 @@ use ebegine::sprite;
 use ebegine::sprite::{MaterialId, Mesh2d, Scene2d, Shape2d, Sprite, View2d};
 use gfx_core::{Color, Rect};
 
-/// Number of tiles along each side of one render chunk (`16 x 16 = 256` tiles).
+/// The number of tiles along each side of a chunk. One chunk has 16 × 16 = 256 tiles.
 pub const CHUNK_SIZE: i32 = 16;
 
-/// One cell of a [TileLayer]: 1-based tile ID (`0` = empty) plus flip flags.
+/// A cell of a [TileLayer]: a tile ID and flip flags.
 #[copy]
 #[reflect]
 pub struct TileCell {
-    /// 1-based tile ID in the [TileSet]; `0` means empty.
+    /// The tile ID in the [TileSet], starting at 1. 0 means empty.
     pub id: u32,
     /// Bitwise OR of [TILE_FLIP_H], [TILE_FLIP_V], [TILE_FLIP_D].
     pub flags: u8,
@@ -81,7 +119,7 @@ pub struct TileLayer {
     pub z: f32,
     /// World offset applied to this layer.
     pub offset: Vec2,
-    /// Parallax multiplier relative to the view center (`Vec2::ONE` = locked to world).
+    /// The parallax factor relative to the view center. `Vec2::ONE` fixes the layer to the world.
     pub parallax: Vec2,
     /// Tint color multiplied with every tile in this layer.
     pub tint: Color,
@@ -109,21 +147,22 @@ impl TileLayer {
     }
 }
 
-/// Multi-layer chunked 2D tilemap.
+/// A 2D tilemap with several layers, divided into chunks.
 pub struct TileMap {
     /// World width of one tile.
     pub tile_width: f32,
     /// World height of one tile.
     pub tile_height: f32,
-    /// True if `+y` tile indices go down (pixel/Tiled convention); false if `+y` goes up.
+    /// Whether `y` tile indices increase downward, as in pixel coordinates and Tiled. Otherwise
+    /// they increase upward.
     pub y_down: bool,
     layers: Vec<TileLayer>,
     last_drawn_chunks: usize,
 }
 
 impl TileMap {
-    /// Creates an empty tilemap with tile size `(tile_width, tile_height)` (`y_down = true`
-    /// by default, matching Tiled/LDtk and pixel coordinates).
+    /// Creates an empty tilemap with tiles of `tile_width` by `tile_height` world units. `y_down`
+    /// is `true`, which matches Tiled, LDtk and pixel coordinates.
     pub fn new(tile_width: f32, tile_height: f32) -> TileMap {
         TileMap {
             tile_width: tile_width.max(0.001),
@@ -146,17 +185,18 @@ impl TileMap {
         self.layers.len() - 1
     }
 
-    /// Number of layers in this map.
+    /// Returns the number of layers.
     pub fn layer_count(&self) -> usize {
         self.layers.len()
     }
 
-    /// Borrows layer `index`.
+    /// Returns the layer `index`.
     pub fn layer(&self, index: usize) -> Option<&TileLayer> {
         if index < self.layers.len() { Some(&self.layers[index]) } else { None }
     }
 
-    /// Mutably borrows layer `index` (e.g. to change `z`, `parallax`, `tint`, `visible`).
+    /// Returns a mutable reference to the layer `index`, for example to change `z`, `parallax`,
+    /// `tint` or `visible`.
     pub fn layer_mut(&mut self, index: usize) -> Option<&mut TileLayer> {
         if index < self.layers.len() { Some(&mut self.layers[index]) } else { None }
     }
@@ -171,7 +211,8 @@ impl TileMap {
         None
     }
 
-    /// Sets tile `(x, y)` on `layer` to 1-based `tile_id` (`0` clears) with `flags`.
+    /// Sets the cell `(x, y)` of `layer` to the tile `tile_id` with the flip flags `flags`. The ID
+    /// 0 clears the cell.
     pub fn set_tile(&mut self, layer: usize, x: i32, y: i32, tile_id: u32, flags: u8) {
         if layer >= self.layers.len() {
             return;
@@ -239,17 +280,19 @@ impl TileMap {
         (cx, cy)
     }
 
-    /// Top-left (or bottom-left when `!y_down`) world position of cell `(x, y)`.
+    /// Returns the world position of the top left corner of the cell `(x, y)`, or of its bottom
+    /// left corner when `y_down` is `false`.
     pub fn cell_to_world(&self, x: i32, y: i32) -> Vec2 {
         Vec2::new(x as f32 * self.tile_width, y as f32 * self.tile_height)
     }
 
-    /// Number of visible chunks submitted during the last [TileMap::draw] call.
+    /// Returns the number of chunks drawn by the last [TileMap::draw].
     pub fn drawn_chunks(&self) -> usize {
         self.last_drawn_chunks
     }
 
-    /// Marks every chunk dirty (e.g. after modifying [TileSet] UVs).
+    /// Marks every chunk for rebuilding, for example after the texture regions of the [TileSet]
+    /// changed.
     pub fn invalidate_all(&mut self) {
         for l in self.layers.iter_mut() {
             for key in l.chunk_keys.iter() {
@@ -260,8 +303,9 @@ impl TileMap {
         }
     }
 
-    /// Extracts greedy-merged world-space collision rectangles for all tiles in `layer`
-    /// marked solid in `tileset` (ready to insert into `collide2d::Space`).
+    /// Returns collision rectangles in world space for the tiles of `layer` that are solid in
+    /// `tileset`. Adjacent tiles are merged into larger rectangles. They can be added to a
+    /// `collide2d::Space`.
     pub fn solid_rects(&self, layer: usize, tileset: &TileSet) -> Vec<Rect> {
         let mut out: Vec<Rect> = Vec::new();
         if layer >= self.layers.len() {
@@ -374,8 +418,9 @@ impl TileMap {
         out
     }
 
-    /// Rebuilds dirty visible chunks into GPU [Mesh2d]s and submits every visible layer
-    /// into `scene`, frustum-culling chunks against `view.visible(target_width, target_height)`.
+    /// Adds every visible layer to `scene`. Chunks outside
+    /// `view.visible(target_width, target_height)` are skipped, and changed visible chunks are
+    /// first rebuilt into [Mesh2d]s.
     pub fn draw(
         &mut self,
         gpu: &Gpu,

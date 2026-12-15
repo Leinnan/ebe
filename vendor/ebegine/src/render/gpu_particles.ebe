@@ -1,11 +1,12 @@
 //! Particles simulated on the GPU: [GpuParticles].
 //!
-//! An [Emitter] moves its particles on the CPU, a few thousand a frame at most. A
-//! [GpuParticles] keeps as many as it was made for in a buffer on the GPU and moves them
-//! there in a compute pass (`particles NAME`), as an [Emitter]'s settings say; where it is
-//! given what a view's prepass saw ([GpuParticles::collide_with]) they bounce off the
-//! surfaces of that picture. They are drawn as quads that face the camera, all in one
-//! draw, each quad placed by its vertex shader from the buffer. On [Tier::High].
+//! An [Emitter] simulates its particles on the CPU and handles a few thousand per frame at most. A
+//! [GpuParticles] stores its particles in a GPU buffer of fixed capacity and simulates them in a
+//! compute pass named `particles LABEL`. It uses the same [ParticleSettings] as an [Emitter].
+//!
+//! The particles can bounce off the surfaces that a view's depth prepass captured
+//! ([GpuParticles::collide_with]). They are drawn as camera-facing quads in one draw call, and the
+//! vertex shader reads the position of each quad from the buffer. Requires [Tier::High].
 
 use core::math3d::{Aabb3, Mat4, Vec2, Vec3, Vec4};
 use ebegine::gpu;
@@ -20,8 +21,8 @@ const SIM_NUMBERS: usize = 80;
 // particles a workgroup of the simulation moves
 const SIM_GROUP: u32 = 64;
 
-/// What a view's prepass saw, for [GpuParticles] to bounce off: its depth and normals,
-/// and how the view saw them. [GpuParticles::collide_with] makes it.
+/// The depth, normals and matrix of a view's prepass, with which [GpuParticles] detect collisions.
+/// [GpuParticles::collide_with] creates it.
 pub struct ParticleCollider {
     depth: Texture,
     normal: Texture,
@@ -29,8 +30,8 @@ pub struct ParticleCollider {
     reversed: bool,
 }
 
-/// Particles of one look that the GPU moves and draws: up to so many, started as an
-/// [Emitter]'s settings say, bouncing off what a view's prepass saw if it is given one.
+/// A particle system that the GPU simulates and draws, with a fixed maximum number of particles.
+/// [ParticleSettings] describe how particles start and move, as for an [Emitter].
 ///
 /// ```ebe no_run
 /// # use core::math3d::Vec3;
@@ -54,19 +55,20 @@ pub struct ParticleCollider {
 /// sparks.collide_with(&scene, &view);
 /// ```
 pub struct GpuParticles {
-    /// How its particles start and live; change it at any time. Its `max` is not read:
-    /// [GpuParticles::capacity] is. Of what came to the settings for an [Emitter] alone
-    /// (from [ParticleSettings::offset] to [ParticleSettings::colors]) none is read but
-    /// the ring shape.
+    /// The settings for how particles start and live. They can change at any time.
+    ///
+    /// `max` is ignored, because [GpuParticles::capacity] sets the limit. The fields from
+    /// [ParticleSettings::offset] to [ParticleSettings::colors] only affect an [Emitter] and are
+    /// ignored here too. The ring shape works.
     pub settings: ParticleSettings,
-    /// Where it is and which way it faces; particles already started stay in the world.
+    /// The transform of the emitter. Changing it does not move particles that have already started.
     pub transform: Mat4,
-    /// Whether it starts particles at [ParticleSettings::rate].
+    /// Whether new particles start at the rate [ParticleSettings::rate].
     pub emitting: bool,
-    /// What the particles' colours are multiplied by, in linear light.
+    /// The light on the particles: a linear color that multiplies theirs.
     pub light: Vec3,
-    /// How much of their speed into a surface they keep, bounced back off it: 0 stops
-    /// them on it, 1 bounces them as fast as they came.
+    /// The share of a particle's speed toward a surface that it keeps after a bounce. 0 stops it at
+    /// the surface, and 1 bounces it off at full speed.
     pub bounce: f32,
     label: String,
     capacity: u32,
@@ -88,11 +90,15 @@ pub struct GpuParticles {
 }
 
 impl GpuParticles {
-    /// Up to `capacity` particles that show `texture` (in sRGB with alpha), or a soft round
-    /// dot without one; `additive` adds their light to the scene instead of laying them
-    /// over it (where they are drawn in no order: [Transparency::Weighted] puts them over
-    /// it rightly whatever their order). `label` names its pass, `particles LABEL`. On the
-    /// High tier only; make it before the frames begin.
+    /// Creates a particle system with at most `capacity` particles. Call it before the frames
+    /// begin.
+    ///
+    /// The particles show `texture` (sRGB with alpha), or a soft round dot without one. `additive`
+    /// adds their light to the scene. Otherwise they are alpha blended. They are drawn unsorted, so
+    /// alpha blending is only correct with order-independent transparency
+    /// ([Transparency::Weighted]). `label` names the compute pass `particles LABEL`.
+    ///
+    /// Fails below the High tier.
     pub fn new(gpu: &Gpu, renderer: &mut Renderer, library: &mut Library, label: str, settings: ParticleSettings, capacity: u32, texture: Option<&Texture>, additive: bool) -> Result<GpuParticles, Error> {
         if !gpu.tier().at_least(gpu::Tier::High) {
             return Err(Error::Shader(shader::Error::Directive(String::from("particles on the GPU need the High tier"))));
@@ -140,30 +146,35 @@ impl GpuParticles {
         Ok(GpuParticles { settings, transform: Mat4::IDENTITY, emitting: true, light: Vec3::ONE, bounce: 0.3, label: String::from(label), capacity, particles, numbers, layout, pipeline, group: None, group_ids: [0, 0], no_depth, no_normal, collider: None, mesh, material, pending: 0.0, bursts: 0, next: 0, steps: 0 })
     }
 
-    /// The most particles it keeps: more started take the places of the oldest.
+    /// Returns the maximum number of particles. When it is reached, new particles replace the
+    /// oldest.
     pub fn capacity(&self) -> u32 {
         self.capacity
     }
 
-    /// The buffer its particles are in: four vectors each, where it is and how old (w),
-    /// how fast and how long it lives (w), its angle, spin, size and a seed, and nothing.
+    /// Returns the buffer that holds the particles. Each particle has four vectors:
+    ///
+    /// - the position, and the age in `w`
+    /// - the velocity, and the lifetime in `w`
+    /// - the angle, the spin, the size and a random seed
+    /// - an unused vector
     pub fn buffer(&self) -> &Buffer {
         &self.particles
     }
 
-    /// The material they are drawn with.
+    /// Returns the material the particles are drawn with.
     pub fn material(&self) -> &Material {
         &self.material
     }
 
-    /// Starts `count` particles at the next step.
+    /// Starts `count` extra particles in the next step.
     pub fn burst(&mut self, count: u32) {
         self.bursts += count;
     }
 
-    /// Bounces the particles off what `scene`'s prepass saw from `view`, from the next step
-    /// on: the depth and normals of a view drawn by [Renderer::render_view] after a
-    /// prepass. Without one, nothing is bounced off.
+    /// Makes the particles bounce off the surfaces in `scene`, the result of
+    /// [Renderer::render_view] for `view`, from the next step on. It uses the depth and normals of
+    /// the view's prepass. If the view had no prepass, collisions are turned off.
     pub fn collide_with(&mut self, scene: &SceneTargets, view: &View) {
         self.collider = match &scene.normal {
             Some(normal) => {
@@ -174,14 +185,13 @@ impl GpuParticles {
         };
     }
 
-    /// Bounces them off nothing.
+    /// Turns collisions off.
     pub fn stop_colliding(&mut self) {
         self.collider = None;
     }
 
-    /// Starts new particles, moves and ages the living, in the compute pass
-    /// `particles LABEL` of `encoder`, for a step of `dt` seconds: once a frame, before
-    /// they are drawn.
+    /// Starts new particles and moves and ages the living ones by `dt` seconds, in the compute pass
+    /// `particles LABEL` on `encoder`. Call it once per frame, before the particles are drawn.
     pub fn simulate(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, dt: f32) {
         let s = self.settings;
         if self.emitting && s.rate > 0.0 {
@@ -244,7 +254,8 @@ impl GpuParticles {
         pass.end();
     }
 
-    /// Draws them into `list`: one draw of a quad for each place, the dead ones of none.
+    /// Adds the particles to `list` as one draw with a quad for each possible particle. Quads of
+    /// dead particles have no size.
     pub fn draw(&self, list: &mut DrawList) {
         // as far as one may go from where it starts in its life
         let s = self.settings;
@@ -264,8 +275,8 @@ impl GpuParticles {
 }
 
 impl Renderer {
-    /// The built-in kind `gpu_particles`: see [GPU_PARTICLES_WGSL]. Made the first time it
-    /// is asked for, on the High tier.
+    /// Returns the built-in kind `gpu_particles` ([GPU_PARTICLES_WGSL]). The first call creates it.
+    /// Requires the High tier.
     pub fn gpu_particles(&mut self, gpu: &Gpu, library: &mut Library) -> Result<KindId, Error> {
         match self.gpu_particles {
             Some(index) => return Ok(KindId { index }),
@@ -280,10 +291,11 @@ impl Renderer {
     }
 }
 
-/// The built-in kind `gpu_particles`: quads placed by the vertex shader from the
-/// particles in its storage buffer, facing the camera, a picture tinted by their colour.
-/// Its values are the colours at birth and at death, the sizes at birth and at death and
-/// how bright; its texture is the picture.
+/// The shader of the built-in kind `gpu_particles`.
+///
+/// The vertex shader places a camera-facing quad for each particle in the storage buffer. The
+/// fragment shader tints the particle's image by its color. The parameters are the colors at birth
+/// and death, the sizes at birth and death, and the intensity. The texture is the image.
 pub const GPU_PARTICLES_WGSL: str = "
 struct GpuParticle {
     place: vec4f,
@@ -328,7 +340,8 @@ fn surface(in: SurfaceIn) -> Surface {
 }
 ";
 
-/// The module `gpu_particles_sim`: a step of [GpuParticles], a thread a particle.
+/// The compute shader module `gpu_particles_sim`, which advances [GpuParticles] by one step with
+/// one thread per particle.
 pub const GPU_PARTICLES_SIM_WGSL: str = "
 struct GpuParticle {
     // where it is, how old

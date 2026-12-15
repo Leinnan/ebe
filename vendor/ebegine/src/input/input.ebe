@@ -1,25 +1,17 @@
-//! The keyboard, the mouse, touches, typed text, the clipboard, gamepads, and the actions a
-//! game binds to them.
+//! Input for games: the keyboard, the mouse, touches, typed text, the clipboard, gamepads,
+//! and the actions that a game binds to them.
 //!
-//! Nothing here is global: the game owns an [Input] and a [Pads] and brings them up to date
-//! once a frame. [Input::update] takes the events the `App` read for the frame, after which
-//! the input answers what is held, what went down or came up during the frame, what was
-//! typed, where the pointer and the fingers are. [Pads::poll] gives the gamepads as they
-//! are now. Keys are places on the keyboard (`KEY_W` is left of E whatever the layout
-//! prints on it), and they, the mouse buttons and the gamepad's buttons and axes are
-//! numbered as raylib numbers them, which is what saved bindings hold.
+//! Nothing here is global. The game owns an [Input] and a [Pads] and updates them once per
+//! frame. Start with these items:
 //!
-//! A game seldom asks for keys by number. It names its actions in an [ActionMap], binds
-//! each to keys, mouse buttons and gamepad inputs, and reads them per player through a
-//! [PlayerInput]. The map is rebound at run time ([capture], [ActionMap::rebind]) and saved
-//! as RON. Actions can be put in contexts ([ActionMap::in_context]) that a player turns on
-//! and off ([PlayerInput::switch_to]: play, a menu), and a player can be suspended.
-//!
-//! A pad's snapshot also has its gyroscope and accelerometer, when it has them, and the
-//! fingers on its touchpads ([PadSnapshot::gyro], [PadSnapshot::touches]): aiming by
-//! turning the pad, a Steam Deck's trackpads. [on_steam_deck] tells a Deck, where Steam
-//! Input's virtual pad is the Deck's own controls; under Steam's desktop layout its back
-//! grips come as [KEY_F13] to [KEY_F16].
+//! - [Input]: [Input::update] reads the events that the `App` collected for the frame. Then
+//!   the input reports which keys and buttons are held, which went down or up during the
+//!   frame, the typed text, and the positions of the pointer and the touches.
+//! - [Pads]: [Pads::poll] returns the current state of each gamepad as a [PadSnapshot].
+//! - [ActionMap]: the game's named actions, each bound to keys, mouse buttons and gamepad
+//!   inputs ([Binding]).
+//! - [PlayerInput]: reads the actions for one player from the devices assigned to that
+//!   player ([Devices]).
 //!
 //! ```ebe no_run
 //! # use ebegine::app::{App, AppDesc};
@@ -43,7 +35,7 @@
 //!     };
 //!     input.update(&app);
 //!     let snapshots = pads.poll();
-//!     // .. a UI that used the keys or the pointer says so: input.take_keyboard() ..
+//!     // .. a UI that used the keys or the pointer calls input.take_keyboard() ..
 //!     player.update(&map, &input, snapshots.as_slice());
 //!     if player.pressed(jump) {
 //!         hero.jump();
@@ -56,19 +48,57 @@
 //! }
 //! ```
 //!
-//! A layer that draws over the game (a menu, a console, an inspector) reads the same
-//! [Input], and when it used the keyboard or the mouse it takes it for the frame
+//! # Key codes
+//!
+//! Keys are identified by their physical position on the keyboard (scancodes): `KEY_W` is
+//! the key left of E, whatever letter the layout prints on it. Keys, mouse buttons, and the
+//! gamepad's buttons and axes use raylib's numbers, so bindings saved by raylib games still
+//! work.
+//!
+//! # Actions and rebinding
+//!
+//! A game rarely reads keys by number. It names its actions in an [ActionMap] and reads
+//! them per player through a [PlayerInput]. Players can rebind actions while the game runs
+//! ([capture], [ActionMap::rebind]), and the map is saved as RON. Actions can belong to
+//! contexts ([ActionMap::in_context]), such as gameplay and a menu, which a player switches
+//! between ([PlayerInput::switch_to]). A player can also be suspended
+//! ([PlayerInput::suspend]), for example while the game is paused.
+//!
+//! # Gamepads
+//!
+//! A [PadSnapshot] also contains the pad's gyroscope and accelerometer readings, and the
+//! fingers on its touchpads, when the pad has them ([PadSnapshot::gyro],
+//! [PadSnapshot::touches]). Games use them for motion aiming and for a Steam Deck's
+//! trackpads. [Pads] also sets rumble ([Pads::rumble], [Pads::rumble_triggers]) and the
+//! light bar color ([Pads::set_led]), and reads the battery state ([Pads::power]).
+//!
+//! [on_steam_deck] returns whether the game runs on a Steam Deck, where Steam Input's
+//! virtual pad represents the Deck's built-in controls. Under Steam's desktop layout, the
+//! Deck's back grips arrive as [KEY_F13] to [KEY_F16].
+//!
+//! # Layers over the game
+//!
+//! A layer drawn over the game (a menu, a console, an inspector) reads the same [Input].
+//! When the layer used the keyboard or the mouse, it takes that device for the frame
 //! ([Input::take_keyboard], [Input::take_mouse]). A [PlayerInput] updated after that reads
-//! nothing from a taken device, so typing in a field does not walk the player. A
-//! [TouchPad], the on-screen pad of a touch screen, reads [Input::touches] and presses keys
-//! with [Input::inject_key], which the game then hears like any other.
+//! nothing from a taken device, so typing in a text field does not move the player.
+//!
+//! A [TouchPad] is an on-screen gamepad for touch screens. It reads [Input::touches] and
+//! presses keys with [Input::inject_key], which the game then reads like any other key.
+//!
+//! # Other types
+//!
+//! - [GestureRecognizer]: recognizes touch gestures ([Gesture]): taps, double taps, holds,
+//!   drags, flicks and two-finger pinches.
+//! - [InputSnapshot]: the keyboard, mouse and gamepad state of one tick as a value, for
+//!   comparing frames, recording and replaying input, rollback, and tests without a window.
 
 use core::math3d::Vec2;
 use ebegine::app::App;
 use sdl3;
 use sdl3::Event;
 
-/// A set of key numbers (under [KEY_COUNT]), a bit each.
+/// A set of key numbers below [KEY_COUNT], stored as one bit per key.
 #[copy]
 struct KeySet {
     bits: [u64; 6],
@@ -79,7 +109,7 @@ impl KeySet {
         KeySet { bits: [0; 6] }
     }
 
-    /// Whether `key` is in the set; false for numbers out of range.
+    /// Returns whether `key` is in the set. Returns `false` for numbers out of range.
     fn has(&self, key: i32) -> bool {
         if key <= 0 || key >= KEY_COUNT {
             return false;
@@ -87,7 +117,7 @@ impl KeySet {
         self.bits[(key / 64) as usize] & ((1 as u64) << ((key % 64) as u64)) != 0
     }
 
-    /// Puts `key` in (`on`) or takes it out.
+    /// Adds `key` to the set when `on` is true, otherwise removes it.
     fn set(&mut self, key: i32, on: bool) {
         if key <= 0 || key >= KEY_COUNT {
             return;
@@ -106,60 +136,63 @@ impl KeySet {
     }
 }
 
-/// Where a touch is in its life, as of a frame.
+/// The state of a touch in the current frame.
 #[copy]
 pub enum TouchPhase {
-    /// The finger came down during the frame.
+    /// The finger touched the screen during the frame.
     Began,
-    /// The finger has been down since an earlier frame, whether or not it moved.
+    /// The finger has been on the screen since an earlier frame, whether or not it moved.
     Moved,
-    /// The finger was lifted during the frame. The touch is gone from the next.
+    /// The finger was lifted during the frame. The touch is not reported in the next frame.
     Ended,
 }
 
 /// A finger on a touch screen.
 #[copy]
 pub struct Touch {
-    /// What tells the finger from the others for as long as it is down.
+    /// The ID of the finger, which stays the same for as long as it touches the screen.
     pub id: u64,
-    /// Where the finger is, in the frame's pixels from the top left.
+    /// The finger's position in the frame's pixels, from the top left.
     pub at: Vec2,
-    /// Whether it came down, stayed down or was lifted during the frame.
+    /// Whether the finger touched the screen, stayed on it or was lifted during the frame.
     pub phase: TouchPhase,
 }
 
-/// The keyboard, the mouse and the touch screen, frame by frame. See the package's
-/// description for how it is used.
+/// The state of the keyboard, the mouse and the touch screen, updated once per frame. The package
+/// overview shows how to use it.
 ///
-/// A frame is what happened between two calls of [Input::update]: a key is "pressed" for
-/// the one frame it went down in and "down" for as long as it is held. A key or a button
-/// that went down and up within one frame is down for that frame and comes up in the next,
-/// so the quickest tap is still seen held once.
+/// A frame is the time between two calls of [Input::update]. A key is "pressed" in the one frame
+/// in which it goes down, and "down" for as long as it is held.
+///
+/// A key or button that goes down and up within one frame counts as down for that frame and is
+/// released in the next. A game therefore does not miss a quick tap.
 pub struct Input {
-    /// Keys the keyboard holds.
+    /// The keys held on the keyboard.
     held: KeySet,
     /// Keys held by [Input::inject_key].
     injected: KeySet,
     pressed: KeySet,
     repeated: KeySet,
     released: KeySet,
-    /// Keys that went down and up within the frame: down until the next.
+    /// The keys that went down and up within the frame, which count as down until the next frame.
     tapped: KeySet,
     last_key: i32,
     text: String,
     mouse: Vec2,
     mouse_delta: Vec2,
     wheel: Vec2,
-    /// A bit for each mouse button number.
+    /// The held mouse buttons, one bit per button number.
     buttons_down: u32,
     buttons_pressed: u32,
     buttons_released: u32,
-    /// Buttons that went down and up within the frame: down until the next.
+    /// The buttons that went down and up within the frame, which count as down until the next
+    /// frame.
     buttons_tapped: u32,
     touches: Vec<Touch>,
-    /// For each touch, whether it began and ended within the frame: it ends in the next.
+    /// For each touch, whether it began and ended within the frame. Such a touch ends in the next
+    /// frame.
     lifted: Vec<bool>,
-    /// File paths dropped onto the window during this frame.
+    /// The paths of files dropped onto the window during this frame.
     dropped_files: Vec<String>,
     focused: bool,
     keyboard_taken: bool,
@@ -169,13 +202,13 @@ pub struct Input {
     scale: f32,
 }
 
-/// The bit of mouse button `button`, or 0 for a number that is not a button's.
+/// Returns the bit of mouse button `button`, or 0 for an invalid button number.
 fn button_bit(button: i32) -> u32 {
     if button < 0 || button >= MOUSE_BUTTON_COUNT { 0 } else { (1 as u32) << (button as u32) }
 }
 
-/// How many pixels of the frame one unit of the window's coordinates, which the mouse is
-/// reported in, is across.
+/// Returns the number of frame pixels per unit of the window's coordinates, in which the mouse
+/// position is reported.
 fn pixels_per_unit(app: &App) -> f32 {
     match app.window() {
         Some(window) => {
@@ -187,7 +220,7 @@ fn pixels_per_unit(app: &App) -> f32 {
 }
 
 impl Input {
-    /// Nothing held, the pointer at the top left, the window taken to have the focus.
+    /// Creates an input with nothing held, the pointer at the top left and the window focused.
     pub fn new() -> Input {
         Input {
             held: KeySet::new(),
@@ -217,8 +250,8 @@ impl Input {
         }
     }
 
-    /// Starts a new frame and takes in the events `app` read for it. Call it once a frame,
-    /// after [App::frame]. The pointer and the touches are reported in the pixels of the
+    /// Starts a new frame and processes the events that `app` read for it. Call it once per frame,
+    /// after [App::frame]. The positions of the pointer and the touches are in the pixels of the
     /// app's frames.
     pub fn update(&mut self, app: &App) {
         let (width, height) = app.size();
@@ -238,14 +271,15 @@ impl Input {
         }
     }
 
-    /// Starts a new frame by hand, for a program without an `App` or a test: forgets what
-    /// went down, came up, moved and was typed during the frame before, and lets the
-    /// keyboard and the mouse go if a UI had taken them. What is held stays held.
+    /// Starts a new frame without an `App`, for a program that reads events itself or for a test.
     ///
-    /// `width` and `height` are the frame's size in pixels, which touches are placed by;
-    /// `scale` is how many pixels one unit of the window's coordinates is across, which the
-    /// mouse's position and movement are multiplied by. Before the first call the frame is
-    /// 1 by 1 and the scale 1.
+    /// It clears the presses, releases, movement and typed text of the previous frame, and returns
+    /// the keyboard and the mouse if a UI had taken them. Held keys and buttons stay held.
+    ///
+    /// `width` and `height` are the frame's size in pixels, which scales the touch positions.
+    /// `scale` is the number of pixels per unit of the window's coordinates, and multiplies the
+    /// mouse's position and movement. Before the first call, the frame is 1 by 1 and the scale is
+    /// 1.
     pub fn begin_frame(&mut self, width: u32, height: u32, scale: f32) {
         self.width = width;
         self.height = height;
@@ -277,8 +311,8 @@ impl Input {
         self.dropped_files.clear();
     }
 
-    /// Takes in one event of the frame: a key, typed text, the mouse, the window's focus.
-    /// Other events are passed over. [Input::update] calls it for each of the app's events.
+    /// Processes one event of the frame: a key, typed text, the mouse or the window's focus. Other
+    /// events are ignored. [Input::update] calls it for each of the app's events.
     pub fn feed(&mut self, event: &Event) {
         match event {
             Event::KeyDown { scancode, repeat, .. } => {
@@ -344,11 +378,12 @@ impl Input {
         }
     }
 
-    /// Takes in what a finger did during the frame: `x` and `y` are where it is, from 0 at
-    /// the left and the top of the frame to 1 at the right and the bottom. A finger that
-    /// moves before it was seen to come down begins there; a touch that begins and ends
-    /// within one frame has begun for that frame and ends in the next.
-    /// [Input::update] calls it for the fingers of a touch screen.
+    /// Processes a touch event of the frame. `x` and `y` are the finger's position, from 0 at the
+    /// left and top of the frame to 1 at the right and bottom.
+    ///
+    /// A finger that moves without a previous `Began` event begins a touch at that position. A
+    /// touch that begins and ends within one frame is reported as begun in that frame and ends in
+    /// the next. [Input::update] calls this method for the fingers of a touch screen.
     pub fn feed_touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32) {
         let at = Vec2::new(x * self.width as f32, y * self.height as f32);
         let mut found: Option<usize> = None;
@@ -378,7 +413,7 @@ impl Input {
         }
     }
 
-    /// Takes in one of SDL's finger events, of kind `kind`; other kinds are passed over.
+    /// Processes one of SDL's finger events of the kind `kind`. Other kinds are ignored.
     fn feed_finger(&mut self, kind: i32, raw: &sdl3::sys::SDL_Event) {
         let phase = if kind == sdl3::EVENT_FINGER_DOWN {
             TouchPhase::Began
@@ -398,12 +433,13 @@ impl Input {
         self.feed_touch(finger.fingerID, phase, finger.x, finger.y);
     }
 
-    /// Presses (`down`) or lets go of `key` as if the keyboard had: what an on-screen pad
-    /// for touch screens does with its buttons. The key is held until it is injected up,
-    /// and [Input::key_down], [Input::key_pressed] and [Input::key_released] tell it like
-    /// one of the keyboard. Pressing a key that is injected already, or letting go of one
-    /// that is not, does nothing, so a pad may call this every frame with each of its
-    /// buttons' state.
+    /// Presses `key` (when `down` is true) or releases it, as if it were a key of the keyboard.
+    /// On-screen controls for touch screens use it for their buttons.
+    ///
+    /// The key is held until it is released with this method. [Input::key_down],
+    /// [Input::key_pressed] and [Input::key_released] report it like a keyboard key. Pressing a
+    /// key that is already injected, or releasing one that is not, does nothing, so the controls
+    /// can call this every frame with the state of each button.
     pub fn inject_key(&mut self, key: i32, down: bool) {
         if down == self.injected.has(key) {
             return;
@@ -417,8 +453,8 @@ impl Input {
         }
     }
 
-    /// Notes that `key` went down, before whoever holds it is noted: pressed, unless
-    /// something holds it already.
+    /// Records that `key` went down, before the source that holds it is recorded. The key counts
+    /// as pressed unless another source already holds it.
     fn key_goes_down(&mut self, key: i32) {
         if !self.key_down(key) {
             self.pressed.set(key, true);
@@ -430,8 +466,8 @@ impl Input {
         self.tapped.set(key, false);
     }
 
-    /// Notes that one holder of `key` let go of it, after that is noted: released, unless
-    /// another still holds it.
+    /// Records that one source released `key`, after that source is updated. The key counts as
+    /// released unless another source still holds it.
     fn key_goes_up(&mut self, key: i32) {
         if self.held.has(key) || self.injected.has(key) {
             return;
@@ -443,7 +479,7 @@ impl Input {
         }
     }
 
-    /// Lets go of the mouse buttons of `bits` that are down.
+    /// Releases the held mouse buttons of the bit mask `bits`.
     fn buttons_go_up(&mut self, bits: u32) {
         let up = bits & self.buttons_down;
         self.buttons_down = self.buttons_down & !up;
@@ -451,121 +487,125 @@ impl Input {
         self.buttons_released = self.buttons_released | (up & !self.buttons_pressed);
     }
 
-    /// Whether `key` (`KEY_..`) is held.
+    /// Returns whether `key` (`KEY_..`) is held.
     pub fn key_down(&self, key: i32) -> bool {
         self.held.has(key) || self.injected.has(key) || self.tapped.has(key)
     }
 
-    /// Whether `key` went down during the frame. The repeats of a held key do not count.
+    /// Returns whether `key` was pressed during the frame. Key repeats of a held key do not count.
     pub fn key_pressed(&self, key: i32) -> bool {
         self.pressed.has(key)
     }
 
-    /// Whether `key` went down during the frame or, held, was repeated by the system: what
-    /// moves a cursor or a selection.
+    /// Returns whether `key` was pressed during the frame or repeated by the system while held.
+    /// Use it to move a cursor or a selection.
     pub fn key_repeated(&self, key: i32) -> bool {
         self.pressed.has(key) || self.repeated.has(key)
     }
 
-    /// Whether `key` came up during the frame.
+    /// Returns whether `key` was released during the frame.
     pub fn key_released(&self, key: i32) -> bool {
         self.released.has(key)
     }
 
-    /// The key that went down last during the frame, if any did: what a "press a key"
-    /// prompt waits for.
+    /// Returns the key that was pressed last during the frame, if any. Use it for a "press a key"
+    /// prompt.
     pub fn last_key_pressed(&self) -> Option<i32> {
         if self.last_key == KEY_NULL { None } else { Some(self.last_key) }
     }
 
-    /// The text typed during the frame, as the keyboard's layout and the system's input
-    /// method make it; empty when there was none. The system sends text only while the
-    /// window takes it (`start_text_input` of `App::window`).
+    /// Returns the text typed during the frame, after the keyboard layout and the system's input
+    /// method were applied. Returns an empty string when nothing was typed. The system sends text
+    /// only while text input is active for the window (`start_text_input` of `App::window`).
     pub fn text(&self) -> str {
         self.text.as_str()
     }
 
-    /// Where the pointer is, in the frame's pixels from the top left.
+    /// Returns the pointer's position in the frame's pixels, from the top left.
     pub fn mouse(&self) -> Vec2 {
         self.mouse
     }
 
-    /// How far the pointer moved during the frame, in the frame's pixels.
+    /// Returns the distance the pointer moved during the frame, in the frame's pixels.
     pub fn mouse_delta(&self) -> Vec2 {
         self.mouse_delta
     }
 
-    /// How far the wheel turned during the frame, in notches: `y` is positive away from
-    /// the user (up), `x` to the right. A touchpad gives parts of a notch.
+    /// Returns the rotation of the wheel during the frame in notches. `y` is positive when the
+    /// wheel turns away from the user (up), and `x` is positive to the right. A touchpad reports
+    /// fractions of a notch.
     pub fn wheel(&self) -> Vec2 {
         self.wheel
     }
 
-    /// Whether mouse button `button` (`MOUSE_BUTTON_..`) is held.
+    /// Returns whether mouse button `button` (`MOUSE_BUTTON_..`) is held.
     pub fn mouse_down(&self, button: i32) -> bool {
         (self.buttons_down | self.buttons_tapped) & button_bit(button) != 0
     }
 
-    /// Whether mouse button `button` went down during the frame.
+    /// Returns whether mouse button `button` was pressed during the frame.
     pub fn mouse_pressed(&self, button: i32) -> bool {
         self.buttons_pressed & button_bit(button) != 0
     }
 
-    /// Whether mouse button `button` came up during the frame.
+    /// Returns whether mouse button `button` was released during the frame.
     pub fn mouse_released(&self, button: i32) -> bool {
         self.buttons_released & button_bit(button) != 0
     }
 
-    /// The fingers on the touch screen, in the order they came down. One that was lifted
-    /// during the frame is still here, as [TouchPhase::Ended], and gone from the next.
-    /// SDL also reports the first finger as the mouse with its left button down.
+    /// Returns the fingers on the touch screen, in the order they touched it. A finger lifted
+    /// during the frame is still listed with [TouchPhase::Ended] and is gone in the next frame.
+    /// SDL also reports the first finger as the mouse with its left button held.
     pub fn touches(&self) -> [Touch] {
         self.touches.as_slice()
     }
 
-    /// File paths dropped onto the window during the current frame (MonoGame
-    /// `Window.FileDrop` parity).
+    /// Returns the paths of files dropped onto the window during the frame. It corresponds to
+    /// MonoGame's `Window.FileDrop`.
     pub fn dropped_files(&self) -> [String] {
         self.dropped_files.as_slice()
     }
 
-    /// Says that a UI used the keyboard this frame, as when a text field has the focus:
-    /// until the next frame a [PlayerInput] reads no keys and [capture] sees none. The
-    /// input's own answers ([Input::key_down] and the rest) stay as they are, for the UI
+    /// Marks the keyboard as used by a UI in this frame, for example because a text field has the
+    /// focus.
+    ///
+    /// Until the next frame, a [PlayerInput] reads no keys and [capture] ignores them.
+    /// [Input::key_down] and the other methods of `Input` still report the keys, because the UI
     /// reads them too.
     pub fn take_keyboard(&mut self) {
         self.keyboard_taken = true;
     }
 
-    /// Says that a UI used the mouse this frame, as when the pointer is over a panel: until
-    /// the next frame a [PlayerInput] reads no mouse buttons and [capture] sees none.
+    /// Marks the mouse as used by a UI in this frame, for example because the pointer is over a
+    /// panel. Until the next frame, a [PlayerInput] reads no mouse buttons and [capture] ignores
+    /// them.
     pub fn take_mouse(&mut self) {
         self.mouse_taken = true;
     }
 
-    /// Whether a UI took the keyboard this frame.
+    /// Returns whether a UI took the keyboard this frame.
     pub fn keyboard_taken(&self) -> bool {
         self.keyboard_taken
     }
 
-    /// Whether a UI took the mouse this frame.
+    /// Returns whether a UI took the mouse this frame.
     pub fn mouse_taken(&self) -> bool {
         self.mouse_taken
     }
 
-    /// Whether the window has the keyboard's focus. When it loses it, every key of the
-    /// keyboard and every mouse button comes up.
+    /// Returns whether the window has the keyboard focus. When it loses the focus, every keyboard
+    /// key and every mouse button is released.
     pub fn focused(&self) -> bool {
         self.focused
     }
 }
 
-/// The text on the system's clipboard; empty when there is none.
+/// Returns the text on the system's clipboard, or an empty string when there is none.
 pub fn clipboard() -> String {
     sdl3::clipboard_text()
 }
 
-/// Puts `text` on the system's clipboard. A system that refuses is not reported.
+/// Copies `text` to the system's clipboard. Failures are not reported.
 pub fn set_clipboard(text: str) {
     let _ = sdl3::set_clipboard_text(text);
 }

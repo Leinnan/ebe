@@ -1,52 +1,86 @@
-//! TOML, as configuration and content files are written, for any type marked `#[reflect]`
-//! and as a tree of [Value]s. Files written by Rust's `toml` crate for `serde` types read
-//! unchanged into Ebe types with the same fields.
+//! Reads and writes TOML, the format of configuration files, for any type marked `#[reflect]`.
 //!
-//! [parse] reads a whole document (TOML 1.1, so 1.0 too) into a [Table], and [write_table] writes one
-//! back. [from_str] reads a `T` and [to_string] writes one; [read] and [write] do the same for
-//! a value known only by its [core::reflect::TypeInfo], and [read_into] changes a value that is
-//! already there. A struct is a table and its fields are the keys; a tuple, an array and a
-//! `Vec` are arrays; an `Option` is its value, or the key left out; a `Map` with text,
-//! integer or unit-variant keys is a table. An enum variant without fields is its name as a
-//! string, and one with fields is a table with the name as its only key:
-//! `shape = { Circle = 1.5 }`.
+//! Start with these:
 //!
-//! Attributes say how a type, a field or a variant appears in the text. Those in `#[toml(..)]`
-//! are:
+//! * [from_str] reads a TOML document into a value, and [to_string] writes a value as one.
+//! * [parse] reads a document into a [Table] of [Value]s, and [write_table] writes a table.
+//! * [Style] sets how written text is laid out.
+//! * [Error] reports the line and column where reading stopped, or the key that failed.
 //!
-//! * `rename = "other"` on a field or a variant gives it another name.
-//! * `rename_all = "snake_case"` on a struct or an enum renames all its fields or variants,
-//!   in any case [core::reflect::recase] knows: also `camelCase`, `PascalCase`, `kebab-case`,
-//!   `SCREAMING_SNAKE_CASE`, `lowercase` and `UPPERCASE`.
-//! * `skip` on a field leaves it out of the text; reading gives it its default.
+//! ```
+//! use core::toml;
+//!
+//! #[reflect]
+//! struct Window { title: String, width: i32, fullscreen: bool }
+//!
+//! let window: Window = toml::from_str("title = \"Editor\"\nwidth = 800\nfullscreen = false\n")?;
+//! window.width        // => 800
+//! print("{}", toml::to_string(&window)?);
+//! // Output:
+//! // title = "Editor"
+//! // width = 800
+//! // fullscreen = false
+//! ```
+//!
+//! ## How types map to TOML
+//!
+//! [parse] reads TOML 1.1, and so TOML 1.0 too. Files written by Rust's `toml` crate for
+//! `serde` types read unchanged into Ebe types with the same fields.
+//!
+//! * A struct is a table, and its fields are the keys.
+//! * A tuple, an array and a `Vec` are arrays.
+//! * An `Option` is its value, or the key left out.
+//! * A `Map` with text, integer or unit-variant keys is a table.
+//! * An enum variant without fields is its name as a string. A variant with fields is a table
+//!   with the name as its only key: `shape = { Circle = 1.5 }`.
+//!
+//! [read] and [write] do the same as [from_str] and [to_string] for a value known only by its
+//! [core::reflect::TypeInfo]. [read_into] changes a value that already exists.
+//!
+//! Pointers and functions cannot be written. A `str`, a slice or a reference cannot be read,
+//! because the text read has no place for it to borrow from.
+//!
+//! ## Attributes
+//!
+//! Attributes in `#[toml(..)]` set how a type, a field or a variant appears in the text:
+//!
+//! * `rename = "other"` on a field or a variant uses another name.
+//! * `rename_all = "snake_case"` on a struct or an enum renames all its fields or variants.
+//!   It accepts every case of [core::reflect::recase]: also `camelCase`, `PascalCase`,
+//!   `kebab-case`, `SCREAMING_SNAKE_CASE`, `lowercase` and `UPPERCASE`.
+//! * `skip` on a field leaves it out of the text. Reading sets it to its default.
 //! * `skip_empty` on a field leaves it out when it is an empty `Vec`, `String` or `Map`.
-//! * `flatten` on a struct field reads and writes its fields as keys of the table around it.
-//! * `deny_unknown_fields` on a struct makes a key it has no field for an error; otherwise
-//!   such keys are skipped.
-//! * `transparent` on a struct of one field writes and reads it as that field.
-//! * `tag = "type"` on an enum keeps the variant's name in that key of the variant's own
+//! * `flatten` on a struct field reads and writes its fields as keys of the surrounding table.
+//! * `deny_unknown_fields` on a struct makes a key without a matching field an error.
+//!   Otherwise reading skips such keys.
+//! * `transparent` on a struct of one field writes and reads the struct as that field.
+//! * `tag = "type"` on an enum stores the variant's name under that key, in the variant's
 //!   table: `{ type = "zone", size = 2.0 }`.
-//! * `untagged` on an enum writes a variant as its fields alone, and reads the first variant
-//!   the value fits.
+//! * `untagged` on an enum writes a variant as its fields alone. Reading picks the first
+//!   variant that the value fits.
 //!
-//! `#[default]` on a field gives a missing field its type's `Default::default()`, and
-//! `#[default(1.5)]` (or `#[default("text")]`) the value that TOML text is. On a struct it takes
-//! every missing field from the struct's own `Default`. A missing `Option` field is `None`; any
-//! other missing field is an error.
+//! ## Defaults for missing fields
 //!
-//! Writing lays the text out the way the [Style] says: plain keys first, then each table and
-//! array of tables under its own `[header]`; tables inside those inline (`{ a = 1 }`) while they
-//! fit on a line; arrays on one line while they fit, one element to a line otherwise. A failure
-//! is an [Error] that says at which line and column reading stopped, or which key could not
-//! be read. Pointers and functions cannot be written, and a `str`, a slice or a reference
-//! cannot be read, having nothing to borrow from.
+//! `#[default]` on a field sets a missing field to its type's `Default::default()`.
+//! `#[default(1.5)]` sets it to the argument, read as a TOML value. A bare name such as
+//! `#[default(Medium)]` names an enum variant, and `#[default("text")]` sets a `String`.
+//! `#[default]` on a struct takes every missing field from the struct's `Default`
+//! implementation. A missing `Option` field is `None`. Any other missing field is an error.
+//!
+//! ## Layout of written text
+//!
+//! Plain keys come first. Then each table and each array of tables goes under its own
+//! `[header]`. Tables inside those are written inline (`{ a = 1 }`) while they fit on a line.
+//! An array is written on one line while it fits, and one element per line otherwise.
+//! [to_string_styled] takes a [Style] to change the line width and these choices.
 
 use core::reflect;
 use core::reflect::Attr;
 
 /// Why a text could not be read, or a value could not be written.
 pub struct Error {
-    /// What went wrong, in words, with the key it happened at when that is known.
+    /// A description of the failure, for a person to read. It includes the key where the failure
+    /// occurred, when that is known.
     pub message: String,
     /// The line where reading stopped, from 1. Zero when the text was read but did not fit
     /// the type, and for a value that cannot be written.
@@ -89,7 +123,8 @@ pub enum Value {
 }
 
 impl Value {
-    /// What sort of value this is, as messages name it: `string`, `integer`, `table`, ...
+    /// Returns the kind of the value as error messages name it: `string`, `integer`, `table` and so
+    /// on.
     pub fn type_name(&self) -> str {
         match self {
             Value::String(_) => "string",
@@ -274,7 +309,7 @@ impl Table {
         }
     }
 
-    /// Set the value of `key`: in its place when the table has it, last otherwise. Gives back
+    /// Sets the value of `key`: in its place when the table has it, last otherwise. Gives back
     /// the value it replaced.
     pub fn insert(&mut self, key: str, value: Value) -> Option<Value> {
         match self.position(key) {
@@ -286,7 +321,7 @@ impl Table {
         }
     }
 
-    /// Take `key` out of the table, keeping the order of the others.
+    /// Takes `key` out of the table, keeping the order of the others.
     pub fn remove(&mut self, key: str) -> Option<Value> {
         match self.position(key) {
             Some(i) => {

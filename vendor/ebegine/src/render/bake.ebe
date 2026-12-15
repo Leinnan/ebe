@@ -1,11 +1,10 @@
-//! Looking for a scene's light ahead of time, a little a frame: [Baker].
+//! Incremental baking of a scene's irradiance volumes and reflection probes: [Baker].
 //!
-//! The volumes a scene keeps its light in ([Renderer::set_irradiance]) and the places it
-//! is mirrored from ([Renderer::set_probes]) are filled by drawing the scene many times
-//! over, which is too much for one frame of a game that goes on. A baker goes through
-//! them a step a frame: every place of every volume, as many times as light is followed
-//! from surface to surface, and then every probe, twice, so that what is mirrored shows
-//! what mirrors it and the light the volumes keep.
+//! Irradiance volumes ([Renderer::set_irradiance]) and reflection probes ([Renderer::set_probes])
+//! are filled by drawing the scene many times, which is too much work for one frame of a running
+//! game. A baker spreads the work over many frames. First it captures every probe of every volume,
+//! once per light bounce. Then it captures every reflection probe twice, so that reflections show
+//! other reflective surfaces and the light of the volumes.
 //!
 //! ```ebe no_run
 //! # use core::fs;
@@ -30,7 +29,7 @@
 
 use ebegine::gpu::Gpu;
 
-/// What goes through a scene's volumes and probes, a step at a time.
+/// Bakes the irradiance volumes and reflection probes of a scene in steps.
 pub struct Baker {
     // how many times every place of the volumes is looked from, and how many it has been
     times: u32,
@@ -45,19 +44,19 @@ pub struct Baker {
 }
 
 impl Baker {
-    /// A baker that follows light by way of `bounces` surfaces, one at least: every place
-    /// of the scene's volumes is looked from that many times.
+    /// Creates a baker that computes `bounces` light bounces, at least one. It captures every probe
+    /// of the scene's volumes once per bounce.
     pub fn new(bounces: u32) -> Baker {
         Baker { times: if bounces < 1 { 1 } else { bounces }, time: 0, volume: 0, place: 0, probe: 0, round: 0, done: false }
     }
 
-    /// Whether nothing is left to look for.
+    /// Returns whether all the work is done.
     pub fn is_done(&self) -> bool {
         self.done
     }
 
-    /// How much of the work is done, 0 to 1, counting each place of a volume as one
-    /// piece of it and each probe as eight.
+    /// Returns the share of the work that is done, from 0 to 1. Each capture of a reflection probe
+    /// counts as much as eight captures of a volume's probes.
     pub fn progress(&self, renderer: &Renderer) -> f32 {
         if self.done {
             return 1.0;
@@ -79,11 +78,14 @@ impl Baker {
         had as f32 / whole as f32
     }
 
-    /// Does a frame's part of the work, after [Renderer::begin]: looks from the next
-    /// `places` places of the scene's volumes ([Renderer::bake_irradiance]), or, once all
-    /// of them have been looked from often enough, draws the next of the scene's probes
-    /// ([Renderer::capture_probe]). The scene is `list` under `lighting`, as for the
-    /// frame's own views. True once nothing is left, and from then on.
+    /// Does one frame's part of the work and returns whether all of it is done. Call it after
+    /// [Renderer::begin].
+    ///
+    /// The step captures the next `places` probes of the irradiance volumes
+    /// ([Renderer::bake_irradiance]). Once these are captured for every bounce, each step captures
+    /// one reflection probe ([Renderer::capture_probe]). `list` and `lighting` describe the scene,
+    /// as for the frame's own views. After the work is done, further calls do nothing and return
+    /// `true`.
     pub fn step(&mut self, renderer: &mut Renderer, gpu: &Gpu, filter: &EnvironmentFilter, lighting: &Lighting, list: &DrawList, places: u32) -> bool {
         if self.done {
             return true;

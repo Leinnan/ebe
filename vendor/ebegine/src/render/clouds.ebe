@@ -1,12 +1,14 @@
-//! Clouds, stars and the moon's glow laid over the sky ([CloudSettings],
-//! [Renderer::set_clouds]): a layer of clouds between two heights marched through along
-//! each ray and lit by the sun or the moon, scattering many times over; stars that turn
-//! about the pole and twinkle; the moon's glow; and the faint light of a night sky. One
-//! [SKY_LAYER_WGSL] layer, of every tier.
+//! Volumetric clouds, stars and a moon glow drawn over the sky ([CloudSettings],
+//! [Renderer::set_clouds]).
 //!
-//! The clouds' coverage is a field of noise that repeats every [CLOUD_TILE] metres, the
-//! same on the CPU ([CloudSettings::cover_at]) as on the GPU, for shadows of clouds on the
-//! ground and for a game's own questions.
+//! The clouds fill a layer between two heights. The shader marches each view ray through the layer
+//! and computes the light of the sun or the moon with an approximation of multiple scattering. The
+//! stars rotate around the celestial pole and twinkle. The effect is one sky layer
+//! ([SKY_LAYER_WGSL]) and works on every tier.
+//!
+//! The coverage of the clouds is a noise field that repeats every [CLOUD_TILE] meters. The CPU
+//! computes the same field as the GPU ([CloudSettings::cover_at]), so a game can use it for cloud
+//! shadows on the ground and for gameplay.
 //!
 //! ```ebe no_run
 //! # use core::math3d::{Vec2, Vec3};
@@ -30,70 +32,73 @@ use ebegine::gpu;
 use ebegine::gpu::Gpu;
 use ebegine::shader::Library;
 
-/// The size of the largest cloud features, in metres.
+/// The size of the largest cloud features, in meters.
 pub const CLOUD_CELL: f32 = 1600.0;
-/// How many cells the first octave of the clouds' noise repeats after.
+/// The number of cells after which the first octave of the cloud noise repeats.
 pub const CLOUD_PERIOD: u32 = 8;
-/// How far apart the clouds' coverage repeats, in metres: [CLOUD_CELL] times
+/// The distance after which the cloud coverage repeats, in meters: [CLOUD_CELL] times
 /// [CLOUD_PERIOD].
 pub const CLOUD_TILE: f32 = 12800.0;
 const CLOUD_OCTAVES: u32 = 5;
 
-/// The clouds, stars and moon over the sky, as [Renderer::set_clouds] draws them. Lengths
-/// are in metres; directions are of length 1, in the world, up +Y.
+/// The settings of the clouds, stars and moon that [Renderer::set_clouds] draws over the sky.
+///
+/// Lengths are in meters. Directions are unit vectors in world space, with +Y up.
 #[copy]
 pub struct CloudSettings {
-    /// The way to the light that lights the clouds: the sun by day, the moon by night.
+    /// The direction toward the light that lights the clouds: the sun by day, the moon by night.
     pub key_direction: Vec3,
-    /// That light at the clouds' height, in linear light times its brightness.
+    /// The light that reaches the clouds from `key_direction`: its linear color times its
+    /// intensity.
     pub key_light: Vec3,
-    /// The light of the sky on the clouds, in linear light.
+    /// The ambient light of the sky on the clouds, in linear color.
     pub ambient: Vec3,
-    /// How much the sky's light counts for, for light scattered many times in thick
-    /// clouds.
+    /// The multiplier of the ambient light, which accounts for multiple scattering in thick clouds.
     pub scattering: f32,
-    /// How far off clouds fade into the sky, in metres.
+    /// The distance over which clouds fade into the sky, in meters.
     pub fade: f32,
-    /// How much of the sky the clouds cover, from 0 (none) to 1.
+    /// The share of the sky that the clouds cover, from 0 (none) to 1.
     pub coverage: f32,
-    /// How much light a metre of cloud of full density stops.
+    /// The extinction coefficient of a cloud at full density: the light it stops per meter.
     pub extinction: f32,
-    /// The height of the clouds' bases above the ground.
+    /// The height of the cloud bases above the ground, in meters.
     pub bottom: f32,
-    /// The height of their tops.
+    /// The height of the cloud tops above the ground, in meters.
     pub top: f32,
-    /// How far the wind has carried them, along X and Z ([CloudSettings::drift]).
+    /// The distance the wind has moved the clouds along X and Z, in meters
+    /// ([CloudSettings::drift]).
     pub wind: Vec2,
-    /// How many places each ray looks at in the clouds: 16 is enough, 20 is better.
+    /// The number of samples along each view ray through the clouds, at most 64. 16 is enough, 20
+    /// is better.
     pub steps: u32,
-    /// How many places each of those looks at towards the light: 1 or 2.
+    /// The number of samples toward the light for each sample of the view ray: 1 or 2, at most 4.
     pub light_taps: u32,
-    /// How bright the stars are: 0 by day.
+    /// The brightness of the stars: 0 by day.
     pub stars: f32,
-    /// How far the sky has turned about the pole, in radians (the sidereal angle).
+    /// The rotation of the sky around the celestial pole, in radians (the sidereal angle).
     pub sidereal: f32,
-    /// How far north the place is, in radians: the pole stands that high above the
-    /// horizon to the north, which is -Z.
+    /// The geographic latitude, in radians. The celestial pole stands at this angle above the
+    /// northern horizon, which is toward -Z.
     pub latitude: f32,
-    /// Seconds, for the stars' twinkling.
+    /// The time in seconds, which animates the twinkling of the stars.
     pub time: f32,
-    /// The way to the moon.
+    /// The direction toward the moon.
     pub moon_direction: Vec3,
-    /// How bright the moon's glow is: 0 for none.
+    /// The brightness of the moon's glow: 0 for none.
     pub moon_glow: f32,
-    /// The light of the night sky itself, in linear light.
+    /// The light of the night sky itself, in linear color.
     pub night_floor: Vec3,
-    /// How high the ground under the camera is above the height the clouds are measured
-    /// from, added to the camera's own height.
+    /// The height of the ground under the camera above the level from which cloud heights are
+    /// measured, in meters. It is added to the camera's height.
     pub altitude: f32,
-    /// A number that changes each frame, for the clouds' steps to start at other places.
+    /// A frame counter, which varies the start of the ray samples from frame to frame.
     pub frame: u32,
 }
 
 impl CloudSettings {
-    /// Fair-weather clouds (coverage 0.3) from 1500 to 2900 metres lit from straight
-    /// above by white light, no stars, no moon: the light and the night are the game's to
-    /// set.
+    /// Returns fair-weather clouds (coverage 0.3) from 1500 to 2900 meters. White light falls on
+    /// them from straight above, and there are no stars and no moon. The game sets the light and
+    /// the night sky.
     pub fn new() -> CloudSettings {
         CloudSettings {
             key_direction: Vec3::Y,
@@ -120,19 +125,21 @@ impl CloudSettings {
         }
     }
 
-    /// The clouds of a weather: `coverage` of the sky, of `density` from 0 to 1 (clear 0.3
-    /// and 0.55, hazy 0.4 and 0.45, overcast 0.88 and 0.9).
+    /// Returns the settings with the clouds of a weather: `coverage` of the sky and a `density`
+    /// from 0 to 1. Typical pairs are 0.3 and 0.55 for clear, 0.4 and 0.45 for hazy, and 0.88 and
+    /// 0.9 for overcast weather.
     pub fn with_weather(self, coverage: f32, density: f32) -> CloudSettings {
         CloudSettings { coverage, extinction: 0.004 + 0.02 * density, ..self }
     }
 
-    /// Fewer steps, for small devices: 16 places a ray and one towards the light.
+    /// Returns the settings with fewer samples, for slow devices: 16 per view ray and one toward
+    /// the light.
     pub fn cheap(self) -> CloudSettings {
         CloudSettings { steps: 16, light_taps: 1, ..self }
     }
 
-    /// Carries the clouds on by `dt` seconds of wind of `velocity` metres a second, along
-    /// X and Z, the distance kept within one [CLOUD_TILE]; and counts the frame.
+    /// Moves the clouds by `dt` seconds of wind at `velocity` meters per second, along X and Z. The
+    /// distance wraps around at [CLOUD_TILE]. Also advances `time` by `dt` and `frame` by one.
     pub fn drift(&mut self, dt: f32, velocity: Vec2) {
         self.wind = self.wind + velocity * dt;
         self.wind = Vec2::new(self.wind.x.rem_euclid(CLOUD_TILE), self.wind.y.rem_euclid(CLOUD_TILE));
@@ -140,13 +147,13 @@ impl CloudSettings {
         self.time += dt;
     }
 
-    /// How much cloud there is over the point `x`, `z` of the ground, from 0 to 1, as the
-    /// GPU finds it at the clouds' bases: for shadows of clouds and a game's questions.
+    /// Returns the cloud density above the point `x`, `z` of the ground, from 0 to 1. It matches
+    /// the density the GPU computes at the cloud bases. Use it for cloud shadows and for gameplay.
     pub fn cover_at(&self, x: f32, z: f32) -> f32 {
         cloud_density(cloud_base(Vec2::new(x - self.wind.x, z - self.wind.y)), self.coverage)
     }
 
-    /// The values the layer's shader reads.
+    /// Returns the settings packed as the uniform values of the sky layer's shader.
     pub fn values(&self) -> [f32; 40] {
         let k = self.key_direction.normalize_or(Vec3::Y);
         let m = self.moon_direction.normalize_or(Vec3::new(0.0, -1.0, 0.0));
@@ -245,10 +252,11 @@ fn cloud_density(base: f32, coverage: f32) -> f32 {
 }
 
 impl Renderer {
-    /// Lays the clouds, stars and moon of `settings` over the sky ([CloudSettings]): the
-    /// first time, the layer `sky_clouds` ([CLOUDS_WGSL]) is put together in `library`
-    /// and set ([Renderer::set_sky_layer]); each time, its values are set. Once a frame,
-    /// before the views are drawn.
+    /// Draws the clouds, stars and moon of `settings` over the sky ([CloudSettings]). Call it once
+    /// per frame, before the views are drawn.
+    ///
+    /// The first call adds the layer `sky_clouds` ([CLOUDS_WGSL]) to `library`, compiles it and
+    /// makes it the sky layer ([Renderer::set_sky_layer]). Every call updates the layer's values.
     pub fn set_clouds(&mut self, gpu: &Gpu, library: &mut Library, settings: &CloudSettings) -> Result<(), Error> {
         let set = match self.sky_layer() {
             Some(module) => module == "sky_clouds",
@@ -266,7 +274,7 @@ impl Renderer {
     }
 }
 
-/// The module `sky_clouds`: the layer [Renderer::set_clouds] lays over the sky.
+/// The shader module `sky_clouds`: the sky layer that [Renderer::set_clouds] draws.
 pub const CLOUDS_WGSL: str = "
 const CLOUD_CELL: f32 = 1600.0;
 const CLOUD_PERIOD: u32 = 8u;

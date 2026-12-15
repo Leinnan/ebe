@@ -1,5 +1,6 @@
 /**
- * Side-by-side language comparisons and design trade-offs for `/why-ebe/`.
+ * The language comparisons, design principles and trade-offs on `/why-ebe/`. Every code sample
+ * here compiles: the Ebe ones with `ebe check`, the others with their own compilers.
  */
 
 export interface LanguageComparison {
@@ -19,10 +20,10 @@ export const LANGUAGE_COMPARISONS: LanguageComparison[] = [
   {
     id: 'rust',
     label: 'Coming from Rust',
-    headline: 'Keep the syntax, types, and Result — skip lifetimes and slow builds',
+    headline: 'The same syntax and Result, without lifetimes',
     summary:
-      'If you love Rust’s expression grammar, algebraic enums, traits, and Result/?, but spend hours fighting borrow-checker edges or waiting on cargo rebuilds, Ebe feels immediately familiar and dramatically faster.',
-    ebeTitle: 'Ebe — zero lifetimes, zero derive macros, automatic ? wrap',
+      'Ebe keeps Rust’s expressions, enums, traits and Result with ?. It drops lifetimes, the borrow checker and macros, and a rebuild after an edit takes milliseconds. Both programs below load a JSON configuration file.',
+    ebeTitle: 'Ebe: #[reflect] instead of derive, and ? picks the variant',
     ebeCode: `use core::{fs, io, json};
 
 #[reflect]
@@ -31,12 +32,12 @@ struct Config { host: String, port: u16 }
 enum BootError { Io(io::Error), Json(json::Error) }
 
 fn load_config(path: str) -> Result<Config, BootError> {
-    let raw = fs::read_to_string(path)?;   // wraps io::Error -> BootError::Io
+    let raw = fs::read_to_string(path)?;   // an io::Error becomes BootError::Io
     let cfg: Config = json::from_str(raw.as_str())?;
-    println("Loaded {}", cfg);             // {} formatting & == derived automatically
+    println("Loaded {}", cfg);             // every type can be printed with {}
     Ok(cfg)
 }`,
-    otherTitle: 'Rust — serde proc macros, From impls, and slower incremental builds',
+    otherTitle: 'Rust: serde derives and From implementations',
     otherLang: 'rust',
     otherCode: `use std::{fs, io};
 use serde::Deserialize;
@@ -57,133 +58,168 @@ fn load_config(path: &str) -> Result<Config, BootError> {
 }`,
     highlights: [
       {
-        title: 'No lifetimes, no borrow checker',
-        detail: 'Single ownership, move checking, Drop, and defer give deterministic cleanup without lifetime annotations.',
+        title: 'No lifetimes',
+        detail: 'Values have one owner and move. Drop and defer run cleanup at a known point, and no lifetime annotations are written.',
       },
       {
-        title: 'No macros or proc-macro compile tax',
-        detail: 'Formatting, ==, hashing, and .clone() are structural defaults; #[reflect] writes read-only compiler tables for JSON and MCP.',
+        title: 'No macros',
+        detail: 'Every type gets ==, hashing and {} formatting without a derive. With #[reflect], JSON and MCP can read the fields of a type.',
       },
       {
-        title: '29× faster rebuilds · 123× faster checks',
-        detail: 'A 234k-line project checks in 13 ms and rebuilds in 78 ms via one warm per-workspace daemon.',
+        title: 'Rebuilds in milliseconds',
+        detail: 'On a 234,000-line project, ebe check takes 13 ms and a rebuild 78 ms after an edit. See the benchmarks for the Cargo figures.',
       },
       {
-        title: 'Directory = package',
-        detail: 'Every .ebe file in a directory shares one namespace — no mod.rs boilerplate and no orphan rules on traits.',
+        title: 'A directory is a package',
+        detail: 'The .ebe files in a directory share one namespace, so there is no mod.rs. A package can implement another package’s trait for another package’s type.',
       },
     ],
   },
   {
     id: 'c',
-    label: 'Coming from C / C++',
-    headline: 'Modern ergonomics and safe defaults with zero-friction C & ObjC builds',
+    label: 'Coming from C',
+    headline: 'C’s ABI and libraries, with enums, Result and automatic cleanup',
     summary:
-      'Drop C source files straight into ebe.toml, pass structs to C by value with full C ABI support, and get exhaustive enums, generics, Result/?, and a built-in debug allocator in one tool.',
-    ebeTitle: 'Ebe — safe slices, defer cleanup, direct C ABI by-value calls',
-    ebeCode: `extern "C" {
-    fn DrawCircleV(center: Vector2, radius: f32, color: Color);
-}
+      'Ebe calls C functions directly and passes structs by value under the C ABI. A package lists its C sources in ebe.toml, and ebe build compiles them. Both programs below draw markers with raylib and write a log line.',
+    ebeTitle: 'Ebe: the file closes when it goes out of scope',
+    ebeCode: `use core::fs::File;
+use core::io;
+use core::io::Write;
 
 #[copy]
 struct Vector2 { x: f32, y: f32 }
 
-fn render_markers(points: [Vector2], accent: Color) -> Result<(), AppError> {
-    let handle = open_trace("frame.log")?;
-    defer handle.close();
+#[copy]
+struct Color { r: u8, g: u8, b: u8, a: u8 }
 
+extern "C" {
+    fn DrawCircleV(center: Vector2, radius: f32, color: Color);
+}
+
+fn draw_markers(points: [Vector2], color: Color) -> Result<(), io::Error> {
+    let mut log = File::create("frame.log")?; // closed when \`log\` is dropped
     for p in points {
-        unchecked { DrawCircleV(p, 6.0, accent); }
+        unchecked { DrawCircleV(p, 6.0, color); }
     }
+    log.write_str(format("drew {} markers\\n", points.len()).as_str())?;
     Ok(())
 }`,
-    otherTitle: 'C — manual headers, build scripts, raw pointers, goto cleanup',
+    otherTitle: 'C: every return path must close the file',
     otherLang: 'c',
     otherCode: `#include "raylib.h"
 #include <stdio.h>
 
-int render_markers(const Vector2 *points, size_t count, Color accent) {
-    FILE *handle = fopen("frame.log", "w");
-    if (!handle) return -1;
-
+int draw_markers(const Vector2 *points, size_t count, Color color) {
+    FILE *log = fopen("frame.log", "w");
+    if (!log) return -1;
     for (size_t i = 0; i < count; i++) {
-        DrawCircleV(points[i], 6.0f, accent);
+        DrawCircleV(points[i], 6.0f, color);
     }
-    fclose(handle); // easy to miss on early return paths
+    if (fprintf(log, "drew %zu markers\\n", count) < 0) {
+        fclose(log); // every early return must close it
+        return -1;
+    }
+    fclose(log);
     return 0;
 }`,
     highlights: [
       {
-        title: 'No CMake or build.rs needed',
-        detail: 'Declare C, C++, Objective-C, or Cargo sources directly in [native] inside ebe.toml with cached static archives.',
+        title: 'C sources in ebe.toml',
+        detail: 'A package lists its C, Objective-C or Rust sources in ebe.toml, with settings per operating system. No CMake or build script is needed.',
       },
       {
-        title: 'Debug allocator in every dev build',
-        detail: 'Catches double-free, buffer overruns, use-after-free, and leaks automatically with source backtraces.',
+        title: 'A debug allocator in development builds',
+        detail: 'It reports double frees, buffer overruns, use after free and leaks, with a stack trace of where the memory was allocated.',
       },
       {
-        title: 'Exhaustive match & Result<T, E>',
-        detail: 'No forgotten error codes or silent switch fallthrough; unchecked { } clearly isolates raw pointer and C calls.',
+        title: 'Exhaustive match and Result',
+        detail: 'A match must handle every variant, and errors are values the caller cannot ignore. Calls to C and raw pointers go inside unchecked blocks.',
       },
       {
-        title: 'Batteries-included toolchain',
-        detail: 'Compiler, formatter, parallel test runner with coverage, doc generator, bundler, and LSP in one binary.',
+        title: 'One binary for the tools',
+        detail: 'The compiler, formatter, test runner with coverage, documentation generator, bundler and language server are all ebe.',
       },
     ],
   },
   {
-    id: 'odin',
-    label: 'Coming from Odin / Zig',
-    headline: 'Odin’s clarity and build speed, paired with traits, Result/?, and hot patching',
+    id: 'zig',
+    label: 'Coming from Zig',
+    headline: 'Fast builds and plain code, with traits and hot reload',
     summary:
-      'Ebe shares Odin and Zig’s belief that systems programming should stay simple, fast to compile, and joyful — while offering monomorphised trait-bounded generics, dyn Trait, a shared CLI+LSP daemon, and live function hot-patching.',
-    ebeTitle: 'Ebe — traits, dyn dispatch, live state preservation, sub-ms LSP',
-    ebeCode: `use core::hot;
-
-trait Step {
-    fn update(&mut self, dt: f32);
+      'Ebe shares Zig’s aim of simple code that compiles fast. It adds traits, generic functions with trait bounds, and dyn Trait for dynamic dispatch. Both programs below add up the areas of a list of shapes.',
+    ebeTitle: 'Ebe: a trait and dynamic dispatch',
+    ebeCode: `trait Shape {
+    fn area(&self) -> f64;
 }
 
-#[reflect]
-struct WorldState { tick: u64, score: i32 }
+struct Rect { w: f64, h: f64 }
+struct Circle { r: f64 }
 
-fn run_loop(mut state: WorldState, systems: &mut Vec<Box<dyn Step>>) {
-    loop {
-        hot::keep("state", &mut state);    // survives full restarts via #[reflect]
-        if hot::poll() { println("hot-patched live!"); }
-        for s in systems.iter_mut() { s.update(1.0 / 60.0); }
-        state.tick += 1;
-    }
+impl Shape for Rect {
+    fn area(&self) -> f64 { self.w * self.h }
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.14159 * self.r * self.r }
+}
+
+fn total(shapes: &Vec<Box<dyn Shape>>) -> f64 {
+    let mut sum = 0.0;
+    for s in shapes.iter() { sum += s.area(); }
+    sum
+}
+
+fn main() {
+    let mut shapes: Vec<Box<dyn Shape>> = Vec::new();
+    shapes.push(Box::new(Rect { w: 2.0, h: 3.0 }));
+    shapes.push(Box::new(Circle { r: 1.0 }));
+    println("total area {}", total(&shapes));
 }`,
-    otherTitle: 'Zig — comptime polymorphism & explicit allocator threading',
+    otherTitle: 'Zig: a tagged union and a switch',
     otherLang: 'zig',
     otherCode: `const std = @import("std");
 
-pub fn runLoop(allocator: std.mem.Allocator, items: []i32) !void {
-    var list = std.ArrayList(i32).init(allocator);
-    defer list.deinit();
+const Shape = union(enum) {
+    rect: struct { w: f64, h: f64 },
+    circle: struct { r: f64 },
 
-    for (items) |item| {
-        try list.append(item * 2);
+    fn area(self: Shape) f64 {
+        return switch (self) {
+            .rect => |r| r.w * r.h,
+            .circle => |c| 3.14159 * c.r * c.r,
+        };
     }
-    std.debug.print("count = {}\\n", .{list.items.len});
+};
+
+fn total(shapes: []const Shape) f64 {
+    var sum: f64 = 0;
+    for (shapes) |s| sum += s.area();
+    return sum;
+}
+
+pub fn main() void {
+    const shapes = [_]Shape{
+        .{ .rect = .{ .w = 2, .h = 3 } },
+        .{ .circle = .{ .r = 1 } },
+    };
+    std.debug.print("total area {d}\\n", .{total(&shapes)});
 }`,
     highlights: [
       {
-        title: 'First-class traits & dynamic dispatch',
-        detail: 'Monomorphised generics with bounds, default methods, associated types, operator traits, and Box<dyn Trait>.',
+        title: 'Traits',
+        detail: 'Generic functions take trait bounds and are monomorphized. Traits can have default methods, associated types and operator methods.',
       },
       {
-        title: 'Built-in live hot-reloading',
-        detail: 'ebe watch --hot patches edited function slots inside a running process in ~48 ms without restarting the window.',
+        title: 'Hot reload',
+        detail: 'ebe watch --hot replaces edited functions in the running program. In a 168,000-line game a patch takes 100 to 120 ms.',
       },
       {
-        title: 'Shared CLI & LSP daemon',
-        detail: 'Your editor and terminal never duplicate work; hover, go-to-definition, and completions respond in 0.3 ms.',
+        title: 'One compiler process for terminal and editor',
+        detail: 'ebe build and the language server share one compiler process per project. Hover and go to definition answer in 0.3 ms.',
       },
       {
-        title: '6 targets out of the box',
-        detail: 'One ebe bundle command packages macOS, Linux, Windows, browser WebGPU/WASM, iOS, and Android apps.',
+        title: 'Six targets',
+        detail: 'ebe bundle packages apps for macOS, Linux, Windows, the web, iOS and Android.',
       },
     ],
   },
@@ -191,60 +227,60 @@ pub fn runLoop(allocator: std.mem.Allocator, items: []i32) !void {
 
 export const DESIGN_PILLARS = [
   {
-    kicker: '01 · Ownership',
-    title: 'Deterministic cleanup, zero lifetime syntax',
-    body: 'Every value has one owner and moves by default unless marked #[copy]. Drop runs predictably, defer handles scope cleanup, and you never annotate a single lifetime.',
+    kicker: 'Ownership',
+    title: 'Cleanup at a known point, without lifetimes',
+    body: 'Every value has one owner and moves unless its type is marked #[copy]. Drop runs when the owner goes out of scope, defer runs when a block ends, and no lifetimes are written.',
   },
   {
-    kicker: '02 · Feedback Loop',
-    title: 'Sub-100ms rebuilds & live hot patching',
-    body: 'One per-workspace daemon keeps a blake3-fingerprinted redb stage cache warm across CLI commands and LSP edits, and patches running binaries via ebe watch --hot.',
+    kicker: 'Edit loop',
+    title: 'Rebuilds in milliseconds, and hot reload',
+    body: 'One compiler process per project keeps the result of each stage, for the command line and the editor alike. ebe watch --hot replaces edited functions in the running program.',
   },
   {
-    kicker: '03 · Zero-Runtime Reflection',
-    title: 'Reflection tables instead of proc macros',
-    body: 'Annotate a struct with #[reflect] and the compiler emits read-only type tables. core::json and vendor/mcp JSON Schemas are built on nothing else.',
+    kicker: 'Reflection',
+    title: 'Field tables instead of macros',
+    body: 'For a struct marked #[reflect], the compiler writes a read-only table of its fields. core::json and the MCP schemas in vendor/mcp are built on these tables.',
   },
   {
-    kicker: '04 · Native Interop',
-    title: 'C, C++, ObjC & Rust inside ebe.toml',
-    body: 'Compile native C/ObjC/Rust libraries directly into cached archives with per-OS overrides and full C ABI by-value struct passing.',
+    kicker: 'Native code',
+    title: 'C, Objective-C and Rust from ebe.toml',
+    body: 'ebe build compiles the native libraries a package lists, with settings per operating system, and caches them. Structs are passed to C by value.',
   },
   {
-    kicker: '05 · Dual Backends',
-    title: 'Cranelift for dev speed, LLVM O3 for shipping',
-    body: 'Iterate with Cranelift + DWARF debug info + debug allocator, then pass --release --backend llvm for cross-file inlined native speed near Rust.',
+    kicker: 'Backends',
+    title: 'Cranelift for development, LLVM for release',
+    body: 'Development builds use Cranelift, with debug information and the debug allocator. --release --backend llvm optimizes across files. Its programs take 1.03 to 2.7 times as long as Rust’s on six benchmarks.',
   },
   {
-    kicker: '06 · AI-Native Tooling',
-    title: 'Exact offline & online docs for coding agents',
-    body: 'Every guide and API page ships a .md twin, llms.txt, Agent Skill discovery, ebe doc show, and vendor/mcp so agents write real Ebe instead of hallucinating Rust.',
+    kicker: 'Coding agents',
+    title: 'Documentation that agents can read',
+    body: 'Every guide and API page has a Markdown version, listed in llms.txt. ebe doc show prints an item’s documentation, and vendor/mcp lets an agent call into a running program.',
   },
 ];
 
-export const HONEST_TRADEOFFS = [
+export const TRADEOFFS = [
   {
-    area: 'Memory safety of references',
-    choice: 'No borrow checker or lifetime tracking',
+    area: 'References',
+    choice: 'No borrow checker',
     implication:
-      'References (&T, &mut T) are non-null and mutability-checked, and moves prevent double-free, but keeping a reference from outliving its target is the programmer’s responsibility. Dev builds include a debug allocator to catch bugs early.',
+      'References (&T and &mut T) are never null and mutability is checked, and moves rule out double frees. Keeping a reference from outliving its value is up to you. The debug allocator in development builds catches use after free.',
   },
   {
     area: 'Metaprogramming',
-    choice: 'Structural defaults + #[reflect], no user macros',
+    choice: 'No user macros',
     implication:
-      'Compile times stay fast and code stays readable, but DSLs and arbitrary compile-time code generation are intentionally omitted.',
+      'The built-in traits and #[reflect] cover formatting, comparison and serialization. Domain-specific languages and code generation at compile time are not possible.',
   },
   {
-    area: 'Desktop cross-compilation',
-    choice: 'Native host builds + Web / iOS / Android targets',
+    area: 'Cross-compiling desktop programs',
+    choice: 'Desktop programs build on their own system',
     implication:
-      'Browser (wasm32-emscripten), iOS, and Android cross-targets work today with the LLVM-enabled compiler; cross-compiling macOS↔Linux↔Windows desktop binaries is not yet implemented.',
+      'The web, iOS and Android are cross-compiled with LLVM. A macOS, Linux or Windows program is built on that system: cross-compiling between them is not implemented.',
   },
   {
-    area: 'Windows specifics',
-    choice: 'x86-64 Windows supported (Cranelift + LLVM)',
+    area: 'Windows',
+    choice: 'x86-64 only',
     implication:
-      'Windows builds, tests, and runs cleanly via clang + VS Build Tools. ARM64 Windows, CodeView debug info, hot-patching, and term::Pty on Windows are still on the roadmap.',
+      'Windows builds use clang and the Visual Studio Build Tools, with either backend. ARM64 Windows, CodeView debug information, hot reload and term::Pty are not available on Windows yet.',
   },
 ];

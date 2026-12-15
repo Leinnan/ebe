@@ -24,6 +24,8 @@ use crate::ty::{
 pub const CORE: &str = "core";
 /// The package that declares `TypeInfo` and what goes with it.
 pub const REFLECT: &str = "core/reflect";
+/// The package that declares `SchemaInfo`, `Nullable`, `Patch`, `ValidationError`, and `ApiInfo`.
+pub const SCHEMA: &str = "core/schema";
 /// The package that declares `ExitCode`, which `main` may return.
 pub const PROCESS: &str = "core/process";
 pub const TESTING: &str = "core/testing";
@@ -136,6 +138,73 @@ pub struct Hooks {
     pub as_mut_slice: Option<DefId>,
 }
 
+/// OpenAPI 3.1 schema metadata attached to a `schema struct`, `schema enum`, or `schema Name = Base`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SchemaAdtMeta {
+    pub is_schema: bool,
+    pub is_newtype: bool,
+    pub strict: bool,
+    pub rename_all: Option<String>,
+    pub tagging: crate::item_tree::SchemaTagging,
+    pub constraints: ebe_openapi::ConstraintIr,
+}
+
+/// Resolved OpenAPI 3.1 contract (`api Name { ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiDef {
+    pub id: DefId,
+    pub name: String,
+    pub package: String,
+    pub is_pub: bool,
+    pub doc: Option<String>,
+    pub title: String,
+    pub version: String,
+    pub servers: Vec<String>,
+    pub security_schemes: BTreeMap<String, ebe_openapi::SecuritySchemeIr>,
+    pub routes: Vec<ApiRouteDef>,
+    pub conforms_to: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiParamDef {
+    pub name: String,
+    pub wire_name: String,
+    pub location: ebe_openapi::ParamIn,
+    pub ty: Ty,
+    pub required: bool,
+    pub constraints: ebe_openapi::ConstraintIr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiBodyDef {
+    pub ty: Ty,
+    pub required: bool,
+    pub constraints: ebe_openapi::ConstraintIr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiResponseDef {
+    pub status: ebe_openapi::ResponseStatus,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiRouteDef {
+    pub op_id: String,
+    pub method: ebe_openapi::HttpMethod,
+    pub path: String,
+    pub params: Vec<ApiParamDef>,
+    pub body: Option<ApiBodyDef>,
+    pub responses: Vec<ApiResponseDef>,
+    pub auth: Vec<String>,
+    pub doc: Option<String>,
+    pub deprecated: Option<String>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FieldDef {
     pub name: String,
@@ -144,6 +213,24 @@ pub struct FieldDef {
     pub doc: Option<String>,
     /// Attributes kept as data for reflection; only fields of a `#[reflect]` type have any.
     pub attrs: Vec<MetaAttr>,
+    /// Resolved OpenAPI/JSON Schema constraints from `where { .. }`.
+    #[serde(default)]
+    pub constraints: ebe_openapi::ConstraintIr,
+    /// Wire JSON name (after `#[rename]` / `#[rename_all]`).
+    #[serde(default)]
+    pub wire_name: String,
+    #[serde(default)]
+    pub deprecated: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub write_only: bool,
+    #[serde(default)]
+    pub flatten: bool,
+    #[serde(default)]
+    pub skip: bool,
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,6 +243,10 @@ pub struct VariantDef {
     pub value: i128,
     pub doc: Option<String>,
     pub attrs: Vec<MetaAttr>,
+    #[serde(default)]
+    pub wire_name: String,
+    #[serde(default)]
+    pub deprecated: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -187,12 +278,32 @@ pub struct AdtDef {
     /// built-in functions work on all at once.
     #[serde(default)]
     pub simd: bool,
+    /// `#[keep_order]`: the fields of the struct are in the order they are in on purpose,
+    /// so nothing suggests another one to save padding.
+    #[serde(default)]
+    pub keep_order: bool,
     /// `#[must_use]`, with its reason (empty when none is given).
     #[serde(default)]
     pub must_use: Option<String>,
+    /// First-class OpenAPI schema metadata when declared with `schema`.
+    #[serde(default)]
+    pub schema: Option<SchemaAdtMeta>,
 }
 
 impl AdtDef {
+    /// True when declared with `schema Name = Base where { .. };`.
+    pub fn is_schema_newtype(&self) -> bool {
+        self.schema.as_ref().is_some_and(|s| s.is_newtype)
+    }
+
+    /// The wrapped base type of a `schema Name = Base` newtype.
+    pub fn schema_newtype_inner(&self) -> Option<&Ty> {
+        if self.is_schema_newtype() {
+            self.struct_fields().first().map(|f| &f.ty)
+        } else {
+            None
+        }
+    }
     /// The type of the lanes of a `#[simd]` struct.
     pub fn simd_lane(&self) -> Option<&Ty> {
         if !self.simd {
@@ -303,6 +414,8 @@ pub struct FnSig {
     pub ret: Ty,
     pub self_kind: Option<SelfKind>,
     pub unchecked: bool,
+    #[serde(default)]
+    pub is_const: bool,
     pub is_extern: bool,
     /// An extern function declared with `...`: arguments after `params` are passed as C
     /// passes the extra arguments of a variadic function.
@@ -508,6 +621,10 @@ pub struct StaticSig {
     /// The function that makes the value the static starts as: `fn() -> Type`, with the
     /// value as its body. It is checked and compiled like any function of the file.
     pub init: FnSig,
+    /// True when the static is promoted directly to read-only static data with no runtime
+    /// lazy-initialization check.
+    #[serde(default)]
+    pub const_promoted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -520,6 +637,16 @@ pub struct ConstSig {
     /// The value of a constant of a struct, enum, tuple or array type; `value` is then unused.
     #[serde(default)]
     pub aggregate: Option<crate::consteval::ConstVal>,
+    /// True when the constant's initializer is evaluated by the MIR constant interpreter
+    /// (e.g. calls a `const fn` or uses a block/loop).
+    #[serde(default)]
+    pub eval_in_mir: bool,
+    /// Synthetic zero-argument `const fn` signature for checking/lowering an `eval_in_mir` constant.
+    #[serde(default)]
+    pub init: Option<Box<FnSig>>,
+    /// Generic parameters inherited from an enclosing `impl<T>` block.
+    #[serde(default)]
+    pub generics: Vec<String>,
 }
 
 /// `type Name<T> = Type;`: what the alias stands for, with its own type parameters as
@@ -561,6 +688,9 @@ pub struct PackageScope {
     pub statics: BTreeMap<DefId, StaticSig>,
     /// The type aliases of the package.
     pub aliases: BTreeMap<DefId, AliasSig>,
+    /// First-class `api` contract definitions in this package.
+    #[serde(default)]
+    pub apis: BTreeMap<DefId, ApiDef>,
     pub methods: BTreeMap<DefId, BTreeMap<String, DefId>>,
     /// Methods `core` defines on built-in types, by type name (`str`, `char`, `i32`, ...).
     pub prim_methods: BTreeMap<String, BTreeMap<String, DefId>>,

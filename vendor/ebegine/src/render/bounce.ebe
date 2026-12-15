@@ -1,49 +1,51 @@
-//! The light that what is lit throws onto what is beside it: [Bounce].
+//! Screen-space global illumination, the light that lit surfaces reflect onto their surroundings:
+//! [Bounce].
 //!
-//! The light from all around ([Lighting::ambient], the sky, an [Environment]) is the same
-//! for the whole scene: the floor beside a red wall in the sun gets the sky's light, and
-//! nothing of the wall's. But the wall is in the picture, lit. On [Tier::High] a view drawn
-//! after a prepass follows rays from each texel every way its surface faces, through what
-//! the view saw, as [Reflections] follows the mirrored one; where a ray lands on something,
-//! that thing's light of a frame ago comes in place of the light from all around, which
-//! it stands in the way of.
+//! Ambient light ([Lighting::ambient], the sky, an [Environment]) is the same for the whole scene.
+//! A floor beside a sunlit red wall receives the sky's light but none of the wall's. Screen-space
+//! global illumination adds the wall's light, because the wall is visible in the image. It needs
+//! [Tier::High] and a view drawn after a depth prepass.
 //!
-//! One ray for every fourth texel a frame is little, so what is found is spread over the
-//! texels around that are as deep and face the same way, and joined over many frames. It
-//! follows what changes slowly, and knows nothing of what is not in the picture.
+//! For each traced texel, the renderer follows a ray in a random direction from the surface through
+//! the view's depth buffer, as [Reflections] follows the mirrored ray. Where the ray hits a
+//! surface, that surface's light in the previous frame replaces the ambient light it blocks.
+//!
+//! Only one texel in four traces a ray per frame. The result is blurred over neighboring texels
+//! with a similar depth and normal, and accumulated over many frames. It therefore follows changes
+//! with a delay, and it misses the light of surfaces outside the image.
 
-/// How [Renderer::render_view] finds the light thrown back by what is in the picture
+/// The settings of screen-space global illumination in [Renderer::render_view]
 /// ([SceneSettings::bounce]).
 #[copy]
 pub struct Bounce {
-    /// How far a ray is followed, in the world's units. 0 follows none.
+    /// The maximum length of a ray, in world units. 0 turns the effect off.
     pub reach: f32,
-    /// How many steps a ray takes at most, 8 to 128.
+    /// The maximum number of steps per ray, 8 to 128.
     pub steps: u32,
-    /// How thick what a ray meets is taken to be, in the world's units.
+    /// The assumed thickness of the surfaces that rays hit, in world units.
     pub thickness: f32,
-    /// How much of what is shown is the frame's own answer, 0 to 1: less is smoother, and
-    /// slower to follow what changes.
+    /// The weight of the current frame in the accumulated result, 0 to 1. A lower value is smoother
+    /// and follows changes more slowly.
     pub blend: f32,
-    /// The brightest a texel that throws light back counts as, in linear light: a small
-    /// lamp met by one ray in many would sparkle.
+    /// The maximum brightness of the light a ray picks up, in linear light. The limit prevents
+    /// sparkles from small bright lamps that few rays hit.
     pub brightest: f32,
-    /// How much of the light found is added, 1 for what was found. 0 adds none.
+    /// The strength of the effect: 1 adds the light as computed, and 0 adds none.
     pub strength: f32,
 }
 
 impl Bounce {
-    /// Nothing is followed.
+    /// Returns settings that turn the effect off.
     pub fn off() -> Bounce {
         Bounce { reach: 0.0, ..Bounce::new() }
     }
 
-    /// Rays of up to 8 units, 24 steps.
+    /// Returns the default settings: rays of up to 8 units in 24 steps.
     pub fn new() -> Bounce {
         Bounce { reach: 8.0, steps: 24, thickness: 0.5, blend: 0.06, brightest: 6.0, strength: 1.0 }
     }
 
-    /// Whether anything is followed.
+    /// Returns whether the effect is on.
     pub fn is_on(self) -> bool {
         self.reach > 0.0 && self.strength > 0.0
     }

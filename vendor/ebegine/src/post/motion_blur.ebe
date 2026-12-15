@@ -1,22 +1,25 @@
-//! What a camera's shutter does: what moves while it is open is drawn smeared along the
-//! way it moved ([MotionBlur]).
+//! Motion blur: moving objects are blurred along their motion, as by the open shutter of a camera
+//! ([MotionBlur]).
 //!
-//! A frame is the scene at one moment. A film camera's frame is the scene over the time
-//! its shutter is open, half of the frame's time for the usual shutter of 180 degrees, so
-//! that what moves leaves a trail as long as the way it went in that time, and a picture
-//! of 24 frames a second still looks smooth. The prepass says how far what each texel
-//! shows moved since the frame before ([SceneTargets::motion]); the camera's own turning
-//! moves even the sky.
+//! A rendered frame shows the scene at one moment. A frame of a film camera shows it over the time
+//! that the shutter is open, which is usually half of the frame (a 180 degree shutter). Moving
+//! objects leave a trail as long as their movement in that time, so even 24 frames per second look
+//! smooth. The depth prepass provides the motion of each texel since the previous frame
+//! ([SceneTargets::motion]). When the camera rotates, even the sky has motion.
 //!
-//! [MotionBlur::blur] draws it in three passes (McGuire, Hennessy, Bukowski and Osman,
-//! 2012): the picture cut into tiles and the fastest motion of each found (`motion
-//! tiles`), the fastest of each tile and those around it (`motion tiles around`), and
-//! each texel gathering the light of places along that motion for as much as their own
-//! motions reach it, and what is in front of it over what is behind (`motion blur`): a
-//! thing moving fast smears over what is still behind it, and over what is still in
-//! front of it does not.
+//! [MotionBlur::blur] draws the effect in three passes, after McGuire, Hennessy, Bukowski and Osman
+//! (2012):
 //!
-//! It goes by what a prepass leaves, so it is of the High tier.
+//! 1. `motion tiles` divides the image into tiles and finds the fastest motion in each.
+//! 2. `motion tiles around` finds the fastest motion among each tile and its neighbors.
+//! 3. `motion blur` collects, for each texel, the light of samples along that motion. Each sample
+//!    counts as far as its own motion reaches the texel. Nearer samples are blended over farther
+//!    ones.
+//!
+//! A fast object therefore blurs over a still background, and does not blur over a still object in
+//! front of it.
+//!
+//! It reads the motion from a depth prepass, so it requires the High tier.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -50,46 +53,48 @@ use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachm
 use ebegine::render::{Error, FrameGraph, SceneTargets, View, ViewId};
 use ebegine::shader::Library;
 
-/// A shutter, as [MotionBlur::blur] draws through it.
+/// The shutter settings of [MotionBlur::blur].
 #[copy]
 pub struct MotionBlurSettings {
-    /// How much of a frame's time the shutter is open, 0 to 1: a half is the shutter of
-    /// 180 degrees that films are shot with. More is a longer trail.
+    /// The share of the frame's time for which the shutter is open, 0 to 1. 0.5 is the 180 degree
+    /// shutter common in films. Higher values make longer trails.
     pub shutter: f32,
-    /// The longest a trail is to each side of where a thing is, as a part of the
-    /// picture's height.
+    /// The longest trail to each side of an object, as a fraction of the image's height.
     pub most: f32,
-    /// How many places each texel gathers from: more is smoother, and costs more.
+    /// The number of samples per texel. More samples are smoother and cost more.
     pub samples: u32,
 }
 
 impl MotionBlurSettings {
-    /// A shutter open half the frame, no trail longer than a fortieth of the picture's
-    /// height to each side, and twelve places a texel.
+    /// Returns the default settings: a shutter that is open for half of the frame, trails of at
+    /// most 1/40 of the image's height to each side, and twelve samples per texel.
     pub fn new() -> MotionBlurSettings {
         MotionBlurSettings { shutter: 0.5, most: 0.025, samples: 12 }
     }
 
-    /// The shutter open `shutter` of the frame.
+    /// Returns the settings with the shutter open for the share `shutter` of the frame.
     pub fn with_shutter(self, shutter: f32) -> MotionBlurSettings {
         MotionBlurSettings { shutter, ..self }
     }
 
-    /// No trail longer than `most` of the picture's height to each side.
+    /// Returns the settings with `most` as the longest trail to each side, as a fraction of the
+    /// image's height.
     pub fn with_most(self, most: f32) -> MotionBlurSettings {
         MotionBlurSettings { most, ..self }
     }
 
-    /// `samples` places a texel.
+    /// Returns the settings with `samples` samples per texel.
     pub fn with_samples(self, samples: u32) -> MotionBlurSettings {
         MotionBlurSettings { samples, ..self }
     }
 }
 
-/// How far a trail reaches to each side, in pixels of a picture `width` by `height`, of
-/// something that moved `moved` since the frame before (in parts of the picture, as
-/// [SceneTargets::motion] has it), through the shutter of `settings`: half the way it
-/// went while the shutter was open, no longer than [MotionBlurSettings::most].
+/// Returns the length and direction of a trail to each side, in pixels of an image of `width` by
+/// `height`.
+///
+/// `moved` is the motion since the previous frame as a fraction of the image's size, as in
+/// [SceneTargets::motion]. The trail is half of the motion during the time the shutter is open, and
+/// at most [MotionBlurSettings::most] long.
 pub fn trail_of(moved: Vec2, width: u32, height: u32, settings: &MotionBlurSettings) -> Vec2 {
     let v = Vec2::new(moved.x * width as f32, moved.y * height as f32) * (settings.shutter.clamp(0.0, 1.0) * 0.5);
     let most = settings.most.max(0.0) * height as f32;
@@ -110,19 +115,18 @@ struct SmearGroups {
 
 // what is kept for one of a game's views
 struct SmearView {
-    index: u32,
     values: Buffer,
     groups: Vec<SmearGroups>,
+    index: u32,
     frame: u32,
 }
 
-/// Smears what moves in a view along the way it moved, as a camera's shutter does
-/// ([MotionBlurSettings]). The pictures it works in are kept in the [FrameGraph] it is
-/// given (`motion tiles`, `motion tiles around` and `motion blur`, and `motion blur 1`
-/// and so on for the other views).
+/// Blurs the moving objects of a view along their motion ([MotionBlurSettings]). The [FrameGraph]
+/// stores its textures (`motion tiles`, `motion tiles around` and `motion blur` for the main view,
+/// `motion blur 1` and so on for the others).
 ///
-/// It needs what a prepass leaves, so on a device of the Baseline tier, and for a view of
-/// several samples a texel, [MotionBlur::blur] gives the light back as it is.
+/// It needs the motion from a depth prepass. On a device of the Baseline tier, and for a view with
+/// several samples per texel, [MotionBlur::blur] returns the light unchanged.
 pub struct MotionBlur {
     tiles_layout: BindLayout,
     around_layout: BindLayout,
@@ -153,8 +157,8 @@ fn smear_name(name: str, id: ViewId) -> String {
 }
 
 impl MotionBlur {
-    /// What smears, whose shader is put together in `library`, which gets the module
-    /// `post_motion_blur`.
+    /// Creates a motion blur effect. It composes its shader in `library`, to which it adds the
+    /// module `post_motion_blur`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<MotionBlur, Error> {
         let tiles_layout = gpu.bind_layout("motion tiles", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Float), LayoutEntry::loaded(3, gpu::FRAGMENT, Sample::Depth)].as_slice());
         let around_layout = gpu.bind_layout("motion tiles around", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::loaded(4, gpu::FRAGMENT, Sample::Float)].as_slice());
@@ -183,21 +187,23 @@ impl MotionBlur {
         Ok(MotionBlur { tiles_layout, around_layout, blur_layout, tiles, around, blur, views: Vec::new() })
     }
 
-    /// Whether [MotionBlur::blur] would smear `scene` through the shutter of `settings`,
-    /// and not give its light back: it was drawn after a prepass and the shutter is open.
+    /// Returns whether [MotionBlur::blur] would blur `scene`, instead of returning its light
+    /// unchanged. The scene must have been drawn after a depth prepass, and the shutter, the trail
+    /// length and the number of samples of `settings` must not be 0.
     pub fn blurs(scene: &SceneTargets, settings: &MotionBlurSettings) -> bool {
         scene.motion.is_some() && settings.shutter > 0.0 && settings.most > 0.0 && settings.samples > 0
     }
 
-    /// Smears `light`, the light of the view `id` this frame, along the way what each
-    /// texel shows moved, in three passes on `encoder` (`motion tiles`, `motion tiles
-    /// around`, `motion blur`), and gives the result: light as half floats of the size of
-    /// `light`, for the post-processing to take in its place. `scene` is what
-    /// [Renderer::render_view] drew the view into and `view` what it saw; `light` is
-    /// `scene.color` or what was made of it since, of that size or bigger. Once a frame for
-    /// each view.
+    /// Blurs `light`, the linear color of the view `id` in this frame, along the motion of each
+    /// texel, and returns the result.
     ///
-    /// Where there is nothing to go by ([MotionBlur::blurs]), `light` comes back.
+    /// `scene` is the result of [Renderer::render_view] for `view`. `light` is `scene.color` or an
+    /// image made from it, of the same size or larger. The returned image has the size of `light`
+    /// and the format [Format::Rgba16Float]. Pass it to the post-processing in place of `light`.
+    /// The three passes on `encoder` are `motion tiles`, `motion tiles around` and `motion blur`.
+    /// Call it once per frame and view.
+    ///
+    /// Returns `light` itself if [MotionBlur::blurs] is false.
     pub fn blur(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, scene: &SceneTargets, view: &View, settings: &MotionBlurSettings) -> Texture {
         let motion = match &scene.motion {
             Some(motion) => motion.clone(),
@@ -292,7 +298,7 @@ impl MotionBlur {
     }
 }
 
-/// The module `post_motion_blur`: what moves smeared along the way it moved.
+/// The module `post_motion_blur`, which blurs moving objects along their motion.
 pub const SMEAR_WGSL: str = "
 // What smearing goes by.
 struct Smear {

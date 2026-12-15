@@ -19,46 +19,46 @@ pub enum Quality {
     High,
 }
 
-/// The glow around bright parts of the scene, made by blurring it at smaller and smaller
+/// Bloom, the glow around bright parts of the scene, made by blurring it at smaller and smaller
 /// sizes and adding the blurs together.
 #[copy]
 #[reflect]
 pub struct Bloom {
     /// Whether to draw it.
     pub enabled: bool,
-    /// How much of the glow is in the picture, about 0.05 to 0.5.
+    /// How much of the bloom is in the image, about 0.05 to 0.5.
     pub intensity: f32,
-    /// How bright light must be to glow, after the exposure: 0 lets all light glow a little,
-    /// as Bevy's default does, 1 only what is past white.
+    /// The brightness above which light glows, measured after the exposure. At 0 all light glows a
+    /// little, and at 1 only light brighter than white does.
     pub threshold: f32,
     /// How gently light starts to glow around the threshold, 0 to 1.
     pub knee: f32,
-    /// How far the glow spreads, 0 to 1: how much each wider blur counts against the one
+    /// How far the bloom spreads, 0 to 1: how much each wider blur counts against the one
     /// inside it.
     pub radius: f32,
     /// How many times the scene is halved for the blurs, 1 to 8: more spreads wider and costs
     /// more.
     pub levels: u32,
-    /// Add the glow to the light, instead of mixing it in: with mixing, which keeps the
-    /// picture's energy and is Bevy's default, the glow takes from the scene what it adds.
+    /// Add the bloom to the light, instead of mixing it in: with mixing, which keeps the
+    /// image's energy and is Bevy's default, the bloom takes from the scene what it adds.
     pub additive: bool,
 }
 
 impl Bloom {
-    /// A soft glow, as Bevy's default bloom (`Bloom::NATURAL`: energy-conserving, no threshold,
+    /// A soft bloom, as Bevy's default bloom (`Bloom::NATURAL`: energy-conserving, no threshold,
     /// low frequencies boosted 0.7).
     pub fn new() -> Bloom {
         Bloom { enabled: true, intensity: 0.15, threshold: 0.0, knee: 0.5, radius: 0.7, levels: 5, additive: false }
     }
 
-    /// No glow.
+    /// No bloom.
     pub fn off() -> Bloom {
         Bloom { enabled: false, ..Bloom::new() }
     }
 }
 
 /// How the light is graded before the tone map, in linear light. Each setting leaves the
-/// picture alone at its default.
+/// image alone at its default.
 #[copy]
 #[reflect]
 pub struct Grading {
@@ -66,15 +66,17 @@ pub struct Grading {
     pub temperature: f32,
     /// Towards magenta (1) or green (-1).
     pub tint: f32,
-    /// How far colours are from grey: 0 grey, 1 as they are, above 1 stronger.
+    /// The color saturation: 0 is gray, 1 changes nothing, and values above 1 are more saturated.
     pub saturation: f32,
-    /// How far light is pushed from middle grey: 1 as it is.
+    /// The contrast around middle gray: 1 changes nothing, and values above 1 increase it.
     pub contrast: f32,
-    /// Added to the dark parts, per channel: 0 as it is.
+    /// The lift, an amount added to each channel that mostly affects the dark parts. 0 changes
+    /// nothing.
     pub lift: Vec3,
-    /// The power of the middle tones, per channel: 1 as it is, above 1 brighter.
+    /// The gamma of each channel, which mostly affects the middle tones. 1 changes nothing, and
+    /// values above 1 are brighter.
     pub gamma: Vec3,
-    /// What the light is multiplied by, per channel: 1 as it is.
+    /// The gain, a factor that multiplies each channel. 1 changes nothing.
     pub gain: Vec3,
 }
 
@@ -84,7 +86,8 @@ impl Grading {
         Grading { temperature: 0.0, tint: 0.0, saturation: 1.0, contrast: 1.0, lift: Vec3::ZERO, gamma: Vec3::ONE, gain: Vec3::ONE }
     }
 
-    /// What white balance multiplies each channel by, from the temperature and the tint.
+    /// Returns the factor that white balance applies to each channel, from the temperature and the
+    /// tint.
     fn white_balance(self) -> Vec3 {
         let t = self.temperature.clamp(-1.0, 1.0);
         let g = self.tint.clamp(-1.0, 1.0);
@@ -92,12 +95,12 @@ impl Grading {
     }
 }
 
-/// What [PostProcess] does to the scene. The exposure and the tone map are the renderer's own
-/// (`Renderer::exposure` and `Renderer::tonemap`).
+/// The settings of the effects in [PostProcess]. The exposure and the tone map are settings of the
+/// renderer (`Renderer::exposure` and `Renderer::tonemap`).
 #[copy]
 #[reflect]
 pub struct PostSettings {
-    /// The glow around bright parts.
+    /// The bloom around bright parts.
     pub bloom: Bloom,
     /// The grade.
     pub grading: Grading,
@@ -151,7 +154,7 @@ pub const TONEMAP_LUT_SIZE: i32 = 48;
 const TONEMAP_LUT_UNIT: i32 = 2;
 
 /// The table of [Tonemap::TonyMcMapface] from `bytes`: 48 x 48 x 48 texels of RGB9E5 (the
-/// shared-exponent format, four bytes a texel, little-endian), red fastest, then green,
+/// shared-exponent format, four bytes per texel, little-endian), red fastest, then green,
 /// then blue, as Bevy's `tony_mc_mapface.ktx2` holds them uncompressed.
 pub fn load_tonemap_lut(bytes: [u8]) -> Result<Texture, String> {
     let n = TONEMAP_LUT_SIZE as usize;
@@ -180,8 +183,9 @@ struct CompositeLocs {
     gain: i32,
 }
 
-/// Post-processing for a lit scene: draw the scene between [PostProcess::begin] and
-/// [PostProcess::end], then put it on the screen with [PostProcess::draw].
+/// Post-processing for a lit scene: bloom, color grading, FXAA and multisampling. Draw the scene
+/// between [PostProcess::begin] and [PostProcess::end], then draw the result on the screen with
+/// [PostProcess::draw].
 ///
 /// ```no_run
 /// # use core::math3d::Mat4;
@@ -200,11 +204,11 @@ struct CompositeLocs {
 /// # }
 /// ```
 ///
-/// The scene's texture holds half floats, so light past white keeps its brightness for the
-/// bloom and the tone map; where the GPU cannot draw into them (WebGL 2 without the extension
-/// `EXT_color_buffer_float`), it holds bytes and the light is clamped at white.
+/// The scene's texture uses half floats, so light brighter than white keeps its value for the
+/// bloom and the tone map. Where the GPU cannot render to half floats (WebGL 2 without the
+/// extension `EXT_color_buffer_float`), the texture uses bytes and the light is clamped at white.
 pub struct PostProcess {
-    /// What it does to the scene; change it at any time.
+    /// The settings of the effects. They can change at any time.
     pub settings: PostSettings,
     scene: Option<gl::Target>,
     multisampled: Option<gl::Target>,
@@ -331,8 +335,8 @@ impl PostProcess {
         if self.multisampled.is_some() { self.samples } else { 1 }
     }
 
-    /// Gives it the table [Tonemap::TonyMcMapface] looks colours up in ([load_tonemap_lut]);
-    /// it is not freed with the post-processing. Without one, that tone map is AgX.
+    /// Sets the lookup table for [Tonemap::TonyMcMapface] ([load_tonemap_lut]). Without one, that
+    /// tone map falls back to AgX. The caller keeps the table and frees it.
     pub fn set_tonemap_lut(&mut self, lut: Texture) {
         self.tonemap_lut = Some(lut);
     }
@@ -343,7 +347,7 @@ impl PostProcess {
         (self.width, self.height)
     }
 
-    /// Whether the scene's texture holds light past white (half floats) or only up to it.
+    /// Returns whether the scene's texture holds light past white (half floats) or only up to it.
     pub fn is_hdr(&self) -> bool {
         self.format.is_float()
     }
@@ -354,8 +358,8 @@ impl PostProcess {
         Viewport { x: 0, y: 0, width: self.width, height: self.height }
     }
 
-    /// The scene's colour texture, after [PostProcess::end]: light as it is, before the bloom
-    /// and the tone map.
+    /// Returns the scene's color texture after [PostProcess::end]. It holds linear light, before
+    /// the bloom and the tone map.
     pub fn scene_texture(&self) -> Option<Texture> {
         match self.scene {
             Some(t) => Some(t.color[0]),
@@ -383,8 +387,8 @@ impl PostProcess {
         }
     }
 
-    /// Stops drawing the scene, puts `renderer` back as it was, and runs the bloom and the
-    /// grade, leaving the picture for [PostProcess::draw].
+    /// Ends drawing the scene, restores the output setting of `renderer`, and runs the bloom. With
+    /// FXAA, it also runs the color grading. [PostProcess::draw] then draws the result.
     pub fn end(&mut self, renderer: &mut Renderer) {
         renderer.set_output_linear(self.linear_before);
         self.exposure = renderer.exposure;
@@ -440,7 +444,7 @@ impl PostProcess {
         }
     }
 
-    /// Draws the picture over `viewport` of what is drawn into (the window, in its pixels),
+    /// Draws the image over `viewport` of what is drawn into (the window, in its pixels),
     /// after [PostProcess::end].
     pub fn draw(&self, viewport: Viewport) {
         let Some(scene) = self.scene else { return };
@@ -520,8 +524,8 @@ impl PostProcess {
         }
     }
 
-    /// The texture the composite reads the glow from; with no bloom, any texture, as the
-    /// sampler must point at one.
+    /// Returns the texture that the composite shader reads the bloom from. Without bloom it
+    /// returns the scene's texture, because the sampler must have a texture bound.
     fn bloom_texture(&self, levels: usize) -> Texture {
         if levels > 0 { self.bloom[0].color[0] } else { self.scene.unwrap().color[0] }
     }
@@ -592,8 +596,9 @@ impl PostProcess {
     }
 }
 
-/// Draws all of `source` over all of `target` through `shader`, with the empty vertex array
-/// bound; with `mix`, mixed into what `target` holds by the alpha the shader writes.
+/// Draws all of `source` over all of `target` through `shader`, with the empty vertex array bound.
+/// With `mix`, the result is blended with the contents of `target` by the alpha that the shader
+/// writes.
 fn pass(shader: Program, source: Texture, target: gl::Target, mix: bool) {
     target.bind();
     gl::set_viewport(0, 0, target.width, target.height);

@@ -309,3 +309,60 @@ fn the_order_of_a_map_follows_the_seed_of_the_run() {
     let orders: std::collections::BTreeSet<String> = (0..4).map(|_| run(None)).collect();
     assert!(orders.len() > 1, "{orders:?}");
 }
+
+/// Bounds a float range cannot be drawn from are a panic that names them, as for integers.
+#[test]
+fn a_float_range_refuses_bounds_it_cannot_use() {
+    let programs = [
+        ("r.range_f64(5.0, 1.0)", "`Rng::range_f64` needs finite bounds with `low <= high`, got 5.0..1.0"),
+        ("r.range_f64(0.0, f64::INFINITY)", "`Rng::range_f64` needs finite bounds with `low <= high`, got 0.0..inf"),
+        ("r.range_f32(0.0, f32::INFINITY)", "`Rng::range_f32` needs finite bounds with `low <= high`, got 0.0..inf"),
+        ("r.range_f32(f32::NAN, 1.0)", "`Rng::range_f32` needs finite bounds with `low <= high`, got NaN..1.0"),
+    ];
+    for (call, message) in programs {
+        let out = run(&format!(
+            "use core::rand::Rng;\nfn main() {{\n    let mut r = Rng::new(1);\n    println(\"{{}}\", {call});\n}}\n"
+        ));
+        assert_contains(&out.stderr, message);
+        assert_ne!(out.code, 0);
+    }
+}
+
+/// A program whose standard output cannot be written does not end as if all went well: it
+/// can ask, and a status of 0 becomes 1 with a line on standard error.
+#[cfg(unix)]
+#[test]
+fn output_that_cannot_be_written_is_a_failure() {
+    use std::process::{Command, Stdio};
+    let ws = common::Workspace::single(
+        r#"
+use core::process;
+
+fn main(args: Vec<String>) {
+    let mut i = 0;
+    while i < 3000 {
+        println("line {}", i);
+        i += 1;
+    }
+    eprintln("failed: {}", core::stdout_failed());
+    if args.len() > 1 {
+        process::exit(args[1].as_str().parse_int().unwrap() as i32);
+    }
+}
+"#,
+    );
+    let result = ws.engine().build();
+    let exe = result.output.clone().unwrap_or_else(|| panic!("{}", common::render(&ws.root, &result)));
+    // a descriptor opened for reading: every write to it fails
+    let closed = || Stdio::from(std::fs::File::open(&exe).unwrap());
+    let run = |args: &[&str], stdout: Stdio| {
+        let out = Command::new(&exe).args(args).stdout(stdout).env("EBE_LEAKS", "0").output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let said = "failed: true\nebe: could not write to standard output\n".to_string();
+    assert_eq!(run(&[], closed()), (Some(1), said.clone()));
+    assert_eq!(run(&["0"], closed()), (Some(1), said));
+    // the program's own failure status stays
+    assert_eq!(run(&["3"], closed()), (Some(3), "failed: true\n".to_string()));
+    assert_eq!(run(&[], Stdio::piped()), (Some(0), "failed: false\n".to_string()));
+}

@@ -1,6 +1,6 @@
 /**
- * Curated showcase of real-world programs, WebGPU renders, and multi-domain examples
- * built in Ebe (the vendor packages' `examples/` and the top-level `examples/`).
+ * The programs on the showcase page: renders, browser demos and examples, all taken from the
+ * vendor packages' `examples/` directories and the top-level `examples/`.
  */
 import sponzaImg from '../assets/showcase/sponza_high_taa.png';
 import galleryImg from '../assets/showcase/gallery_high_taa.png';
@@ -8,17 +8,17 @@ import hallImg from '../assets/showcase/hall_high_taa.png';
 import type { ImageMetadata } from 'astro';
 
 export type ShowcaseCategory =
-  | 'Games & 3D'
-  | 'Networking & P2P'
-  | 'GUI & Tools'
-  | 'AI & Scripting'
+  | 'Games and 3D'
+  | 'Networking'
+  | 'GUI and tools'
+  | 'Agents and scripting'
   | 'Systems';
 
 export const SHOWCASE_CATEGORIES: ShowcaseCategory[] = [
-  'Games & 3D',
-  'Networking & P2P',
-  'GUI & Tools',
-  'AI & Scripting',
+  'Games and 3D',
+  'Networking',
+  'GUI and tools',
+  'Agents and scripting',
   'Systems',
 ];
 
@@ -61,36 +61,39 @@ export interface WasmDemoItem {
 export const WASM_DEMOS: WasmDemoItem[] = [
   {
     id: 'sled',
-    title: 'Alpine Sled Race',
-    subtitle: 'vendor/engine3d/examples/sled · engine3d + Box3D + raylib',
+    title: 'Sled race',
+    subtitle: 'vendor/engine3d/examples/sled: engine3d, Box3D and raylib',
     description:
-      'Race sleds down an alpine mountain slope with 3D cascaded shadows, instanced trees, and Box3D rigid-body physics—compiled straight from Ebe to WebAssembly via --target wasm32-emscripten.',
-    controls: 'Click canvas to focus · A/D or Arrows steer · W/Up push · S/Space brake · R respawn',
-    sizeLabel: '2.8 MB WASM',
+      'A sled race down a mountain slope, with cascaded shadows, instanced trees and Box3D physics. It is built for the browser with --target wasm32-emscripten.',
+    controls: 'Click the canvas first. A and D or the arrow keys steer, W or Up pushes, S or Space brakes, R respawns.',
+    // prose-allow: units
+    sizeLabel: '2.8 MB of WebAssembly',
     examplePath: 'vendor/engine3d/examples/sled',
     demoPath: '/demos/sled/',
     tags: ['3D Game', 'Box3D Physics', 'wasm32-emscripten'],
   },
   {
     id: 'physics',
-    title: 'Box3D Rigid-Body Sandbox',
-    subtitle: 'vendor/box3d_raylib/examples/physics · Box3D + raylib',
+    title: 'Box3D physics sandbox',
+    subtitle: 'vendor/box3d_raylib/examples/physics: Box3D and raylib',
     description:
-      'Interactive 3D rigid-body physics stack compiled from Ebe and Box3D’s C source via [native], running live in your browser’s WebGL canvas.',
-    controls: 'Click to throw sphere · Space to orbit · Tab for debug · R to reset',
-    sizeLabel: '2.4 MB WASM',
+      'A stack of rigid bodies to knock over. Box3D’s C sources are compiled through [native] together with the Ebe code, and the result draws with WebGL.',
+    controls: 'Click to throw a sphere. Space orbits the camera, Tab shows debug drawing, R resets.',
+    // prose-allow: units
+    sizeLabel: '2.4 MB of WebAssembly',
     examplePath: 'vendor/box3d_raylib/examples/physics',
     demoPath: '/demos/physics/',
     tags: ['Physics', 'C Interop', 'wasm32-emscripten'],
   },
   {
     id: 'hud',
-    title: 'Interactive Game HUD',
-    subtitle: 'vendor/gamekit/examples/hud · 2D layout & widgets',
+    title: 'Game HUD',
+    subtitle: 'vendor/gamekit/examples/hud: 2D layout and widgets',
     description:
-      'Responsive in-game UI and HUD widgets rendered in WebAssembly—proving Ebe compiles interactive desktop & web graphics from one codebase.',
-    controls: 'Click canvas to focus · Press Tab for the interactive menu',
-    sizeLabel: '1.0 MB WASM',
+      'In-game menus and HUD widgets from gamekit. The same code builds for the desktop and the browser.',
+    controls: 'Click the canvas first. Tab opens the menu.',
+    // prose-allow: units
+    sizeLabel: '1.0 MB of WebAssembly',
     examplePath: 'vendor/gamekit/examples/hud',
     demoPath: '/demos/hud/',
     tags: ['2D UI', 'Widgets', 'wasm32-emscripten'],
@@ -100,41 +103,41 @@ export const WASM_DEMOS: WasmDemoItem[] = [
 export const VISUAL_SHOWCASE: VisualShowcaseItem[] = [
   {
     id: 'sponza',
-    title: 'Sponza Palace — PBR & TAA',
-    subtitle: 'ebegine-showcase · WebGPU High Tier',
+    title: 'Sponza with PBR and TAA',
+    subtitle: 'ebegine showcase, high quality tier',
     description:
-      'Clustered lighting, cascaded directional shadows, metallic/roughness PBR materials, screen-space reflections, and temporal anti-aliasing — rendered by ebegine, written in Ebe on WebGPU and SDL 3.',
+      'Clustered lighting, cascaded shadow maps, physically based materials, screen-space reflections and temporal anti-aliasing (TAA). ebegine is written in Ebe and draws with WebGPU in an SDL3 window.',
     image: sponzaImg,
-    alt: 'Sponza Palace rendered in Ebe using ebegine WebGPU with PBR materials, reflections, and TAA',
+    alt: 'The Sponza atrium rendered by ebegine with physically based materials, reflections and TAA',
     examplePath: 'vendor/ebegine/examples/showcase',
     command: 'cd vendor/ebegine && ebe run --example showcase --release -- --scene assets/fetched/Sponza/Sponza.gltf --taa',
-    tags: ['WebGPU', 'PBR', 'TAA', 'Clustered Lights'],
+    tags: ['WebGPU', 'PBR', 'TAA', 'Clustered lighting'],
     packages: ['ebegine', 'wgpu', 'sdl3'],
   },
   {
     id: 'gallery',
-    title: 'glTF Material Gallery',
-    subtitle: 'ebegine-showcase --gallery',
+    title: 'glTF material gallery',
+    subtitle: 'ebegine showcase with --gallery',
     description:
-      'Physical material pipeline supporting clear coat, sheen, anisotropy, transmissive glass, soft shadows, and area lights — running the same code on desktop GPUs and browser WebGPU.',
+      'The glTF material extensions: clear coat, sheen, anisotropy and transmission, with soft shadows and area lights. The same code runs on desktop GPUs and on WebGPU in the browser.',
     image: galleryImg,
-    alt: 'glTF material gallery showing clear coat, sheen, transmissive glass, and metallic spheres rendered in Ebe',
+    alt: 'Spheres with clear coat, sheen, glass and metal materials rendered by ebegine',
     examplePath: 'vendor/ebegine/examples/showcase',
     command: 'cd vendor/ebegine && ebe run --example showcase --release -- --gallery assets/fetched --taa',
-    tags: ['glTF 2.0', 'Glass & Sheen', 'WGSL', 'Soft Shadows'],
+    tags: ['glTF 2.0', 'Transmission', 'WGSL', 'Soft shadows'],
     packages: ['ebegine', 'gltf', 'wgpu'],
   },
   {
     id: 'hall',
-    title: 'Real-Time Lighting & GPU Culling Hall',
-    subtitle: 'ebegine-showcase · Frame Graph & ImGui',
+    title: 'Lighting and culling test hall',
+    subtitle: 'ebegine showcase with a Dear ImGui panel',
     description:
-      'Interactive test hall with live ImGui toggles for GPU indirect culling, occlusion culling, bounce light probes, bloom, depth of field, motion blur, and per-pass GPU timings.',
+      'A test scene with switches for GPU-driven culling, occlusion culling, light probes for indirect light, bloom, depth of field and motion blur. The panel shows the GPU time of each render pass.',
     image: hallImg,
-    alt: '3D lighting test hall rendered in Ebe with volumetric lighting, shadows, and reflections',
+    alt: 'A hall rendered by ebegine with volumetric light, shadows and reflections',
     examplePath: 'vendor/ebegine/examples/showcase',
     command: 'cd vendor/ebegine && ebe run --example showcase --release',
-    tags: ['Frame Graph', 'GPU Culling', 'Dear ImGui', 'Bloom'],
+    tags: ['Render graph', 'GPU culling', 'Dear ImGui', 'Bloom'],
     packages: ['ebegine', 'ebegine_imgui', 'imgui'],
   },
 ];
@@ -143,9 +146,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'ebegine-sled',
     name: 'ebegine-sled',
-    category: 'Games & 3D',
+    category: 'Games and 3D',
     summary:
-      '3D alpine sled race built on ebegine (WebGPU + SDL 3) and Box3D rigid-body physics, targeting both native desktops and browsers.',
+      'The sled race on ebegine, with Box3D physics. It runs on the desktop and in the browser.',
     command: 'cd vendor/ebegine && ebe run --example sled --release',
     examplePath: 'vendor/ebegine/examples/sled',
     packages: ['ebegine', 'box3d', 'ebegine_box3d'],
@@ -154,9 +157,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'ebegine-cloth',
     name: 'ebegine-cloth',
-    category: 'Games & 3D',
+    category: 'Games and 3D',
     summary:
-      'Real-time simulated cloth interacting with wind and colliders on top of ebegine’s lit 3D renderer.',
+      'Cloth simulated each frame, blown by wind and pushed by colliders, drawn by ebegine.',
     command: 'cd vendor/ebegine_cloth && ebe run --example cloth --release',
     examplePath: 'vendor/ebegine_cloth/examples/cloth',
     packages: ['ebegine', 'ebegine_cloth'],
@@ -165,9 +168,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'netcode-world',
     name: 'netcode-world',
-    category: 'Networking & P2P',
+    category: 'Networking',
     summary:
-      'Authoritative Bevy-style ECS world replicated over UDP/netcode with client prediction, interpolation, and typed messages.',
+      'A server-authoritative entity component system (ECS) world replicated to clients over UDP, with client-side prediction, interpolation and typed messages.',
     command: 'cd vendor/netcode_world && ebe run --example arena',
     examplePath: 'vendor/netcode_world/examples/arena',
     packages: ['world', 'netcode_world'],
@@ -176,9 +179,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'iroh-echo',
     name: 'iroh-echo',
-    category: 'Networking & P2P',
+    category: 'Networking',
     summary:
-      'Peer-to-peer QUIC echo dialled by public key ticket across NATs via vendor/iroh (built directly from Rust source via [native.cargo]).',
+      'A peer-to-peer echo over QUIC that connects by a ticket holding a public key, through NATs. vendor/iroh builds the iroh Rust crate with [native.cargo].',
     command: 'cd vendor/iroh && ebe run --example echo -- accept',
     examplePath: 'vendor/iroh/examples/echo',
     packages: ['iroh', 'iroh/protocol', 'iroh/ticket'],
@@ -187,9 +190,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'mcp-counter',
     name: 'mcp-counter',
-    category: 'AI & Scripting',
+    category: 'Agents and scripting',
     summary:
-      'Model Context Protocol server driven by coding agents over streamable HTTP or stdio, generating JSON Schemas automatically from #[reflect] structs.',
+      'A Model Context Protocol (MCP) server that coding agents call over HTTP or standard input and output. The tool schemas come from #[reflect] structs.',
     command: 'cd vendor/mcp && ebe run --example counter',
     examplePath: 'vendor/mcp/examples/counter',
     packages: ['mcp', 'core/reflect'],
@@ -198,9 +201,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'world-inspector',
     name: 'world-inspector',
-    category: 'GUI & Tools',
+    category: 'GUI and tools',
     summary:
-      'Live entity, component, and resource inspector pairing vendor/world (ECS with change detection) with Dear ImGui.',
+      'An inspector for the entities, components and resources of a vendor/world ECS, drawn with Dear ImGui.',
     command: 'cd vendor/world_imgui && ebe run --example inspector',
     examplePath: 'vendor/world_imgui/examples/inspector',
     packages: ['world', 'world_imgui', 'imgui'],
@@ -209,9 +212,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'ledger',
     name: 'ledger',
-    category: 'GUI & Tools',
+    category: 'GUI and tools',
     summary:
-      'Native desktop application built with vendor/libui — using real AppKit on macOS, GTK 3 on Linux, and Win32 on Windows via C callbacks.',
+      'A desktop app with native controls from vendor/libui: AppKit on macOS, GTK 3 on Linux and Win32 on Windows.',
     command: 'cd vendor/libui && ebe run --example ledger',
     examplePath: 'vendor/libui/examples/ledger',
     packages: ['libui'],
@@ -220,9 +223,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'raven-hello',
     name: 'raven-hello',
-    category: 'GUI & Tools',
+    category: 'GUI and tools',
     summary:
-      'Native window, panels and controls through vendor/raven — AppKit and Metal on macOS, X11/Wayland and Vulkan on Linux, Win32 on Windows, UIKit on iOS, NativeActivity on Android, and WebGL 2 in the browser.',
+      'A window with panels and controls from vendor/raven. It uses AppKit and Metal on macOS, X11 or Wayland and Vulkan on Linux, Win32 on Windows, UIKit on iOS, NativeActivity on Android and WebGL 2 in the browser.',
     command: 'cd vendor/raven && ebe run --example hello',
     examplePath: 'vendor/raven/examples/hello',
     packages: ['raven'],
@@ -231,9 +234,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'sketch',
     name: 'sketch',
-    category: 'GUI & Tools',
+    category: 'GUI and tools',
     summary:
-      'Interactive drawing & media sandbox exercising SDL 3, SDL_image, SDL_ttf, SDL_mixer, and Dear ImGui all compiled from C source.',
+      'A drawing program that uses SDL3, SDL_image, SDL_ttf, SDL_mixer and Dear ImGui, all compiled from their C sources.',
     command: 'cd vendor/imgui_sdl3 && ebe run --example sketch',
     examplePath: 'vendor/imgui_sdl3/examples/sketch',
     packages: ['sdl3', 'sdl3_image', 'sdl3_ttf', 'sdl3_mixer', 'imgui_sdl3'],
@@ -242,9 +245,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'lua-quest',
     name: 'lua-quest',
-    category: 'AI & Scripting',
+    category: 'Agents and scripting',
     summary:
-      'Sandboxed Lua 5.4 runtime embedded directly in Ebe with typed callbacks, handles, and safe error isolation.',
+      'Lua 5.4 embedded in an Ebe program, with typed callbacks and handles. A Lua error is returned as a value and does not crash the host.',
     command: 'cd vendor/lua && ebe run --example quest',
     examplePath: 'vendor/lua/examples/quest',
     packages: ['lua'],
@@ -253,9 +256,9 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
   {
     id: 'yarn-village',
     name: 'yarn-village',
-    category: 'AI & Scripting',
+    category: 'Agents and scripting',
     summary:
-      'Branching game dialogue runner executing compiled Yarn Spinner stories with options, commands, functions, and markup.',
+      'Runs branching dialogue written in Yarn Spinner, with options, commands, functions and markup.',
     command: 'cd vendor/yarn && ebe run --example village',
     examplePath: 'vendor/yarn/examples/village',
     packages: ['yarn'],
@@ -266,7 +269,7 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
     name: 'tracy-demo',
     category: 'Systems',
     summary:
-      'Live frame profiling, zones, and custom telemetry plots streaming to the Tracy profiler GUI over C++ [native] bindings.',
+      'Sends frames, zones and plots to the Tracy profiler while the program runs. Tracy’s C++ client is compiled through [native].',
     command: 'cd vendor/tracy && ebe run --example demo',
     examplePath: 'vendor/tracy/examples/demo',
     packages: ['tracy'],
@@ -277,7 +280,7 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
     name: 'inventory',
     category: 'Systems',
     summary:
-      'Idiomatic multi-package tour covering directory packages, Result with automatic ? error wrapping, Drop, defer, and core collections.',
+      'A program of several packages that shows directory packages, Result with the ? operator, Drop, defer and the core collections.',
     command: 'cd examples/inventory && ebe run',
     examplePath: 'examples/inventory',
     packages: ['core', 'core/io'],

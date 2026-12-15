@@ -11,8 +11,8 @@ everywhere.
 
 ```toml
 [dependencies]
-ebegine = { path = "../../vendor/ebegine" }
-gfx_core = { path = "../../vendor/gfx_core" }
+ebegine = { vendor = true }
+gfx_core = { vendor = true }
 ```
 
 ```rust
@@ -108,7 +108,7 @@ Each directory under `src/` is a package; a game imports the ones it uses.
 | `ebegine::assets` | `Source`: files from directories, zip paks, memory, the page or a phone's app; images, textures (KTX2 too, transcoded to the block format the GPU reads), cube maps, glTF, shaders. |
 | `ebegine::draw2d` | `Draw2d`: one batch of rectangles, gradients, circles, lines, textures, nine-patches, rounded shapes, distance fields and shapes drawn by their distance (with shape programs of a game's own), with blend modes, a scissor, a 2D camera and effects written in WGSL. |
 | `ebegine::text` | `Font`: TrueType text with measuring and wrapping, kerning, fallback fonts and distance-field glyphs for big text; `Span`s of rich text laid out on shared baselines (`lay_out`) and made from tagged text (`markup`). |
-| `ebegine::ui` | `Ui`: an immediate game UI (panels, buttons, text styles, meters, layout, focus by keys and pad), and `Banner`, `Popups`, `Transition`. `Tree`: a retained UI on `ebegine::layout`, with `Paint` per state (normal, hover, press, selected, disabled) fading between them, `Theme`, builders for `button`, `checkbox`, `slider`, `text_input` (`EditStarted`/`EditEnded` for on-screen keyboards), `scroll_view` (wheel, scroll bar, and dragged by a finger or with `set_drag_scroll` by the mouse, gliding on when let go), `list`, `tabs`, `rich_label`; `UiEvent`s, Tab focus and spatial focus by arrows and gamepads (`move_focus`, `navigate`, `turn_page`; the focus looks hovered only while keys or a gamepad use it, `set_focus_shown`), hold to choose (`set_hold`), modal scopes, drag and drop, tooltips, `fade_to`/`slide_to`, `animate` of opacity, offset, scale, turn and the colours of box, text and shadow. Looks: `Paint::with_gradient`, `with_shadow` (`set_shadows(false)` leaves them out on a slow GPU), outlines, shape-program skins, pictures with round corners (`set_image_radius`), nodes that add their light (`set_blend`), a press timed apart from the hover (`set_press_transition`). `accessible()` lists what a screen reader would be told (`Role`, `set_label`); `background`, `text_color`, `shadow_color`, `image_tint` and `paint` read a node's look back. |
+| `ebegine::ui` | `Ui`: an immediate game UI (panels, buttons, text styles, meters, layout, focus by keys and pad), and `Banner`, `Popups`, `Transition`. `Tree`: a retained UI on `ebegine::layout`, with `Paint` per state (normal, hover, press, selected, disabled) fading between them, `Theme`, builders for `button`, `checkbox`, `slider`, `text_input` (`EditStarted`/`EditEnded` for on-screen keyboards), `scroll_view` (wheel, scroll bar, and dragged by a finger or with `set_drag_scroll` by the mouse, gliding on when let go), `list`, `tabs`, `rich_label`; `UiEvent`s, Tab focus and spatial focus by arrows and gamepads (`move_focus`, `navigate`, `turn_page`; the focus looks hovered only while keys or a gamepad use it, `set_focus_shown`), hold to choose (`set_hold`), modal scopes, drag and drop, tooltips, `fade_to`/`slide_to`, `animate` of opacity, offset, scale, turn and the colors of box, text and shadow. Looks: `Paint::with_gradient`, `with_shadow` (`set_shadows(false)` leaves them out on a slow GPU), outlines, shape-program skins, pictures with round corners (`set_image_radius`), nodes that add their light (`set_blend`), a press timed apart from the hover (`set_press_transition`). `accessible()` lists what a screen reader would be told (`Role`, `set_label`); `background`, `text_color`, `shadow_color`, `image_tint` and `paint` read a node's look back. |
 | `ebegine::gizmos` | `Gizmos`: lines and solids for debugging in a 3D pass. |
 | `ebegine::render` | `Renderer`, `Mesh`/`MeshBuilder`, materials and kinds of material written in WGSL, `DrawList`, `FrameGraph`, `Camera`/`OrbitCamera`, `Lighting` (a sun with shadows in slices, point lights and spots with shadows, sky, fog, light from an environment), instances, `QuadBatch`, `Model` (`Model::open` for a `.glb` or `.gltf` file) with skeletons (`model.pose()`, `model.clips()`, `draw_posed`, `draw_bound`), `Emitter`/`Snowfall`/`Particles`. |
 | `ebegine::post` | `Post`: a scene of half floats finished into a picture: tone maps, bloom, grading (and tables of it, `GradingTable`), lens flares (`LensFlare`), tints, vignette, grain, FXAA, sharpening, big pixels. `Smaa`: edges smoothed by their shapes. `Taa`: the frames of a view joined over time, and into a bigger picture (High tier). `Meter`: exposure that follows the light. `Focus`: depth of field, `MotionBlur`: motion blur (High tier). |
@@ -138,10 +138,10 @@ and skinned pins, capsules, drawn as a mesh that changes every frame.
   gives back the textures it drew into; `scene.color` is what `Post` takes. It is where
   the High tier's extra passes go, so a game that uses it gets them without a change. A
   screen split between players calls it once for each, with a `ViewId` of its own.
-* On the High tier, with one sample a texel, `render_view` draws the view after a
+* On the High tier, with one sample per texel, `render_view` draws the view after a
   prepass: the solid things' depth first, with their normals and roughness
   (`scene.normal`) and how far each texel moved since the frame before (`scene.motion`,
-  in parts of the target), then the colours of exactly what is in front. The depth is a
+  in parts of the target), then the colors of exactly what is in front. The depth is a
   float that runs from 1 at the near plane to 0 far away (`scene.reversed`; a shader
   reads which from `view.depth`), which keeps far things in order, and shaders can read
   it. `SceneSettings { prepass: false, .. }` draws the plain way.
@@ -154,7 +154,7 @@ and skinned pins, capsules, drawn as a mesh that changes every frame.
   same again), and `taa.resolve(gpu, encoder, &mut graph, ViewId::MAIN, &scene,
   &TaaSettings::new())` joins it to what it remembers of the frames before and gives the
   light `Post` takes in place of `scene.color`. What is remembered follows the motion of
-  each texel and is pulled back to this frame's colours where it no longer fits them, so
+  each texel and is pulled back to this frame's colors where it no longer fits them, so
   nothing trails behind what moves. `PostSettings { sharpen: 0.5, .. }` gives back the
   crispness joining costs. A view without a prepass (the Baseline tier, several samples
   a texel) comes back from `resolve` as it is, so a game calls it either way.
@@ -167,7 +167,7 @@ and skinned pins, capsules, drawn as a mesh that changes every frame.
 
 ## Good to know
 
-* Colours are `gfx_core::Color` (sRGB bytes); what the GPU layer takes as numbers is
+* Colors are `gfx_core::Color` (sRGB bytes); what the GPU layer takes as numbers is
   linear light (`gpu::linear(color)`). The window's texture is sRGB unless
   `AppDesc::srgb` says otherwise.
 * A material is a kind plus its values. A kind is a WGSL module with
@@ -217,11 +217,11 @@ and skinned pins, capsules, drawn as a mesh that changes every frame.
 * Exposure that follows the light, as a camera's does, on every tier:
   `let exposure = meter.measure(gpu, encoder, &mut graph, ViewId::MAIN, &scene.color,
   &AutoExposure::new(), dt)` each frame, with a `Meter::new(gpu, &mut library)?`, is what
-  to give `PostSettings::exposure`: the scene's middle brightness brought to grey,
+  to give `PostSettings::exposure`: the scene's middle brightness brought to gray,
   followed quickly into the light and slowly into the dark.
 * Depth of field, on the High tier: `focus.blur(gpu, encoder, &mut graph, ViewId::MAIN,
   &light, &scene, &view, &FocusSettings::new(4.0).with_stop(1.4))`, with a
-  `Focus::new(gpu, &mut library)?`, is `light` as through a lens set 4 metres off and open
+  `Focus::new(gpu, &mut library)?`, is `light` as through a lens set 4 meters off and open
   at f/1.4: sharp there, blurred before and behind as that lens would blur it.
 * Motion blur, on the High tier: `smear.blur(gpu, encoder, &mut graph, ViewId::MAIN,
   &light, &scene, &view, &MotionBlurSettings::new())`, with a
@@ -278,7 +278,7 @@ and skinned pins, capsules, drawn as a mesh that changes every frame.
   picture across the middle of its box.
 * See-through things in any order: `SceneSettings { transparency: Transparency::Weighted,
   soft_edges: 0.3, .. }` sums a view's see-through things whatever their order and puts
-  the sums over the picture after (one sample a texel, every tier), and fades them into
+  the sums over the picture after (one sample per texel, every tier), and fades them into
   the solid things just behind them (High, after a prepass). Call
   `renderer.prepare(gpu, &library)` between frames: until it has compiled the shaders
   that sum, the view is drawn sorted. With several samples a texel, materials with holes

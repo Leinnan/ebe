@@ -7,9 +7,9 @@ the client is to see.
 
 ```toml
 [dependencies]
-netcode = { path = "../../vendor/netcode" }
-netcode_world = { path = "../../vendor/netcode_world" }
-world = { path = "../../vendor/world" }
+netcode = { vendor = true }
+netcode_world = { vendor = true }
+world = { vendor = true }
 ```
 
 ## The protocol

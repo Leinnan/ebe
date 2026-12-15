@@ -6,8 +6,8 @@ package, on top of [`vendor/sdl3`](../sdl3).
 
 ```toml
 [dependencies]
-sdl3 = { path = "../../vendor/sdl3" }
-sdl3_mixer = { path = "../../vendor/sdl3_mixer" }
+sdl3 = { vendor = true }
+sdl3_mixer = { vendor = true }
 ```
 
 ```rust
@@ -47,6 +47,6 @@ choices.
 
 The declarations in `src/sys/ffi.ebe` and `src/enums.ebe` are generated from
 `native/api/sdl3_mixer_api.json`, as vendor/sdl3's are (see its `native/README.md`).
-SDL_mixer is under the zlib licence (`native/SDL_mixer/LICENSE.txt`). Of the decoders it
+SDL_mixer is under the zlib license (`native/SDL_mixer/LICENSE.txt`). Of the decoders it
 bundles, stb_vorbis and dr_mp3/dr_flac are public domain or MIT, and Timidity is under the
 Artistic License (`native/SDL_mixer/src/timidity/COPYING`).

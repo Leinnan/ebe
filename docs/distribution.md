@@ -1,18 +1,22 @@
 # Distribution: nightlies, releases and installs
 
-How Ebe is built for users, what an install holds, and how to make a nightly. Everything a
-release does is in `cargo xtask` (`crates/xtask`), so each step can be run and checked on
-any machine; the GitHub workflows only call it.
+This page describes Ebe's release channels, the install script and what an install
+contains. The second half is for maintainers. It shows how a nightly, a local archive and
+the LLVM toolchain are built.
 
-## Channels
+## Installing Ebe
 
-| Channel | What it is | Where it lives | `ebe --version` |
+### Channels
+
+| Channel | What it is | Where it is published | `ebe --version` |
 |---|---|---|---|
-| nightly | A build of `main`, made by hand | `nightly-YYYY-MM-DD` releases; `nightly` names the latest | `ebe 0.1.0-nightly (3f2c1a9b0d4e 2026-12-05)` |
+| nightly | A build of `main`, started by hand | `nightly-YYYY-MM-DD` releases. The release `nightly` names the latest. | `ebe 0.1.0-nightly (3f2c1a9b0d4e 2026-12-05)` |
 | stable | A tagged version `vX.Y.Z` | `vX.Y.Z` releases (`releases/latest`) | `ebe 0.1.0 (...)` |
 | dev | Built from a checkout (`just install`) | `~/.cargo/bin` | `ebe 0.1.0 (...)` |
 
-The install scripts install the latest nightly unless told otherwise:
+### The install script
+
+By default, the install scripts install the latest nightly:
 
 ```bash
 curl -fsSL https://ebe.mevlyshkin.com/install.sh | sh
@@ -22,22 +26,24 @@ curl -fsSL https://ebe.mevlyshkin.com/install.sh | sh
 irm https://ebe.mevlyshkin.com/install.ps1 | iex
 ```
 
-| Setting | Effect |
-|---|---|
-| `EBE_CHANNEL=stable` | the latest tagged release instead of the latest nightly |
-| `EBE_VERSION=nightly-2026-12-05` | that nightly (or `EBE_VERSION=0.2.0`, that version) |
-| `EBE_HOME=/some/dir` | install there instead of `~/.ebe` |
-| `EBE_DIST_URL=...` | download the archive and `SHA256SUMS` from there (a mirror, or `file://` for a test) |
-| `EBE_REPO=owner/name` | install from another GitHub repository |
-| `EBE_NO_MODIFY_PATH=1` | `install.ps1` leaves the user's `PATH` alone |
+These environment variables change what the scripts do:
 
-Running the script again updates the install in place. `$EBE_HOME/git`, the cache of git
-dependencies, is left alone. There is no `ebe self update`: run the script.
+| Variable | Effect | Default |
+|---|---|---|
+| `EBE_CHANNEL=stable` | Installs the latest tagged release instead of the latest nightly. | `nightly` |
+| `EBE_VERSION=nightly-2026-12-05` | Installs that nightly. `EBE_VERSION=0.2.0` installs that version. | the latest release of the channel |
+| `EBE_HOME=/some/dir` | Installs into that directory. | `~/.ebe` |
+| `EBE_DIST_URL=...` | Downloads the archive and `SHA256SUMS` from there: a mirror, or a `file://` URL for a test. | the GitHub release |
+| `EBE_REPO=owner/name` | Installs from another GitHub repository. | `Leinnan/ebe` |
+| `EBE_NO_MODIFY_PATH=1` | Stops `install.ps1` from changing the user's `PATH`. | `install.ps1` adds Ebe to `PATH` |
 
-## What an install holds
+Run the script again to update an install in place. The update leaves `$EBE_HOME/git`,
+the cache of Git dependencies, alone. There is no `ebe self update` command.
 
-The archive of a platform is the install itself, so an unpacked archive also works where it
-is:
+### What an install contains
+
+The archive for a platform is the install itself, so an unpacked archive also works where
+it is:
 
 ```text
 ~/.ebe/
@@ -52,47 +58,68 @@ is:
   README.md  CHANGELOG.md
 ```
 
-An `ebe` finds the vendor packages, in this order: `EBE_VENDOR` (an absolute path); the
-`vendor/` of the checkout it was built from, for a build from a checkout that still exists;
-`vendor/` next to its `bin/`, when `toolchain.json` is there too. `ebe doctor` says which.
+### How `ebe` finds the vendor packages
 
-The platforms are macOS on arm64 and x86-64 (macOS 11 or newer), Linux on x86-64 and arm64
-(glibc 2.35 or newer, as Ubuntu 22.04) and Windows on x86-64. Ebe programs are still linked
-with the system's C toolchain: `cc` on macOS and Linux, clang and the Visual Studio Build
-Tools on Windows.
+`ebe` looks for the vendor packages in these places, in this order, and uses the first one
+it finds:
 
-## Making a nightly
+1. The directory named by `EBE_VENDOR`, which must be an absolute path.
+2. The `vendor/` directory of the checkout that `ebe` was built from, if `ebe` was built
+   from a checkout and that checkout still exists.
+3. The `vendor/` directory next to `ebe`'s `bin/` directory, if `toolchain.json` is there
+   too.
+
+`ebe doctor` reports which of these it uses.
+
+### Supported platforms
+
+| System | Architectures | Oldest version |
+|---|---|---|
+| macOS | arm64, x86-64 | macOS 11 |
+| Linux | x86-64, arm64 | glibc 2.35, as in Ubuntu 22.04 |
+| Windows | x86-64 | |
+
+Ebe programs are still linked with the system's C toolchain: `cc` on macOS and Linux, and
+clang with the Visual Studio Build Tools on Windows.
+
+## Release process for maintainers
+
+Everything a release does is in `cargo xtask` (`crates/xtask`), so each step can be run
+and checked on any machine. The GitHub workflows only call it.
+
+### Making a nightly
 
 ```bash
 just nightly
 ```
 
-That is `gh workflow run nightly.yml -f ref=main -f publish=true`; the Actions tab does the
-same (Actions > Nightly > Run workflow). It takes the inputs:
+`just nightly` runs `gh workflow run nightly.yml -f ref=main -f publish=true`. The Actions
+tab does the same (Actions > Nightly > Run workflow). The workflow takes these inputs:
 
-- `ref`: the branch, tag or commit to build (`main`).
-- `publish`: publish it, or only build and check it (`true`).
-- `replace`: build today's nightly again when there is one already (`false`; without it a
-  second run on one day fails before building).
+| Input | Meaning | Default |
+|---|---|---|
+| `ref` | The branch, tag or commit to build. | `main` |
+| `publish` | Whether to publish the build. With `false`, the workflow only builds and checks it. | `true` |
+| `replace` | Whether to build today's nightly again when one exists. Without it, a second run on the same day fails before building. | `false` |
 
-The workflow (`.github/workflows/nightly.yml`) builds every platform with `build-dist.yml`,
-which on each runner runs `cargo xtask dist` and installs the result with the install
-script. Then it publishes:
+The workflow (`.github/workflows/nightly.yml`) builds every platform with
+`build-dist.yml`. On each runner, `build-dist.yml` runs `cargo xtask dist` and installs the
+result with the install script. Then the workflow takes these steps:
 
-1. the archives, `SHA256SUMS`, `nightly.json` and build provenance to a new release
-   `nightly-YYYY-MM-DD`, a prerelease that is never marked latest;
-2. moves the tag `nightly` to the commit and uploads `NIGHTLY` (the name of the dated
-   release) and `nightly.json` to the `nightly` release, last, so an installer never mixes
-   two nightlies;
-3. deletes dated nightlies beyond the newest 14.
+1. It publishes the archives, `SHA256SUMS`, `nightly.json` and build provenance to a new
+   release `nightly-YYYY-MM-DD`. This release is a prerelease and is never marked latest.
+2. It moves the tag `nightly` to the commit. It uploads `NIGHTLY` (the name of the dated
+   release) and `nightly.json` to the `nightly` release. This step comes last, so an
+   installer never mixes files from two nightlies.
+3. It deletes the dated nightlies older than the newest 14.
 
-The repository setting "immutable releases" must stay off: the `nightly` release is
-updated in place.
+The repository setting "immutable releases" must stay off, because the workflow updates
+the `nightly` release in place.
 
-A tagged release (`release.yml`, on a tag `vX.Y.Z`) builds the same archives with the stable
-channel.
+A tagged release (`release.yml`, started by a tag `vX.Y.Z`) builds the same archives with
+the stable channel.
 
-## Building an archive locally
+### Building an archive locally
 
 ```bash
 just dist --no-llvm          # Cranelift only, for a quick try
@@ -101,48 +128,71 @@ just dist --llvm-release toolchain-llvm-22.1
 just dist-install            # install it into a scratch EBE_HOME, twice, and check it
 ```
 
-`cargo xtask dist` (`just dist` adds `--channel nightly`) builds `ebe` with the `dist`
-profile and `EBE_DIST=1` (no path of the checkout baked in), stages the layout above in
-`target/xtask/dist/ebe-<target>/`, and checks it before packing:
+`cargo xtask dist` builds `ebe` with the `dist` profile and `EBE_DIST=1`, which keeps the
+path of the checkout out of the binary. `just dist` adds `--channel nightly`. The command
+stages the layout above in `target/xtask/dist/ebe-<target>/` and checks it before packing:
 
-- the shared libraries the executable loads are the system's only (no LLVM, zlib, zstd,
-  libxml2 or C++ runtime), the oldest macOS it starts on is 11.0, the newest glibc symbol
-  it needs is 2.35;
-- the path of the checkout does not occur in it;
-- the staged `ebe`, with `EBE_VENDOR` unset and a scratch `EBE_HOME`, prints its version,
-  builds and runs a new project (with LLVM, also with `--backend llvm`, debug and
-  `--release`), finds its vendor packages (`ebe doctor`), and builds a project with
-  `zstd = { vendor = true }`, which compiles C.
+- The executable loads only the system's shared libraries: no LLVM, zlib, zstd, libxml2 or
+  C++ runtime.
+- The executable starts on macOS 11.0 and later, and needs no glibc symbol newer than 2.35.
+- The path of the checkout does not occur in the executable.
+- The staged `ebe` runs with `EBE_VENDOR` unset and a scratch `EBE_HOME`. It prints its
+  version and builds and runs a new project. With LLVM, it also builds the project with
+  `--backend llvm`, in debug and with `--release`. It finds its vendor packages
+  (`ebe doctor`). It builds a project with `zstd = { vendor = true }`, which compiles C.
 
-It needs `cargo about` for the notices (`cargo install cargo-about --locked --features
-cli`); `--allow-missing-notices` makes an archive without them, for a try only.
-`--skip-smoke` skips the builds. On a Linux newer than Ubuntu 22.04 the binary needs a newer glibc and
-the check fails; `--any-glibc` lets it through, for an archive to try on that machine.
+`cargo xtask dist` needs `cargo about` for the notices
+(`cargo install cargo-about --locked --features cli`). These options relax the checks:
 
-Other commands: `cargo xtask checksums <dir>` (`SHA256SUMS`), `cargo xtask manifest <dir>
---tag <tag>` (`nightly.json`), `cargo xtask inspect <binary>` (what a binary loads),
-`cargo xtask vendor-licenses` (the vendor index), `cargo xtask test-install [dir]`.
+- `--allow-missing-notices` makes an archive without the notices, for a try only.
+- `--skip-smoke` skips the builds of test projects.
+- `--any-glibc` lets the glibc check pass. On a Linux newer than Ubuntu 22.04, the binary
+  needs a newer glibc and the check fails. Use this option for an archive to try on that
+  machine.
 
-## The LLVM toolchain
+Other commands:
 
-A release links LLVM statically, from archives built once per LLVM version by the `LLVM
-toolchain` workflow (`.github/workflows/llvm-toolchain.yml`, run by hand) and kept in the
-release `toolchain-llvm-22.1` (a prerelease, never latest). `cargo xtask llvm build` builds
-one for the machine it runs on: LLVM 22.1.4 from its git tag, the X86, AArch64 and
-WebAssembly targets, static libraries only, without zlib, zstd, libxml2, libedit, libffi,
-terminfo or the DIA SDK, with `llvm-config` and LLVM's licence, for macOS 11 and newer, with
-the DLL C runtime on Windows; on Linux the static C++ runtime (`libstdc++.a`) goes in its
-`lib/`, so that `ebe` does not need the machine's. It needs CMake, Ninja, git and a C++
-compiler (and the Visual Studio developer environment on Windows), and takes from half an
-hour to a few hours.
+| Command | Effect |
+|---|---|
+| `cargo xtask checksums <dir>` | Writes `SHA256SUMS` of the archives in a directory. |
+| `cargo xtask manifest <dir> --tag <tag>` | Writes `nightly.json` of the archives in a directory, after `checksums`. |
+| `cargo xtask inspect <binary>` | Checks which shared libraries a built `ebe` loads and which systems it runs on. |
+| `cargo xtask vendor-licenses` | Writes `LICENSES/VENDOR.md`, the index of the vendor packages' licenses, to standard output. |
+| `cargo xtask test-install [dir]` | Installs the archive in a directory with the install script into a scratch `EBE_HOME` twice (an install, then an update), and checks the result. |
 
-To move to another LLVM: change `VERSION` in `crates/xtask/src/llvm.rs` (and the `llvm-sys`
-version and feature in `crates/ebe-codegen/Cargo.toml` with it), the release name in the
-workflows (`toolchain-llvm-<series>`), run the workflow, then a nightly.
+### The LLVM toolchain
 
-## Licences
+A release links LLVM statically. The static archives are built once per LLVM version by
+the `LLVM toolchain` workflow (`.github/workflows/llvm-toolchain.yml`, started by hand).
+They are kept in the release `toolchain-llvm-22.1`, a prerelease that is never marked
+latest.
 
-Ebe is MIT OR Apache-2.0. `cargo xtask dist` writes `LICENSES/` of every archive and fails
-when it cannot: a Rust crate under a licence not accepted in `packaging/about.toml`, or a
-vendor package with native code and no licence file (packages with only Ebe's own C list
-themselves in `FIRST_PARTY` in `crates/xtask/src/licenses.rs`).
+`cargo xtask llvm build` builds the archives for the machine it runs on. The build has
+these properties:
+
+- It builds LLVM 22.1.4 from its Git tag, with the X86, AArch64 and WebAssembly targets.
+- It makes static libraries only.
+- It leaves out zlib, zstd, libxml2, libedit, libffi, terminfo and the DIA SDK.
+- It includes `llvm-config` and LLVM's license.
+- It targets macOS 11 and newer, and uses the DLL C runtime on Windows.
+- On Linux, it puts the static C++ runtime (`libstdc++.a`) in its `lib/`, so that `ebe`
+  does not need the machine's C++ runtime.
+
+The build needs CMake, Ninja, Git and a C++ compiler, and on Windows the Visual Studio
+developer environment. It takes from half an hour to a few hours.
+
+To move to another LLVM version:
+
+1. Change `VERSION` in `crates/xtask/src/llvm.rs`, and the `llvm-sys` version and feature
+   in `crates/ebe-codegen/Cargo.toml` with it.
+2. Change the release name in the workflows (`toolchain-llvm-<series>`).
+3. Run the `LLVM toolchain` workflow, then a nightly.
+
+### Licenses
+
+Ebe is licensed under MIT OR Apache-2.0. `cargo xtask dist` writes the `LICENSES/`
+directory of every archive. It fails when it cannot, in two cases:
+
+- A Rust crate uses a license that `packaging/about.toml` does not accept.
+- A vendor package has native code and no license file. Packages whose only C code is
+  Ebe's own list themselves in `FIRST_PARTY` in `crates/xtask/src/licenses.rs`.

@@ -11,8 +11,8 @@ component tables with their sizes and bytes, groups, observers and pending chang
 
 ```toml
 [dependencies]
-world = { path = "../../vendor/world" }
-world_imgui = { path = "../../vendor/world_imgui" }
+world = { vendor = true }
+world_imgui = { vendor = true }
 ```
 
 ```rust

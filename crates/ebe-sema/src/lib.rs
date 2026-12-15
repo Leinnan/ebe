@@ -9,6 +9,8 @@ pub mod hir;
 pub mod ide;
 mod infer;
 pub mod item_tree;
+pub mod layout;
+pub mod schema_check;
 pub mod scope;
 pub use ebe_target as target;
 pub mod traits;

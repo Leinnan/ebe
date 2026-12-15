@@ -1,6 +1,17 @@
-//! What a test can ask of the test runner. A test that takes a `&mut Test` can report
-//! failures without stopping, run subtests, clean up after itself, get a scratch directory
-//! and compare what it made with a file of the expected result.
+//! The interface between a test and the test runner of `ebe test`.
+//!
+//! A test is a function marked `#[test]` that takes no argument or a `&mut` [Test], and
+//! returns `()` or a `Result`. It fails when it panics or returns an `Err`. Tests sit next
+//! to the code they check, or in the `_test.ebe` files of its package, and `ebe test` builds
+//! and runs them.
+//!
+//! Start with these:
+//!
+//! * [Test::error] reports a failure and goes on. [Test::fatal] reports one and ends the test.
+//! * [Test::run] runs a subtest, which is reported separately and can be chosen by name.
+//! * [Test::cleanup] registers code to run when the test ends.
+//! * [Test::temp_dir] returns a scratch directory that is removed when the test ends.
+//! * [Test::golden] compares a result with a file that holds the expected result.
 //!
 //! ```
 //! use core::testing::Test;
@@ -19,18 +30,15 @@
 //! }
 //! ```
 //!
-//! A test runs in a process of its own, and a panic ends that process: when a subtest
-//! panics, or calls `fatal` or `skip`, the test ends there, with the subtests after it not
-//! run.
+//! The reporting methods take a [Message], which is a `str` or a `String`.
 //!
-//! A test is a function marked `#[test]` that takes nothing or a `&mut` [Test], and returns
-//! `()` or a `Result`; it fails when it panics or returns an `Err`. Tests sit next to the
-//! code they check or in the `_test.ebe` files of its package, and `ebe test` builds and
-//! runs them. The reporting methods take a `Message`: a `str` or a `String`.
+//! Each test runs in its own process, and a panic ends that process. So when a subtest
+//! panics, or calls `fatal` or `skip`, the whole test ends there, and the subtests after it
+//! do not run.
 
 use core::Cell;
 use core::diff_lines;
-use core::{leak_checkpoint, leaks_since, report_leaks_since, threads_running};
+use core::{check_freed_blocks, leak_checkpoint, leaks_since, report_leaks_since, threads_running};
 use core::env;
 use core::fs;
 use core::path::PathBuf;
@@ -60,7 +68,8 @@ pub struct Test {
     /// `package::test`, and `/name` for each level of subtest.
     name: String,
     failed: bool,
-    /// What the subtests to run must contain, level by level (`ebe test parse/empty`).
+    /// The filter for subtest names, one string per level (`ebe test parse/empty`). A subtest runs
+    /// if its name contains the string for its level.
     filter: Vec<String>,
     started: Instant,
 }
@@ -80,6 +89,12 @@ static TEMP_DIRS: Cell<i32> = Cell::new(0);
 #[thread_local]
 static LEAKS_FROM: Cell<usize> = Cell::new(0);
 
+// Whether the test or one of its subtests has recorded a failure. A subtest that skips
+// ends the whole test, and has only its own `Test` at hand, so the failures of the test
+// around it and of the subtests before it are kept here too.
+#[thread_local]
+static FAILED: Cell<bool> = Cell::new(false);
+
 impl Test {
     /// `package::test`, with `/name` for each subtest it is in.
     pub fn name(&self) -> str {
@@ -91,44 +106,53 @@ impl Test {
         self.failed
     }
 
-    /// Report a failure and go on: the test fails when it ends.
+    /// Reports a failure and goes on: the test fails when it ends.
     #[track_caller]
     pub fn error<M: Message>(&mut self, message: M) {
         eprintln("{}: {}", caller_location(), message.text());
         self.failed = true;
+        FAILED.set(true);
     }
 
-    /// Mark the test failed without saying why, and go on.
+    /// Marks the test as failed without a reason, and continues.
     pub fn fail(&mut self) {
         self.failed = true;
+        FAILED.set(true);
     }
 
-    /// Report a failure and end the test here, after its cleanups.
+    /// Reports a failure and ends the test here, after its cleanups.
     #[track_caller]
     pub fn fatal<M: Message>(&mut self, message: M) -> ! {
         eprintln("{}: {}", caller_location(), message.text());
         self.failed = true;
+        FAILED.set(true);
         end(1)
     }
 
-    /// Show a line with the test's output: it is printed when the test fails, or with
+    /// Shows a line with the test's output: it is printed when the test fails, or with
     /// `ebe test --show-output`.
     #[track_caller]
     pub fn log<M: Message>(&self, message: M) {
         println("{}: {}", caller_location(), message.text());
     }
 
-    /// End the test here as skipped, saying why: a test that needs what this machine does
-    /// not have. Its cleanups run.
+    /// Ends the test here as skipped, with the reason, after its cleanups run. Use it when
+    /// a test needs something that this machine does not have. A test that has already
+    /// recorded a failure, its own or a subtest's, also ends here but is reported as
+    /// failed.
     pub fn skip<M: Message>(&mut self, reason: M) -> ! {
         event(format("{{\"event\":\"skip\",\"reason\":{}}}", json_text(reason.text())));
+        if self.failed || FAILED.get() {
+            println("skipped after a failure: {}", reason.text());
+            end(1)
+        }
         LEAKS_FROM.set(0);
         end(0)
     }
 
-    /// Run `body` as a subtest named `name`, which is reported on its own and can be
-    /// chosen by name (`ebe test parses/empty`). A failure in it fails this test too. The
-    /// result is whether the subtest passed; a subtest left out by the filter passes.
+    /// Runs `body` as a subtest named `name`, and returns whether it passed. A subtest is reported
+    /// separately, and you can select it by name (`ebe test parses/empty`). When a subtest fails,
+    /// this test fails too. A subtest that the filter excludes does not run and counts as passed.
     pub fn run(&mut self, name: str, body: |&mut Test| -> ()) -> bool {
         if let Some(wanted) = self.filter.first() {
             if !name.contains(wanted.as_str()) {
@@ -154,12 +178,14 @@ impl Test {
         ));
         if sub.failed {
             self.failed = true;
+            FAILED.set(true);
         }
         !sub.failed
     }
 
-    /// Run `f` when the test (or the subtest it is called in) ends, also when it fails or
-    /// is skipped, but not when it panics. What is added last runs first.
+    /// Registers `f` to run when the test, or the subtest that calls this, ends. It also runs when
+    /// the test fails or is skipped, but not when it panics. The functions run in reverse order of
+    /// registration.
     pub fn cleanup(&mut self, f: || -> ()) {
         let mut all = CLEANUPS.replace(Vec::new());
         if all.is_empty() {
@@ -183,7 +209,7 @@ impl Test {
         dir
     }
 
-    /// Compare `actual` with the file `testdata/<file>` in the directory of the test's
+    /// Compares `actual` with the file `testdata/<file>` in the directory of the test's
     /// package, which holds the result expected. `ebe test --update` writes `actual` to the
     /// file instead, for a result that changed on purpose or a new test.
     #[track_caller]
@@ -230,7 +256,7 @@ fn push_cleanups() {
     CLEANUPS.replace(all);
 }
 
-/// Run the cleanups of the innermost (sub)test that is running, last added first.
+/// Runs the cleanups of the innermost (sub)test that is running, last added first.
 fn run_cleanups() {
     let mut all = CLEANUPS.replace(Vec::new());
     let frame = all.pop();
@@ -242,7 +268,7 @@ fn run_cleanups() {
     }
 }
 
-/// End the test: run every cleanup, innermost first, remove the scratch directories and
+/// Ends the test: run every cleanup, innermost first, remove the scratch directories and
 /// exit with `code`.
 fn end(code: i32) -> ! {
     loop {
@@ -263,10 +289,12 @@ fn end(code: i32) -> ! {
     process::exit(code)
 }
 
-/// Tell the runner about the memory a passing test allocated that nothing refers to any
-/// more, and show where it was allocated. Not while threads it started still run: what
+/// Tells the runner about the memory a passing test allocated that nothing refers to any
+/// more, and shows where it was allocated. Not while threads it started still run: what
 /// is on their stacks is not looked at.
 fn look_for_leaks() {
+    // a write after free ends the run here, with its report, and not with the leaks
+    check_freed_blocks();
     let from = LEAKS_FROM.get();
     if from == 0 || threads_running() > 0 {
         return;
@@ -278,7 +306,7 @@ fn look_for_leaks() {
     }
 }
 
-/// Tell the runner something about the test: a JSON object on a line of the file it
+/// Tells the runner something about the test: a JSON object on a line of the file it
 /// named. The line is written at once, so that it is there even if the test aborts.
 fn event(line: String) {
     if let Some(path) = env::var("EBE_TEST_EVENTS") {
@@ -311,8 +339,8 @@ fn json_text(text: str) -> String {
     out
 }
 
-/// Start a test: the test executable calls this before it runs the test `name`, with its
-/// own arguments, the second of which says which subtests to run.
+/// Starts a test: the test executable calls this before it runs the test `name`, with its
+/// own arguments, the second of which selects the subtests to run.
 fn begin(name: str, argc: i32, argv: **u8) -> Test {
     let args = core::collect_args(argc, argv);
     let filter: Vec<String> = match args.get(2) {
@@ -329,7 +357,7 @@ fn begin(name: str, argc: i32, argv: **u8) -> Test {
     t
 }
 
-/// End a test that returned, with the exit code that says whether it passed.
+/// Ends a test that returned, with the exit code that reports whether it passed.
 fn finish(t: Test) -> i32 {
     if LEAKS_FROM.get() != 0 {
         scrub_stack();
@@ -346,7 +374,7 @@ fn scrub_stack() {
     area[8191] = area[0];
 }
 
-/// End a test that returned a `Result`: an `Err` fails it.
+/// Ends a test that returned a `Result`: an `Err` fails it.
 fn finish_result<E>(t: Test, result: Result<(), E>) -> i32 {
     let mut t = t;
     if let Err(e) = result {

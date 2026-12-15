@@ -1,6 +1,19 @@
-//! Particles of a 2D world as bevy_enoki makes them: effects read from its `.particle.ron`
-//! files unchanged, emitters that spawn and move their particles on the CPU, and the
-//! particles drawn as sprites of a [ebegine::sprite::Scene2d] in a material of their own.
+//! 2D particle effects compatible with bevy_enoki, drawn as sprites of an
+//! [ebegine::sprite::Scene2d].
+//!
+//! Effects are read from bevy_enoki's `.particle.ron` files without changes, and emitters
+//! spawn and move their particles on the CPU.
+//!
+//! Start with these items:
+//!
+//! - [Effect2d]: the settings of an effect. [Effect2d::from_ron] reads a `.particle.ron`
+//!   file.
+//! - [Emitter2d]: spawns, moves and removes the particles of one effect at a position.
+//!   [Emitter2d::update] advances it, and [Emitter2d::draw] adds its particles to a scene.
+//! - [Look2d]: how the particles are drawn: the texture, the material, a tint, and the
+//!   frames of a sprite sheet played over each particle's lifetime.
+//! - [OneShot]: makes an emitter stop after one spawn, and optionally report when its last
+//!   particle has died.
 //!
 //! ```ebe no_run
 //! # use core::fs;
@@ -21,23 +34,42 @@
 //! }
 //! ```
 //!
+//! # How an emitter moves its particles
+//!
 //! An emitter spawns `spawn_amount` particles each time `spawn_rate` seconds have passed
-//! (at most once a frame), within its [EmissionShape] about its position. Each particle
-//! lives `lifetime` seconds and moves in the world on its own: it does not follow the
-//! emitter, unless the effect says `relative_positioning`. Every number of the form
-//! `(value, randomness)` is taken at random between `value * (1 - randomness)` and
-//! `value * (1 + randomness)`; a direction's randomness is a fraction of a whole turn.
+//! (at most once per frame), within its [EmissionShape] around its position. Each particle
+//! lives `lifetime` seconds and moves in world space independently. It does not follow the
+//! emitter unless the effect sets `relative_positioning`. Each number written as `(value,
+//! randomness)` is picked at random between `value * (1 - randomness)` and `value * (1 +
+//! randomness)`. A direction's randomness is a fraction of a full turn.
 //!
-//! Speeds are scaled each step by `1 + progress * (acceleration - damp) * dt`, as enoki
-//! does, where `progress` is the fraction of its life a particle has lived; gravity moves
-//! it `gravity_speed * dt` along `gravity_direction` each step. Its size and colour follow
-//! `scale_curve` and `color_curve` when the effect has them: points of a value at a
-//! fraction of the life, each eased from the point before it by its [EaseFunction].
+//! Each step scales a particle's speed by `1 + progress * (acceleration - damp) * dt`, the
+//! same formula as bevy_enoki. Here `progress` is the fraction of its lifetime that the
+//! particle has lived. Gravity moves it `gravity_speed * dt` along `gravity_direction` each
+//! step. Its size and color follow `scale_curve` and `color_curve` when the effect has
+//! them. These curves are points of a value at a fraction of the lifetime, each eased from
+//! the previous point by its [EaseFunction].
 //!
-//! A particle is drawn as a square sprite as wide as its scale, turned by its rotation,
-//! multiplied by its colour (linear light). A material of the game's own reads how far
-//! through its life a particle is as `in.custom.x` and its whole life in seconds as
-//! `in.custom.y`, which is where enoki's `lifetime_frac` and `lifetime_total` went.
+//! The particle simulation needs no GPU:
+//!
+//! ```ebe
+//! let mut effect = Effect2d::default();
+//! effect.lifetime = (1.0, 0.0);
+//! let mut sparks = Emitter2d::new(effect, 7);
+//! sparks.set_active(false);
+//! sparks.burst(12);
+//! sparks.len()         // => 12
+//! sparks.update(1.5);
+//! sparks.is_empty()    // => true
+//! ```
+//!
+//! # Drawing
+//!
+//! A particle is drawn as a square sprite as wide as its scale, rotated by its rotation and
+//! multiplied by its color (in linear color space). A custom material reads the fraction of
+//! the particle's lifetime that has passed as `in.custom.x` and its whole lifetime in
+//! seconds as `in.custom.y`. These replace bevy_enoki's `lifetime_frac` and
+//! `lifetime_total`.
 
 use core::math3d::{Vec2, Vec4};
 use core::rand::Rng;
@@ -46,21 +78,21 @@ use ebegine::kit::Ease;
 use ebegine::sprite::{MaterialId, Scene2d, Sprite, TextureId};
 use gfx_core::Rect;
 
-/// Where an emitter puts the particles it spawns.
+/// The shape of the area in which an emitter spawns its particles.
 #[copy]
 #[reflect]
 pub enum EmissionShape {
-    /// At the emitter.
+    /// The emitter's position.
     Point,
-    /// Within a circle of this radius about it.
+    /// A circle with this radius around the emitter.
     Circle(f32),
 }
 
-/// A colour in linear light, written as enoki writes Bevy's `LinearRgba`.
+/// A color in linear color space, stored in effect files in the form of Bevy's `LinearRgba`.
 #[copy]
 #[reflect]
 pub struct Rgba {
-    /// Red, from 0 to 1, in linear light.
+    /// Red, from 0 to 1, in linear color space.
     pub red: f32,
     /// Green.
     pub green: f32,
@@ -71,18 +103,18 @@ pub struct Rgba {
 }
 
 impl Rgba {
-    /// The colour as the four numbers sprites hold.
+    /// Returns the color as a vector, the form that sprites use.
     pub fn to_vec4(self) -> Vec4 {
         Vec4::new(self.red, self.green, self.blue, self.alpha)
     }
 
-    /// The colour of four numbers.
+    /// Creates a color from a vector of red, green, blue and alpha.
     pub fn from_vec4(v: Vec4) -> Rgba {
         Rgba { red: v.x, green: v.y, blue: v.z, alpha: v.w }
     }
 }
 
-/// Bevy's names of the easing curves, as its files write them: each stands for an
+/// The easing curves, with the names that Bevy's files use. Each corresponds to an
 /// [ebegine::kit::Ease].
 #[copy]
 #[reflect]
@@ -164,7 +196,7 @@ pub enum EaseFunction {
 }
 
 impl EaseFunction {
-    /// The curve the name stands for.
+    /// Returns the easing curve with this name.
     pub fn ease(self) -> Ease {
         match self {
             EaseFunction::Linear => Ease::Linear,
@@ -208,83 +240,85 @@ impl EaseFunction {
     }
 }
 
-/// A size over a particle's life: points of `(size, fraction of the life, easing from the
-/// point before)`.
+/// A particle's size over its lifetime, as a list of points.
 #[reflect]
 pub struct ScaleCurve {
-    /// The sizes along a particle's life: (size, when from 0 to 1, the easing towards it).
+    /// The points as `(size, fraction of the lifetime, easing from the previous point)`. The
+    /// fraction is from 0 to 1.
     pub points: Vec<(f32, f32, Option<EaseFunction>)>,
 }
 
-/// A colour over a particle's life: points of `(colour, fraction of the life, easing from
-/// the point before)`.
+/// A particle's color over its lifetime, as a list of points.
 #[reflect]
 pub struct ColorCurve {
-    /// The colours along a particle's life: (colour, when from 0 to 1, the easing towards it).
+    /// The points as `(color, fraction of the lifetime, easing from the previous point)`. The
+    /// fraction is from 0 to 1.
     pub points: Vec<(Rgba, f32, Option<EaseFunction>)>,
 }
 
-/// A point that pulls particles towards it, about the emitter.
+/// A point that attracts particles, placed relative to the emitter.
 #[copy]
 #[reflect]
 pub struct Attractor {
-    /// Where it pulls towards, from the emitter.
+    /// The position of the point relative to the emitter.
     pub position: (f32, f32),
-    /// How hard it pulls.
+    /// The strength of the attraction.
     pub strength: f32,
-    /// Nearer than this the pull grows no stronger.
+    /// The distance below which the attraction does not grow further.
     pub min_distance: f32,
 }
 
-/// What an emitter makes: enoki's `Particle2dEffect`, field for field, so its
-/// `.particle.ron` files read unchanged. Numbers written `(value, randomness)` are taken at
-/// random about their value for each particle.
+/// The settings of a particle effect. The fields are the same as those of enoki's
+/// `Particle2dEffect`, so its `.particle.ron` files load without changes. For a setting of the
+/// form `(value, randomness)`, each particle gets a random number around `value`.
 #[reflect]
 pub struct Effect2d {
-    /// Seconds between two spawnings.
+    /// The seconds between two spawns.
     pub spawn_rate: f32,
-    /// Particles a spawning makes.
+    /// The number of particles per spawn.
     pub spawn_amount: u32,
-    /// Where particles start: a point or within a circle.
+    /// The area in which particles start: a point or a circle.
     pub emission_shape: EmissionShape,
-    /// Seconds a particle lives.
+    /// The lifetime of a particle in seconds.
     pub lifetime: (f32, f32),
-    /// Units a second it sets off at.
+    /// The initial speed, in units per second.
     pub linear_speed: Option<(f32, f32)>,
-    /// Speed gained each second, and how much it varies.
+    /// The linear acceleration. It increases the speed by a factor that grows over the particle's
+    /// lifetime. The package overview shows the formula.
     pub linear_acceleration: Option<(f32, f32)>,
-    /// Which way it sets off, before the emitter's turn; the randomness is a fraction of a
-    /// turn.
+    /// The initial direction, before the emitter's rotation is applied. The randomness is a
+    /// fraction of a full turn.
     pub direction: Option<((f32, f32), f32)>,
-    /// Radians a second it turns at.
+    /// The initial angular speed, in radians per second.
     pub angular_speed: Option<(f32, f32)>,
-    /// Turning speed gained each second, and how much it varies.
+    /// The angular acceleration, which changes the angular speed by the same formula as
+    /// `linear_acceleration`.
     pub angular_acceleration: Option<(f32, f32)>,
-    /// How wide it is, without a `scale_curve`.
+    /// The width of a particle, used when there is no `scale_curve`.
     pub scale: Option<(f32, f32)>,
-    /// Its colour, without a `color_curve`; white when there is none.
+    /// The color of a particle, used when there is no `color_curve`. `None` means white.
     pub color: Option<Rgba>,
-    /// Which way gravity pulls, and how much the direction varies.
+    /// The direction of gravity. The randomness is a fraction of a full turn.
     pub gravity_direction: Option<((f32, f32), f32)>,
-    /// How hard gravity pulls, and how much it varies.
+    /// The speed at which gravity moves a particle, in units per second.
     pub gravity_speed: Option<(f32, f32)>,
-    /// How fast speed is lost, and how much it varies.
+    /// The linear damping, which is subtracted from `linear_acceleration`.
     pub linear_damp: Option<(f32, f32)>,
-    /// How fast turning speed is lost, and how much it varies.
+    /// The angular damping, which is subtracted from `angular_acceleration`.
     pub angular_damp: Option<(f32, f32)>,
-    /// Sizes along a particle's life, in place of `scale`.
+    /// The size over the particle's lifetime. It replaces `scale`.
     pub scale_curve: Option<ScaleCurve>,
-    /// Colours along a particle's life, in place of `color`.
+    /// The color over the particle's lifetime. It replaces `color`.
     pub color_curve: Option<ColorCurve>,
-    /// Points particles are pulled towards.
+    /// The points that attract particles.
     pub attractors: Option<Vec<Attractor>>,
-    /// Whether particles move with the emitter.
+    /// Whether living particles move with the emitter. `None` means no.
     pub relative_positioning: Option<bool>,
 }
 
 impl Default for Effect2d {
-    /// enoki's default effect: one particle a tenth of a second rising at 100 units a
-    /// second for a second.
+    /// Returns enoki's default effect. Every 0.1 seconds it spawns one particle, which moves up at
+    /// about 100 units per second and lives for one second.
     fn default() -> Effect2d {
         Effect2d {
             spawn_rate: 0.1,
@@ -346,15 +380,16 @@ impl Clone for Effect2d {
 }
 
 impl Effect2d {
-    /// An effect of a `.particle.ron` file's text, its curves put in order of their points.
+    /// Parses an effect from the text of a `.particle.ron` file and sorts the points of its
+    /// curves.
     pub fn from_ron(text: str) -> Result<Effect2d, ron::Error> {
         let mut effect: Effect2d = ron::from_str(text)?;
         effect.sort_curves();
         Ok(effect)
     }
 
-    /// Puts the points of the curves in order of the fraction of the life they are at, as
-    /// enoki's loader does; an effect changed by hand needs it after its points change.
+    /// Sorts the points of the curves by their fraction of the lifetime, like enoki's loader. Call
+    /// it after changing the points of a curve in code.
     pub fn sort_curves(&mut self) {
         match &mut self.scale_curve {
             Some(curve) => curve.points.as_mut_slice().sort_by_key(|p: &(f32, f32, Option<EaseFunction>)| -> u32 { order_key(p.1) }),
@@ -366,7 +401,7 @@ impl Effect2d {
         }
     }
 
-    /// The effect as `.particle.ron` text, across lines.
+    /// Returns the effect as `.particle.ron` text on several lines.
     pub fn to_ron(&self) -> String {
         match ron::to_string_pretty(self) {
             Ok(text) => text,
@@ -374,8 +409,8 @@ impl Effect2d {
         }
     }
 
-    /// The size a particle has `t` of the way through its life (0 to 1), by the scale
-    /// curve; `None` without one.
+    /// Returns the size from the scale curve at the fraction `t` of a particle's lifetime (0 to
+    /// 1), or `None` when the effect has no scale curve.
     pub fn scale_at(&self, t: f32) -> Option<f32> {
         match &self.scale_curve {
             Some(curve) => {
@@ -409,8 +444,8 @@ impl Effect2d {
         }
     }
 
-    /// The colour a particle has `t` of the way through its life, by the colour curve;
-    /// `None` without one.
+    /// Returns the color from the color curve at the fraction `t` of a particle's lifetime (0 to
+    /// 1), or `None` when the effect has no color curve.
     pub fn color_at(&self, t: f32) -> Option<Vec4> {
         match &self.color_curve {
             Some(curve) => {
@@ -445,8 +480,7 @@ impl Effect2d {
     }
 }
 
-/// A key that sorts fractions as numbers sort: the bits of a float made to order as
-/// unsigned integers do.
+/// Returns a sort key for a fraction: an unsigned integer with the same order as the float.
 fn order_key(value: f32) -> u32 {
     let bits = value.to_bits();
     if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 }
@@ -462,13 +496,13 @@ fn curve_eased_progress(position: f32, left_at: f32, right_at: f32, easing: Opti
     }
 }
 
-/// What a one-shot emitter does after its first spawning.
+/// The behavior of a one-shot emitter after its first spawn.
 #[copy]
 pub enum OneShot {
-    /// Stops spawning and stays, to be started again with [Emitter2d::set_active].
+    /// Stops spawning. [Emitter2d::set_active] starts the emitter again.
     Deactivate,
-    /// Stops spawning and is finished ([Emitter2d::is_finished]) once its last particle
-    /// has died, for its owner to drop.
+    /// Stops spawning, and reports the emitter as finished ([Emitter2d::is_finished]) after its
+    /// last particle has died, so that its owner can remove it.
     Despawn,
 }
 
@@ -479,9 +513,9 @@ struct Particle {
     z: f32,
     rotation: f32,
     scale: f32,
-    /// Seconds it lives.
+    /// The lifetime in seconds.
     duration: f32,
-    /// How much of its life it has lived, from 0 to 1.
+    /// The fraction of the lifetime that has passed, from 0 to 1.
     progress: f32,
     velocity: Vec2,
     angular_velocity: f32,
@@ -494,53 +528,54 @@ struct Particle {
     gravity: Vec2,
 }
 
-/// How an emitter's particles are drawn: which texture, in which material, multiplied by
-/// which colour, and how many frames across and down the texture is, for a sprite sheet
-/// played over each particle's life.
+/// The look of an emitter's particles: the texture, the material, a tint color, and the number of
+/// frames when the texture is a sprite sheet. A sprite sheet is played once over each particle's
+/// lifetime.
 #[copy]
 pub struct Look2d {
-    /// The picture each particle is drawn with.
-    pub texture: TextureId,
-    /// The material that draws it.
-    pub material: MaterialId,
-    /// Multiplies each particle's colour: enoki's `ColorParticle2dMaterial`.
+    /// The color that multiplies each particle's color, like enoki's `ColorParticle2dMaterial`.
     pub tint: Vec4,
-    /// How many frames the picture has across, for a sheet.
+    /// The texture of each particle.
+    pub texture: TextureId,
+    /// The material of the particles.
+    pub material: MaterialId,
+    /// The number of columns of a sprite sheet, or 1 for a single image.
     pub frames_across: u32,
-    /// How many frames it has down.
+    /// The number of rows of a sprite sheet, or 1 for a single image.
     pub frames_down: u32,
 }
 
 impl Look2d {
-    /// Squares of the particles' colours, in the scene's plain material: `texture` is the
-    /// scene's [Scene2d::white].
+    /// Creates a look that draws squares in the particles' colors with the scene's plain material.
+    /// Pass the scene's [Scene2d::white] as `texture`.
     pub fn plain(texture: TextureId) -> Look2d {
         Look2d { texture, material: MaterialId::plain(), tint: Vec4::new(1.0, 1.0, 1.0, 1.0), frames_across: 1, frames_down: 1 }
     }
 
-    /// A texture multiplied by the particles' colours: enoki's
+    /// Creates a look that draws a texture multiplied by the particles' colors, like enoki's
     /// `SpriteParticle2dMaterial::from_texture`.
     pub fn sprite(texture: TextureId) -> Look2d {
         Look2d::plain(texture)
     }
 
-    /// A sprite sheet of `across` by `down` frames played once over each particle's life,
-    /// from the sheet's bottom left frame along its rows upwards, as enoki plays it.
+    /// Creates a look that plays a sprite sheet of `across` columns and `down` rows once over each
+    /// particle's lifetime. Like in enoki, the frames go from left to right in each row, starting
+    /// with the bottom row.
     pub fn sheet(texture: TextureId, across: u32, down: u32) -> Look2d {
         Look2d { frames_across: if across > 0 { across } else { 1 }, frames_down: if down > 0 { down } else { 1 }, ..Look2d::plain(texture) }
     }
 
-    /// The same look in a material of the game's own.
+    /// Returns the look with another material.
     pub fn in_material(self, material: MaterialId) -> Look2d {
         Look2d { material, ..self }
     }
 
-    /// The same look multiplied by a colour in linear light.
+    /// Returns the look with the tint `tint`, in linear color space.
     pub fn tinted(self, tint: Vec4) -> Look2d {
         Look2d { tint, ..self }
     }
 
-    /// The part of the texture a particle `t` of the way through its life shows.
+    /// Returns the region of the texture to show at the fraction `t` of a particle's lifetime.
     pub fn frame_uv(self, t: f32) -> Rect {
         let across = self.frames_across as f32;
         let down = self.frames_down as f32;
@@ -554,9 +589,9 @@ impl Look2d {
     }
 }
 
-/// Something that spawns particles of an [Effect2d] and moves them: enoki's
-/// `ParticleSpawner` with its state and store. It has its own copy of the effect, which a
-/// game may change as it runs ([Emitter2d::effect_mut]).
+/// An emitter, which spawns and moves the particles of an [Effect2d]. It corresponds to enoki's
+/// `ParticleSpawner` with its state and store. It has its own copy of the effect, which a game can
+/// change while the emitter runs ([Emitter2d::effect_mut]).
 pub struct Emitter2d {
     effect: Effect2d,
     particles: Vec<Particle>,
@@ -567,112 +602,114 @@ pub struct Emitter2d {
     active: bool,
     one_shot: Option<OneShot>,
     max_particles: usize,
-    /// Seconds since the last spawning.
+    /// The seconds since the last spawn.
     elapsed: f32,
     previous: Option<Vec2>,
 }
 
 impl Emitter2d {
-    /// An emitter of the effect at the origin, spawning, its randomness from `seed`.
+    /// Creates an active emitter of the effect at the origin. `seed` initializes its random number
+    /// generator.
     pub fn new(effect: Effect2d, seed: u64) -> Emitter2d {
         Emitter2d { effect, particles: Vec::new(), rng: Rng::new(seed), position: Vec2::new(0.0, 0.0), z: 0.0, rotation: 0.0, active: true, one_shot: None, max_particles: 0xffff_ffff, elapsed: 0.0, previous: None }
     }
 
-    /// The same emitter at `position` in the world.
+    /// Returns the emitter at `position` in the world.
     pub fn at(self, position: Vec2) -> Emitter2d {
         Emitter2d { position, ..self }
     }
 
-    /// The same emitter giving its particles depth `z` in the scene.
+    /// Returns the emitter with its particles drawn at depth `z` in the scene.
     pub fn at_z(self, z: f32) -> Emitter2d {
         Emitter2d { z, ..self }
     }
 
-    /// The same emitter turned by `rotation` radians, which turns the way its particles
-    /// set off and their own turn.
+    /// Returns the emitter rotated by `rotation` radians. The rotation applies to the initial
+    /// direction of the particles and to their own rotation.
     pub fn turned(self, rotation: f32) -> Emitter2d {
         Emitter2d { rotation, ..self }
     }
 
-    /// The same emitter stopping after its first spawning.
+    /// Returns the emitter set to stop after its first spawn.
     pub fn once(self, one_shot: OneShot) -> Emitter2d {
         Emitter2d { one_shot: Some(one_shot), ..self }
     }
 
-    /// The same emitter spawning no more than `max` particles alive at once.
+    /// Returns the emitter with a limit of `max` living particles.
     pub fn at_most(self, max: usize) -> Emitter2d {
         Emitter2d { max_particles: max, ..self }
     }
 
-    /// The effect the emitter makes.
+    /// Returns the emitter's effect.
     pub fn effect(&self) -> &Effect2d {
         &self.effect
     }
 
-    /// The effect, to change as the emitter runs: a spawn rate raised while a boss winds
-    /// up, an emission radius that grows.
+    /// Returns a mutable reference to the emitter's effect, to change it while the emitter runs.
+    /// For example, a game can raise the spawn rate while a boss prepares an attack.
     pub fn effect_mut(&mut self) -> &mut Effect2d {
         &mut self.effect
     }
 
-    /// Puts another effect in place of its own, keeping the particles alive.
+    /// Replaces the emitter's effect. Living particles are kept.
     pub fn set_effect(&mut self, effect: Effect2d) {
         self.effect = effect;
     }
 
-    /// Where it is in the world.
+    /// Returns the emitter's position in the world.
     pub fn position(&self) -> Vec2 {
         self.position
     }
 
-    /// Moves it; particles already spawned stay where they are, unless the effect says
+    /// Moves the emitter. Living particles stay where they are, unless the effect sets
     /// `relative_positioning`.
     pub fn set_position(&mut self, position: Vec2) {
         self.position = position;
     }
 
-    /// The depth its particles are drawn at.
+    /// Returns the depth at which new particles are drawn.
     pub fn z(&self) -> f32 {
         self.z
     }
 
-    /// Draws the particles it spawns from now on at another depth.
+    /// Sets the depth at which particles spawned from now on are drawn.
     pub fn set_z(&mut self, z: f32) {
         self.z = z;
     }
 
-    /// Turns it.
+    /// Sets the emitter's rotation in radians.
     pub fn set_rotation(&mut self, rotation: f32) {
         self.rotation = rotation;
     }
 
-    /// Whether it spawns.
+    /// Returns whether the emitter spawns particles.
     pub fn is_active(&self) -> bool {
         self.active
     }
 
-    /// Starts or stops spawning; particles alive live on.
+    /// Starts or stops spawning. Living particles are not affected.
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
     }
 
-    /// Makes it stop after its next spawning, or never.
+    /// Sets whether the emitter stops after its next spawn and how it behaves then. `None` makes
+    /// it spawn repeatedly.
     pub fn set_one_shot(&mut self, one_shot: Option<OneShot>) {
         self.one_shot = one_shot;
     }
 
-    /// How many particles are alive.
+    /// Returns the number of living particles.
     pub fn len(&self) -> usize {
         self.particles.len()
     }
 
-    /// Whether no particle is alive.
+    /// Returns whether the emitter has no living particles.
     pub fn is_empty(&self) -> bool {
         self.particles.len() == 0
     }
 
-    /// Whether a one-shot emitter marked [OneShot::Despawn] has spawned and its particles
-    /// have all died: enoki despawns it then.
+    /// Returns whether an emitter with [OneShot::Despawn] has spawned and all its particles have
+    /// died. Enoki despawns the emitter at this point.
     pub fn is_finished(&self) -> bool {
         match self.one_shot {
             Some(OneShot::Despawn) => !self.active && self.particles.len() == 0,
@@ -680,32 +717,32 @@ impl Emitter2d {
         }
     }
 
-    /// Kills every particle.
+    /// Removes every particle.
     pub fn clear(&mut self) {
         self.particles.clear();
     }
 
-    /// Where the particle `index` is.
+    /// Returns the position of the particle at `index`.
     pub fn particle_position(&self, index: usize) -> Vec2 {
         self.particles[index].position
     }
 
-    /// How far through its life the particle `index` is, from 0 to 1.
+    /// Returns the fraction of its lifetime that the particle at `index` has lived, from 0 to 1.
     pub fn particle_progress(&self, index: usize) -> f32 {
         self.particles[index].progress
     }
 
-    /// The size of the particle `index`.
+    /// Returns the size of the particle at `index`.
     pub fn particle_scale(&self, index: usize) -> f32 {
         self.particles[index].scale
     }
 
-    /// The colour of the particle `index`, in linear light.
+    /// Returns the color of the particle at `index`, in linear color space.
     pub fn particle_color(&self, index: usize) -> Vec4 {
         self.particles[index].color
     }
 
-    /// Spawns `count` particles now, whether it is active or not.
+    /// Spawns `count` particles now, even when the emitter is not active.
     pub fn burst(&mut self, count: u32) {
         let mut i = 0;
         while i < count {
@@ -714,8 +751,8 @@ impl Emitter2d {
         }
     }
 
-    /// Lets `dt` seconds pass: spawns when the spawn rate's time has come, moves every
-    /// particle and lets those whose lives are over die.
+    /// Advances the emitter by `dt` seconds: spawns particles when they are due, moves every
+    /// particle, and removes those whose lifetime is over.
     pub fn update(&mut self, dt: f32) {
         // the repeating timer of enoki's spawner: at most one spawning a frame
         let rate = self.effect.spawn_rate;
@@ -752,7 +789,7 @@ impl Emitter2d {
         self.step(dt, shift);
     }
 
-    /// Moves the particles by `dt` seconds, as enoki's scalar update does.
+    /// Moves the particles by `dt` seconds, like enoki's scalar update.
     fn step(&mut self, dt: f32, shift: Vec2) {
         let n = self.particles.len();
         let mut i = 0;
@@ -802,7 +839,8 @@ impl Emitter2d {
         }
     }
 
-    /// A number about `value`: `value * (1 + r)` for `r` at random within the randomness.
+    /// Returns a random number around `value`: `value * (1 + r)`, with `r` between minus and plus
+    /// the randomness.
     fn vary(&mut self, value: Option<(f32, f32)>) -> f32 {
         match value {
             Some((base, randomness)) => {
@@ -813,7 +851,8 @@ impl Emitter2d {
         }
     }
 
-    /// A direction turned at random by up to half of `randomness` of a turn either way.
+    /// Rotates a direction by a random angle of up to half of `randomness` of a full turn either
+    /// way.
     fn vary_direction(&mut self, value: Option<((f32, f32), f32)>) -> Vec2 {
         match value {
             Some(((x, y), randomness)) => {
@@ -828,7 +867,7 @@ impl Emitter2d {
         }
     }
 
-    /// Spawns one particle, as enoki's `create_particle` does.
+    /// Spawns one particle, like enoki's `create_particle`.
     fn spawn(&mut self) {
         let turn = Vec2::new(self.rotation.cos(), self.rotation.sin());
         let direction = turn.rotate(self.vary_direction(self.effect.direction));
@@ -874,9 +913,11 @@ impl Emitter2d {
         });
     }
 
-    /// Adds each particle to the scene's frame as a square sprite of `look`: as wide as its
-    /// scale, turned by its rotation, its colour times the look's tint, how far through its
-    /// life it is and its whole life in `custom.x` and `custom.y`.
+    /// Adds each particle to the scene's current frame as a square sprite with `look`.
+    ///
+    /// The sprite is as wide as the particle's scale and has the particle's rotation. Its color is
+    /// the particle's color multiplied by the look's tint. `custom.x` is the fraction of the
+    /// lifetime that has passed, and `custom.y` is the whole lifetime in seconds.
     pub fn draw(&self, scene: &mut Scene2d, look: Look2d) {
         for p in self.particles.iter() {
             let color = Vec4::new(p.color.x * look.tint.x, p.color.y * look.tint.y, p.color.z * look.tint.z, p.color.w * look.tint.w);

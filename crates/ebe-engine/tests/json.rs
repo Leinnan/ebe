@@ -25,7 +25,7 @@ fn main() -> Result<(), AppError> {
     );
     assert_eq!(out.code, 1);
     assert_eq!(out.stdout, "");
-    assert!(out.stderr.contains("Json(the number does not fit in a `u16` at byte 9)"), "{}", out.stderr);
+    assert!(out.stderr.contains("Json(the number does not fit in a `u16` at line 1, column 10)"), "{}", out.stderr);
 }
 
 #[test]

@@ -1,33 +1,66 @@
-//! RON, Rusty Object Notation, for any type marked `#[reflect]`, written and read through its
-//! description. Files written by Rust's `ron` crate for `serde` types read unchanged into
-//! Ebe types with the same fields, and what is written here reads back there.
+//! Reads and writes RON (Rusty Object Notation) for any type marked `#[reflect]`.
 //!
-//! A struct is `(name: value, ..)`, optionally with its name in front: `Point(x: 1.0, y: 2.0)`.
-//! A tuple and an array are `(a, b)`; a `Vec` is `[a, b]`; a `Map` is `{key: value}` with keys
-//! of any type. An `Option` is `None` or `Some(value)`. An enum variant is its name, followed
-//! by its fields as a tuple or a struct: `Empty`, `Circle(1.5)`, `Rect(w: 2.0, h: 3.0)`. Text
-//! is `"quoted"` with Rust's escapes, or raw as `r#"..."#`; a `char` is `'c'`. Numbers may
-//! have a sign (`+` too), `_` between digits, an exponent, and integers a `0x`, `0o` or `0b`
-//! prefix; floats may be `inf`, `-inf` and `NaN`. Comments (`//` and `/* */`) and trailing
-//! commas are allowed anywhere.
+//! Files written by Rust's `ron` crate for `serde` types read unchanged into Ebe types with
+//! the same fields, and text written here reads back in Rust.
 //!
-//! Attributes say how a field or variant appears in the text:
+//! Start with these:
 //!
-//! * `#[ron(rename = "other")]` on a field or a variant gives it another name.
-//! * `#[ron(skip)]` on a field leaves it out of the text; reading gives it its default, or
-//!   its type's `Default::default()` when it has no other.
-//! * `#[default]` on a field gives a missing field its type's `Default::default()`, and
-//!   `#[default(1.5)]` (or `#[default("text")]`) the value that RON text is. On a struct it
-//!   takes every missing field from the struct's own `Default`. A missing `Option` field is
-//!   `None`; any other missing field is an error. Fields the type does not have are skipped.
+//! * [from_str] reads a value from RON text.
+//! * [to_string] writes a value compactly, and [to_string_pretty] writes it across lines.
+//! * [read], [write] and [write_pretty] do the same for a value known only by its
+//!   [core::reflect::TypeInfo]. [read_into] changes a value that already exists.
+//! * [Error] reports the line and column where reading stopped.
 //!
-//! [to_string] writes a value compactly and [to_string_pretty] across lines, four spaces to a
-//! level, the way `ron::ser::to_string_pretty` does; [from_str] reads one. [write],
-//! [write_pretty] and [read] do the same for a value known only by its
-//! [core::reflect::TypeInfo], and [read_into] changes a value that is already there. A failure
-//! is an [Error] that says at which line and column reading stopped. Struct names are not
-//! written. Pointers and functions cannot be written, and a `str`, a slice or a reference
-//! cannot be read, having nothing to borrow from.
+//! ```
+//! use core::ron;
+//!
+//! #[reflect]
+//! struct Window { title: String, size: (u32, u32), tags: Vec<String> }
+//!
+//! let window: Window = ron::from_str("(title: \"Main\", size: (800, 600), tags: [\"tool\"])")?;
+//! window.size                       // => (800, 600)
+//! println("{}", ron::to_string_pretty(&window)?);
+//! // Output:
+//! // (
+//! //     title: "Main",
+//! //     size: (800, 600),
+//! //     tags: [
+//! //         "tool",
+//! //     ],
+//! // )
+//! ```
+//!
+//! ## Syntax
+//!
+//! * A struct is `(name: value, ..)`, optionally with its name in front:
+//!   `Point(x: 1.0, y: 2.0)`. Writing leaves struct names out.
+//! * A tuple and an array are `(a, b)`. A `Vec` is `[a, b]`. A `Map` is `{key: value}`, with
+//!   keys of any type.
+//! * An `Option` is `None` or `Some(value)`.
+//! * An enum variant is its name, followed by its fields as a tuple or a struct: `Empty`,
+//!   `Circle(1.5)`, `Rect(w: 2.0, h: 3.0)`.
+//! * Text is `"quoted"` with Rust's escapes, or raw as `r#"..."#`. A `char` is `'c'`.
+//! * Numbers may have a sign (`+` too), `_` between digits and an exponent. Integers may have
+//!   a `0x`, `0o` or `0b` prefix. Floats may be `inf`, `-inf` and `NaN`.
+//! * Comments (`//` and `/* */`) and trailing commas are allowed anywhere.
+//!
+//! [to_string_pretty] indents four spaces per level, as `ron::ser::to_string_pretty` does.
+//!
+//! ## Attributes
+//!
+//! * `#[ron(rename = "other")]` on a field or a variant uses another name in the text.
+//! * `#[ron(skip)]` on a field leaves it out of the text. Reading sets it to its default, or
+//!   to its type's `Default::default()` when it has no `#[default]`.
+//! * `#[default]` on a field sets a missing field to its type's `Default::default()`.
+//!   `#[default(1.5)]` or `#[default("text")]` sets it to the argument, read as RON text.
+//!   `#[default]` on a struct takes every missing field from the struct's `Default`
+//!   implementation.
+//!
+//! A missing `Option` field is `None`, and any other missing field is an error. Reading
+//! skips fields that the type does not have.
+//!
+//! Pointers and functions cannot be written. A `str`, a slice or a reference cannot be read,
+//! because the text read has no place for it to borrow from.
 
 use core::{char_from, fmt_float, fmt_float32};
 use core::reflect;
@@ -35,7 +68,7 @@ use core::reflect::{Attr, Builder, Field, Kind, Mut, Ref, TypeInfo, Value, Varia
 
 /// Why a value could not be written, or a text could not be read.
 pub struct Error {
-    /// What went wrong, in words.
+    /// A description of the failure, for a person to read.
     pub message: String,
     /// The line where reading stopped, from 1. Zero for a value that cannot be written.
     pub line: usize,
@@ -103,9 +136,9 @@ pub fn to_string<T>(value: &T) -> Result<String, Error> {
     Ok(out)
 }
 
-/// The value as RON text across lines: each field of a struct and each element of a list or
-/// a map on a line of its own, indented four spaces a level, with a comma after it. Tuples
-/// stay on one line.
+/// Returns the value as RON text with line breaks. Each field of a struct and each element of a
+/// list or a map is on a separate line, indented by four spaces per level and followed by a comma.
+/// Tuples stay on one line.
 ///
 /// ```
 /// use core::ron;
@@ -123,12 +156,12 @@ pub fn to_string_pretty<T>(value: &T) -> Result<String, Error> {
     Ok(out)
 }
 
-/// Append the value as compact RON text. An error leaves the original text intact.
+/// Appends the value as compact RON text. An error leaves the original text intact.
 pub fn write(value: Ref, out: &mut String) -> Result<(), Error> {
     write_with(value, out, false)
 }
 
-/// Append the value as RON text across lines, as [to_string_pretty] writes it. An error
+/// Appends the value as RON text across lines, as [to_string_pretty] writes it. An error
 /// leaves the original text intact.
 pub fn write_pretty(value: Ref, out: &mut String) -> Result<(), Error> {
     write_with(value, out, true)
@@ -249,13 +282,13 @@ fn write_tuple(value: Ref, out: &mut String, pretty: bool, level: usize, depth: 
 fn write_list(value: Ref, out: &mut String, pretty: bool, level: usize, depth: usize) -> Result<(), Error> {
     out.push_byte(b'[');
     let mut i = 0;
-    while i < value.len() {
+    for item in value.elements() {
         if pretty {
             new_line(out, level + 1);
         } else if i > 0 {
             out.push_byte(b',');
         }
-        write_value(value.at(i), out, pretty, level + 1, depth)?;
+        write_value(item, out, pretty, level + 1, depth)?;
         if pretty {
             out.push_byte(b',');
         }
@@ -358,7 +391,7 @@ fn write_value(value: Ref, out: &mut String, pretty: bool, level: usize, depth: 
         },
         Kind::List | Kind::Slice => write_list(value, out, pretty, level, next)?,
         Kind::Map => write_map(value, out, pretty, level, next)?,
-        Kind::Ref => write_value(value.deref(), out, pretty, level, next)?,
+        Kind::Ref | Kind::Box => write_value(value.deref(), out, pretty, level, next)?,
         Kind::Pointer | Kind::Opaque => {
             return fail_write(format("a `{}` cannot be written as RON", value.info().name));
         }
@@ -469,7 +502,7 @@ impl Parser {
         unchecked { str_from_raw(self.bytes.ptr().add(start), end - start) }
     }
 
-    /// Skip blanks and comments. Block comments nest, as in Rust.
+    /// Skips blanks and comments. Block comments nest, as in Rust.
     fn skip_space(&mut self) {
         loop {
             let b = self.peek();
@@ -503,8 +536,8 @@ impl Parser {
         }
     }
 
-    /// What comes next, for an error message: a word, a number or a character in backticks,
-    /// "a string", or "the end of the text".
+    /// Returns a description of the next token for an error message: a word, a number or a
+    /// character in backticks, "a string", or "the end of the text".
     fn found(&mut self) -> String {
         self.skip_space();
         if self.pos >= self.bytes.len() {
@@ -529,7 +562,7 @@ impl Parser {
         format("`{}`", self.text(start, end))
     }
 
-    /// Skip blanks, then take `byte` if it is next.
+    /// Skips blanks, then takes `byte` if it is next.
     fn eat(&mut self, byte: u8) -> bool {
         self.skip_space();
         if self.pos < self.bytes.len() && self.bytes[self.pos] == byte {
@@ -540,7 +573,7 @@ impl Parser {
         }
     }
 
-    /// Take `byte`, which `what` names in the error when it is not next.
+    /// Takes `byte`, which `what` names in the error when it is not next.
     fn expect(&mut self, byte: u8, what: str) -> Result<(), Error> {
         if self.eat(byte) {
             return Ok(());
@@ -549,7 +582,7 @@ impl Parser {
         self.fail(format("expected {}, found {}", what, found))
     }
 
-    /// Skip blanks, then take a name if one is next: `field`, `Variant`, or `r#name`.
+    /// Skips blanks, then takes a name if one is next: `field`, `Variant`, or `r#name`.
     fn ident(&mut self) -> Option<str> {
         self.skip_space();
         let b = self.peek();
@@ -570,7 +603,7 @@ impl Parser {
         Some(self.text(start, self.pos))
     }
 
-    /// Skip blanks, then take the name `word` if it is next.
+    /// Skips blanks, then takes the name `word` if it is next.
     fn word(&mut self, word: str) -> bool {
         let start = self.pos;
         match self.ident() {
@@ -692,7 +725,8 @@ impl Parser {
         }
     }
 
-    /// `r"text"` or `r#"text with "quotes""#`, whose text is taken as it is.
+    /// Parses a raw string, `r"text"` or `r#"text with "quotes""#`, in which no character is an
+    /// escape.
     fn raw_string(&mut self) -> Result<String, Error> {
         let open = self.pos;
         self.pos += 1;
@@ -933,7 +967,7 @@ impl Parser {
         Ok(())
     }
 
-    /// Read past a value nobody asked for: that of a field the type does not have.
+    /// Reads past a value nobody asked for: that of a field the type does not have.
     fn skip_value(&mut self) -> Result<(), Error> {
         self.enter()?;
         self.skip_space();
@@ -970,7 +1004,7 @@ impl Parser {
         Ok(())
     }
 
-    /// Read past `(..)`, `[..]` or `{..}`: values, each perhaps after a name or a key and `:`.
+    /// Reads past `(..)`, `[..]` or `{..}`: values, each perhaps after a name or a key and `:`.
     fn skip_group(&mut self) -> Result<(), Error> {
         let open = self.peek();
         let close = if open == b'(' {
@@ -1033,7 +1067,7 @@ impl Parser {
         }
     }
 
-    /// Give the fields the text left out what their attributes or their type say. `owner`
+    /// Gives the fields the text left out what their attributes or their type specify. `owner`
     /// is the struct or the enum the fields belong to, `name` its name in messages; `at` is
     /// where it starts in the text.
     fn fill_missing(&self, builder: &mut Builder, owner: &TypeInfo, name: str, at: usize) -> Result<(), Error> {
@@ -1089,9 +1123,10 @@ impl Parser {
         Ok(())
     }
 
-    /// The fields of a struct or of a variant, after the `(` and up to and including the `)`,
-    /// each into the field of `builder` that has its name. Fields the type does not have are
-    /// skipped; those the text does not mention are filled by [Parser::fill_missing].
+    /// Parses the fields of a struct or a variant, after the `(` and up to and including the `)`.
+    /// Each value goes into the field of `builder` with the same name. Fields that the type does
+    /// not have are skipped. [Parser::fill_missing] fills the fields that the text does not
+    /// contain.
     fn members(&mut self, builder: &mut Builder, owner: &TypeInfo, name: str, at: usize) -> Result<(), Error> {
         loop {
             if self.eat(b')') {
@@ -1332,6 +1367,10 @@ impl Parser {
                 }
                 map
             }
+            Kind::Box => {
+                let inner = self.value(info.args[0])?;
+                self.built(Value::boxed(info, inner), at)?
+            }
             Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
                 let why = "it borrows from, or points at, something else";
                 return self.fail(format("a `{}` cannot be read from RON: {}", info.name, why));
@@ -1364,7 +1403,7 @@ impl Parser {
     }
 }
 
-/// Read a value of the described type from RON text.
+/// Reads a value of the described type from RON text.
 pub fn read(text: str, info: &TypeInfo) -> Result<Value, Error> {
     let mut parser = Parser::new(text);
     parser.start()?;
@@ -1373,14 +1412,18 @@ pub fn read(text: str, info: &TypeInfo) -> Result<Value, Error> {
     Ok(value)
 }
 
-/// Read RON text into a value that is already there, changing only what the text mentions.
+/// Reads RON text into an existing value, and changes only what the text mentions.
 ///
-/// The fields in the text go into the fields of the same names, into a struct field by
-/// field, so a field the text leaves out keeps what it holds and one the value does not have
-/// is skipped. Anything else is read whole and replaces what was there. A field whose value
-/// does not fit (its type changed, say) is left as it was; what is returned says which, as
-/// `field: why` (`window.width: expected a whole number, found a string at line 3, column
-/// 12`). Text that is not RON, or does not fit the value at all, is an error.
+/// The fields in the text are stored in the fields of the same names, and a struct inside a
+/// struct is updated field by field. Fields that the text leaves out keep their values, and
+/// fields that the value does not have are skipped. Any other value is read whole and
+/// replaces the old one.
+///
+/// A field whose value does not fit is left unchanged. The returned list names each such
+/// field with the reason, as in
+/// `window.width: expected a whole number, found a string at line 3, column 12`. Text that
+/// is not RON, or that does not fit the value at all, is an error and leaves the value
+/// unchanged, because the text is checked to its end before anything changes.
 ///
 /// ```
 /// use core::ron;
@@ -1395,6 +1438,11 @@ pub fn read(text: str, info: &TypeInfo) -> Result<Value, Error> {
 /// assert(skipped.len() == 1);
 /// ```
 pub fn read_into(text: str, target: Mut) -> Result<Vec<String>, Error> {
+    // the whole text first, so that text cut short does not leave half of it applied
+    let mut check = Parser::new(text);
+    check.start()?;
+    check.skip_value()?;
+    check.end()?;
     let mut parser = Parser::new(text);
     let mut skipped = Vec::new();
     parser.start()?;
@@ -1404,7 +1452,7 @@ pub fn read_into(text: str, target: Mut) -> Result<Vec<String>, Error> {
 }
 
 impl Parser {
-    /// Read the next value into `target`: a struct field by field, anything else whole.
+    /// Reads the next value into `target`: a struct field by field, anything else whole.
     /// `path` names `target` in what is skipped.
     fn into(&mut self, target: Mut, path: str, skipped: &mut Vec<String>) -> Result<(), Error> {
         self.skip_space();
@@ -1478,7 +1526,7 @@ impl Parser {
     }
 }
 
-/// Read a `T` from RON text.
+/// Reads a `T` from RON text.
 ///
 /// ```
 /// use core::ron;

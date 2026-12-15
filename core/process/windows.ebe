@@ -86,9 +86,10 @@ fn inheritable(handle: isize) -> Result<Fd, Error> {
     Ok(Fd::from_handle(copy))
 }
 
-/// `arg` as the C library splits it back out of a command line: in quotes when it has a space,
-/// a tab or a quote in it or is empty, with each quote and the backslashes before a quote or
-/// before the closing quote doubled up.
+/// Appends `arg` to a command line so that the C library of the started program parses it back
+/// unchanged. An argument that is empty or contains a space, a tab, a newline or a quote is put in
+/// quotes. Inside the quotes, each quote is escaped with a backslash, and backslashes directly
+/// before a quote or before the closing quote are doubled.
 #[cfg(os = "windows")]
 fn quote_arg(arg: str, out: &mut String) {
     let bytes = arg.bytes();
@@ -139,9 +140,9 @@ fn is_batch(program: str) -> bool {
     lower.as_str().ends_with(".bat") || lower.as_str().ends_with(".cmd")
 }
 
-/// An argument for a batch file: plain text, in quotes when it has a space or a tab. What
-/// `cmd.exe` would take as something else, a variable, an escape or a second command, is
-/// refused.
+/// Appends an argument for a batch file, in quotes when it is empty or contains a space or a tab.
+/// Fails with `ErrorKind::InvalidInput` if the argument contains a character with a special meaning
+/// in `cmd.exe`, which could expand a variable, escape a character or start a second command.
 #[cfg(os = "windows")]
 fn batch_arg(arg: str, out: &mut String) -> Result<(), Error> {
     for c in ["\"", "%", "!", "^", "&", "|", "<", ">", "\r", "\n"] {
@@ -208,8 +209,10 @@ impl Command {
         out
     }
 
-    /// Where the program is: its path when it has a separator in it, or the first match in
-    /// `PATH`, with the extensions of `PATHEXT` tried after the name as it is.
+    /// Returns the path of the program. A name that contains a separator is used as a path, with
+    /// `.exe` added if the name has no extension and only that file exists. Any other name is
+    /// searched for in `PATH`. A name with an extension is tried unchanged first, and then every
+    /// name is tried with each extension of `PATHEXT`.
     fn resolve(&self) -> Result<String, Error> {
         if self.program.is_empty() {
             return Err(Error::new(ErrorKind::InvalidInput, "an empty program name"));
@@ -506,7 +509,7 @@ fn make_pipe() -> Result<(Fd, Fd), Error> {
     Ok((Fd::from_handle(read), Fd::from_handle(write)))
 }
 
-/// Read a child's stream to its end, on a thread of its own.
+/// Reads a child's stream to its end. Runs on a separate thread for each stream.
 #[cfg(os = "windows")]
 fn read_all<R: Read>(stream: R) -> Result<Vec<u8>, Error> {
     let mut stream = stream;
@@ -515,9 +518,9 @@ fn read_all<R: Read>(stream: R) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Read a child's standard output and error to their ends, each on a thread of its own so
-/// that neither fills up and holds the child, and wait for it. A pipe cannot be waited on
-/// together with others on Windows.
+/// Reads a child's standard output and error to their ends and waits for the child. Each stream is
+/// read on a separate thread, so that a full pipe does not block the child. Windows cannot wait on
+/// several pipes at once.
 #[cfg(os = "windows")]
 fn collect(child: Child, deadline: Option<Instant>, command: &Command) -> Result<Output, Error> {
     let mut child = child;
@@ -618,7 +621,7 @@ impl Child {
         Ok(Some(self.exit_status()?))
     }
 
-    /// End the program at once. A program that already ended is not an error.
+    /// Ends the program at once. A program that already ended is not an error.
     pub fn kill(&mut self) -> Result<(), Error> {
         self.signal(Signal::Kill)
     }
@@ -686,8 +689,9 @@ pub fn parent_id() -> i32 {
     0
 }
 
-/// End the process `pid`. Windows can only end a process, not signal it: `Kill` and `Term`
-/// end it at once; any other signal, and a process group, are `ErrorKind::Unsupported`.
+/// Ends the process `pid`. Windows can end a process but cannot send it a signal, so `Kill` and
+/// `Term` both end it immediately. Fails with `ErrorKind::Unsupported` for any other signal and for
+/// a process group.
 #[cfg(os = "windows")]
 pub fn kill(pid: i32, signal: Signal) -> Result<(), Error> {
     if pid <= 0 || (signal != Signal::Kill && signal != Signal::Term) {

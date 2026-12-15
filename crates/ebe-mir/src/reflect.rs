@@ -25,24 +25,42 @@ pub struct ReflectLang {
     ops: DefId,
     kind: DefId,
     variant_kind: DefId,
-    vec: Option<DefId>,
     string: Option<DefId>,
-    map: Option<DefId>,
     option: Option<DefId>,
     default: Option<DefId>,
     op_drop: DefId,
     op_clone: DefId,
     op_fmt: DefId,
-    op_list_new: DefId,
-    op_list_len: DefId,
-    op_list_data: DefId,
-    op_list_push: DefId,
-    op_map_new: DefId,
-    op_map_len: DefId,
-    op_map_entries: DefId,
-    op_map_get: DefId,
-    op_map_insert: DefId,
     op_default: DefId,
+    op_box_new: DefId,
+    boxed: Option<DefId>,
+    lists: Vec<ListLang>,
+    maps: Vec<MapLang>,
+}
+
+/// A type of the core library that is described as a list, and the functions of
+/// `core::reflect` that reach into it.
+#[derive(Debug, Clone)]
+struct ListLang {
+    ty: Option<DefId>,
+    new: DefId,
+    len: DefId,
+    /// The first element, for a list whose elements lie side by side.
+    data: Option<DefId>,
+    /// Every element, for one whose elements do not.
+    items: Option<DefId>,
+    push: DefId,
+}
+
+/// A type of the core library that is described as a map.
+#[derive(Debug, Clone)]
+struct MapLang {
+    ty: Option<DefId>,
+    new: DefId,
+    len: DefId,
+    entries: DefId,
+    get: DefId,
+    insert: DefId,
 }
 
 impl ReflectLang {
@@ -53,6 +71,27 @@ impl ReflectLang {
         let f = |name: &str| {
             env.reflect_fn(name).ok_or_else(|| format!("the core library is missing `reflect::{name}`"))
         };
+        // the functions of one kind of list are named alike: `op_deque_new`, `op_deque_len`, ..
+        let list = |name: &str, prefix: &str, side_by_side: bool| -> Result<ListLang, String> {
+            Ok(ListLang {
+                ty: env.core_type(name),
+                new: f(&format!("op_{prefix}_new"))?,
+                len: f(&format!("op_{prefix}_len"))?,
+                data: if side_by_side { Some(f(&format!("op_{prefix}_data"))?) } else { None },
+                items: if side_by_side { None } else { Some(f(&format!("op_{prefix}_items"))?) },
+                push: f(&format!("op_{prefix}_push"))?,
+            })
+        };
+        let map = |name: &str, prefix: &str| -> Result<MapLang, String> {
+            Ok(MapLang {
+                ty: env.core_type(name),
+                new: f(&format!("op_{prefix}_new"))?,
+                len: f(&format!("op_{prefix}_len"))?,
+                entries: f(&format!("op_{prefix}_entries"))?,
+                get: f(&format!("op_{prefix}_get"))?,
+                insert: f(&format!("op_{prefix}_insert"))?,
+            })
+        };
         Ok(ReflectLang {
             type_info: ty("TypeInfo")?,
             field: ty("Field")?,
@@ -62,24 +101,23 @@ impl ReflectLang {
             ops: ty("Ops")?,
             kind: ty("Kind")?,
             variant_kind: ty("VariantKind")?,
-            vec: env.core_type("Vec"),
             string: env.core_type("String"),
-            map: env.core_type("Map"),
             option: env.core_type("Option"),
             default: env.core_type("Default"),
             op_drop: f("op_drop")?,
             op_clone: f("op_clone")?,
             op_fmt: f("op_fmt")?,
-            op_list_new: f("op_list_new")?,
-            op_list_len: f("op_list_len")?,
-            op_list_data: f("op_list_data")?,
-            op_list_push: f("op_list_push")?,
-            op_map_new: f("op_map_new")?,
-            op_map_len: f("op_map_len")?,
-            op_map_entries: f("op_map_entries")?,
-            op_map_get: f("op_map_get")?,
-            op_map_insert: f("op_map_insert")?,
             op_default: f("op_default")?,
+            op_box_new: f("op_box_new")?,
+            boxed: env.core_type("Box"),
+            lists: vec![
+                list("Vec", "list", true)?,
+                list("Deque", "deque", false)?,
+                list("Heap", "heap", false)?,
+                list("Set", "set", false)?,
+                list("SortedSet", "sorted_set", true)?,
+            ],
+            maps: vec![map("Map", "map")?, map("SortedMap", "sorted_map")?],
         })
     }
 }
@@ -88,6 +126,8 @@ impl ReflectLang {
 pub fn references(value: &ConstValue, out: &mut Vec<Instance>) {
     match value {
         ConstValue::TypeInfo(ty) => out.push(Instance::TypeInfo(ty.clone())),
+        ConstValue::SchemaInfo(ty) => out.push(Instance::SchemaInfo(ty.clone())),
+        ConstValue::ApiInfo(id) => out.push(Instance::ApiInfo(*id)),
         ConstValue::FnAddr(inst) => out.push(inst.clone()),
         ConstValue::Slice(values) | ConstValue::Struct(values) | ConstValue::Variant(_, values) => {
             values.iter().for_each(|v| references(v, out))
@@ -259,12 +299,18 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
             let is = |known: Option<DefId>| known == Some(*id);
             if env.closure_sig(ty).is_some() {
                 plain("Opaque", Vec::new())
-            } else if is(lang.vec) {
+            } else if lang.lists.iter().any(|l| is(l.ty)) {
                 plain("List", targs.clone())
             } else if is(lang.string) {
                 plain("String", Vec::new())
-            } else if is(lang.map) {
+            } else if lang.maps.iter().any(|m| is(m.ty)) {
                 plain("Map", targs.clone())
+            } else if is(lang.boxed) {
+                // what a box of a `dyn` value holds has no description of its own
+                match targs.first() {
+                    Some(Ty::Dyn(_)) | None => plain("Opaque", Vec::new()),
+                    Some(_) => plain("Box", targs.clone()),
+                }
             } else {
                 let shape = match &adt.kind {
                     AdtKind::Struct(fields) => Shape {
@@ -293,6 +339,7 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
         ("list_new", ConstValue::Null),
         ("list_len", ConstValue::Null),
         ("list_data", ConstValue::Null),
+        ("list_items", ConstValue::Null),
         ("list_push", ConstValue::Null),
         ("map_new", ConstValue::Null),
         ("map_len", ConstValue::Null),
@@ -300,6 +347,7 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
         ("map_get", ConstValue::Null),
         ("map_insert", ConstValue::Null),
         ("default", ConstValue::Null),
+        ("box_new", ConstValue::Null),
     ];
     let mut set = |name: &str, value: ConstValue| {
         if let Some(slot) = ops.iter_mut().find(|(n, _)| *n == name) {
@@ -322,18 +370,36 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
     }
     match shape.kind {
         "List" => {
-            set("list_new", op(lang.op_list_new, shape.args.clone()));
-            set("list_len", op(lang.op_list_len, shape.args.clone()));
-            set("list_data", op(lang.op_list_data, shape.args.clone()));
-            set("list_push", op(lang.op_list_push, shape.args.clone()));
+            let own_id = match ty {
+                Ty::Adt(id, _) => Some(*id),
+                _ => None,
+            };
+            if let Some(list) = lang.lists.iter().find(|l| l.ty == own_id) {
+                set("list_new", op(list.new, shape.args.clone()));
+                set("list_len", op(list.len, shape.args.clone()));
+                if let Some(data) = list.data {
+                    set("list_data", op(data, shape.args.clone()));
+                }
+                if let Some(items) = list.items {
+                    set("list_items", op(items, shape.args.clone()));
+                }
+                set("list_push", op(list.push, shape.args.clone()));
+            }
         }
         "Map" => {
-            set("map_new", op(lang.op_map_new, shape.args.clone()));
-            set("map_len", op(lang.op_map_len, shape.args.clone()));
-            set("map_entries", op(lang.op_map_entries, shape.args.clone()));
-            set("map_get", op(lang.op_map_get, shape.args.clone()));
-            set("map_insert", op(lang.op_map_insert, shape.args.clone()));
+            let own_id = match ty {
+                Ty::Adt(id, _) => Some(*id),
+                _ => None,
+            };
+            if let Some(map) = lang.maps.iter().find(|m| m.ty == own_id) {
+                set("map_new", op(map.new, shape.args.clone()));
+                set("map_len", op(map.len, shape.args.clone()));
+                set("map_entries", op(map.entries, shape.args.clone()));
+                set("map_get", op(map.get, shape.args.clone()));
+                set("map_insert", op(map.insert, shape.args.clone()));
+            }
         }
+        "Box" => set("box_new", op(lang.op_box_new, shape.args.clone())),
         _ => {}
     }
 

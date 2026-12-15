@@ -148,7 +148,7 @@ fn last(detail: str) -> Error {
     Error::from_code(os::last_error(), detail)
 }
 
-/// Open `path` to look at it or change what the system keeps about it.
+/// Opens `path` to look at it or change what the system keeps about it.
 #[cfg(os = "windows")]
 fn open_handle(path: str, access: u32, flags: u32) -> Result<Fd, Error> {
     let name = wide_path(path)?;
@@ -173,7 +173,7 @@ fn to_filetime(time: SystemTime) -> u64 {
     ((time.unix_seconds() + 11644473600) * 10000000 + (time.subsec_nanos() / 100) as i64) as u64
 }
 
-/// The permission bits Windows' read-only attribute stands for.
+/// The permission bits Windows' read-only attribute represents.
 #[cfg(os = "windows")]
 fn mode_of(attributes: u32) -> u32 {
     let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -187,7 +187,7 @@ fn mode_of(attributes: u32) -> u32 {
     }
 }
 
-/// What a set of attributes and a reparse tag say a file is. Symbolic links and junctions
+/// The type of a file with these attributes and this reparse tag. Symbolic links and junctions
 /// are both links.
 #[cfg(os = "windows")]
 fn kind_of(attributes: u32, tag: u32) -> FileType {
@@ -200,8 +200,8 @@ fn kind_of(attributes: u32, tag: u32) -> FileType {
     }
 }
 
-/// What the system knows about an open file. `own_kind` asks for the reparse tag, so that a
-/// link opened as itself says so.
+/// Returns the metadata of an open file. `own_kind` also reads the reparse tag, so that a link
+/// opened without following it is reported as a link.
 #[cfg(os = "windows")]
 fn handle_metadata(handle: isize, own_kind: bool, detail: str) -> Result<Metadata, Error> {
     let mut info: [u8; HANDLE_INFO_BYTES] = [0; HANDLE_INFO_BYTES];
@@ -236,8 +236,8 @@ fn handle_metadata(handle: isize, own_kind: bool, detail: str) -> Result<Metadat
     })
 }
 
-/// What the directory listing knows about a file, for one that cannot be opened: the paging
-/// file, or one another program holds without sharing.
+/// Returns the metadata that the directory listing holds for a file. It is for files that cannot be
+/// opened: the paging file, or a file that another program holds open without sharing.
 #[cfg(os = "windows")]
 fn attribute_metadata(path: str) -> Result<Metadata, Error> {
     let name = wide_path(path)?;
@@ -285,12 +285,12 @@ fn path_metadata(path: str, follow: bool) -> Result<Metadata, Error> {
 
 #[cfg(os = "windows")]
 impl File {
-    /// What the system knows about the file.
+    /// Returns the metadata of the file.
     pub fn metadata(&self) -> Result<Metadata, Error> {
         handle_metadata(self.fd.handle(), false, self.path.as_str())
     }
 
-    /// Make the file `len` bytes long, cutting off the end or adding zeros.
+    /// Makes the file `len` bytes long, cutting off the end or adding zeros.
     pub fn set_len(&self, len: u64) -> Result<(), Error> {
         let mut end = len as i64;
         if unchecked { SetFileInformationByHandle(self.fd.handle(), FILE_END_OF_FILE_INFO, &mut end as *i64 as *u8, 8) } == 0 {
@@ -299,7 +299,7 @@ impl File {
         Ok(())
     }
 
-    /// Make sure what was written is on the disk, not only with the system.
+    /// Makes sure what was written is on the disk, not only with the system.
     pub fn sync_all(&self) -> Result<(), Error> {
         if unchecked { FlushFileBuffers(self.fd.handle()) } == 0 {
             return Err(last(self.path.as_str()));
@@ -307,7 +307,8 @@ impl File {
         Ok(())
     }
 
-    /// Windows keeps one permission of its own: whether the file is read-only.
+    /// Sets the permissions of the file. Windows has only one of them: whether the file is
+    /// read-only.
     pub fn set_permissions(&self, permissions: Permissions) -> Result<(), Error> {
         // FILE_BASIC_INFO: four times, which zero leaves as they are, and the attributes
         let mut info: [u8; 40] = [0; 40];
@@ -396,10 +397,11 @@ impl Seek for File {
 
 #[cfg(os = "windows")]
 impl OpenOptions {
-    /// Open the file at `path` the ways chosen. Choosing none of `read`, `write` and
-    /// `append` is `ErrorKind::InvalidInput`; a file that is not there and is not to be
-    /// created is `ErrorKind::NotFound`. Others may read, write, rename and delete the file
-    /// while it is open.
+    /// Opens the file at `path` with the chosen options. Other programs may read, write, rename and
+    /// delete the file while it is open.
+    ///
+    /// Fails with `ErrorKind::InvalidInput` if none of `read`, `write` and `append` is set, and
+    /// with `ErrorKind::NotFound` if the file does not exist and the options do not create it.
     pub fn open<P: AsPath>(&self, path: P) -> Result<File, Error> {
         let path = path.as_path().as_str();
         let writes = self.write || self.append;
@@ -440,14 +442,15 @@ impl OpenOptions {
 
 // What the system knows about a file.
 
-/// What the system knows about the file at `path`, following links to what they point at.
+/// Returns the metadata of the file at `path`. Follows symbolic links, so for a link this describes
+/// its target.
 #[cfg(os = "windows")]
 pub fn metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
     path_metadata(path.as_path().as_str(), true)
 }
 
-/// What the system knows about `path` itself: for a link, the link and not what it points
-/// at.
+/// Returns the metadata of `path` without following symbolic links. For a link, this describes the
+/// link itself, not its target.
 #[cfg(os = "windows")]
 pub fn symlink_metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
     path_metadata(path.as_path().as_str(), false)
@@ -459,7 +462,8 @@ pub fn exists<P: AsPath>(path: P) -> bool {
     metadata(path.as_path()).is_ok()
 }
 
-/// Windows keeps one permission of its own: whether the file is read-only.
+/// Sets the permissions of the file at `path`. Windows has only one of them: whether the file is
+/// read-only.
 #[cfg(os = "windows")]
 pub fn set_permissions<P: AsPath>(path: P, permissions: Permissions) -> Result<(), Error> {
     let path = path.as_path().as_str();
@@ -475,7 +479,8 @@ pub fn set_permissions<P: AsPath>(path: P, permissions: Permissions) -> Result<(
     Ok(())
 }
 
-/// Set when the file was last read and last changed. `None` leaves that time as it is.
+/// Sets the last access time and the last modification time of the file at `path`. `None` leaves
+/// that time unchanged.
 #[cfg(os = "windows")]
 pub fn set_times<P: AsPath>(path: P, accessed: Option<SystemTime>, modified: Option<SystemTime>) -> Result<(), Error> {
     let path = path.as_path().as_str();
@@ -500,7 +505,7 @@ pub fn set_times<P: AsPath>(path: P, accessed: Option<SystemTime>, modified: Opt
 
 // Names of files.
 
-/// Remove the file at `path`, or the link itself when it is a link. A directory is an
+/// Removes the file at `path`, or the link itself when it is a link. A directory is an
 /// error: remove one with `remove_dir` or `remove_dir_all`.
 #[cfg(os = "windows")]
 pub fn remove_file<P: AsPath>(path: P) -> Result<(), Error> {
@@ -512,7 +517,16 @@ pub fn remove_file<P: AsPath>(path: P) -> Result<(), Error> {
     Ok(())
 }
 
-/// Give a file or directory another name. A file at `to` is replaced in one step, also one
+/// The temporary file of `write_atomic` is left as it was made: a file on Windows takes
+/// its access rights from the directory it is in, as the file it replaces did.
+#[cfg(os = "windows")]
+fn replacement_permissions(temporary: &mut TempFile, target: Path) -> Result<(), Error> {
+    let _ = temporary;
+    let _ = target;
+    Ok(())
+}
+
+/// Gives a file or directory another name. A file at `to` is replaced in one step, also one
 /// that is open, as on Unix. File systems without POSIX renames (FAT) replace only a file
 /// that is not open.
 #[cfg(os = "windows")]
@@ -531,8 +545,8 @@ pub fn rename<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<(), Error> {
     Ok(())
 }
 
-/// Rename the file at `from` to `to` (UTF-16 with its NUL) with POSIX semantics, which
-/// replace a file that is open; whether that was done.
+/// Renames the file at `from` to `to` (UTF-16 with its NUL) with POSIX semantics, which can replace
+/// a file that is open. Returns whether the rename succeeded.
 #[cfg(os = "windows")]
 fn posix_rename(from: str, to: [u16]) -> bool {
     let fd = match open_handle(from, DELETE, FILE_FLAG_OPEN_REPARSE_POINT) {
@@ -567,7 +581,7 @@ fn posix_rename(from: str, to: [u16]) -> bool {
     }
 }
 
-/// Give the file `existing` a second name, `new`: both are then the same file.
+/// Gives the file `existing` a second name, `new`: both are then the same file.
 #[cfg(os = "windows")]
 pub fn hard_link<P: AsPath, Q: AsPath>(existing: P, new: Q) -> Result<(), Error> {
     let existing = existing.as_path().as_str();
@@ -580,7 +594,7 @@ pub fn hard_link<P: AsPath, Q: AsPath>(existing: P, new: Q) -> Result<(), Error>
     Ok(())
 }
 
-/// Make `link` a symbolic link to `target`. A relative `target` is taken from the
+/// Makes `link` a symbolic link to `target`. A relative `target` is taken from the
 /// directory the link is in, not from the current one.
 ///
 /// Windows makes links to directories and to files differently, so the target is looked at
@@ -689,7 +703,7 @@ fn plain_path(text: String) -> String {
 
 // Directories.
 
-/// Make a directory. Its parent has to exist; `create_dir_all` makes the parents too.
+/// Makes a directory. Its parent has to exist; `create_dir_all` makes the parents too.
 #[cfg(os = "windows")]
 pub fn create_dir<P: AsPath>(path: P) -> Result<(), Error> {
     let path = path.as_path().as_str();
@@ -700,7 +714,7 @@ pub fn create_dir<P: AsPath>(path: P) -> Result<(), Error> {
     Ok(())
 }
 
-/// Remove an empty directory.
+/// Removes an empty directory.
 #[cfg(os = "windows")]
 pub fn remove_dir<P: AsPath>(path: P) -> Result<(), Error> {
     let path = path.as_path().as_str();
@@ -711,7 +725,7 @@ pub fn remove_dir<P: AsPath>(path: P) -> Result<(), Error> {
     Ok(())
 }
 
-/// Remove a directory and everything in it. A link inside is removed, not followed. A
+/// Removes a directory and everything in it. A link inside is removed, not followed. A
 /// `path` that is a file or a link is removed as one. Read-only files are removed too.
 #[cfg(os = "windows")]
 pub fn remove_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
@@ -725,7 +739,7 @@ pub fn remove_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
     remove_tree(path)
 }
 
-/// Remove what is in the directory at `dir`, then the directory.
+/// Removes what is in the directory at `dir`, then the directory.
 #[cfg(os = "windows")]
 fn remove_tree(dir: str) -> Result<(), Error> {
     let mut listed: Vec<(String, u32)> = Vec::new();
@@ -751,7 +765,7 @@ fn remove_tree(dir: str) -> Result<(), Error> {
     remove_dir(dir)
 }
 
-/// Remove a file, or a link: a link to a directory is removed as a directory.
+/// Removes a file, or a link: a link to a directory is removed as a directory.
 #[cfg(os = "windows")]
 fn remove_one(path: str, attributes: u32) -> Result<(), Error> {
     let name = wide_path(path)?;
@@ -807,7 +821,7 @@ pub struct ReadDir {
     path: PathBuf,
     /// A `WIN32_FIND_DATAW`.
     data: Vec<u8>,
-    /// Whether `data` holds an entry not handed out yet: the first comes with the listing.
+    /// Whether `data` holds an entry not yielded yet: the first comes with the listing.
     pending: bool,
 }
 
@@ -877,7 +891,7 @@ impl Drop for ReadDir {
 
 // Temporary files: what `mkstemp` and `mkdtemp` do, with a random name.
 
-/// Fill the six `X`s before the NUL of `template` with letters and digits nobody can guess.
+/// Fills the six `X`s before the NUL of `template` with letters and digits nobody can guess.
 #[cfg(os = "windows")]
 unchecked fn fill_template(template: *u8) -> usize {
     let mut len = 0;
@@ -896,7 +910,7 @@ unchecked fn fill_template(template: *u8) -> usize {
     len
 }
 
-/// Make a new file with a name from `template`, open for reading and writing. The result is
+/// Makes a new file with a name from `template`, open for reading and writing. The result is
 /// its handle as 32 bits, or -1 with the error in `errno`.
 #[cfg(os = "windows")]
 unchecked fn mkstemp(template: *u8) -> i32 {
@@ -923,8 +937,8 @@ unchecked fn mkstemp(template: *u8) -> i32 {
     }
 }
 
-/// Make a new directory with a name from `template`; null with the error in `errno` when
-/// that cannot be done.
+/// Creates a new directory with a name made from `template`. On failure, returns null and stores
+/// the error in `errno`.
 #[cfg(os = "windows")]
 unchecked fn mkdtemp(template: *u8) -> *u8 {
     let mut tries = 0;

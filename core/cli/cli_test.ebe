@@ -278,3 +278,97 @@ Options:
   -h, --help           Print help
 ");
 }
+
+fn seek_or_index() -> Command {
+    Command::new("seek")
+        .arg(Arg::flag("ignore-case").short('i'))
+        .arg(Arg::positional("pattern").required())
+        .subcommand(Command::new("index").about("Build the index").arg(Arg::flag("full")))
+}
+
+fn sought(line: str) -> String {
+    match seek_or_index().parse(argv(line).as_slice()) {
+        Ok(m) => match m.subcommand() {
+            Some((name, inner)) => format("i={} subcommand {} full={} pattern={}", m.flag("ignore-case"), name, inner.flag("full"), m.value("pattern")),
+            None => format("i={} pattern={}", m.flag("ignore-case"), m.value("pattern")),
+        },
+        Err(e) => failure(&e),
+    }
+}
+
+#[test]
+fn a_subcommand_stands_in_for_required_positionals() {
+    let usage = "seek [OPTIONS] <PATTERN>\n       seek [OPTIONS] <COMMAND>";
+    assert_eq(seek_or_index().usage(), format("Usage: {}", usage));
+    assert_eq(sought("index"), "i=false subcommand index full=false pattern=None");
+    assert_eq(sought("-i index --full"), "i=true subcommand index full=true pattern=None");
+    assert_eq(sought("todo"), "i=false pattern=Some(todo)");
+    // `--` ends the subcommands as it ends the options
+    assert_eq(sought("-- index"), "i=false pattern=Some(index)");
+    // one or the other, as the usage says
+    assert_eq(sought("todo index"), usage_error("unexpected argument 'index' found", usage));
+    assert_eq(sought(""), usage_error("the following required argument was not provided:\n  <PATTERN>", usage));
+    let help = match seek_or_index().parse(argv("--help").as_slice()) {
+        Ok(_) => String::new(),
+        Err(e) => failure(&e),
+    };
+    assert(help.starts_with("exit 0\nUsage: seek [OPTIONS] <PATTERN>\n       seek [OPTIONS] <COMMAND>\n\nCommands:\n  index"), "{}", help);
+}
+
+/// Search, or look after the index.
+#[reflect]
+#[name("seek")]
+struct SeekOrIndex {
+    #[short("i")]
+    ignore_case: bool,
+    #[positional]
+    pattern: Option<String>,
+    #[positional]
+    #[default(".")]
+    root: String,
+    #[subcommand]
+    command: Option<IndexCmd>,
+}
+
+#[reflect]
+enum IndexCmd {
+    /// Build the index
+    Index { full: bool },
+}
+
+fn derived_seek(line: str) -> String {
+    match parse::<SeekOrIndex>(argv(line).as_slice()) {
+        Ok(found) => match &found.command {
+            Some(IndexCmd::Index { full }) => format("i={} index full={} pattern={} root={}", found.ignore_case, full, found.pattern, found.root),
+            None => format("i={} pattern={} root={}", found.ignore_case, found.pattern, found.root),
+        },
+        Err(e) => failure(&e),
+    }
+}
+
+#[test]
+fn a_derived_subcommand_beside_positionals() {
+    assert_eq(derived_seek("index --full"), "i=false index full=true pattern=None root=.");
+    assert_eq(derived_seek("-i todo src"), "i=true pattern=Some(todo) root=src");
+    assert_eq(derived_seek(""), "i=false pattern=None root=.");
+    assert_eq(command_of::<SeekOrIndex>("seek").usage(), "Usage: seek [OPTIONS] [PATTERN] [ROOT]\n       seek [OPTIONS] <COMMAND>");
+}
+
+#[reflect]
+struct NeverGiven {
+    #[positional]
+    pattern: String,
+    #[subcommand]
+    command: Option<IndexCmd>,
+}
+
+#[test(panics = "cli::parse: the #[positional] field `pattern` of `NeverGiven` has no value when a subcommand is given: make it an `Option` or give it a #[default]")]
+fn a_derived_positional_that_a_subcommand_would_leave_without_a_value() {
+    let _ = parse::<NeverGiven>(argv("index").as_slice());
+}
+
+#[test(panics = "cli: the command `pm` requires a subcommand, so its positional argument `name` could never be given")]
+fn a_positional_beside_a_required_subcommand() {
+    let pm = Command::new("pm").arg(Arg::positional("name")).subcommand(Command::new("add")).subcommand_required();
+    let _ = pm.parse(argv("add").as_slice());
+}

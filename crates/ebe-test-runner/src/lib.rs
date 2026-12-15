@@ -665,11 +665,20 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
     };
     let reported = Events::read(&events);
     let _ = std::fs::remove_file(&events);
+    // a failure outweighs a skip: a test that skipped after one of its subtests failed, or
+    // that did not exit cleanly, is not reported as skipped
+    let skipped = reported.skipped.is_some();
+    let subtest_failed = reported.subtests.iter().any(|(_, ended)| matches!(ended, Some((Status::Failed, _))));
     if let Some(why) = reported.skipped
         && status == Status::Passed
     {
-        status = Status::Skipped;
-        reason = Some(why).filter(|r| !r.is_empty());
+        if subtest_failed {
+            status = Status::Failed;
+            reason = Some("a subtest failed before the test skipped".to_string());
+        } else {
+            status = Status::Skipped;
+            reason = Some(why).filter(|r| !r.is_empty());
+        }
     }
     let leaked = reported.leaked.filter(|_| status == Status::Passed);
     if let Some((blocks, bytes)) = leaked
@@ -678,13 +687,14 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
         status = Status::Failed;
         reason = Some(format!("leaked {} ({})", plural(blocks, "block"), plural(bytes, "byte")));
     }
-    // a subtest that started and never ended is where the test stopped
+    // a subtest that started and never ended is where the test stopped: where it failed,
+    // unless it stopped by skipping
     let subtests = reported
         .subtests
         .into_iter()
         .map(|(name, ended)| {
             let (status, duration) = ended.unwrap_or(match status {
-                Status::Failed => (Status::Failed, Duration::ZERO),
+                Status::Failed if !skipped => (Status::Failed, Duration::ZERO),
                 _ => (Status::Skipped, Duration::ZERO),
             });
             Subtest { name, status, duration }

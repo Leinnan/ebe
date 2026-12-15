@@ -53,7 +53,7 @@ pub fn prepare_core(root: &Path) -> Result<(Vec<Example>, PathBuf, PathBuf, Mapp
     let pristine = dir.join("pristine");
     // the copy is the library of the compiler that runs now: another compiler may have
     // written it, and its marker would keep it as it was
-    let _ = std::fs::remove_file(pristine.join("core").join(".ready"));
+    let _ = ebe_cache::shared::remove_file(&pristine.join("core").join(ebe_cache::shared::CORE_VERIFIED));
     ebe_engine::materialise_core(&pristine.join("core"))?;
     let mut files = Vec::new();
     sources(&pristine, &pristine.join("core"), &mut files);
@@ -65,9 +65,10 @@ pub fn prepare_core(root: &Path) -> Result<(Vec<Example>, PathBuf, PathBuf, Mapp
         }
     }
     let copy = ebe_engine::core_doctest_sources(root);
-    let _ = std::fs::remove_dir_all(&copy);
+    // the library's files are read-only, and so are their copies
+    let _ = ebe_cache::shared::remove_tree(&copy);
     copy_tree(&pristine.join("core"), &copy)?;
-    let _ = std::fs::remove_file(copy.join(".ready"));
+    let _ = ebe_cache::shared::remove_file(&copy.join(ebe_cache::shared::CORE_VERIFIED));
     // Each core example gets its own package because it imports the library as a user would.
     let mut mapping = Vec::new();
     for example in examples.iter().filter(|e| !e.ignore) {

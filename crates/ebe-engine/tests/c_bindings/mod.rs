@@ -781,7 +781,8 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                 if i == 0 {
                     doc(&mut ffi, "", r);
                 }
-                let _ = write!(ffi, "{cfg}#[copy]\npub struct {name} {{\n{text}");
+                // the fields are C's, in C's order: nothing is to suggest another
+                let _ = write!(ffi, "{cfg}#[copy]\n#[keep_order]\npub struct {name} {{\n{text}");
                 if i + 1 < variants.len() {
                     let _ = writeln!(ffi, "}}\n");
                 }

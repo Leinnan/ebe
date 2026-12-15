@@ -27,7 +27,7 @@ pub enum EmitShape {
 pub struct ParticleSettings {
     /// Particles started each second while the emitter emits.
     pub rate: f32,
-    /// The most particles alive at once; more are not started.
+    /// The maximum number of particles alive at once. No more are started past it.
     pub max: usize,
     /// Where particles start.
     pub shape: EmitShape,
@@ -36,11 +36,11 @@ pub struct ParticleSettings {
     /// How far from `direction` they may go, as the half angle of a cone, in radians: π
     /// for every way.
     pub spread: f32,
-    /// How fast they start, in units a second.
+    /// How fast they start, in units per second.
     pub speed: Vec2,
     /// How long they live, in seconds.
     pub lifetime: Vec2,
-    /// What pulls them, in units a second squared, in the world.
+    /// The acceleration of the particles in world space, in units per second squared.
     pub gravity: Vec3,
     /// How fast the air slows them: the share of their speed lost each second.
     pub drag: f32,
@@ -48,13 +48,14 @@ pub struct ParticleSettings {
     pub size: Vec2,
     /// How much sizes vary, 0 to 1: 0.2 makes each 20% bigger or smaller at most.
     pub size_jitter: f32,
-    /// How fast they turn, in radians a second.
+    /// How fast they turn, in radians per second.
     pub spin: Vec2,
-    /// Their colour (and alpha) at birth.
+    /// Their color (and alpha) at birth.
     pub color_start: Color,
-    /// Their colour (and alpha) at death; in between they blend.
+    /// The color (and alpha) of a particle at death. It blends from `color_start` to this over the
+    /// particle's lifetime.
     pub color_end: Color,
-    /// What the colour is multiplied by, past 1 to glow with bloom.
+    /// The factor that multiplies the color. Values above 1 glow with bloom.
     pub intensity: f32,
 }
 
@@ -96,9 +97,10 @@ struct Particle {
 /// smoke) and in bursts with [Emitter::burst] (a crash). Call [Emitter::update] each frame and
 /// draw it with [Renderer::draw_particles].
 pub struct Emitter {
-    /// How its particles start and live; change it at any time.
+    /// The settings that its particles start and live with. They can change at any time.
     pub settings: ParticleSettings,
-    /// Where it is and which way it faces; particles already started stay in the world.
+    /// The position and orientation of the emitter. Particles already started stay where they are
+    /// in the world.
     pub transform: Mat4,
     /// Whether it starts particles at [ParticleSettings::rate].
     pub emitting: bool,
@@ -115,8 +117,8 @@ impl Emitter {
         Emitter { settings, transform: Mat4::IDENTITY, emitting: true, particles: Vec::new(), instances: Vec::new(), pending: 0.0, rng: Rng::new(seed) }
     }
 
-    /// Starts new particles, moves and ages the living, and lets the dead go, for a frame of
-    /// `dt` seconds.
+    /// Advances the emitter by `dt` seconds: starts new particles, moves the living ones and
+    /// removes the expired ones.
     pub fn update(&mut self, dt: f32) {
         let s = self.settings;
         if self.emitting && s.rate > 0.0 {
@@ -220,17 +222,17 @@ impl Emitter {
 /// [Snowfall::update] each frame with the camera's position and draw it with
 /// [Renderer::draw_snowfall].
 pub struct Snowfall {
-    /// The size of the box, centred on the camera.
+    /// The size of the box, centered on the camera.
     pub extent: Vec3,
-    /// How fast flakes fall, in units a second; each varies around it.
+    /// The average falling speed of the flakes, in units per second. Each flake varies around it.
     pub fall_speed: f32,
-    /// How the wind carries them, in units a second.
+    /// How the wind carries them, in units per second.
     pub wind: Vec3,
     /// How far they drift from side to side.
     pub sway: f32,
-    /// Their size; each varies around it.
+    /// The average size of the flakes. Each flake varies around it.
     pub size: f32,
-    /// Their colour; its alpha is how opaque they are.
+    /// The color of the flakes. Its alpha is their opacity.
     pub color: Color,
     flakes: Vec<Vec3>,
     phases: Vec<f32>,
@@ -288,13 +290,13 @@ impl Snowfall {
 #[copy]
 #[reflect]
 pub struct ParticleMaterial {
-    /// The picture on each particle, in sRGB with alpha; `None` for a soft round dot.
+    /// The image on each particle, in sRGB with alpha; `None` for a soft round dot.
     pub texture: Option<Texture>,
     /// Add the particles' light to the scene (sparks, glows) instead of laying them over it
     /// by their alpha (smoke, snow).
     pub additive: bool,
-    /// Light them by the sky and the sun, as snow and smoke are; unlit, their colour is their
-    /// own light, as sparks' is.
+    /// Whether the sky and the sun light the particles, as for snow and smoke. Unlit particles are
+    /// drawn in their own color, as for sparks.
     pub lit: bool,
 }
 
@@ -315,7 +317,7 @@ fn fract(x: f32) -> f32 {
 }
 
 /// One particle as an instance: the matrix carries data, not a transform. Its first column is
-/// the position and the size, its second the colour and alpha, its third the angle.
+/// the position and the size, its second the color and alpha, its third the angle.
 fn billboard(position: Vec3, size: f32, color: Vec3, alpha: f32, angle: f32) -> Matrix {
     Matrix {
         m0: position.x,

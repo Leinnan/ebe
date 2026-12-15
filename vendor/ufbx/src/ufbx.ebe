@@ -1,50 +1,57 @@
-//! FBX files read with ufbx, which resolves what FBX keeps apart (Maya's pre- and
-//! post-rotations, pivots, rotation orders, scale inheritance, geometric transforms) into
-//! plain node transforms. OBJ files are read too.
+//! Reads FBX and OBJ files, and converts their scenes to glTF documents so that FBX models go
+//! wherever glTF models do.
 //!
-//! - [Scene::load] reads a file from its bytes as [LoadOptions] say: converted to Y up,
-//!   right-handed and metres by default, without its geometry for a rig alone.
-//! - [Scene::nodes]: the node tree, the root first (ufbx's own root, which holds the
-//!   file's top nodes), each with its name, parent, children and local transform;
-//!   [Scene::order] gives parents before children, [Scene::world] a node's place at rest.
-//! - [Scene::stacks]: the animation stacks (clips) with their start and end;
-//!   [Scene::evaluate] and [Scene::pose] give where nodes are at a time of one.
-//! - [Scene::to_document] gives the whole scene as a `gltf::Document`, so FBX models go
-//!   where glTF ones do: its meshes as triangles, one primitive per material, its skins,
-//!   materials, textures and animation stacks baked into keys. `Document::to_glb` writes
-//!   it as a `.glb`.
+//! The package wraps ufbx 0.23.1 (ufbx/ufbx), compiled from source with the package. ufbx
+//! resolves the transforms that FBX keeps apart (Maya's pre- and post-rotations, pivots,
+//! rotation orders, scale inheritance and geometric transforms) into plain node transforms.
 //!
-//! ```ebe no_run
-//! use core::fs;
+//! Start with these:
 //!
-//! let bytes = fs::read("character.fbx").unwrap();
-//! let scene = Scene::load(bytes.as_slice(), &LoadOptions::new()).unwrap();
-//! let walk = scene.stack_named("Walk").unwrap();
-//! let pose = scene.pose(walk, 0.5);
-//! let document = scene.to_document(30.0).unwrap();
-//! fs::write("character.glb", document.to_glb("ufbx").as_slice()).unwrap();
+//! - [Scene::load] reads a file from its bytes as [LoadOptions] sets. By default the scene
+//!   is converted to Y up, right-handed and meters. [LoadOptions::rig] leaves out the
+//!   geometry, for a rig alone.
+//! - [Scene::nodes] is the node tree, the root first. The root is ufbx's root, which holds
+//!   the file's top nodes. Each node has its name, parent, children and local transform.
+//! - [Scene::order] returns the nodes with parents before children, and [Scene::world]
+//!   returns a node's transform at rest.
+//! - [Scene::stacks] are the animation stacks (clips) with their start and end times.
+//!   [Scene::evaluate] and [Scene::pose] return where nodes are at a time in one stack.
+//! - [Scene::to_document] converts the whole scene to a `gltf::Document`: meshes as
+//!   triangles with one primitive per material, skins, materials, textures, and animation
+//!   stacks baked into keys. `Document::to_glb` writes it as a `.glb` file.
+//!
+//! ```ebe
+//! let scene = Scene::load(include_bytes("../testdata/bend.fbx"), &LoadOptions::new())?;
+//! let tip = scene.find("Tip").unwrap();
+//! scene.nodes[tip].bone                         // => true
+//! scene.stacks.len()                            // => 1
+//! let pose = scene.pose(0, scene.stacks[0].end);
+//! pose.len() == scene.nodes.len()               // => true
+//! let document = scene.to_document(30.0)?;
+//! document.skins.len()                          // => 1
 //! ```
 
 use core::math3d::{Mat4, Quat, Transform, Vec3};
 
-/// What [Scene::load] reads and how.
+/// The options of [Scene::load]: which parts of the file are read, and whether the scene is
+/// converted.
 #[copy]
 pub struct LoadOptions {
-    /// Read meshes' vertices (and skins). Without them a rig and its animation load
-    /// faster; the meshes are there, empty.
+    /// Whether to read the vertices and skins of meshes. Without them, a rig and its animation load
+    /// faster, and the meshes exist but are empty.
     pub geometry: bool,
     /// Read animation curves.
     pub animation: bool,
     /// Read textures embedded in the file.
     pub embedded: bool,
-    /// Convert the scene to Y up, right-handed and metres, in its nodes, geometry and
+    /// Convert the scene to Y up, right-handed and meters, in its nodes, geometry and
     /// animation (no extra root node), as glTF and ebegine have it. Else it is as written,
     /// in [Settings::unit_meters] and its own axes.
     pub convert: bool,
 }
 
 impl LoadOptions {
-    /// Everything, converted to Y up and metres.
+    /// Everything, converted to Y up and meters.
     pub fn new() -> LoadOptions {
         LoadOptions { geometry: true, animation: true, embedded: true, convert: true }
     }
@@ -75,7 +82,7 @@ pub enum Axis {
     PositiveZ,
     /// Along -Z.
     NegativeZ,
-    /// The file does not say.
+    /// The file does not specify it.
     Unknown,
 }
 
@@ -91,7 +98,7 @@ fn axis_of(code: f64) -> Axis {
     }
 }
 
-/// What the file says of itself, as written (before [LoadOptions::convert]).
+/// The file's metadata, as written (before [LoadOptions::convert]).
 #[copy]
 pub struct Settings {
     /// Which way is up.
@@ -100,15 +107,15 @@ pub struct Settings {
     pub front: Axis,
     /// Which way is right.
     pub right: Axis,
-    /// How many metres one unit is: 0.01 for files in centimetres, as most are.
+    /// How many meters one unit is: 0.01 for files in centimetres, as most are.
     pub unit_meters: f64,
-    /// The frame rate the file was made at; 30 when it does not say.
+    /// The frame rate the file was made at; 30 when it is not set.
     pub frames_per_second: f64,
 }
 
 /// One node of the tree.
 pub struct SceneNode {
-    /// Its name; empty for the root.
+    /// The node's name. Empty for the root.
     pub name: String,
     /// Its parent, `None` for the root.
     pub parent: Option<usize>,
@@ -116,7 +123,9 @@ pub struct SceneNode {
     pub children: Vec<usize>,
     /// Where it is in its parent, at rest.
     pub local: Transform,
-    /// The mesh it draws, by its place in [Scene::to_document]'s meshes.
+    /// The mesh that the node draws, as an index into the file's meshes ([Scene::mesh_count]). The
+    /// index can differ from the one in [Scene::to_document], which leaves out meshes without
+    /// triangles.
     pub mesh: Option<usize>,
     /// Whether it is a bone (a limb node, as FBX calls them).
     pub bone: bool,
@@ -136,15 +145,16 @@ pub struct Stack {
 pub struct TextureFile {
     /// Its name.
     pub name: String,
-    /// Its file, relative to the FBX file when the file says so, else as written.
+    /// Its file, relative to the FBX file when the file gives a relative path, else as written.
     pub file: String,
-    /// Its bytes when the FBX file holds them; empty when the file is beside it.
+    /// The image's bytes when they are embedded in the FBX file. Empty when the image is a separate
+    /// file.
     pub bytes: Vec<u8>,
 }
 
 /// A loaded FBX (or OBJ) file.
 pub struct Scene {
-    /// What the file says of itself.
+    /// The file's metadata.
     pub settings: Settings,
     /// Its nodes, the root (ufbx's, holding the file's top nodes) first.
     pub nodes: Vec<SceneNode>,
@@ -199,7 +209,8 @@ fn index_of(id: i64) -> Option<usize> {
 }
 
 impl Scene {
-    /// Reads the FBX or OBJ file `bytes` as `options` say. An error says why ufbx could not.
+    /// Reads the FBX or OBJ file `bytes` as `options` specifies. The error explains why ufbx could
+    /// not.
     pub fn load(bytes: [u8], options: &LoadOptions) -> Result<Scene, String> {
         let mut flags: u32 = 0;
         if !options.geometry {
@@ -296,7 +307,8 @@ impl Scene {
         out
     }
 
-    /// Where node `node` is in the world at rest; the identity for a node there is not.
+    /// Returns the transform of node `node` from its local space to the world, in the rest pose.
+    /// Returns the identity when there is no such node.
     pub fn world(&self, node: usize) -> Mat4 {
         if node >= self.nodes.len() {
             return Mat4::IDENTITY;

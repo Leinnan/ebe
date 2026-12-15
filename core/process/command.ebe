@@ -1,4 +1,4 @@
-//! Starting programs: [Command] says what to run and how, [Child] is a program that runs.
+//! Starting programs: [Command] describes what to run and how, and [Child] is a running program.
 //! Its standard streams are pipes ([ChildStdin], [ChildStdout], [ChildStderr]) when
 //! [Stdio::Pipe] asks for them, and a [Pipeline] connects several programs.
 
@@ -25,7 +25,7 @@ extern "C" {
     fn dlsym(handle: *u8, name: *u8) -> *u8;
 }
 
-/// Have the child change to the directory `dir`, a C string, before it starts: 0, or the
+/// Makes the child change to the directory `dir`, a C string, before it starts: 0, or the
 /// error's code.
 #[cfg(family = "unix", not(os = "android"))]
 unchecked fn add_chdir(actions: *u8, dir: *u8) -> i32 {
@@ -34,7 +34,7 @@ unchecked fn add_chdir(actions: *u8, dir: *u8) -> i32 {
 
 /// Android's C library has this from Android 14 (API 34) on, and programs are built for
 /// older ones too: it is looked up when asked for. On an older Android a child cannot be
-/// started in another directory, and the error says the system has no such call (`ENOSYS`).
+/// started in another directory, and the error reports that the system has no such call (`ENOSYS`).
 #[cfg(os = "android")]
 unchecked fn add_chdir(actions: *u8, dir: *u8) -> i32 {
     let found = dlsym(null(), "posix_spawn_file_actions_addchdir_np\0".ptr());
@@ -81,13 +81,14 @@ const SIGKILL: i32 = 9;
 /// How long a program that ran out of time gets to end after `SIGTERM`, before `SIGKILL`.
 const GRACE: u64 = 2000;
 
-/// What a child's standard input, output or error is.
+/// The source or destination of a child's standard input, output or error stream.
 pub enum Stdio {
-    /// The same as this program's.
+    /// Inherits the stream of this program.
     Inherit,
     /// A pipe this program reads or writes through `Child::stdin`, `stdout` or `stderr`.
     Pipe,
-    /// Nothing: reading finds the end at once, writing goes nowhere (`/dev/null`).
+    /// The null device (`/dev/null`). Reading reaches the end immediately, and written data is
+    /// discarded.
     Null,
     /// An open file: `Stdio::File(File::create("log.txt")?)`.
     File(File),
@@ -102,9 +103,9 @@ impl Stdio {
     }
 }
 
-/// A stream that can give up its descriptor.
+/// A stream that can be converted into its descriptor.
 pub trait IntoFd {
-    /// The descriptor, which the caller now owns; the stream is used up.
+    /// Consumes the stream and returns its descriptor, which the caller then owns.
     fn into_fd(self) -> Fd;
 }
 
@@ -174,14 +175,14 @@ impl Command {
         Ok(command)
     }
 
-    /// One more argument. It reaches the program as it is: no shell splits or expands it.
+    /// Adds one argument. The program receives it unchanged: no shell splits or expands it.
     pub fn arg(self, arg: str) -> Command {
         let mut me = self;
         me.args.push(String::from(arg));
         me
     }
 
-    /// More arguments, in order, each reaching the program as it is.
+    /// Adds several arguments in order. The program receives each one unchanged.
     pub fn args(self, args: [str]) -> Command {
         let mut me = self;
         for arg in args {
@@ -199,26 +200,26 @@ impl Command {
         me
     }
 
-    /// Add an argument to a command that is being put together in steps.
+    /// Adds an argument to a command that is being put together in steps.
     pub fn push_arg(&mut self, arg: str) {
         self.args.push(String::from(arg));
     }
 
-    /// Set an environment variable for the program, on top of this program's environment.
+    /// Sets an environment variable for the program, on top of this program's environment.
     pub fn env(self, name: str, value: str) -> Command {
         let mut me = self;
         me.env.push((String::from(name), Some(String::from(value))));
         me
     }
 
-    /// Leave an environment variable out of the program's environment.
+    /// Leaves an environment variable out of the program's environment.
     pub fn env_remove(self, name: str) -> Command {
         let mut me = self;
         me.env.push((String::from(name), None));
         me
     }
 
-    /// Start the program with no environment variables but those `env` sets.
+    /// Starts the program with no environment variables but those `env` sets.
     pub fn env_clear(self) -> Command {
         let mut me = self;
         me.clear_env = true;
@@ -226,7 +227,7 @@ impl Command {
         me
     }
 
-    /// Run the program in `dir`. A relative program name with a `/` in it is taken from
+    /// Runs the program in `dir`. A relative program name with a `/` in it is taken from
     /// there too.
     pub fn dir<P: AsPath>(self, dir: P) -> Command {
         let mut me = self;
@@ -234,42 +235,41 @@ impl Command {
         me
     }
 
-    /// What the program reads as its standard input, in place of what the way of running
-    /// it would give: this program's for `spawn`, `status`, `run` and `read`, nothing for
-    /// `output`.
+    /// Sets the program's standard input. Without this call, `spawn`, `status`, `run` and `read`
+    /// use the standard input of this program, and `output` uses an empty input.
     pub fn stdin(self, stdio: Stdio) -> Command {
         let mut me = self;
         me.stdin = Some(stdio);
         me
     }
 
-    /// Where the program's standard output goes, in place of what the way of running it
-    /// would choose: this program's for `spawn`, `status` and `run`, a pipe to gather it
-    /// for `output` and `read`.
+    /// Sets the destination of the program's standard output. Without this call, `spawn`, `status`
+    /// and `run` use the standard output of this program. `output` and `read` capture it through a
+    /// pipe.
     pub fn stdout(self, stdio: Stdio) -> Command {
         let mut me = self;
         me.stdout = Some(stdio);
         me
     }
 
-    /// Where the program's standard error goes, in place of what the way of running it
-    /// would choose: this program's for all but `output`, which gathers it.
+    /// Sets the destination of the program's standard error. Without this call, `output` captures
+    /// it, and the other methods use the standard error of this program.
     pub fn stderr(self, stdio: Stdio) -> Command {
         let mut me = self;
         me.stderr = Some(stdio);
         me
     }
 
-    /// Put the program in the process group `group`, or in a new group of its own for 0,
-    /// so that a terminal's Ctrl-C does not reach it and `process::kill(-pid, ..)` reaches
-    /// it and what it starts.
+    /// Puts the program in the process group `group`, or in a new group if `group` is 0. A
+    /// terminal's Ctrl-C then does not reach the program. `process::kill(-pid, ..)` sends a signal
+    /// to the program and to the programs it starts.
     pub fn process_group(self, group: i32) -> Command {
         let mut me = self;
         me.group = Some(group);
         me
     }
 
-    /// Give the program at most `limit` when it is run with `status`, `output`, `run` or
+    /// Gives the program at most `limit` when it is run with `status`, `output`, `run` or
     /// `read`: then it is sent `SIGTERM`, and `SIGKILL` if it has not ended two seconds
     /// later, and the result is an error of kind `TimedOut`.
     pub fn timeout(self, limit: Duration) -> Command {
@@ -288,20 +288,20 @@ impl Command {
         self.args.as_slice()
     }
 
-    /// Start the program, and go on without waiting for it. Streams that are not set are
+    /// Starts the program, and goes on without waiting for it. Streams that are not set are
     /// this program's.
     pub fn spawn(&self) -> Result<Child, Error> {
         self.start(StreamUse::Inherit, StreamUse::Inherit, StreamUse::Inherit)
     }
 
-    /// Run the program with this program's streams and wait for it to end.
+    /// Runs the program with this program's streams and waits for it to end.
     pub fn status(&self) -> Result<ExitStatus, Error> {
         let mut child = self.start(StreamUse::Inherit, StreamUse::Inherit, StreamUse::Inherit)?;
         self.finish(&mut child)
     }
 
-    /// Run the program and wait for it, with what it writes to standard output and error
-    /// gathered. Its standard input is empty unless `stdin` says otherwise.
+    /// Runs the program and waits for it, with what it writes to standard output and error
+    /// gathered. Its standard input is empty unless `stdin` sets another.
     pub fn output(&self) -> Result<Output, Error> {
         let child = self.start(StreamUse::Null, StreamUse::Pipe, StreamUse::Pipe)?;
         let deadline = match self.limit {
@@ -311,14 +311,14 @@ impl Command {
         collect(child, deadline, self)
     }
 
-    /// Run the program with this program's streams, and make it an error when it does not
+    /// Runs the program with this program's streams, and makes it an error when it does not
     /// succeed: `` `make -j8`: exit status 2 ``.
     pub fn run(&self) -> Result<(), Error> {
         let status = self.status()?;
         status.check_for(self)
     }
 
-    /// Run the program and give what it writes to standard output as text, without the
+    /// Runs the program and gives what it writes to standard output as text, without the
     /// newline at its end, as `$(...)` does in a shell. Standard error is this program's,
     /// and a program that does not succeed is an error.
     pub fn read(&self) -> Result<String, Error> {
@@ -601,7 +601,8 @@ impl Command {
 
 fn drop_all(_fds: Vec<Fd>) {}
 
-/// What a stream that `Command` does not set becomes, for each way of running it.
+/// The default for a standard stream that the `Command` does not set. Each method that runs a
+/// command chooses one.
 #[copy]
 enum StreamUse {
     Inherit,
@@ -646,7 +647,7 @@ fn wrap_err(fd: Option<Fd>) -> Option<ChildStderr> {
     }
 }
 
-/// End a child that ran out of time: `SIGTERM`, then `SIGKILL` if it does not end soon.
+/// Ends a child that ran out of time: `SIGTERM`, then `SIGKILL` if it does not end soon.
 fn stop(child: &mut Child) -> Result<(), Error> {
     let _ = child.signal(Signal::Term);
     if child.wait_timeout(Duration::from_millis(GRACE))?.is_none() {
@@ -656,8 +657,8 @@ fn stop(child: &mut Child) -> Result<(), Error> {
     Ok(())
 }
 
-/// Read a child's standard output and error to their ends, both at once so that neither
-/// fills up and holds the child, then wait for it.
+/// Reads a child's standard output and error to their ends, both at once so that neither
+/// fills up and holds the child, then waits for it.
 #[cfg(family = "unix")]
 fn collect(child: Child, deadline: Option<Instant>, command: &Command) -> Result<Output, Error> {
     let mut child = child;
@@ -741,14 +742,14 @@ fn read_some(child: &mut Child, from_stdout: bool, buffer: [mut u8]) -> Result<u
     }
 }
 
-/// What a program that ended left: how it ended, and what it wrote to standard output and
-/// error, when `Command::output` gathered them.
+/// The result of a program that has ended: its exit status, and the standard output and error that
+/// `Command::output` captured.
 pub struct Output {
     /// How the program ended.
     pub status: ExitStatus,
-    /// What it wrote to standard output; empty when that was not gathered.
+    /// The bytes the program wrote to standard output. Empty when the output was not captured.
     pub stdout: Vec<u8>,
-    /// What it wrote to standard error; empty when that was not gathered.
+    /// The bytes the program wrote to standard error. Empty when the output was not captured.
     pub stderr: Vec<u8>,
 }
 
@@ -834,14 +835,13 @@ pub struct Child {
     handle: isize,
     status: Option<ExitStatus>,
     name: String,
-    /// What the child reads, when it was started with `Stdio::Pipe` for it. Drop it, or
-    /// set it to `None`, to give the child the end of its input.
+    /// The writing end of the child's standard input, if it was set to `Stdio::Pipe`. Drop it, or
+    /// set it to `None`, to signal the end of the input to the child.
     pub stdin: Option<ChildStdin>,
-    /// What the child writes to standard output, when it was started with `Stdio::Pipe`
-    /// for it. Read it while the child runs, or a child that writes much waits for room.
+    /// The reading end of the child's standard output, if it was set to `Stdio::Pipe`. Read it
+    /// while the child runs. Otherwise a child that writes a lot blocks when the pipe is full.
     pub stdout: Option<ChildStdout>,
-    /// What the child writes to standard error, when it was started with `Stdio::Pipe`
-    /// for it.
+    /// The reading end of the child's standard error, if it was set to `Stdio::Pipe`.
     pub stderr: Option<ChildStderr>,
 }
 
@@ -920,13 +920,13 @@ impl Child {
         }
     }
 
-    /// End the program at once (`SIGKILL`). A program that already ended is not an error.
+    /// Ends the program at once (`SIGKILL`). A program that already ended is not an error.
     #[cfg(family = "unix")]
     pub fn kill(&mut self) -> Result<(), Error> {
         self.signal(Signal::Kill)
     }
 
-    /// Send the program a signal, such as `Signal::Term` to ask it to end.
+    /// Sends the program a signal, such as `Signal::Term` to ask it to end.
     #[cfg(family = "unix")]
     pub fn signal(&mut self, signal: Signal) -> Result<(), Error> {
         if self.status.is_some() {
@@ -938,15 +938,15 @@ impl Child {
         Ok(())
     }
 
-    /// Read what the program writes to standard output and error, as far as they are
-    /// pipes, and wait for it to end.
+    /// Reads what the program writes to standard output and error, as far as they are
+    /// pipes, and waits for it to end.
     pub fn wait_with_output(self) -> Result<Output, Error> {
         let command = Command::new(self.name.as_str());
         collect(self, None, &command)
     }
 }
 
-/// Wait until the process `pid` ends, or `limit` has passed, in the system's own way: a
+/// Waits until the process `pid` ends, or `limit` has passed, in the system's own way: a
 /// kqueue on macOS, a pidfd on Linux. When the system cannot, this returns at once.
 #[cfg(apple)]
 fn wait_for_exit(pid: i32, limit: Duration) {
@@ -1095,8 +1095,8 @@ pub fn pipe() -> Result<(PipeReader, PipeWriter), Error> {
     Ok((PipeReader { fd: reader }, PipeWriter { fd: writer }))
 }
 
-/// The reading end of a pipe made by [pipe]. Reading finds the end once every writing end
-/// is closed; dropping it closes this end.
+/// The reading end of a pipe created by [pipe]. Reading reaches the end of the input once every
+/// writing end is closed. Dropping the reader closes this end.
 pub struct PipeReader {
     fd: Fd,
 }
@@ -1163,27 +1163,28 @@ impl IntoFd for PipeWriter {
 /// let sorted = Pipeline::new().then(Command::new("sort")).then(Command::new("uniq").arg("-c")).output()?;
 /// ```
 ///
-/// The first command reads this program's standard input unless it says otherwise, and
+/// The first command reads this program's standard input unless it is set otherwise, and
 /// the last writes to its standard output.
 pub struct Pipeline {
     commands: Vec<Command>,
 }
 
 impl Pipeline {
-    /// A pipeline with no commands yet; add them with `then`. Running one that has none is
-    /// `ErrorKind::InvalidInput`.
+    /// Creates a pipeline with no commands. Add them with `then`. Running an empty pipeline fails
+    /// with `ErrorKind::InvalidInput`.
     pub fn new() -> Pipeline {
         Pipeline { commands: Vec::new() }
     }
 
-    /// Add a command that reads what the one before it writes.
+    /// Adds a command that reads what the one before it writes.
     pub fn then(self, command: Command) -> Pipeline {
         let mut me = self;
         me.commands.push(command);
         me
     }
 
-    /// Start every command, connected; the last one's standard output is `last_out`.
+    /// Starts every command and connects each one's standard output to the next one's standard
+    /// input. `last_out` sets the standard output of the last command.
     fn start(&self, last_out: StreamUse) -> Result<Vec<Child>, Error> {
         let mut children: Vec<Child> = Vec::new();
         let mut previous: Option<Fd> = None;
@@ -1225,14 +1226,14 @@ impl Pipeline {
         Ok(children)
     }
 
-    /// Run the commands with this program's streams at the ends, and wait for all of them.
+    /// Runs the commands with this program's streams at the ends, and waits for all of them.
     /// The result is the status of the first that did not succeed, or of the last.
     pub fn status(&self) -> Result<ExitStatus, Error> {
         let mut children = self.start(StreamUse::Inherit)?;
         wait_all(&mut children)
     }
 
-    /// Run the commands, with the last one's standard output gathered.
+    /// Runs the commands, with the last one's standard output gathered.
     pub fn output(&self) -> Result<Output, Error> {
         let mut children = self.start(StreamUse::Pipe)?;
         let last = match children.pop() {
@@ -1248,7 +1249,7 @@ impl Pipeline {
         Ok(out)
     }
 
-    /// Run the commands, and make it an error when any does not succeed.
+    /// Runs the commands, and makes it an error when any does not succeed.
     pub fn run(&self) -> Result<(), Error> {
         let status = self.status()?;
         if status.success() {
@@ -1288,7 +1289,7 @@ pub fn parent_id() -> i32 {
     unchecked { getppid() }
 }
 
-/// Send `signal` to the process `pid`; a negative `pid` is a process group.
+/// Sends `signal` to the process `pid`. A negative `pid` addresses a process group.
 #[cfg(family = "unix")]
 pub fn kill(pid: i32, signal: Signal) -> Result<(), Error> {
     if unchecked { c_kill(pid, signal.number()) } != 0 {

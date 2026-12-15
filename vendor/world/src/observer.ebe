@@ -37,7 +37,7 @@ impl<E> On<E> {
         self.origin
     }
 
-    /// Stop a propagating event from going on to the next entity after this one's
+    /// Stops a propagating event from going on to the next entity after this one's
     /// observers have run.
     pub fn stop_propagation(&self) {
         self.propagate.set(false);
@@ -51,27 +51,29 @@ impl<E> Deref for On<E> {
     }
 }
 
-/// What an observer is: a closure given the world and the event.
+/// A closure that runs when an event is triggered. It receives the world and the event.
 pub type Observer<E> = |&mut World, &On<E>| -> ();
 
-/// What a hook is: a closure given the world and the entity whose component it is.
+/// A closure that runs when a component is added, replaced or removed. It receives the world and
+/// the entity that has the component.
 pub type Hook = |&mut World, Entity| -> ();
 
-/// An observer, to take away with [World::unobserve].
+/// The handle of an observer. Pass it to [World::unobserve] to remove the observer.
 #[copy]
 pub struct ObserverId {
     kind: u64,
     index: usize,
 }
 
-/// The event observers of [World::observe_add] hear: an entity got its first `C`.
+/// The event that [World::observe_add] observes: an entity that had no `C` got one.
 pub struct OnAdd<C> {}
-/// The event observers of [World::observe_insert] hear: an entity was given a `C`.
+/// The event that [World::observe_insert] observes: an entity was given a `C`, new or as a
+/// replacement.
 pub struct OnInsert<C> {}
-/// The event observers of [World::observe_replace] hear: an entity's `C` is about to be
-/// replaced or removed.
+/// The event that [World::observe_replace] observes: an entity's `C` is about to be replaced or
+/// removed.
 pub struct OnReplace<C> {}
-/// The event observers of [World::observe_remove] hear: an entity is about to lose its `C`.
+/// The event that [World::observe_remove] observes: an entity is about to lose its `C`.
 pub struct OnRemove<C> {}
 
 /// The event triggered on an entity as it is despawned, while it still has its components.
@@ -120,13 +122,13 @@ impl<E> Observers<E> {
 /// [Observers] whatever their event type, as the world keeps them.
 trait ObserverSet {
     fn set(&mut self) -> *u8;
-    /// Stop the observers of `entity`.
+    /// Stops the observers of `entity`.
     fn forget(&mut self, entity: Entity);
-    /// Stop the observer `index`.
+    /// Stops the observer `index`.
     fn kill(&mut self, index: usize) -> bool;
-    /// Run the observer `index` only when `condition` says yes.
+    /// Runs the observer `index` only when `condition` returns `true`.
     fn add_condition(&mut self, index: usize, condition: Condition) -> bool;
-    /// Drop the stopped observers and join the pending ones.
+    /// Drops the stopped observers and joins the pending ones.
     fn sweep(&mut self);
     /// How many observers are alive.
     fn live(&self) -> usize;
@@ -257,7 +259,7 @@ const HOOK_DESPAWN: u32 = 4;
 #[reflect]
 pub struct Disabled {}
 
-/// What the world keeps for observers and hooks.
+/// The world's data for observers and hooks.
 struct Watchers {
     sets: Map<u64, Box<dyn ObserverSet>>,
     hooks: Map<u64, Box<Hooks>>,
@@ -334,7 +336,7 @@ impl World {
         ObserverId { kind: type_id::<E>(), index }
     }
 
-    /// Run `observer` each time an `E` is triggered, on any entity or none:
+    /// Runs `observer` each time an `E` is triggered, on any entity or none:
     ///
     /// ```
     /// # use world::{On, World};
@@ -353,14 +355,15 @@ impl World {
         self.add_observer::<E>(None, observer)
     }
 
-    /// Run `observer` each time an `E` is triggered on `entity`; it goes when the entity is
-    /// despawned.
+    /// Runs `observer` each time an `E` is triggered on `entity`. The observer is removed when the
+    /// entity is despawned.
     pub fn observe_entity<E>(&mut self, entity: Entity, observer: Observer<E>) -> ObserverId {
         self.add_observer::<E>(Some(entity), observer)
     }
 
-    /// Run the observer `id` only when `condition` says yes, asked each time its event is
-    /// triggered; with several, when all do. `false` when the observer is gone.
+    /// Adds a run condition to the observer `id`. The condition is evaluated each time the
+    /// observer's event is triggered, and the observer runs only when all of its conditions return
+    /// `true`. Returns `false` when the observer no longer exists.
     pub fn observer_run_if(&mut self, id: ObserverId, condition: Condition) -> bool {
         match self.watchers.sets.get_mut(&id.kind) {
             Some(set) => set.add_condition(id.index, condition),
@@ -368,7 +371,7 @@ impl World {
         }
     }
 
-    /// Stop an observer; `false` when it was stopped already.
+    /// Stops an observer; `false` when it was stopped already.
     pub fn unobserve(&mut self, id: ObserverId) -> bool {
         let depth = self.watchers.depth;
         match self.watchers.sets.get_mut(&id.kind) {
@@ -391,20 +394,20 @@ impl World {
         }
     }
 
-    /// Run the observers of `E` now, the ones for the whole world, in the order they were
-    /// added. Observers may trigger events in turn; those run before this call returns.
+    /// Triggers `event` for the whole world: runs the observers of `E` immediately, in the order
+    /// they were added. Observers can trigger further events, which run before this call returns.
     pub fn trigger<E>(&mut self, event: E) {
         let on = On { event, target: None, origin: None, propagate: core::Cell::new(true) };
         self.run_observers(&on);
     }
 
-    /// Run the observers of `E` on `entity` now, and then the ones for the whole world.
+    /// Runs the observers of `E` on `entity` now, and then the ones for the whole world.
     pub fn trigger_on<E>(&mut self, entity: Entity, event: E) {
         let on = On { event, target: Some(entity), origin: Some(entity), propagate: core::Cell::new(true) };
         self.run_observers(&on);
     }
 
-    /// Trigger `event` on `entity`, then on the entity its `R` names, and so on up the
+    /// Triggers `event` on `entity`, then on the entity its `R` names, and so on up the
     /// chain (a child's parent, for [ChildOf]), until an observer calls
     /// [On::stop_propagation] or the chain ends: Bevy's propagating entity events. At each
     /// step the entity's own observers run, then the world's, with [On::target] the entity
@@ -426,7 +429,7 @@ impl World {
         }
     }
 
-    /// Trigger `event` at the next [World::apply_deferred]: from inside a query.
+    /// Triggers `event` at the next [World::apply_deferred]: from inside a query.
     pub fn defer_trigger<E>(&mut self, event: E) {
         let mut event = Some(event);
         self.defer_change(|w: &mut World| {
@@ -436,7 +439,7 @@ impl World {
         });
     }
 
-    /// Trigger `event` on `entity` at the next [World::apply_deferred], if it is still
+    /// Triggers `event` on `entity` at the next [World::apply_deferred], if it is still
     /// alive then.
     pub fn defer_trigger_on<E>(&mut self, entity: Entity, event: E) {
         let mut event = Some(event);
@@ -513,7 +516,7 @@ impl World {
         }
     }
 
-    /// Stop the observers of `entity`, which is being despawned.
+    /// Stops the observers of `entity`, which is being despawned.
     fn forget_observers(&mut self, entity: Entity) {
         let i = entity.index() as usize;
         if i >= self.watchers.watched.len() || self.watchers.watched[i] == 0 {
@@ -529,7 +532,7 @@ impl World {
         }
     }
 
-    /// Trigger [Despawned] on `entity`, when anything observes it.
+    /// Triggers [Despawned] on `entity`, when anything observes it.
     fn trigger_despawned(&mut self, entity: Entity) {
         if self.watchers.despawn_observed {
             self.trigger_on(entity, Despawned {});
@@ -538,7 +541,7 @@ impl World {
 
     // Lifecycle observers.
 
-    /// Have the hook of `C`'s phase `phase` trigger `E` on the entity, once.
+    /// Makes the hook of `C`'s phase `phase` trigger `E` on the entity, once.
     fn bridge<C, E>(&mut self, phase: u32, make: || -> E) {
         let key = (type_id::<C>(), phase);
         if self.watchers.bridged.contains(&key) {
@@ -550,7 +553,7 @@ impl World {
         });
     }
 
-    /// Run `observer` when an entity gets its first `C`, after it has it: an observer of
+    /// Runs `observer` when an entity gets its first `C`, after it has it: an observer of
     /// [OnAdd]. Once this is called for `C`, [World::observe_entity] with `OnAdd<C>` hears
     /// it as well.
     pub fn observe_add<C>(&mut self, observer: Observer<OnAdd<C>>) -> ObserverId {
@@ -558,20 +561,20 @@ impl World {
         self.observe(observer)
     }
 
-    /// Run `observer` each time an entity is given a `C`: an observer of [OnInsert].
+    /// Runs `observer` each time an entity is given a `C`: an observer of [OnInsert].
     pub fn observe_insert<C>(&mut self, observer: Observer<OnInsert<C>>) -> ObserverId {
         self.bridge::<C, OnInsert<C>>(HOOK_INSERT, || OnInsert::<C> {});
         self.observe(observer)
     }
 
-    /// Run `observer` before an entity's `C` is replaced or removed, while it still has the
+    /// Runs `observer` before an entity's `C` is replaced or removed, while it still has the
     /// old one: an observer of [OnReplace].
     pub fn observe_replace<C>(&mut self, observer: Observer<OnReplace<C>>) -> ObserverId {
         self.bridge::<C, OnReplace<C>>(HOOK_REPLACE, || OnReplace::<C> {});
         self.observe(observer)
     }
 
-    /// Run `observer` before an entity loses its `C`, by [World::remove] or by being
+    /// Runs `observer` before an entity loses its `C`, by [World::remove] or by being
     /// despawned: an observer of [OnRemove].
     pub fn observe_remove<C>(&mut self, observer: Observer<OnRemove<C>>) -> ObserverId {
         self.bridge::<C, OnRemove<C>>(HOOK_REMOVE, || OnRemove::<C> {});
@@ -588,31 +591,31 @@ impl World {
         unchecked { &mut *(&mut **hooks as *Hooks) }
     }
 
-    /// Run `hook` when an entity that had no `C` gets one, after it has it: Bevy's
+    /// Runs `hook` when an entity that had no `C` gets one, after it has it: Bevy's
     /// `on_add`. Hooks may inspect the component and act on unrelated entities.
     pub fn on_add<C>(&mut self, hook: Hook) {
         self.add_hook::<C>(HOOK_ADD, hook);
     }
 
-    /// Run `hook` each time an entity is given a `C`, new or in place of the one it had,
+    /// Runs `hook` each time an entity is given a `C`, new or in place of the one it had,
     /// after it has it: Bevy's `on_insert`.
     pub fn on_insert<C>(&mut self, hook: Hook) {
         self.add_hook::<C>(HOOK_INSERT, hook);
     }
 
-    /// Run `hook` before an entity's `C` is replaced by a new one or taken away, while it
+    /// Runs `hook` before an entity's `C` is replaced by a new one or taken away, while it
     /// still has the old one: Bevy's `on_replace`.
     pub fn on_replace<C>(&mut self, hook: Hook) {
         self.add_hook::<C>(HOOK_REPLACE, hook);
     }
 
-    /// Run `hook` when an entity loses its `C`, by [World::remove] or by being despawned,
+    /// Runs `hook` when an entity loses its `C`, by [World::remove] or by being despawned,
     /// while it still has it: Bevy's `on_remove`.
     pub fn on_remove<C>(&mut self, hook: Hook) {
         self.add_hook::<C>(HOOK_REMOVE, hook);
     }
 
-    /// Run `hook` when an entity with a `C` is despawned, before the replace and remove
+    /// Runs `hook` when an entity with a `C` is despawned, before the replace and remove
     /// hooks: Bevy's `on_despawn`.
     pub fn on_despawn<C>(&mut self, hook: Hook) {
         self.add_hook::<C>(HOOK_DESPAWN, hook);
@@ -704,14 +707,14 @@ impl World {
 
     // Disabled entities.
 
-    /// Leave `entity` out of queries until [World::enable]: give it a [Disabled].
+    /// Leaves `entity` out of queries until [World::enable]: give it a [Disabled].
     pub fn disable(&mut self, entity: Entity) {
         if !self.has::<Disabled>(entity) {
             self.insert(entity, Disabled {});
         }
     }
 
-    /// Let queries see `entity` again.
+    /// Lets queries see `entity` again.
     pub fn enable(&mut self, entity: Entity) {
         self.remove::<Disabled>(entity);
     }

@@ -12,8 +12,8 @@
 // A program that returns from `main` in a development build reports the blocks nothing
 // refers to then, grouped by where they were allocated; `EBE_LEAKS=0` leaves that out.
 
-/// Where a later check for leaks starts: [leaks_since] and [report_leaks_since] look only at
-/// blocks allocated after it. 0 in a release build.
+/// Returns a checkpoint that marks where a later leak check starts. [leaks_since] and
+/// [report_leaks_since] look only at blocks allocated after it. Returns 0 in a release build.
 pub fn leak_checkpoint() -> usize {
     if !debug_heap() {
         return 0;
@@ -22,28 +22,32 @@ pub fn leak_checkpoint() -> usize {
     unchecked { atomic_load(&(*heap).serial as *usize) }
 }
 
-/// How many blocks allocated since `checkpoint` (from [leak_checkpoint], or 0 for every
-/// block) nothing refers to, and how many bytes they hold. Always nothing in a release build,
-/// with `EBE_ALLOC=system`, and on Windows and in the browser.
+/// Returns the number of leaked blocks and their total size in bytes. A block is leaked when
+/// nothing refers to it any more. Only blocks allocated since `checkpoint` count: a value from
+/// [leak_checkpoint], or 0 for all blocks.
+///
+/// Returns zeros in a release build, with `EBE_ALLOC=system`, on Windows and in the browser.
 pub fn leaks_since(checkpoint: usize) -> (usize, usize) {
     unchecked { scan_for_leaks(checkpoint, LEAKS_QUIET) }
 }
 
-/// Write to standard error which blocks allocated since `checkpoint` nothing refers to,
-/// grouped by where they were allocated, and say how many there are.
+/// Writes a report of the leaked blocks allocated since `checkpoint` to standard error, and returns
+/// their number. A block is leaked when nothing refers to it any more. The report groups the blocks
+/// by where they were allocated.
 pub fn report_leaks_since(checkpoint: usize) -> usize {
     let (blocks, _) = unchecked { scan_for_leaks(checkpoint, LEAKS_SINCE) };
     blocks
 }
 
-/// [report_leaks_since] the start of the program.
+/// Reports all leaked blocks since the start of the program, like [report_leaks_since] with a
+/// checkpoint of 0, and returns their number.
 pub fn report_leaks() -> usize {
     report_leaks_since(0)
 }
 
-/// Say that the block at `ptr`, from [alloc_bytes], is referred to from where the check for
-/// leaks cannot look, such as memory of C code or another thread, so that it is not reported
-/// as leaked. Does nothing outside the debug allocator.
+/// Marks the block at `ptr`, from [alloc_bytes], as reachable, so that the leak check does not
+/// report it. Use it for a block that is referred to only from where the leak check cannot look,
+/// such as memory of C code or another thread. Does nothing without the debug allocator.
 pub unchecked fn keep_reachable(ptr: *u8) {
     if ptr.is_null() || !debug_heap() {
         return;
@@ -55,9 +59,14 @@ pub unchecked fn keep_reachable(ptr: *u8) {
     heap_unlock(heap);
 }
 
-/// What `main` calls with its exit code once the program's own `main` has returned: the
-/// report of the blocks nothing refers to, in a development build, unless `EBE_LEAKS=0`.
+/// Runs the checks at the end of a program and returns its exit status. The program's entry point
+/// calls this with the exit code after the program's own `main` has returned.
+///
+/// In a development build this checks for writes to freed blocks and reports leaked blocks.
+/// `EBE_LEAKS=0` turns the leak report off. There is no leak report while other threads are still
+/// running.
 pub fn main_returned(code: i32) -> i32 {
+    check_freed_blocks();
     // the stacks of other threads are not searched, so what they hold would be reported
     if debug_heap() && threads_running() == 0 {
         let quiet = match env_text("EBE_LEAKS\0") {
@@ -70,16 +79,18 @@ pub fn main_returned(code: i32) -> i32 {
             }
         }
     }
-    code
+    exit_status(code)
 }
 
-/// How many threads `thread::spawn` started that have not ended.
+/// The number of threads started by `thread::spawn` that have not ended.
 static THREADS_RUNNING: usize = 0;
 
-/// Count a thread that is about to start (`true`), or one that has ended or did not start
-/// (`false`). The stacks of threads still running are not searched for pointers, so there
-/// is no leak report at exit while any runs. `thread::spawn` counts its threads; code that
-/// starts threads through C itself can count them here.
+/// Updates the number of running threads: `true` for a thread that is about to start, `false` for
+/// one that has ended or failed to start. The leak check does not search the stacks of other
+/// threads for pointers, so there is no leak report at exit while any of them runs.
+///
+/// `thread::spawn` counts its threads. Code that starts threads through C can count them with this
+/// function.
 pub fn count_thread(started: bool) {
     unchecked {
         if started {
@@ -90,18 +101,19 @@ pub fn count_thread(started: bool) {
     }
 }
 
-/// How many threads that [count_thread] counted are running: those `thread::spawn`
-/// started that have not ended.
+/// Returns the number of running threads that [count_thread] has counted. These are the threads
+/// started by `thread::spawn` that have not ended, and any others that the program counts itself.
 pub fn threads_running() -> usize {
     unchecked { atomic_load(&THREADS_RUNNING as *usize) }
 }
 
-/// What a scan says: nothing, how many since a checkpoint, or what was left at the end.
+/// The kinds of report that a leak scan writes: none, the leaks since a checkpoint, or the leaks at
+/// the end of the program.
 const LEAKS_QUIET: usize = 0;
 const LEAKS_SINCE: usize = 1;
 const LEAKS_AT_EXIT: usize = 2;
 
-/// How many places of allocation a report tells apart, and how many it shows.
+/// The number of allocation places that a report distinguishes, and the number that it shows.
 const LEAK_GROUPS: usize = 64;
 const LEAK_GROUPS_SHOWN: usize = 10;
 
@@ -116,8 +128,8 @@ struct LeakScan {
     high: usize,
 }
 
-/// Find the blocks allocated after `checkpoint` that nothing refers to; report them as
-/// `say` asks. The heap stays locked meanwhile, so nothing here may allocate.
+/// Finds the blocks allocated after `checkpoint` that nothing refers to, and writes the kind of
+/// report that `say` selects. The heap stays locked during the scan, so nothing here may allocate.
 unchecked fn scan_for_leaks(checkpoint: usize, say: usize) -> (usize, usize) {
     if !debug_heap() {
         return (0, 0);
@@ -213,7 +225,7 @@ unchecked fn scan_for_leaks(checkpoint: usize, say: usize) -> (usize, usize) {
     (leaked, bytes)
 }
 
-/// Mark a block found, to read its words later.
+/// Marks a block found, to read its words later.
 unchecked fn reach(cx: *LeakScan, header: *usize) {
     let flags = header.add(AT_ALIGN).read();
     if flags & FLAG_REACHED != 0 {
@@ -224,7 +236,7 @@ unchecked fn reach(cx: *LeakScan, header: *usize) {
     (*cx).waiting += 1;
 }
 
-/// Read the words from `low` to `high` and find the blocks they point into.
+/// Reads the words from `low` to `high` and finds the blocks they point into.
 unchecked fn scan_words(cx: *LeakScan, low: usize, high: usize) {
     let word = size_of::<usize>();
     let mut at = (low + word - 1) & !(word - 1);
@@ -263,7 +275,7 @@ unchecked fn block_at(cx: *LeakScan, address: usize) -> usize {
     if address < user + (header as *usize).add(AT_SIZE).read() { header } else { 0 }
 }
 
-/// Sort `count` words in place, by heapsort: it needs no memory besides them.
+/// Sorts `count` words in place, by heapsort: it needs no memory besides them.
 unchecked fn sort_words(words: *usize, count: usize) {
     if count < 2 {
         return;
@@ -303,8 +315,8 @@ unchecked fn sift_down(words: *usize, start: usize, end: usize) {
     }
 }
 
-/// Write which blocks were leaked, grouped by the stack they were allocated from, the
-/// places with the most bytes first.
+/// Writes which blocks were leaked, grouped by the stack that allocated them. The places with the
+/// most bytes come first.
 unchecked fn report_leaked(leaked: *usize, count: usize, bytes: usize, say: usize) {
     flush_before_panic();
     // a group: a block allocated there, how many, how many bytes
@@ -428,8 +440,9 @@ extern "C" {
     fn dl_iterate_phdr(callback: fn(*u8, usize, *u8) -> i32, data: *u8) -> i32;
 }
 
-/// What `dl_iterate_phdr` fills in for `static_data`: an address in the program's own
-/// static data, how many pairs it found, and the pairs.
+/// The data that `static_data` passes to the callback of `dl_iterate_phdr`: an address in the
+/// program's own static data, the number of address ranges found, and the start and end of each
+/// range.
 #[cfg(linux_like, not(arch = "wasm32"))]
 struct DataRanges {
     inside: usize,
@@ -437,8 +450,8 @@ struct DataRanges {
     pairs: [usize; 32],
 }
 
-/// Its address is in the static data of the program, which tells the program from the
-/// libraries loaded with it.
+/// A static whose address is in the static data of the program. The address distinguishes the
+/// program from the libraries loaded with it.
 #[cfg(linux_like, not(arch = "wasm32"))]
 static IN_THE_PROGRAM: usize = 1;
 
@@ -457,9 +470,9 @@ fn static_data(out: [mut usize]) -> usize {
     i / 2
 }
 
-/// The writable segments of the object `dl_iterate_phdr` gives, when it is the program
-/// itself, which ends the search. The program is the first object on Linux and comes after
-/// the loader on Android, so it is known by what it holds.
+/// Records the writable segments of the object that `dl_iterate_phdr` passes, if that object is the
+/// program itself, and then ends the search. The program is the first object on Linux but comes
+/// after the loader on Android, so it is identified by an address in its static data.
 #[cfg(linux_like, not(arch = "wasm32"))]
 fn writable_segments(info: *u8, size: usize, data: *u8) -> i32 {
     unchecked {

@@ -1,21 +1,41 @@
-//! Reading and writing bytes, the standard streams, and what goes wrong with both.
+//! Byte streams: the traits for reading and writing, buffered streams, the standard streams,
+//! and the error type that files, sockets and processes share.
 //!
-//! Reading and writing goes through the traits [Read][core::io::Read],
-//! [Write][core::io::Write], [BufRead] and [Seek], which files, sockets, pipes and memory
-//! share: `use core::io::{Read, Write, BufRead};` brings their methods into a file.
-//! [BufReader] and [BufWriter] put a buffer in front of any stream, [Cursor] reads and
-//! writes bytes in memory, and [copy] pumps one stream into another. [stdin], [stdout] and
-//! [stderr] are the standard streams; `print` and `println` share [stdout]'s buffer, and
-//! [read_line] reads one line without a buffer of its own.
+//! - [Read][core::io::Read], [Write][core::io::Write], [BufRead] and [Seek] are the traits
+//!   that files, sockets, pipes and memory implement. `use core::io::{Read, Write, BufRead};`
+//!   brings their methods into scope.
+//! - [BufReader] and [BufWriter] add a buffer in front of any stream. [Cursor] reads and
+//!   writes bytes in memory, and [copy] copies one stream into another.
+//! - [stdin], [stdout] and [stderr] are the standard streams.
+//! - [Error] is the error of every I/O operation, with an [ErrorKind] to match on.
 //!
-//! Every failure is an [Error]: an [ErrorKind] to match on, the system's error code and
-//! the path or address it was about, printed as `notes.txt: not found`. [core::fs],
-//! [core::net] and [core::process] fail with the same type, and [core::http] wraps it.
+//! ```
+//! use core::io;
+//! use core::io::{BufRead, BufReader, Cursor, ErrorKind};
 //!
-//! A [Poller] waits on many sources at once (kqueue on macOS, epoll on Linux, `WSAPoll` on
-//! Windows, where only sockets can be waited on), and a [Waker] ends its wait from another
-//! thread. Sources take part through [AsFd]. Files and directories themselves are
-//! [core::fs]; the descriptors underneath are [core::os].
+//! let mut input = BufReader::new(Cursor::from_str("first\nsecond\n"));
+//! input.read_line()?                   // => Some("first")
+//! let mut rest = Cursor::new(Vec::new());
+//! io::copy(&mut input, &mut rest)?     // => 7
+//! let error = io::Error::new(ErrorKind::NotFound, "notes.txt");
+//! println("{}", error);
+//! // Output:
+//! // notes.txt: not found
+//! ```
+//!
+//! `print` and `println` share the buffer of [stdout]. [read_line] reads one line from
+//! standard input without keeping a buffer between calls.
+//!
+//! An [Error] holds an [ErrorKind], the system's error code, and the path or address that the
+//! operation was about. It prints as `notes.txt: not found`. [core::fs], [core::net] and
+//! [core::process] fail with the same type, and [core::http] wraps it.
+//!
+//! ## Waiting on many sources
+//!
+//! A [Poller] waits on many sources at once, with kqueue on macOS, epoll on Linux and
+//! `WSAPoll` on Windows (where only sockets can be waited on). A [Waker] ends a wait from
+//! another thread. Sources take part through the [AsFd] trait. Files and directories are in
+//! [core::fs], and the descriptors underneath are in [core::os].
 
 use core::os;
 use core::os::{Fd, errno};
@@ -31,15 +51,15 @@ const F_DUPFD_CLOEXEC: i32 = 67;
 #[cfg(linux_like)]
 const F_DUPFD_CLOEXEC: i32 = 1030;
 
-/// A descriptor of its own for a standard stream, so that dropping the reader or writer
-/// leaves the stream open.
+/// Duplicates the descriptor of a standard stream, so that dropping the reader or writer leaves the
+/// stream open.
 #[cfg(family = "unix")]
 fn stream(fd: i32) -> Fd {
     Fd::from_raw(unchecked { fcntl(fd, F_DUPFD_CLOEXEC, 0) })
 }
 
-/// A handle of its own for a standard stream, so that dropping the reader or writer
-/// leaves the stream open.
+/// Duplicates the handle of a standard stream, so that dropping the reader or writer leaves the
+/// stream open.
 #[cfg(os = "windows")]
 fn stream(fd: i32) -> Fd {
     match os::duplicate_handle(os::std_handle(fd)) {
@@ -48,7 +68,7 @@ fn stream(fd: i32) -> Fd {
     }
 }
 
-/// What standard output is known to the system as.
+/// Returns the system's descriptor or handle for standard output.
 #[cfg(family = "unix")]
 fn stdout_raw() -> i32 {
     1
@@ -59,7 +79,8 @@ fn stdout_raw() -> i32 {
     os::std_handle(1) as i32
 }
 
-/// Read one byte of standard input; zero at its end.
+/// Reads one byte of standard input into `byte`. Returns the number of bytes read, which is zero at
+/// the end of the input.
 #[cfg(family = "unix")]
 fn read_input_byte(byte: [mut u8]) -> Result<usize, Error> {
     loop {
@@ -126,7 +147,7 @@ pub fn stdout() -> Stdout {
     Stdout {}
 }
 
-/// Standard output, as `io::stdout()` gives it.
+/// The standard output stream, returned by `io::stdout()`.
 pub struct Stdout {}
 
 impl Write for Stdout {
@@ -137,6 +158,10 @@ impl Write for Stdout {
 
     fn flush(&mut self) -> Result<(), Error> {
         core::flush_stdout();
+        // the write itself has no result; what failed since the start is known
+        if core::stdout_failed() {
+            return Err(Error::new(ErrorKind::WriteZero, "<stdout>"));
+        }
         Ok(())
     }
 }
@@ -152,7 +177,7 @@ pub fn stderr() -> Stderr {
     Stderr { fd: stream(2) }
 }
 
-/// Standard error, as `io::stderr()` gives it.
+/// The standard error stream, returned by `io::stderr()`.
 pub struct Stderr {
     fd: Fd,
 }
@@ -177,7 +202,7 @@ impl AsFd for Stderr {
     }
 }
 
-/// Read one UTF-8 line from standard input without keeping a buffer between calls, so
+/// Reads one UTF-8 line from standard input without keeping a buffer between calls, so
 /// that nothing after the line is taken from the input.
 pub fn read_line() -> Result<Option<String>, Error> {
     core::flush_stdout();

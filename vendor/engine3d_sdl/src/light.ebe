@@ -7,7 +7,8 @@ use gfx_core::Color;
 use gl;
 use gl::{Program, Texture};
 
-/// The most point lights a frame uses; the nearest the camera are kept.
+/// The maximum number of point lights in a frame. When there are more, the lights whose range
+/// comes closest to the camera are kept.
 pub const MAX_POINT_LIGHTS: usize = 16;
 /// The most shadow cascades the sun has.
 pub const MAX_CASCADES: usize = 4;
@@ -29,18 +30,18 @@ const SHADOW_UNIT: i32 = 12;
 const LUT_UNIT: i32 = 13;
 /// The texture units of a surface's own textures.
 const SURFACE_UNIT: i32 = 14;
-/// The most textures of its own a surface has ([Renderer::set_texture]).
+/// The maximum number of textures that can be added to a surface with [Renderer::set_texture].
 pub const MAX_SURFACE_TEXTURES: usize = 2;
 
 /// The sun: light from far away along `direction`, the same everywhere.
 #[copy]
 #[reflect]
 pub struct Sun {
-    /// The direction the light travels in, from the sun down to the scene; any length.
+    /// The direction the light travels in, from the sun down to the scene. It can have any length.
     pub direction: Vec3,
-    /// Its colour.
+    /// Its color.
     pub color: Color,
-    /// How bright it is: 1 lights a surface facing it with its colour, before exposure.
+    /// How bright it is: 1 lights a surface facing it with its color, before exposure.
     pub intensity: f32,
     /// Whether it casts shadows.
     pub shadows: bool,
@@ -59,7 +60,7 @@ impl Sun {
 pub struct PointLight {
     /// Where it is.
     pub position: Vec3,
-    /// Its colour.
+    /// Its color.
     pub color: Color,
     /// How bright it is a unit away.
     pub intensity: f32,
@@ -74,24 +75,24 @@ impl PointLight {
     }
 }
 
-/// The sky's colours, which also light the scene: from above with `zenith`, from the sides
+/// The sky's colors, which also light the scene: from above with `zenith`, from the sides
 /// with `horizon` and from below with `ground`, as light bounced around would.
 #[copy]
 #[reflect]
 pub struct Sky {
-    /// The colour straight up.
+    /// The color straight up.
     pub zenith: Color,
-    /// The colour at the horizon.
+    /// The color at the horizon.
     pub horizon: Color,
-    /// The colour below the horizon, and of the light bounced up from the ground.
+    /// The color below the horizon, and of the light bounced up from the ground.
     pub ground: Color,
     /// How much the sky lights the scene: 0 not at all, 1 as bright as it looks.
     pub ambient: f32,
-    /// How big the sun's disc is in the sky, 0 for none; about 0.01 looks right.
+    /// The size of the sun's disc in the sky, or 0 for none. About 0.01 looks right.
     pub sun_size: f32,
-    /// How bright the colours are drawn as the sky, 1 as they are (the sun's disc is the
-    /// sun's own light): below 1 where the exposure is high and the colours are meant as
-    /// seen.
+    /// The brightness of the sky's colors. 1 changes nothing, and the sun's disc is not affected.
+    /// Use less than 1 when the exposure is high and the colors are the ones to appear on the
+    /// screen, because the exposure also applies to the sky.
     pub brightness: f32,
 }
 
@@ -107,7 +108,7 @@ impl Sky {
 #[copy]
 #[reflect]
 pub struct Fog {
-    /// The colour things fade into.
+    /// The color things fade into.
     pub color: Color,
     /// The distance from the camera the fog begins at.
     pub start: f32,
@@ -121,8 +122,9 @@ pub struct Fog {
     pub height_falloff: f32,
     /// How much the fog glows towards the sun when looking at it; 0 not at all.
     pub sun_scatter: f32,
-    /// How bright its colour is, 1 as it is: below 1 where the exposure is high and the
-    /// colour is meant as seen (Bevy adds its fog after the exposure).
+    /// The brightness of the fog's color. 1 changes nothing. Use less than 1 when the exposure is
+    /// high and `color` is the color to appear on the screen, because the exposure also applies to
+    /// the fog.
     pub brightness: f32,
 }
 
@@ -132,7 +134,7 @@ impl Fog {
         Fog { color: Color::rgb(185, 205, 225), start: 100000.0, end: 100001.0, height_density: 0.0, height_base: 0.0, height_falloff: 0.5, sun_scatter: 0.0, brightness: 1.0 }
     }
 
-    /// The light of its colour, linear, as the shaders take it.
+    /// The light of its color, linear, as the shaders take it.
     pub fn light(self) -> Vec3 {
         linear(self.color) * self.brightness
     }
@@ -173,19 +175,21 @@ impl Shadows {
     }
 }
 
-/// How the light of the scene is turned into the colours of the screen.
+/// How the light of the scene is turned into the colors of the screen.
 #[copy]
 #[reflect]
 pub enum Tonemap {
-    /// Clamped, for a scene lit to look right as it is.
+    /// Clamps the light to the displayable range, without a tone curve. Use it for a scene whose
+    /// lighting already fits that range.
     Clamp,
-    /// AgX, which keeps bright colours from going flat, as film does.
+    /// AgX, which keeps bright colors from going flat, as film does.
     AgX,
     /// ACES filmic, with more contrast.
     Filmic,
-    /// Tony McMapface (Bevy's default): a 3D table that keeps hues as light brightens and
-    /// fades the brightest to white. Only `PostProcess` has the table
-    /// ([PostProcess::set_tonemap_lut]); without it, and drawn straight to the screen, AgX.
+    /// Tony McMapface, a tone map stored in a 3D lookup table. It keeps hues as light gets
+    /// brighter and fades the brightest light to white. Only `PostProcess` can hold the table
+    /// ([PostProcess::set_tonemap_lut]). Without the table, or when drawing straight to the
+    /// screen, AgX is used.
     TonyMcMapface,
 }
 
@@ -208,14 +212,14 @@ pub struct SurfaceId {
 /// The shading of a material that changes nothing.
 pub const SURFACE_DEFAULT: SurfaceId = SurfaceId { index: 0 };
 
-/// A physically based material, as glTF has them: a base colour, how metallic and how rough
-/// it is, a normal map, light it gives off, and what shading it uses. Textures are optional:
-/// one that is given is multiplied by the colour or factor beside it.
+/// A physically based material with the properties of a glTF material: a base color, metallic and
+/// roughness factors, a normal map and emissive light. It also selects the surface shader.
+/// Textures are optional, and each one is multiplied by the matching color or factor.
 #[copy]
 pub struct PbrMaterial {
-    /// The colour, in sRGB as colours are given.
+    /// The color, in sRGB as colors are given.
     pub base_color: Color,
-    /// The colour's texture, in sRGB, its alpha the material's.
+    /// The color's texture, in sRGB, its alpha the material's.
     pub base_texture: Option<Texture>,
     /// 0 for a dielectric such as plastic or snow, 1 for metal.
     pub metallic: f32,
@@ -223,15 +227,15 @@ pub struct PbrMaterial {
     pub roughness: f32,
     /// Metalness in blue and roughness in green, as glTF has them.
     pub metallic_roughness_texture: Option<Texture>,
-    /// A normal map in tangent space; meshes drawn with it need tangents.
+    /// A normal map in tangent space. Meshes drawn with it need tangents.
     pub normal_texture: Option<Texture>,
-    /// Whether the normal map keeps only X and Y, in red and green (BC5), Z worked out.
+    /// Whether the normal map stores only X and Y, in red and green (BC5). The shader computes Z.
     pub normal_two_channel: bool,
     /// How much the normal map bends the light.
     pub normal_scale: f32,
     /// Shadowing of the sky's light in creases, in red.
     pub occlusion_texture: Option<Texture>,
-    /// Light the material gives off, in sRGB.
+    /// The color of the light that the material emits, in sRGB.
     pub emissive: Color,
     /// How bright `emissive` is.
     pub emissive_strength: f32,
@@ -239,7 +243,7 @@ pub struct PbrMaterial {
     pub emissive_texture: Option<Texture>,
     /// Pixels of less alpha than this are not drawn, as for leaves; 0 draws them all.
     pub alpha_cutoff: f32,
-    /// Not lit: drawn in its own colours.
+    /// Not lit: drawn in its own colors.
     pub unlit: bool,
     /// Drawn from both sides, as leaves and cloth.
     pub double_sided: bool,
@@ -275,7 +279,7 @@ impl PbrMaterial {
         PbrMaterial { metallic, roughness, ..self }
     }
 
-    /// The material with `texture` as its colour's texture.
+    /// The material with `texture` as its color's texture.
     pub fn with_texture(self, texture: Texture) -> PbrMaterial {
         PbrMaterial { base_texture: Some(texture), ..self }
     }
@@ -363,31 +367,33 @@ struct SurfaceProgram {
 pub struct Renderer {
     /// The sun.
     pub sun: Sun,
-    /// The point lights; the [MAX_POINT_LIGHTS] nearest the camera are used.
+    /// The point lights. When there are more than [MAX_POINT_LIGHTS], the ones whose range comes
+    /// closest to the camera are used.
     pub lights: Vec<PointLight>,
     /// The sky, drawn by [Renderer::draw_sky] and lighting the scene.
     pub sky: Sky,
-    /// A cube map drawn as the sky instead of its colours, and reflected by smooth surfaces
+    /// A cube map drawn as the sky instead of its colors, and reflected by smooth surfaces
     /// when there is no [Renderer::ibl]. An sRGB texture ([load_cubemap]) of linear light.
     pub skybox: Option<Texture>,
     /// How bright the skybox is drawn and reflected: its texels' light is multiplied by it.
     pub skybox_intensity: f32,
     /// The light of everything around from prefiltered maps (image-based lighting), in place
-    /// of the sky's colours for the ambient light and of the skybox for reflections. The
+    /// of the sky's colors for the ambient light and of the skybox for reflections. The
     /// renderer does not free it.
     pub ibl: Option<Ibl>,
     /// The fog.
     pub fog: Fog,
     /// How the sun's shadows are made.
     pub shadows: Shadows,
-    /// How bright the picture is: the light is multiplied by it before the tone map.
+    /// How bright the image is: the light is multiplied by it before the tone map.
     pub exposure: f32,
-    /// How light becomes colours on the screen.
+    /// How light becomes colors on the screen.
     pub tonemap: Tonemap,
-    /// Leave the light as it is, unmapped and in linear light, for post-processing that maps
-    /// it later, as `PostProcess` does.
+    /// Whether to output linear light without tone mapping, for post-processing that applies the
+    /// tone map later, as `PostProcess` does.
     pub output_linear: bool,
-    /// Seconds, for surfaces that move; it goes back to 0 every hour, keeping its precision.
+    /// The time in seconds, for surfaces that move. Shaders receive it modulo 3600, so that it
+    /// keeps its precision.
     pub time: f32,
     library: ShaderLibrary,
     programs: Vec<SurfaceProgram>,
@@ -527,9 +533,9 @@ impl Renderer {
         self.add_surface_with_vertex(source, DEFAULT_VERTEX)
     }
 
-    /// Adds a shading of the game's own that also moves vertices: `vertex` defines
-    /// `void displace(inout vec3 position, inout vec3 normal, vec2 uv, vec4 color)`, in world
-    /// space, as wind sways grass; the shadows move with it.
+    /// Adds a custom surface shader that also moves vertices, for example to sway grass in the
+    /// wind. `vertex` is GLSL that defines `void displace(inout vec3 position, inout vec3 normal,
+    /// vec2 uv, vec4 color)`, in world space. The shadows move with the vertices.
     pub fn add_surface_with_vertex(&mut self, source: str, vertex: str) -> Result<SurfaceId, String> {
         let mut vs = String::from("uniform float time;\n");
         vs.push_str(vertex);
@@ -557,8 +563,10 @@ impl Renderer {
         self.programs[surface.index as usize].shader
     }
 
-    /// A texture of a surface's own, read through its `uniform sampler2D` named `uniform`;
-    /// giving another for the same name replaces it. At most [MAX_SURFACE_TEXTURES] a surface.
+    /// Sets a texture that the shader of `surface` reads through its `uniform sampler2D` named
+    /// `uniform`. Another texture for the same name replaces the first. A surface has at most
+    /// [MAX_SURFACE_TEXTURES]. Returns an error past that limit, or when the shader has no such
+    /// sampler.
     pub fn set_texture(&mut self, surface: SurfaceId, uniform: str, texture: Texture) -> Result<(), String> {
         let p = &mut self.programs[surface.index as usize];
         let location = p.shader.location(uniform);
@@ -795,7 +803,8 @@ impl Renderer {
         self.cascade_count
     }
 
-    /// What the sun sees for cascade `cascade`, to leave out casters outside it.
+    /// Returns the frustum that shadow cascade `cascade` covers, for culling shadow casters
+    /// outside it.
     pub fn shadow_frustum(&self, cascade: u32) -> Frustum {
         let c = cascade as usize;
         Frustum::from_view_proj_gl(self.cascade_projection[c] * self.cascade_view[c])
@@ -827,8 +836,8 @@ impl Renderer {
         set_camera_matrices(self.cascade_view[c], self.cascade_projection[c]);
     }
 
-    /// Draws `mesh`, placed by `transform`, into the shadow map as a caster; `material` gives
-    /// its alpha cut-off and texture, and its surface's vertex movement.
+    /// Draws `mesh`, placed by `transform`, into the shadow map as a caster. From `material` it
+    /// uses the alpha cutoff, the texture and the vertex movement of its surface.
     pub fn draw_shadow(&self, mesh: &GpuMesh, material: &PbrMaterial, transform: Mat4) {
         self.use_depth(material, transform);
         begin_sides(material);
@@ -836,8 +845,9 @@ impl Renderer {
         end_sides(material);
     }
 
-    /// Draws the copies of `batch` in the shadow map's slice whose middle is `near` to `far`
-    /// from the camera, as [Renderer::draw_instanced] picks them; how many it drew.
+    /// Draws copies of `batch` into the current cascade of the shadow map and returns how many it
+    /// drew. It selects the copies by their distance from the camera, from `near` up to `far`, as
+    /// [Renderer::draw_instanced] does.
     pub fn draw_shadow_instanced(&self, mesh: &GpuMesh, material: &PbrMaterial, batch: &mut InstancedBatch, near: f32, far: f32) -> usize {
         let n = batch.gather(self.cascade_frustum, self.eye, near, far);
         if n == 0 {
@@ -874,9 +884,9 @@ impl Renderer {
         }
     }
 
-    /// Draws the sky behind everything: the skybox if there is one, else the sky's colours
+    /// Draws the sky behind everything: the skybox if there is one, else the sky's colors
     /// and the sun's disc. Call first, between [Camera::begin] and [Camera::end]. It covers
-    /// the colours but leaves the depths, so clear the screen before, as each frame should.
+    /// the colors but leaves the depths, so clear the screen before, as each frame should.
     pub fn draw_sky(&self, camera: Camera) {
         self.sky_std.apply(self.sky_shader, Mat4::from_translation(camera.position()), Color::white());
         self.skybox.unwrap_or(self.black_cube).bind(CUBEMAP_UNIT as u32);
@@ -889,7 +899,7 @@ impl Renderer {
         gl::set_cull(true);
     }
 
-    /// Sets [Renderer::output_linear] and tells the shaders at once, so it holds for what is
+    /// Sets [Renderer::output_linear] and updates the shaders at once, so it holds for what is
     /// drawn next even after [Renderer::prepare].
     fn set_output_linear(&mut self, on: bool) {
         self.output_linear = on;
@@ -934,9 +944,10 @@ impl Renderer {
         end_sides(material);
     }
 
-    /// Draws the copies of `batch` the camera may see whose middle is from `near` up to `far`
-    /// from it, lit, in one call for each part of `mesh`; how many it drew. Call between
-    /// [Camera::begin] and [Camera::end], after [Renderer::prepare].
+    /// Draws the visible copies of `batch` with lighting and returns how many it drew. It selects
+    /// the copies in the camera's view whose center is from `near` up to `far` away from the
+    /// camera. Each part of `mesh` takes one draw call. Call between [Camera::begin] and
+    /// [Camera::end], after [Renderer::prepare].
     pub fn draw_instanced(&self, mesh: &GpuMesh, material: &PbrMaterial, batch: &mut InstancedBatch, near: f32, far: f32) -> usize {
         let n = batch.gather(self.view_frustum, self.eye, near, far);
         if n == 0 {
@@ -996,7 +1007,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Whether [Renderer::set_tonemap_lut] gave it the table.
+    /// Returns whether [Renderer::set_tonemap_lut] has set the table.
     pub fn has_tonemap_lut(&self) -> bool {
         self.tony.is_some()
     }
@@ -1158,7 +1169,7 @@ fn make_program(shader: Program, depth: Program) -> SurfaceProgram {
     }
 }
 
-/// A colour in linear light, from the sRGB colours are given in.
+/// A color in linear light, from the sRGB colors are given in.
 pub fn linear(c: Color) -> Vec3 {
     let f = |v: u8| -> f32 { (v as f32 / 255.0).powf(2.2) };
     Vec3::new(f(c.r), f(c.g), f(c.b))

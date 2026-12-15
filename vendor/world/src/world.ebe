@@ -1,49 +1,20 @@
-//! A small entity store for games, after Bevy's ECS: a [World] of [Entity]s, each with
-//! components of any types, plus resources (one value of a type for the whole world),
-//! messages, relationships, observers, and changes put off until it is safe to make them.
+//! An entity component system (ECS) for games: a [World] of entities with components,
+//! resources, messages, relationships, observers and schedules of systems.
 //!
-//! - **Entities and components.** [World::spawn] makes an entity and [World::insert] gives
-//!   it a component; [World::spawn_with] and [World::insert_bundle] give a [Bundle] of
-//!   several, and [World::require] adds components that others need. Use
-//!   [World::with_component] to read, [World::edit_component] to edit, and [World::remove]
-//!   and [World::despawn] to take components or entities away.
-//! - **Queries.** [Query] visits entities with [Read], [Write], [Ref], [Opt] or [Has] terms
-//!   for up to sixteen component types. [Query::with], [Query::without], [Query::any_of],
-//!   [Query::changed] and the others narrow the results; [Query::get] visits one entity,
-//!   and [Query::for_each_slice] visits rows as slices. Writable terms use [Mut] to track
-//!   changes.
-//! - **Groups.** [World::group] keeps the tables of some component types in step, so
-//!   queries over them need no lookups and can take slices; [World::sort] orders a table.
-//! - **Resources.** [World::insert_resource], [World::resource] and
-//!   [World::resource_mut]: settings, the score, the clock.
-//! - **Messages.** [World::send] and [World::read] with a [Cursor]: something happened,
-//!   for whoever wants to know. See [Messages].
-//! - **Relationships.** A [Relationship] component names a target entity and is kept in
-//!   step with the target's list of sources ([World::relate]); [ChildOf] and [Children]
-//!   are the hierarchy, and [propagate] carries transforms down it.
-//! - **Observers and hooks.** [World::observe] runs a closure the moment an event is
-//!   triggered ([World::trigger], [World::trigger_on], [World::trigger_propagating]);
-//!   [World::on_add], [World::on_insert], [World::on_replace], [World::on_remove] and
-//!   [World::on_despawn] run closures when components come and go, and observers hear the
-//!   same with [World::observe_add] and the others. [Disabled] entities are left out of
-//!   queries.
-//! - **Deferred changes.** [World::defer_change], [World::defer_insert], [World::defer_remove]
-//!   and [World::defer_despawn] keep changes that would move components, as despawning
-//!   while a query goes would, until [World::apply_deferred]; [World::spawn_deferred]
-//!   reserves an entity for them.
-//! - **Systems.** A system is a closure or a function over the world. A [Schedule] runs
-//!   systems in an order that sets, `before`, `after` and `chain` give, when their run
-//!   conditions say yes ([resource_exists], [in_state], [on_message], [not] and others).
-//!   Systems can say what they touch, which is checked and compared
-//!   ([Schedule::ambiguities]). A [Runner] runs the schedules of a frame at their [Stage]s,
-//!   a fixed-rate clock ([Time]) and [State]s with systems to run on the way in and out.
-//! - **Threads.** [Query::par_for_each] and [Schedule::add_par] visit rows on the threads
-//!   of a pool, with changes queued through a [ParWorld] and made in row order.
-//! - **Change detection.** Each system sees what changed since it last ran:
-//!   [Query::changed], [Query::added], [Mut::is_changed], [Ref] and [World::removed].
-//! - **Registry.** [World::register] lets tools, saves and the network reach `#[reflect]`
-//!   components by description ([World::with_reflected]); [World::save] and [World::load] write
-//!   and read entities as MessagePack, mapping the entities inside them ([map_entities]).
+//! In an ECS, an entity is an ID, a component is a value of any type attached to an entity,
+//! and a system is a function that queries the entities that have certain components. A
+//! resource is a single value of a type for the whole world, such as the settings, the score
+//! or the clock.
+//!
+//! Start with these:
+//!
+//! - [World]: holds everything. [World::spawn] creates an [Entity], [World::insert] attaches
+//!   a component, and [World::despawn] removes the entity.
+//! - [Query]: visits the entities that have a set of components, through [Read], [Write],
+//!   [Ref], [Opt] and [Has] terms.
+//! - [World::insert_resource] and [World::resource]: store and read resources.
+//! - [Schedule]: runs systems in a declared order, and [Runner] runs the schedules of a frame.
+//! - [World::send] and [World::read]: send messages and read them with a [Cursor].
 //!
 //! ```
 //! use world::{Query, Read, World, Write};
@@ -60,14 +31,84 @@
 //!     p.x += v.x;
 //!     p.y += v.y;
 //! });
-//! assert(world.component::<Position>(ball).unwrap().y == 2.0);
-//! assert(world.component::<Position>(ice).unwrap().y == 5.0);
+//! world.component::<Position>(ball).unwrap().y    // => 2.0
+//! world.component::<Position>(ice).unwrap().y     // => 5.0
 //! ```
 //!
-//! A component type is any type: a table for it is made the first time an entity gets one.
-//! Each table keeps its components together, and finds an entity's through a sparse index,
-//! so getting one and checking for one take constant time, and a query goes through the
-//! smallest table it names, or through a group.
+//! ## Entities and components
+//!
+//! [World::spawn_with] and [World::insert_bundle] attach a [Bundle] of several components
+//! at once. [World::require] declares that a component needs another. Inserting the first
+//! then also inserts the second, made by a closure, when the entity lacks it.
+//! [World::with_component] reads a component, [World::edit_component] changes it, and
+//! [World::remove] detaches it. Entities carry a generation number, so an
+//! ID of a despawned entity never refers to a later entity that reuses its slot.
+//!
+//! ## Queries
+//!
+//! A [Query] takes up to 16 component types. [Query::with], [Query::without],
+//! [Query::any_of], [Query::changed] and other filters narrow the results. [Query::get]
+//! visits one entity, and [Query::for_each_slice] visits the matching rows as slices.
+//! Writable terms return a [Mut], which records the change.
+//!
+//! ## Storage and groups
+//!
+//! Each component type has its own table, created the first time an entity gets a component
+//! of that type. A table stores its components contiguously and finds an entity's component
+//! through a sparse set, an index from entity IDs to rows. So getting and checking for a
+//! component take constant time, and a query iterates the smallest table it names.
+//! [World::group] keeps the tables of several component types in the same order, so queries
+//! over them need no lookups and can take slices. [World::sort] orders a table.
+//!
+//! ## Messages, relationships and observers
+//!
+//! A message notifies any interested system of an event. [World::send] sends one,
+//! and [World::read] reads the messages after a [Cursor] (see [Messages]).
+//!
+//! A [Relationship] component names a target entity. The world keeps it in step with the
+//! target's list of sources ([World::relate]). [ChildOf] and [Children] form the hierarchy,
+//! and [propagate] passes values such as transforms from parents to children.
+//!
+//! An observer is a closure that runs as soon as an event is triggered. [World::observe]
+//! registers one, and [World::trigger], [World::trigger_on] and
+//! [World::trigger_propagating] trigger events. Component hooks run when components are
+//! added or removed: [World::on_add], [World::on_insert], [World::on_replace],
+//! [World::on_remove] and [World::on_despawn]. Observers receive the same events through
+//! [World::observe_add] and the related methods. Queries skip [Disabled] entities.
+//!
+//! ## Deferred changes
+//!
+//! Some changes move components between rows, such as despawning an entity while a query
+//! iterates. [World::defer_change], [World::defer_insert], [World::defer_remove] and
+//! [World::defer_despawn] queue such changes until [World::apply_deferred].
+//! [World::spawn_deferred] reserves an entity ID for them.
+//!
+//! ## Systems and schedules
+//!
+//! A system is a closure or a function that takes the world. A [Schedule] runs systems in
+//! the order that sets and the `before`, `after` and `chain` constraints define. A run
+//! condition, such as [resource_exists], [in_state], [on_message] or [not], decides whether
+//! a system runs. A system can declare which components and resources it accesses. The
+//! schedule checks these declarations and reports systems whose order is ambiguous
+//! ([Schedule::ambiguities]). A [Runner] runs the schedules of a frame at their [Stage]s,
+//! with a fixed-rate clock ([Time]) and [State]s that run systems on entry and exit.
+//!
+//! ## Threads
+//!
+//! [Query::par_for_each] and [Schedule::add_par] visit rows on the threads of a pool. Changes
+//! go through a [ParWorld] queue and are applied in row order.
+//!
+//! ## Change detection
+//!
+//! Each system sees what changed since it last ran, through [Query::changed],
+//! [Query::added], [Mut::is_changed], [Ref] and [World::removed].
+//!
+//! ## Registry and saving
+//!
+//! [World::register] makes a `#[reflect]` component reachable by its type description, for
+//! editors, save files and the network ([World::with_reflected]). [World::save] and
+//! [World::load] write and read entities as MessagePack, and remap the entity IDs inside
+//! components ([map_entities]).
 
 /// Entities, their components and the world's resources.
 pub struct World {
@@ -97,7 +138,8 @@ pub struct World {
     groups: Vec<Group>,
     relations: Vec<RelationInfo>,
     checked: Option<*SystemAccess>,
-    /// The name of the system a schedule is running, for panics; empty outside one.
+    /// The name of the system that a schedule is running, for panic messages. Empty when no system
+    /// is running.
     running: str,
 }
 
@@ -212,8 +254,8 @@ impl World {
 
     // Change ticks.
 
-    /// The change tick: what a component or resource changed now is marked with. Each
-    /// system a [Schedule] runs has a tick of its own.
+    /// Returns the current change tick, the counter value that marks a component or resource
+    /// changed now. Each system that a [Schedule] runs gets a new tick.
     pub fn change_tick(&self) -> u64 {
         self.tick
     }
@@ -224,7 +266,7 @@ impl World {
         self.last_run
     }
 
-    /// Start a system that last ran at `last_run`: a new change tick for what it changes.
+    /// Starts a system that last ran at `last_run`: a new change tick for what it changes.
     pub fn begin_system(&mut self, last_run: u64) {
         self.check_structural();
         self.tick += 1;
@@ -248,7 +290,7 @@ impl World {
         self.entities.reserve()
     }
 
-    /// Take an entity and all its components away, and its children with theirs (see
+    /// Takes an entity and all its components away, and its children with theirs (see
     /// [World::set_parent]); `false` when it was not alive.
     pub fn despawn(&mut self, entity: Entity) -> bool {
         self.check_structural();
@@ -308,7 +350,7 @@ impl World {
         all
     }
 
-    /// The entity alive in slot `index`, as [Entity::index] gives it.
+    /// Returns the live entity in slot `index`, where `index` is the value of [Entity::index].
     pub fn entity_at(&self, index: u32) -> Option<Entity> {
         self.entities.at(index)
     }
@@ -372,8 +414,10 @@ impl World {
         Some(self.table_at::<T>(column))
     }
 
-    /// Give `entity` a component, or a new value of one it has; the old value comes back.
-    /// Panics when the entity is not alive.
+    /// Adds a component to `entity`, or replaces the one it has. Returns the previous value, if
+    /// there was one.
+    ///
+    /// Panics if the entity is not alive.
     pub fn insert<T>(&mut self, entity: Entity, value: T) -> Option<T> {
         self.insert_component(entity, value)
     }
@@ -393,8 +437,8 @@ impl World {
         old
     }
 
-    /// Store a component after the checks every insert makes. Only the replace hooks run
-    /// (before a component the entity has is replaced); the others are the caller's.
+    /// Stores a component after the checks that every insert makes. Only the replace hooks run,
+    /// before the entity's existing component is replaced. The caller runs the other hooks.
     fn put_checked<T>(&mut self, entity: Entity, value: T) -> (u32, Option<T>) {
         let column = self.prepare_put::<T>(entity);
         if (self.columns[column as usize].flags() & HOOKED) != 0 && self.table_at::<T>(column).slot_of(entity) != ABSENT {
@@ -405,7 +449,7 @@ impl World {
         (column, old)
     }
 
-    /// The checks every insert makes; the column of `T`.
+    /// Makes the checks that every insert needs and returns the column of `T`.
     fn prepare_put<T>(&mut self, entity: Entity) -> u32 {
         self.check_structural();
         if !self.entities.contains(entity) {
@@ -468,7 +512,7 @@ impl World {
         self.run_hooks(kind, HOOK_INSERT, entity);
     }
 
-    /// Run the replace hooks of `kind` on `entity`, which is about to lose its component or
+    /// Runs the replace hooks of `kind` on `entity`, which is about to lose its component or
     /// have it replaced.
     fn notify_replace(&mut self, kind: u64, entity: Entity) {
         self.component_transitions.push((entity, kind));
@@ -478,7 +522,7 @@ impl World {
         self.run_hooks(kind, HOOK_REPLACE, entity);
     }
 
-    /// Take a component away from `entity`, and have it.
+    /// Takes a component away from `entity` and returns it.
     pub fn remove<T>(&mut self, entity: Entity) -> Option<T> {
         self.remove_component::<T>(entity)
     }
@@ -536,7 +580,7 @@ impl World {
         }
     }
 
-    /// Read a component during `visit`. Return an owned value if you need it afterwards.
+    /// Reads a component during `visit`. Return an owned value if you need it afterwards.
     pub fn with_component<T, R>(&self, entity: Entity, visit: |&T| -> R) -> Option<R> {
         let view = self.table_view(type_id::<T>())?;
         let slot = view.slot_of(entity);
@@ -553,12 +597,12 @@ impl World {
         Some(visit(&table.values[slot as usize]))
     }
 
-    /// Clone a component into an owned value, if this entity has one.
+    /// Clones a component into an owned value, if this entity has one.
     pub fn component<T: Clone>(&self, entity: Entity) -> Option<T> {
         self.with_component::<T, T>(entity, |value: &T| -> T { value.clone() })
     }
 
-    /// Edit a component during `visit`. The edit handle can only be used inside the callback.
+    /// Edits a component during `visit`. The edit handle can only be used inside the callback.
     pub fn edit_component<T, R>(&mut self, entity: Entity, visit: |&mut Mut<T>| -> R) -> Option<R> {
         let column = self.column_of(type_id::<T>())?;
         if (self.columns[column as usize].flags() & RELATION) != 0 {
@@ -602,10 +646,11 @@ impl World {
         }
     }
 
-    /// The entities that lost their `T`, by [World::remove] or by being despawned, which
-    /// `cursor` has not been given yet. They are kept for two calls of
-    /// [World::update_messages], as messages are; a world that never calls it (no
-    /// [Runner] drives it) keeps them all.
+    /// Returns the entities that lost their `T` since `cursor` last read them, by [World::remove]
+    /// or by being despawned.
+    ///
+    /// The entries are kept for two calls of [World::update_messages], as messages are. A world
+    /// that never calls it, because no [Runner] drives it, keeps all of them.
     pub fn removed<T>(&mut self, cursor: &mut Cursor) -> MessageIter<Entity> {
         self.table::<T>().removed.read(cursor)
     }
@@ -675,7 +720,8 @@ impl World {
         }
     }
 
-    /// Make `value` the world's `T`; the one it had comes back.
+    /// Adds the resource `value`, or replaces the world's existing `T`. Returns the previous value,
+    /// if there was one.
     pub fn insert_resource<T>(&mut self, value: T) -> Option<T> {
         let tick = self.write_tick();
         if let Some(slot) = self.slot::<T>() {
@@ -687,7 +733,7 @@ impl World {
         None
     }
 
-    /// Take the world's `T` away, and have it.
+    /// Removes the resource of type `T` and returns it, or `None` when the world has none.
     pub fn remove_resource<T>(&mut self) -> Option<T> {
         let value = match self.slot::<T>() {
             Some(slot) => slot.value.take(),
@@ -710,8 +756,10 @@ impl World {
         }
     }
 
-    /// The world's `T`, to change. Panics when it has none. It counts as changed; use
+    /// Returns a mutable reference to the resource of type `T` and marks it as changed. Use
     /// [World::edit_resource] to mark it only when it is written.
+    ///
+    /// Panics if the world has no such resource.
     pub fn resource_mut<T>(&mut self) -> &mut T {
         match self.get_resource_mut::<T>() {
             Some(value) => value,
@@ -735,7 +783,7 @@ impl World {
         slot.value.as_mut()
     }
 
-    /// Edit the world's `T` during `visit`, through a [Mut] that marks it changed only when
+    /// Edits the world's `T` during `visit`, through a [Mut] that marks it changed only when
     /// it is written; `None` when the world has none.
     pub fn edit_resource<T, R>(&mut self, visit: |&mut Mut<T>| -> R) -> Option<R> {
         self.check_declared_resource::<T>(true);
@@ -787,7 +835,7 @@ impl World {
         self.slot::<Messages<T>>().unwrap().value.as_mut().unwrap()
     }
 
-    /// Send a message.
+    /// Sends a message.
     pub fn send<T>(&mut self, message: T) {
         self.messages::<T>().send(message);
     }
@@ -797,7 +845,7 @@ impl World {
         self.messages::<T>().read(cursor)
     }
 
-    /// Update the messages of every type: what was sent before the last update is dropped.
+    /// Updates the messages of every type: what was sent before the last update is dropped.
     /// Once a frame. This also forgets the removals [World::removed] reports, so a world
     /// that is not driven by a [Runner] calls it itself.
     pub fn update_messages(&mut self) {
@@ -815,12 +863,12 @@ impl World {
 
     // Deferred changes.
 
-    /// Run `change` at the next [World::apply_deferred], when no query is going.
+    /// Runs `change` at the next [World::apply_deferred], when no query is going.
     pub fn defer_change(&mut self, change: |&mut World| -> ()) {
         self.deferred.push(change);
     }
 
-    /// Give `entity` a component at the next [World::apply_deferred], if it is still alive
+    /// Gives `entity` a component at the next [World::apply_deferred], if it is still alive
     /// then.
     pub fn defer_insert<T>(&mut self, entity: Entity, value: T) {
         let mut value = Some(value);
@@ -834,7 +882,7 @@ impl World {
         self.deferred.push(change);
     }
 
-    /// Give `entity` the components of `bundle` at the next [World::apply_deferred], if it is
+    /// Gives `entity` the components of `bundle` at the next [World::apply_deferred], if it is
     /// still alive then.
     pub fn defer_insert_bundle<B: Bundle>(&mut self, entity: Entity, bundle: B) {
         let mut bundle = Some(bundle);
@@ -848,7 +896,7 @@ impl World {
         self.deferred.push(change);
     }
 
-    /// Take a component away from `entity` at the next [World::apply_deferred].
+    /// Takes a component away from `entity` at the next [World::apply_deferred].
     pub fn defer_remove<T>(&mut self, entity: Entity) {
         let change = |w: &mut World| {
             w.remove::<T>(entity);
@@ -856,7 +904,7 @@ impl World {
         self.deferred.push(change);
     }
 
-    /// Despawn `entity` at the next [World::apply_deferred].
+    /// Despawns `entity` at the next [World::apply_deferred].
     pub fn defer_despawn(&mut self, entity: Entity) {
         let change = |w: &mut World| {
             w.despawn(entity);
@@ -864,7 +912,7 @@ impl World {
         self.deferred.push(change);
     }
 
-    /// Make the deferred changes, in the order they were asked for, and those they ask for
+    /// Makes the deferred changes, in the order they were asked for, and those they ask for
     /// in turn. Entities from [World::spawn_deferred] become alive first.
     pub fn apply_deferred(&mut self) {
         self.check_structural();

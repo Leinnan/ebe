@@ -148,6 +148,10 @@ pub enum Const {
     /// `&core::reflect::TypeInfo`: the address of the description of a type, which is a
     /// `Static` generated during monomorphisation.
     TypeInfo(Ty),
+    /// `&core::schema::SchemaInfo`: the OpenAPI 3.1 schema description of a type.
+    SchemaInfo(Ty),
+    /// `&core::schema::ApiInfo`: the OpenAPI 3.1 contract metadata of an `api` item.
+    ApiInfo(DefId),
     /// The address of the table of methods the first type has as the second, a `dyn` type.
     /// The table is a `Static` generated during monomorphisation.
     Vtable(Ty, Ty),
@@ -157,6 +161,11 @@ pub enum Const {
     /// `*T`: the address of the read-only data of a constant of a struct, enum, tuple or
     /// array type, a `Static` written during monomorphisation.
     ConstData(DefId),
+    /// `*T`: the address of the read-only data of a `const { ... }` block evaluated during
+    /// monomorphisation.
+    ConstBlock(DefId, Vec<Ty>),
+    /// `*T`: the address of a pure-const `static` promoted directly to read-only data.
+    StaticData(DefId),
     /// `*str` or `*[u8]`: the address of what `[metadata]` says about the program being
     /// built, a `Static` of each program.
     AppInfo(ebe_sema::hir::AppField),
@@ -184,6 +193,10 @@ pub enum ConstValue {
     Variant(u32, Vec<ConstValue>),
     /// A reference to the description of a type.
     TypeInfo(Ty),
+    /// A reference to the OpenAPI 3.1 schema description of a type.
+    SchemaInfo(Ty),
+    /// A reference to the OpenAPI 3.1 contract metadata of an `api` item.
+    ApiInfo(DefId),
     /// The address of a function.
     FnAddr(crate::mono::Instance),
     /// A null pointer.
@@ -215,7 +228,7 @@ pub const STATIC_BLOCK_PREFIX: &str = "_Estatic_";
 /// a `static` item is, everything else the compiler emits is not. The name carries this so
 /// that code which only refers to the data, from another object file, knows it too.
 pub fn is_writable_symbol(symbol: &str) -> bool {
-    symbol.starts_with(STATIC_BLOCK_PREFIX)
+    symbol.starts_with(STATIC_BLOCK_PREFIX) || symbol.starts_with("_Econst_static_")
 }
 
 /// The type of the memory of a `static` item whose value is a `value`.
@@ -303,6 +316,8 @@ pub enum Callee {
     /// A call through a function pointer the program holds. When the pointer's type is
     /// C-shaped (`ebe_sema::scope::c_shaped`), the call follows C's calling convention.
     Value(Operand),
+    /// `const_assert(cond, [msg])`: evaluated and removed during monomorphisation.
+    ConstAssert,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -386,6 +401,14 @@ pub fn const_ty(c: &Const, env: &Env) -> Ty {
             Some(info) => Ty::reference(Ty::Adt(info, Vec::new()), false),
             None => Ty::Error,
         },
+        Const::SchemaInfo(_) => match env.schema_type("SchemaInfo") {
+            Some(info) => Ty::reference(Ty::Adt(info, Vec::new()), false),
+            None => Ty::Error,
+        },
+        Const::ApiInfo(_) => match env.schema_type("ApiInfo") {
+            Some(info) => Ty::reference(Ty::Adt(info, Vec::new()), false),
+            None => Ty::Error,
+        },
         Const::Vtable(..) => Ty::ptr(Ty::U8),
         Const::Counters(_) => Ty::ptr(Ty::U64),
         Const::StaticBlock(id) => match env.static_sig(*id) {
@@ -394,6 +417,11 @@ pub fn const_ty(c: &Const, env: &Env) -> Ty {
         },
         Const::AppInfo(field) => Ty::ptr(field.ty()),
         Const::ConstData(id) => match env.const_sig(*id) {
+            Some(sig) => Ty::ptr(sig.ty.clone()),
+            None => Ty::Error,
+        },
+        Const::ConstBlock(..) => Ty::ptr(Ty::U8),
+        Const::StaticData(id) => match env.static_sig(*id) {
             Some(sig) => Ty::ptr(sig.ty.clone()),
             None => Ty::Error,
         },

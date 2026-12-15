@@ -5,7 +5,9 @@ Language support for [Ebe](https://github.com/Leinnan/ebe). Like the Zed extensi
 the real work:
 
 - live diagnostics (syntax, resolution, types, exhaustiveness, moves) for unsaved buffers
-- hover, go to definition (into dependencies and `core`), references, rename
+- hover, with the size of types and the offset of fields; go to definition (into
+  dependencies and `core`), references, rename
+- quick fixes, and reordering the fields of a struct to take fewer bytes
 - completion and signature help
 - document outline
 - compiler-accurate semantic highlighting, with a TextMate grammar as the fallback
@@ -14,8 +16,13 @@ the real work:
 It also adds the CLI's commands: **Ebe: Run**, **Build**, **Check** and **Test** (also offered
 as `ebe` tasks, with a problem matcher for the compiler's errors), **Run test** and **Debug**
 lenses above each `#[test]` function (debugging with the CodeLLDB extension), **Run doc
-test** at each example of a doc comment, **Run example** above an example's `fn main`, and **Ebe:
-Restart Language Server**.
+test** at each example of a doc comment, **Run example** above an example's `fn main`, **Ebe:
+Fetch Git Dependencies** (also the quick fix on a dependency in `ebe.toml` that is not fetched
+yet), and **Ebe: Restart Language Server**.
+
+**Ebe: Show Memory Layout** (also in the editor's context menu) opens a view of the type at
+the cursor: its fields drawn to scale, the padding between them, where cache lines start, and
+the field order that would take the fewest bytes.
 
 ## Requirements
 
@@ -44,6 +51,8 @@ To work on the extension, open `editors/vscode` in VS Code and press F5. That op
 per `ebe.toml`. The server starts when you open the first file of that project. A file is served
 by its nearest `ebe.toml`, as the `ebe` CLI would choose, so a folder holding many projects (like
 this repository's `examples/`) works. A file with no `ebe.toml` above it gets highlighting only.
+The commands the servers' code lenses and quick fixes name are registered by the extension,
+once for all of them: each server is told so when it starts (`src/serverCommands.ts`).
 
 The Ebe status item shows the active target and features. By default the editor follows the
 workspace’s most recent `ebe run`, `ebe build`, or `ebe bundle`. Click the status item or run

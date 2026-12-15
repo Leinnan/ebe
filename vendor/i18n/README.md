@@ -5,7 +5,7 @@ dependencies beyond `core`.
 
 ```toml
 [dependencies]
-i18n = { path = "../../vendor/i18n" }
+i18n = { vendor = true }
 ```
 
 The first column holds the keys; every later column whose header is a language code (`en`,

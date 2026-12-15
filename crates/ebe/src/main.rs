@@ -19,6 +19,7 @@ mod doc;
 mod doctest;
 mod doctor;
 mod inspect;
+mod openapi;
 mod pkg;
 mod progress;
 mod templates;
@@ -160,16 +161,23 @@ enum Command {
     },
     /// Build the project and run its `#[test]` functions
     Test(TestArgs),
-    /// Format source files (all files in `src/` when none are given; `-` reads standard input
-    /// and writes standard output)
+    /// Format source files (all files in `src/` and `examples/` when none are given; `-` reads
+    /// standard input and writes standard output)
     Fmt {
         /// Only report files that would change; exit with 1 if there are any
         #[arg(long)]
         check: bool,
         /// Read the source from standard input and write it formatted to standard output
+        /// (with `--check`, write nothing but `would reformat <stdin>` and exit with 1 when
+        /// it is not formatted)
         #[arg(long)]
         stdin: bool,
         paths: Vec<PathBuf>,
+    },
+    /// Emit, diff, or validate OpenAPI 3.1 specifications
+    Openapi {
+        #[command(subcommand)]
+        action: openapi::OpenApiCommand,
     },
     /// Write documentation of the project's packages: HTML pages in `.ebe/doc`, or a JSON
     /// description, or Markdown files
@@ -313,11 +321,13 @@ struct BuildArgs {
     /// Leave the project's `default` features off
     #[arg(long)]
     no_default_features: bool,
-    /// Target CPU tuning for the LLVM backend: `generic` (portable baseline) or `native`
-    /// (this machine's CPU and instruction set extensions)
+    /// Target CPU tuning for the LLVM backend (`--backend llvm`): `generic` (portable
+    /// baseline) or `native` (this machine's CPU and instruction set extensions); over the
+    /// profile's `cpu`
     #[arg(long, value_enum)]
     target_cpu: Option<CliTargetCpu>,
-    /// Whole-program LLVM link-time optimisation across all modules of the program
+    /// Whole-program LLVM link-time optimisation across all modules of the program, for the
+    /// LLVM backend (`--backend llvm`)
     #[arg(long)]
     lto: bool,
 }
@@ -355,10 +365,23 @@ impl BuildArgs {
 
     fn configuration(&self, root: &Path) -> Result<Configuration, String> {
         let config = Configuration::parse(self.target.as_deref(), &self.features, self.no_default_features)?;
+        config.check_features(root)?;
         config.apply()?;
         config.apply_minimum(root)?;
         Ok(config)
     }
+}
+
+/// `--lto` and `--target-cpu` are for the LLVM backend: with Cranelift they did nothing,
+/// and the build said nothing of it. (A profile's `lto` and `cpu` are for its LLVM builds,
+/// and say nothing against a Cranelift build of it.)
+fn llvm_only(backend: Backend, lto: bool, target_cpu: bool) -> Result<(), String> {
+    let flag = match (backend, lto, target_cpu) {
+        (Backend::Llvm, ..) | (_, false, false) => return Ok(()),
+        (_, true, _) => "--lto",
+        (_, false, true) => "--target-cpu",
+    };
+    Err(format!("`{flag}` is for the LLVM backend, and this build is made with Cranelift: add `--backend llvm`"))
 }
 
 impl BuildArgs {
@@ -367,13 +390,15 @@ impl BuildArgs {
         let other_target =
             self.target.as_deref().and_then(ebe_sema::target::Target::parse).is_some_and(|t| !t.is_host());
         let (profile, custom_profile) = ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
+        let backend = match self.backend {
+            // only LLVM generates code for another machine
+            _ if other_target => Backend::Llvm,
+            CliBackend::Cranelift => Backend::Cranelift,
+            CliBackend::Llvm => Backend::Llvm,
+        };
+        llvm_only(backend, self.lto, self.target_cpu.is_some())?;
         Ok(BuildOptions {
-            backend: match self.backend {
-                // only LLVM generates code for another machine
-                _ if other_target => Backend::Llvm,
-                CliBackend::Cranelift => Backend::Cranelift,
-                CliBackend::Llvm => Backend::Llvm,
-            },
+            backend,
             profile,
             custom_profile,
             instrument: ebe_engine::Instrument::None,
@@ -383,6 +408,7 @@ impl BuildArgs {
                 Some(CliTargetCpu::Native) => ebe_engine::TargetCpu::Native,
                 Some(CliTargetCpu::Generic) | None => ebe_engine::TargetCpu::Generic,
             },
+            cpu_given: self.target_cpu.is_some(),
             lto: if self.lto { ebe_engine::Lto::Full } else { ebe_engine::Lto::None },
         })
     }
@@ -485,11 +511,13 @@ struct TestArgs {
     /// Leave the project's `default` features off
     #[arg(long)]
     no_default_features: bool,
-    /// Target CPU tuning for the LLVM backend: `generic` (portable baseline) or `native`
-    /// (this machine's CPU and instruction set extensions)
+    /// Target CPU tuning for the LLVM backend (`--backend llvm`): `generic` (portable
+    /// baseline) or `native` (this machine's CPU and instruction set extensions); over the
+    /// profile's `cpu`
     #[arg(long, value_enum)]
     target_cpu: Option<CliTargetCpu>,
-    /// Whole-program LLVM link-time optimisation across all modules of the program
+    /// Whole-program LLVM link-time optimisation across all modules of the program, for the
+    /// LLVM backend (`--backend llvm`)
     #[arg(long)]
     lto: bool,
 }
@@ -497,13 +525,15 @@ struct TestArgs {
 impl TestArgs {
     fn build_options(&self, root: &Path) -> Result<BuildOptions, String> {
         let (profile, custom_profile) = ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
+        let backend = match self.backend {
+            // only LLVM generates code for another machine
+            _ if !ebe_sema::target::current().is_host() => Backend::Llvm,
+            CliBackend::Cranelift => Backend::Cranelift,
+            CliBackend::Llvm => Backend::Llvm,
+        };
+        llvm_only(backend, self.lto, self.target_cpu.is_some())?;
         Ok(BuildOptions {
-            backend: match self.backend {
-                // only LLVM generates code for another machine
-                _ if !ebe_sema::target::current().is_host() => Backend::Llvm,
-                CliBackend::Cranelift => Backend::Cranelift,
-                CliBackend::Llvm => Backend::Llvm,
-            },
+            backend,
             profile,
             custom_profile,
             instrument: if self.coverage {
@@ -519,6 +549,7 @@ impl TestArgs {
                 Some(CliTargetCpu::Native) => ebe_engine::TargetCpu::Native,
                 Some(CliTargetCpu::Generic) | None => ebe_engine::TargetCpu::Generic,
             },
+            cpu_given: self.target_cpu.is_some(),
             lto: if self.lto { ebe_engine::Lto::Full } else { ebe_engine::Lto::None },
         })
     }
@@ -808,7 +839,10 @@ fn report_coverage(root: &Path, build_dir: &Path, counted: &Path) -> Result<Stri
             texts.push(std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?);
         }
     }
-    let files = coverage::collect(&map, &texts);
+    let mut files = coverage::collect(&map, &texts);
+    coverage::keep_code_lines(&map, &mut files, |file| {
+        std::fs::read_to_string(file.split('/').fold(root.to_path_buf(), |path, part| path.join(part))).ok()
+    });
     let lcov = root.join(".ebe").join("coverage").join("lcov.info");
     std::fs::write(&lcov, coverage::lcov(root, &files)).map_err(|e| format!("cannot write {}: {e}", lcov.display()))?;
     let shown = lcov.strip_prefix(root).unwrap_or(&lcov).display().to_string().replace('\\', "/");
@@ -878,7 +912,8 @@ enum CacheCommand {
     Stats,
     /// Print the cache's directory
     Dir,
-    /// Remove everything the cache holds
+    /// Remove everything the cache holds. The core library's sources stay, and the next
+    /// build compares each with the compiler's own and writes anew what differs
     Clean,
     /// Let go now of what the cache holds beyond its size (`EBE_CACHE_SIZE`), which builds
     /// do on their own at most once an hour
@@ -897,6 +932,9 @@ enum DaemonCommand {
         configuration: Option<String>,
         #[arg(long, hide = true, requires = "background")]
         build_context: bool,
+        /// Started by `ebe lsp`: serve the project also when its manifest cannot be read
+        #[arg(long, hide = true, requires = "background")]
+        editor: bool,
     },
     /// Stop the daemon of this compiler build
     Stop {
@@ -914,12 +952,17 @@ enum DaemonCommand {
 
 /// Fetch what the git dependencies of the project need before the daemon, which never
 /// fetches, looks at them; and say what was fetched.
-fn sync_dependencies(root: &Path, offline: bool, locked: bool, prompt: bool) -> Result<ebe_engine::deps::SyncReport, String> {
+/// With `verify`, and always with `--locked`, the files of each checkout are compared with
+/// the hash in `ebe.lock`, and a checkout that was changed is restored.
+fn sync_dependencies(root: &Path, offline: bool, locked: bool, verify: bool, prompt: bool) -> Result<ebe_engine::deps::SyncReport, String> {
     let _coordination = configuration::dependency_lock(root)?;
-    let options = ebe_engine::deps::SyncOptions { offline, locked, update: None, prompt };
+    let options = ebe_engine::deps::SyncOptions { offline, locked, verify: verify || locked, update: None, prompt };
     let report = ebe_engine::deps::sync(root, &options)?;
     for fetched in &report.fetched {
         eprintln!("Fetched {fetched}");
+    }
+    for restored in &report.restored {
+        eprintln!("Restored {restored}: its files differed from ebe.lock");
     }
     Ok(report)
 }
@@ -960,11 +1003,17 @@ fn print_test_commands(root: &Path, program: &Path, tests: &[runner::TestInfo], 
 }
 
 /// The source on standard input, formatted, on standard output.
-fn format_stdin() -> Result<ExitCode, String> {
+fn format_stdin(check: bool) -> Result<ExitCode, String> {
     use std::io::Read;
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).map_err(|e| format!("cannot read standard input: {e}"))?;
     match format_text(&text) {
+        // as for a file: say so and fail, and write nothing else to standard output
+        Ok(formatted) if check && formatted != text => {
+            println!("would reformat <stdin>");
+            Ok(ExitCode::FAILURE)
+        }
+        Ok(_) if check => Ok(ExitCode::SUCCESS),
         Ok(formatted) => {
             print!("{formatted}");
             Ok(ExitCode::SUCCESS)
@@ -1047,7 +1096,9 @@ fn render(root: &Path, d: &WireDiagnostic, style: &Style) {
 fn snippet(root: &Path, path: &Path, text: &str, span: (u32, u32), code: &str, style: &Style) {
     let start = text.floor_char_boundary((span.0 as usize).min(text.len()));
     let end = text.ceil_char_boundary((span.1 as usize).clamp(start, text.len()));
-    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    // the first line starts after a byte order mark, which editors neither show nor count
+    let mark = if text.starts_with(ebe_syntax::BYTE_ORDER_MARK) { ebe_syntax::BYTE_ORDER_MARK.len_utf8().min(start) } else { 0 };
+    let line_start = text[..start].rfind('\n').map_or(mark, |i| i + 1);
     let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
     let line_no = text[..start].matches('\n').count() + 1;
     let column = text[line_start..start].chars().count() + 1;
@@ -1358,7 +1409,7 @@ fn run() -> Result<ExitCode, String> {
     let cli = Cli::parse();
     let (offline, locked) = (cli.offline, cli.locked);
     let interactive = std::io::stdin().is_terminal();
-    let sync = |root: &Path| sync_dependencies(root, offline, locked, interactive).map(|_| ());
+    let sync = |root: &Path| sync_dependencies(root, offline, locked, false, interactive).map(|_| ());
     match cli.command {
         Command::New { name, template } => {
             pkg::new_project(&name, &template, offline, interactive)?;
@@ -1370,7 +1421,7 @@ fn run() -> Result<ExitCode, String> {
         }
         Command::Add { source, name, branch, tag, rev, dir, vendor } => {
             let root = workspace_root()?;
-            let options = ebe_engine::deps::SyncOptions { offline, locked, update: None, prompt: interactive };
+            let options = ebe_engine::deps::SyncOptions { offline, locked, verify: false, update: None, prompt: interactive };
             pkg::add(&root, pkg::AddArgs { source, name, branch, tag, rev, dir, vendor }, options)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -1384,8 +1435,13 @@ fn run() -> Result<ExitCode, String> {
         }
         Command::Tree => {
             let root = workspace_root()?;
-            print!("{}", pkg::tree(&root)?);
-            Ok(ExitCode::SUCCESS)
+            let (tree, errors) = pkg::tree(&root)?;
+            print!("{tree}");
+            for error in &errors {
+                eprintln!("{error}");
+            }
+            // a tree with a dependency that is missing or wrong is not one to rely on
+            Ok(if errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "ebe", &mut std::io::stdout());
@@ -1630,6 +1686,9 @@ fn run() -> Result<ExitCode, String> {
         Command::Test(test) => {
             let root = workspace_root()?;
             let config = Configuration::parse(test.target.as_deref(), &test.features, test.no_default_features)?;
+            if !test.core {
+                config.check_features(&root)?;
+            }
             config.apply()?;
             config.apply_minimum(&root)?;
             if test.trace && !ebe_sema::target::current().is_host() {
@@ -1779,7 +1838,7 @@ fn run() -> Result<ExitCode, String> {
         }
         Command::Fmt { check, stdin, paths } => {
             if stdin || paths.iter().any(|p| p.as_os_str() == "-") {
-                return format_stdin();
+                return format_stdin(check);
             }
             // files outside any project are formatted here, without a daemon
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -1802,6 +1861,7 @@ fn run() -> Result<ExitCode, String> {
             let failed = errors > 0 || (check && !response.changed.is_empty());
             Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
+        Command::Openapi { action } => openapi::run(action),
         Command::Doc { action, serve, port, open, core, deps, libraries, formats, out, deny_warnings, merge } => {
             let mut formats: Vec<doc::Format> = formats
                 .iter()
@@ -1900,7 +1960,7 @@ fn run() -> Result<ExitCode, String> {
         }
         Command::Fetch => {
             let root = workspace_root()?;
-            let report = sync_dependencies(&root, offline, locked, interactive)?;
+            let report = sync_dependencies(&root, offline, locked, true, interactive)?;
             if !report.any {
                 println!("The project has no git dependencies.");
             } else if report.fetched.is_empty() {
@@ -1929,7 +1989,13 @@ fn run() -> Result<ExitCode, String> {
             Ok(if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
         Command::Lsp { pin, command } => {
-            let root = workspace_root()?;
+            let root = match workspace_root() {
+                Ok(root) => root,
+                // an editor that opened a file of no project is told so, by a server that
+                // starts; the commands about a project's configuration have none to speak of
+                Err(error) if command.is_none() => return client::lsp_without_project(&error),
+                Err(error) => return Err(error),
+            };
             match command {
                 Some(LspCommand::Select { target, features }) => {
                     let config = Configuration::parse(target.as_deref(), &features.features, features.no_default_features)?;
@@ -1958,19 +2024,19 @@ fn run() -> Result<ExitCode, String> {
             };
             // an editor shows what is not fetched as an error in ebe.toml; nobody is there to
             // answer git, and a failure here must not keep the editor from starting
-            if let Err(e) = sync_dependencies(&root, offline, locked, false) {
+            if let Err(e) = sync_dependencies(&root, offline, locked, false, false) {
                 eprintln!("ebe: {e}");
             }
             client::lsp_bridge(&root, pin)
         }
         Command::Daemon { command } => match command {
-            DaemonCommand::Start { root, background, configuration, build_context } => {
+            DaemonCommand::Start { root, background, configuration, build_context, editor } => {
                 let root = match root {
                     Some(r) => r,
                     None => workspace_root()?,
                 };
                 let config = configuration.as_deref().map(Configuration::decode).transpose()?.unwrap_or_default();
-                ebe_daemon::server::run(&root, config, background, build_context)?;
+                ebe_daemon::server::run(&root, config, background, build_context, editor)?;
                 Ok(ExitCode::SUCCESS)
             }
             DaemonCommand::Stop { everywhere: true, .. } => {

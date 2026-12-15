@@ -3,7 +3,7 @@
 Immediate drawing on OpenGL 3.3 / OpenGL ES 3.0 (WebGL 2): what raylib's 2D drawing and rlgl's
 immediate 3D did, for a program that owns its GL context (SDL3) or shares one with a renderer.
 The calls keep raylib's names and arguments, so a game moving off raylib changes `raylib::` to
-`canvas::` and its colour and rectangle types to [`gfx_core`](../gfx_core)'s.
+`canvas::` and its color and rectangle types to [`gfx_core`](../gfx_core)'s.
 
 ```ebe
 canvas::set_screen(fb_width, fb_height, width as f32, height as f32);
@@ -20,7 +20,7 @@ canvas::flush();
   textures (`draw_texture_pro` and the rest), in the window's logical pixels from its top left.
   `begin_view_2d` moves the origin to a split-screen view and clips to it; `begin_scissor_mode`
   and `begin_blend_mode` as in raylib.
-- **Colours** are sRGB bytes, blended as they are, as raylib drew them.
+- **Colors** are sRGB bytes, blended as they are, as raylib drew them.
 - **Shaders** (`load_shader`, `begin_shader_mode`, `set_shader_value_*`) take raylib's inputs:
   `vertexPosition`, `vertexTexCoord`, `vertexColor`, `texture0`, `colDiffuse`, `mvp`. A source
   without a `#version` line gets the platform's.
@@ -35,5 +35,5 @@ A GL context must be current on the thread; the state is per thread.
 
 ```toml
 [dependencies]
-canvas = { path = "../../vendor/canvas" }
+canvas = { vendor = true }
 ```

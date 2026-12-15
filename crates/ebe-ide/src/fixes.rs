@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use ebe_engine::{FileDiagnostic, Session};
 use ebe_sema::ty::{Code, Span};
-use ebe_syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
+use ebe_inspect_model::layout::LayoutKind;
+use ebe_syntax::{AstNode, NodeOrToken, SyntaxKind, SyntaxNode, ast};
 
 use crate::ide::{CompletionKind, is_ident_byte};
 
@@ -36,6 +37,8 @@ pub struct Fix {
     pub diagnostic: Option<(Span, String)>,
     /// A command for the editor to run instead of edits: `ebe.fetch`.
     pub command: Option<String>,
+    /// A change offered for what the cursor is on, and not for a diagnostic.
+    pub refactor: bool,
 }
 
 pub struct ImportCompletion {
@@ -54,8 +57,19 @@ impl Fix {
             preferred: false,
             diagnostic: Some((d.span, d.message.clone())),
             command: None,
+            refactor: false,
         }
     }
+}
+
+/// The struct whose name `span` touches.
+fn struct_named_at(root: &SyntaxNode, span: Span) -> Option<(ast::Struct, Span)> {
+    let token = root.token_at_offset(span.0.into()).find(|t| t.kind() == SyntaxKind::IDENT)?;
+    let name = token.parent().filter(|n| n.kind() == SyntaxKind::NAME)?;
+    let item = ast::Struct::cast(name.parent()?)?;
+    let range = name.text_range();
+    let at = (u32::from(range.start()), u32::from(range.end()));
+    touches(at, span).then_some((item, at))
 }
 
 /// Whether two byte ranges touch.
@@ -118,7 +132,36 @@ fn import_edit(text: &str, root: &SyntaxNode, path: &str) -> (Span, String) {
 }
 
 impl FixCx<'_, '_> {
-    /// The fixes for the diagnostics of `path` that touch `span`.
+    /// Putting the fields of the struct whose name `span` touches in the order that takes
+    /// the fewest bytes: the fix for the warning about its padding when there is one, and
+    /// offered without one whenever another order saves anything.
+    ///
+    /// The order of fields is also the order a struct prints and compares its fields in
+    /// and the order they are dropped in, so this is never the fix to take without asking.
+    /// It is not offered for a struct whose order is fixed (`#[keep_order]`, `#[reflect]`,
+    /// `#[simd]`, shared with C).
+    fn reorder_fields(&mut self, path: &Path, text: &str, root: &SyntaxNode, span: Span, diags: &[FileDiagnostic]) -> Option<Fix> {
+        let (item, name) = struct_named_at(root, span)?;
+        let logical = self.logical(path)?;
+        let layout = self.layout_at(&logical, name.0)?;
+        if layout.kind != LayoutKind::Struct || layout.order_fixed.is_some() {
+            return None;
+        }
+        let best = layout.best_order.as_ref()?;
+        let edit = crate::reorder::reorder_fields(text, &item, &best.fields)?;
+        let warning = diags.iter().find(|d| d.code == Some(Code::AvoidablePadding) && touches(d.span, name));
+        Some(Fix {
+            title: format!("Reorder fields to save {} bytes ({} → {})", layout.size - best.size, layout.size, best.size),
+            edits: vec![(path.to_path_buf(), vec![edit])],
+            preferred: false,
+            diagnostic: warning.map(|d| (d.span, d.message.clone())),
+            command: None,
+            refactor: warning.is_none(),
+        })
+    }
+
+    /// The fixes for the diagnostics of `path` that touch `span`, and the changes offered
+    /// for what `span` is on.
     pub fn code_actions(&mut self, path: &Path, span: Span) -> Vec<Fix> {
         // Check only the requested file (or its manifest diagnostics) instead of warming
         // diagnostics across the entire workspace on every cursor move.
@@ -126,9 +169,6 @@ impl FixCx<'_, '_> {
             let mut diags = self.file_diagnostics(&logical);
             if let Some(mut manifest) = self.manifest_diagnostics().remove(path) {
                 diags.append(&mut manifest);
-            }
-            if diags.is_empty() {
-                return Vec::new();
             }
             let text = self.text(&logical).map(|(t, _)| t).unwrap_or_else(|| "".into());
             let root = self
@@ -143,6 +183,10 @@ impl FixCx<'_, '_> {
             (diags, text, root)
         };
         let mut out = Vec::new();
+        // a manifest has no text here, and a place in it is none in the tree
+        if span.1 as usize <= text.len() {
+            out.extend(self.reorder_fields(path, &text, &root, span, &diags));
+        }
         for d in diags.iter().filter(|d| touches(d.span, span)) {
             if d.message.contains("run `ebe fetch`") {
                 out.push(Fix {
@@ -151,6 +195,7 @@ impl FixCx<'_, '_> {
                     preferred: true,
                     diagnostic: Some((d.span, d.message.clone())),
                     command: Some("ebe.fetch".to_string()),
+                    refactor: false,
                 });
                 continue;
             }

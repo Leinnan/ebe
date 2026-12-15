@@ -1,9 +1,23 @@
 # The `.ebetrace` format
 
-`ebe run --trace` and `ebe test --trace` record calls of the project's functions and any
-annotated frames and regions into a binary `.ebetrace` file. The recorder is `core/trace.ebe`
-and `core/trace_structure.ebe`. The reader and a writer for tests are in
-`crates/ebe-engine/src/trace/format.rs`. This page describes version 1.
+This page specifies the binary `.ebetrace` file, for people who write a tool that reads
+or writes Ebe traces. It describes version 1 of the format.
+
+`ebe run --trace` and `ebe test --trace` record calls of the project's functions into a
+`.ebetrace` file, together with any frames and regions the program annotates. The recorder
+is in `core/trace.ebe` and `core/trace_structure.ebe`. The reader, and a writer used by the
+tests, are in `crates/ebe-engine/src/trace/format.rs`.
+
+A program annotates its trace with `trace_frame` and `trace_region` from
+`core/trace_structure.ebe`. These terms are used throughout the page:
+
+- A *frame stream* (or *stream*) is a named sequence of frames that belongs to the whole
+  process, for example one per render loop. Frames on different streams may overlap.
+- A *frame* is one numbered unit of work on a stream. It starts at `trace_frame(stream)` and
+  ends at `TraceFrame::finish` or `TraceFrame::discard`.
+- A *region* is a named span of time that applies to every frame stream, for example the
+  loading of a level. Regions nest. A frame belongs to the region it began in and to that
+  region's ancestors.
 
 All integers are little-endian. A *varint* is an unsigned LEB128 integer: seven bits per byte,
 lowest first, and the high bit set on every byte except the last.
@@ -42,14 +56,14 @@ After the header come blocks. Each block is laid out as:
 | 4 | payload length *n* |
 | *n* | payload |
 
-Readers skip kinds they do not know. If the last block is cut short (the program was
+Readers skip block kinds they do not know. If the last block is cut short (the program was
 killed while it was being written), readers ignore it and report the recording as
 unfinished. Everything before that block still loads.
 
 ### 1: thread
 
-`tid: u64`, then the thread's name in UTF-8 (the rest of the payload). The recorder names
-the first thread that records `main`. On Unix, `tid` is the `pthread_t` value.
+`tid: u64`, then the thread's name in UTF-8 (the rest of the payload). The recorder gives the
+first thread that records an event the name `main`. On Unix, `tid` is the `pthread_t` value.
 
 ### 2: events
 
@@ -64,16 +78,17 @@ Each event starts with `varint(delta << 2 | kind)`. *delta* is the number of tic
 previous event of the block, or since the first tick for the block's first event.
 
 - **kind 0, enter.** A function reference follows. A byte `r` from 0 to 253 refers to slot
-  `r`. The byte `255` defines a slot: it is followed by the slot number (one byte) and
-  the function's 64-bit id, and also counts as a reference to that function. Each block
+  `r`. The byte `255` defines a slot: it is followed by the slot number (one byte, 0 to
+  253) and the function's 64-bit id, and it also counts as a reference to that function.
+  The byte `254` is not used, and the reader rejects it as a slot out of range. Each block
   starts with every slot empty. The recorder uses slot `id % 254`.
 - **kind 1, exit.** Returns from the innermost open call of the thread.
 
-Kinds 2 and 3 are reserved.
+Event kinds 2 and 3 are reserved. The reader rejects a block that contains them.
 
-The recorder writes only events that pair up. It resolves a return that skips frames
-(an unwinding panic, say) into one exit per frame. It leaves out returns that have no call,
-and calls made while the recording is paused. A call can stay open across blocks, and is
+The recorder writes only events that pair up. It resolves a return that skips stack
+frames (for example, an unwinding panic) into one exit per stack frame. It leaves out
+returns that have no call, and calls made while the recording is paused. A call can stay open across blocks, and is
 still open at the end of the file if the program exited inside it.
 
 Function ids are the low 63 bits of a hash of the function's linker symbol (see

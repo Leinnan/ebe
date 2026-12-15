@@ -20,8 +20,8 @@ pub enum ConstExpr {
     /// `&&` when `and`, otherwise `||`.
     Logic { and: bool, lhs: Box<ConstExpr>, rhs: Box<ConstExpr> },
     Cast(Box<ConstExpr>, Box<TypeRef>),
-    /// `Point { x: 1, y: 2 }`, or a variant with named fields.
-    Struct { path: Vec<String>, fields: Vec<(String, ConstExpr)> },
+    /// `Point { x: 1, y: 2 }`, `Point { x: 1, ..BASE }`, or a variant with named fields.
+    Struct { path: Vec<String>, fields: Vec<(String, ConstExpr)>, base: Option<Box<ConstExpr>> },
     /// `Pair(1, 2)`: a tuple struct, or a variant with fields by position.
     Call { path: Vec<String>, args: Vec<ConstExpr> },
     /// `(1, "a")`
@@ -30,6 +30,16 @@ pub enum ConstExpr {
     Array(Vec<ConstExpr>),
     /// `[0; 16]`
     Repeat(Box<ConstExpr>, Box<ConstExpr>),
+    /// `if cond { a } else { b }`
+    If { cond: Box<ConstExpr>, then_br: Box<ConstExpr>, else_br: Box<ConstExpr> },
+    /// `ORIGIN.x` or `PAIR.0`
+    Field(Box<ConstExpr>, String),
+    /// `TABLE[i]`
+    Index(Box<ConstExpr>, Box<ConstExpr>),
+    /// `size_of::<T>()`
+    SizeOf(Box<TypeRef>),
+    /// `align_of::<T>()`
+    AlignOf(Box<TypeRef>),
 }
 
 /// The value of a constant of a struct, enum, tuple or array type: built from the values of
@@ -49,6 +59,43 @@ pub fn lower(expr: Option<ast::Expr>) -> Option<ConstExpr> {
     Some(match expr? {
         ast::Expr::Literal(l) => ConstExpr::Lit(lit_value(l.kind().ok()?)),
         ast::Expr::Paren(p) => lower(p.expr())?,
+        ast::Expr::Block(b) => {
+            if b.stmts().next().is_some() {
+                return None;
+            }
+            lower(b.tail_expr())?
+        }
+        ast::Expr::If(i) => {
+            if i.let_cond().is_some() {
+                return None;
+            }
+            let cond = Box::new(lower(i.cond())?);
+            let then_block = i.then_branch()?;
+            if then_block.stmts().next().is_some() {
+                return None;
+            }
+            let then_br = Box::new(lower(then_block.tail_expr())?);
+            let else_br = match i.else_branch()? {
+                ast::ElseBranch::Block(b) => {
+                    if b.stmts().next().is_some() {
+                        return None;
+                    }
+                    Box::new(lower(b.tail_expr())?)
+                }
+                ast::ElseBranch::If(nested) => Box::new(lower(Some(ast::Expr::If(nested)))?),
+            };
+            ConstExpr::If { cond, then_br, else_br }
+        }
+        ast::Expr::Field(f) => {
+            let base = Box::new(lower(f.receiver())?);
+            let name = f.name_ref()?.text();
+            ConstExpr::Field(base, name)
+        }
+        ast::Expr::Index(ix) => {
+            let base = Box::new(lower(ix.base())?);
+            let idx = Box::new(lower(ix.index())?);
+            ConstExpr::Index(base, idx)
+        }
         ast::Expr::Path(p) => {
             let segments: Option<Vec<String>> = p.path()?.segments().map(|s| s.text()).collect();
             ConstExpr::Path(segments.filter(|s| !s.is_empty())?)
@@ -63,20 +110,39 @@ pub fn lower(expr: Option<ast::Expr>) -> Option<ConstExpr> {
         }
         ast::Expr::Cast(c) => ConstExpr::Cast(Box::new(lower(c.expr())?), Box::new(lower_type(c.ty()))),
         ast::Expr::Struct(s) => {
-            if s.base().is_some() {
-                return None;
-            }
+            let base = match s.base() {
+                Some(b) => Some(Box::new(lower(b.expr())?)),
+                None => None,
+            };
             let path: Option<Vec<String>> = s.path()?.segments().map(|seg| seg.text()).collect();
             let mut fields = Vec::new();
             for field in s.fields() {
                 let name = field.name_ref()?.text();
                 fields.push((name, lower(field.expr())?));
             }
-            ConstExpr::Struct { path: path?, fields }
+            ConstExpr::Struct { path: path?, fields, base }
         }
         ast::Expr::Call(c) => {
             let Some(ast::Expr::Path(callee)) = c.callee() else { return None };
-            let path: Option<Vec<String>> = callee.path()?.segments().map(|seg| seg.text()).collect();
+            let path_node = callee.path()?;
+            let segs: Vec<ast::PathSegment> = path_node.segments().collect();
+            // `size_of::<T>()` and `align_of::<T>()`
+            if segs.len() == 1 && c.args().next().is_none()
+                && let Some(name) = segs[0].text()
+                && matches!(name.as_str(), "size_of" | "align_of")
+                && let Some(ga) = segs[0].generic_args()
+            {
+                let mut tys = ga.types();
+                if let (Some(ty), None) = (tys.next(), tys.next()) {
+                    let lowered = Box::new(lower_type(Some(ty)));
+                    return Some(if name == "size_of" {
+                        ConstExpr::SizeOf(lowered)
+                    } else {
+                        ConstExpr::AlignOf(lowered)
+                    });
+                }
+            }
+            let path: Option<Vec<String>> = segs.iter().map(|seg| seg.text()).collect();
             let args: Option<Vec<ConstExpr>> = c.args().map(|a| lower(Some(a))).collect();
             ConstExpr::Call { path: path?, args: args? }
         }
@@ -322,6 +388,28 @@ pub fn eval(
     expr: &ConstExpr,
     lookup: &mut dyn FnMut(&[String]) -> Result<Lit, String>,
 ) -> Result<Lit, String> {
+    eval_typed(expr, None, lookup)
+}
+
+/// The value of a constant expression, optionally knowing the expected integer type
+/// (used for width-aware bitwise `!`).
+pub fn eval_typed(
+    expr: &ConstExpr,
+    expected_int: Option<IntTy>,
+    lookup: &mut dyn FnMut(&[String]) -> Result<Lit, String>,
+) -> Result<Lit, String> {
+    eval_with(expr, expected_int, lookup, &mut |_, _| {
+        Err("`size_of` and `align_of` require a concrete type layout".into())
+    })
+}
+
+/// The value of a constant expression, with hooks for constant lookup and `size_of`/`align_of`.
+pub fn eval_with(
+    expr: &ConstExpr,
+    expected_int: Option<IntTy>,
+    lookup: &mut dyn FnMut(&[String]) -> Result<Lit, String>,
+    layout_of: &mut dyn FnMut(&TypeRef, bool) -> Result<u64, String>,
+) -> Result<Lit, String> {
     match expr {
         ConstExpr::Lit(Lit::CStr(_) | Lit::Include { .. } | Lit::Unit) => Err("this is not a constant expression".into()),
         ConstExpr::Lit(lit) => Ok(lit.clone()),
@@ -344,23 +432,78 @@ pub fn eval(
         ConstExpr::Struct { .. } | ConstExpr::Tuple(_) | ConstExpr::Array(_) | ConstExpr::Repeat(..) => {
             Err("this is a value of a struct, tuple or array, where a number, `bool`, `char` or `str` is wanted".into())
         }
-        ConstExpr::Neg(inner) => match eval(inner, lookup)? {
+        ConstExpr::Field(..) | ConstExpr::Index(..) => {
+            Err("field access and indexing in a constant require an aggregate constant".into())
+        }
+        ConstExpr::SizeOf(ty) => Ok(Lit::Int(layout_of(ty, true)? as i128)),
+        ConstExpr::AlignOf(ty) => Ok(Lit::Int(layout_of(ty, false)? as i128)),
+        ConstExpr::If { cond, then_br, else_br } => match eval_with(cond, None, lookup, layout_of)? {
+            Lit::Bool(true) => eval_with(then_br, expected_int, lookup, layout_of),
+            Lit::Bool(false) => eval_with(else_br, expected_int, lookup, layout_of),
+            other => Err(format!("`if` condition in a constant must be a `bool`, found {}", describe(&other))),
+        },
+        ConstExpr::Neg(inner) => match eval_with(inner, expected_int, lookup, layout_of)? {
             Lit::Int(v) => v.checked_neg().map(Lit::Int).ok_or_else(|| "this constant expression overflows".into()),
             Lit::Float(bits) => Ok(Lit::Float((-f64::from_bits(bits)).to_bits())),
             other => Err(format!("{} cannot be negated", describe(&other))),
         },
-        ConstExpr::Not(inner) => match eval(inner, lookup)? {
+        ConstExpr::Not(inner) => match eval_with(inner, expected_int, lookup, layout_of)? {
             Lit::Bool(b) => Ok(Lit::Bool(!b)),
+            Lit::Int(v) => Ok(Lit::Int(match expected_int {
+                Some(int) => wrap(!v, int),
+                None => !v,
+            })),
             other => Err(format!("`!` cannot be applied to {} in a constant", describe(&other))),
         },
         ConstExpr::Binary(op, lhs, rhs) => {
-            let (a, b) = (eval(lhs, lookup)?, eval(rhs, lookup)?);
+            let (a, b) = (
+                eval_with(lhs, expected_int, lookup, layout_of)?,
+                eval_with(rhs, expected_int, lookup, layout_of)?,
+            );
             binary(*op, a, b)
         }
-        ConstExpr::Logic { and, lhs, rhs } => match (eval(lhs, lookup)?, eval(rhs, lookup)?) {
-            (Lit::Bool(a), Lit::Bool(b)) => Ok(Lit::Bool(if *and { a && b } else { a || b })),
-            (a, _) => Err(format!("`&&` and `||` need `bool` operands, found {}", describe(&a))),
+        ConstExpr::Logic { and, lhs, rhs } => match eval_with(lhs, None, lookup, layout_of)? {
+            Lit::Bool(false) if *and => Ok(Lit::Bool(false)),
+            Lit::Bool(true) if !*and => Ok(Lit::Bool(true)),
+            Lit::Bool(_) => match eval_with(rhs, None, lookup, layout_of)? {
+                Lit::Bool(b) => Ok(Lit::Bool(b)),
+                other => Err(format!("`&&` and `||` need `bool` operands, found {}", describe(&other))),
+            },
+            other => Err(format!("`&&` and `||` need `bool` operands, found {}", describe(&other))),
         },
-        ConstExpr::Cast(inner, to) => cast(eval(inner, lookup)?, to),
+        ConstExpr::Cast(inner, to) => {
+            let cast_int = match to.as_ref() {
+                TypeRef::Path { segments, args, .. } if segments.len() == 1 && args.is_empty() => {
+                    match primitive_type(&segments[0]) {
+                        Some(Ty::Int(int)) => Some(int),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            cast(eval_with(inner, cast_int.or(expected_int), lookup, layout_of)?, to)
+        }
+    }
+}
+
+/// Whether `expr` needs full type layouts or aggregate constants to evaluate (so it should
+/// run in `AggCx` once ADTs are known).
+pub fn needs_agg_phase(expr: &ConstExpr) -> bool {
+    match expr {
+        ConstExpr::Lit(_) | ConstExpr::Path(_) => false,
+        ConstExpr::Field(..) | ConstExpr::Index(..) | ConstExpr::SizeOf(_) | ConstExpr::AlignOf(_) => true,
+        ConstExpr::Neg(e) | ConstExpr::Not(e) | ConstExpr::Cast(e, _) => needs_agg_phase(e),
+        ConstExpr::Binary(_, a, b) | ConstExpr::Logic { lhs: a, rhs: b, .. } | ConstExpr::Repeat(a, b) => {
+            needs_agg_phase(a) || needs_agg_phase(b)
+        }
+        ConstExpr::If { cond, then_br, else_br } => {
+            needs_agg_phase(cond) || needs_agg_phase(then_br) || needs_agg_phase(else_br)
+        }
+        ConstExpr::Struct { fields, base, .. } => {
+            fields.iter().any(|(_, e)| needs_agg_phase(e)) || base.as_deref().is_some_and(needs_agg_phase)
+        }
+        ConstExpr::Call { args, .. } | ConstExpr::Tuple(args) | ConstExpr::Array(args) => {
+            args.iter().any(needs_agg_phase)
+        }
     }
 }

@@ -18,6 +18,7 @@ import {
   docMarkdownPath,
   docPath,
   getChildDocs,
+  getParentSlugs,
   getDocBySourcePath,
   type DocEntryMeta,
 } from '../docs.manifest.ts';
@@ -108,12 +109,13 @@ export function markdownHeadings(source: string): SourceHeading[] {
 }
 
 /**
- * Collects, for every page in `MOVED_SOURCES`, the anchors of its chapters. `readSource`
- * gives a chapter's markdown, from disk or from the content collection.
+ * Collects, for every page that has pages under it (and every page in `MOVED_SOURCES`), the
+ * anchors of those pages. A section that moved from the parent to one of its pages keeps
+ * working links. `readSource` gives a page's markdown, from disk or from the content collection.
  */
 export function buildAnchorIndex(readSource: (doc: DocEntryMeta) => string | undefined): AnchorIndex {
   const index: AnchorIndex = new Map();
-  for (const parent of new Set(Object.values(MOVED_SOURCES))) {
+  for (const parent of new Set([...getParentSlugs(), ...Object.values(MOVED_SOURCES)])) {
     const anchors = new Map<string, AnchorHome>();
     for (const chapter of getChildDocs(parent)) {
       const source = readSource(chapter);
@@ -161,11 +163,16 @@ function isDirectory(repoRoot: string | undefined, repoPath: string): boolean {
 
 /**
  * Where a link written in a guide goes on the site, or `undefined` to leave it as written
- * (absolute URLs, same-page anchors, site paths, and paths that leave the repository).
+ * (absolute URLs, same-page anchors, and paths that leave the repository). A site path such
+ * as `/api/core/fs/` gets the site's base, and the origin in markdown.
  */
 export function rewriteDocHref(href: string, ctx: LinkContext): string | undefined {
-  if (!href || href.startsWith('#') || href.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(href)) {
+  if (!href || href.startsWith('#') || href.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(href)) {
     return undefined;
+  }
+  if (href.startsWith('/')) {
+    const onSite = joinBase(ctx.base, href);
+    return ctx.target === 'html' ? onSite : joinOrigin(requireSite(ctx), onSite);
   }
   const parts = /^([^?#]*)(\?[^#]*)?(#.*)?$/.exec(href);
   if (!parts) return undefined;

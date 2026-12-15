@@ -81,6 +81,17 @@ impl Configuration {
         })
     }
 
+    /// A feature the project of `root` does not declare is an error here, in the client:
+    /// a daemon started for a selection that nothing can be built with would only wait out
+    /// its idle time. (`dependency/name` is for the build to look at.)
+    pub fn check_features(&self, root: &Path) -> Result<(), String> {
+        let Ok(manifest) = ebe_engine::read_manifest(root) else { return Ok(()) };
+        match self.features.iter().find(|name| !name.contains('/') && *name != "default" && !manifest.features.contains_key(*name)) {
+            Some(name) => Err(format!("the project has no feature `{name}`")),
+            None => Ok(()),
+        }
+    }
+
     pub fn apply_minimum(&self, root: &Path) -> Result<(), String> {
         Self::set_minimum(self.minimum(root).as_deref())
     }

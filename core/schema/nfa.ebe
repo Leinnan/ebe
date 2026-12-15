@@ -1,0 +1,141 @@
+//! Linear-time Thompson NFA virtual machine for compiler-emitted `pattern` bytecode.
+
+const OP_MATCH: u8 = 0;
+const OP_CHAR: u8 = 1;
+const OP_ANY: u8 = 2;
+const OP_CLASS: u8 = 3;
+const OP_JMP: u8 = 4;
+const OP_SPLIT: u8 = 5;
+const OP_ANCHOR_START: u8 = 6;
+const OP_ANCHOR_END: u8 = 7;
+const OP_ANY_ALL: u8 = 8;
+
+fn read_u16_le(code: [u8], at: usize) -> usize {
+    (code[at] as usize) | ((code[at + 1] as usize) << 8)
+}
+
+fn read_u32_le(code: [u8], at: usize) -> u32 {
+    (code[at] as u32)
+        | ((code[at + 1] as u32) << 8)
+        | ((code[at + 2] as u32) << 16)
+        | ((code[at + 3] as u32) << 24)
+}
+
+fn add_thread(
+    code: [u8],
+    pc: usize,
+    pos: usize,
+    len: usize,
+    out: &mut Vec<usize>,
+    seen: &mut Vec<u32>,
+    epoch: u32,
+) {
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(pc);
+    while let Some(p) = stack.pop() {
+        if p >= code.len() || seen[p] == epoch {
+            continue;
+        }
+        seen[p] = epoch;
+        let op = code[p];
+        if op == OP_JMP {
+            stack.push(read_u16_le(code, p + 1));
+        } else if op == OP_SPLIT {
+            let a = read_u16_le(code, p + 1);
+            let b = read_u16_le(code, p + 3);
+            stack.push(b);
+            stack.push(a);
+        } else if op == OP_ANCHOR_START {
+            if pos == 0 {
+                stack.push(p + 1);
+            }
+        } else if op == OP_ANCHOR_END {
+            if pos == len {
+                stack.push(p + 1);
+            }
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// Returns whether `input` matches the compiled Thompson NFA `code`.
+pub fn nfa_matches(code: [u8], input: str) -> bool {
+    if code.is_empty() {
+        return true;
+    }
+    let mut chars: Vec<u32> = Vec::new();
+    for ch in input.chars() {
+        chars.push(ch as u32);
+    }
+    let len = chars.len();
+    let mut current: Vec<usize> = Vec::new();
+    let mut next: Vec<usize> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < code.len() {
+        seen.push(0);
+        i += 1;
+    }
+    let mut epoch: u32 = 1;
+    add_thread(code, 0, 0, len, &mut current, &mut seen, epoch);
+
+    let mut pos: usize = 0;
+    while pos < len {
+        let ch = chars[pos];
+        for pc in &current {
+            if code[*pc] == OP_MATCH {
+                return true;
+            }
+        }
+        epoch += 1;
+        next.clear();
+        for pc_ref in &current {
+            let pc = *pc_ref;
+            let op = code[pc];
+            if op == OP_CHAR {
+                let want = read_u32_le(code, pc + 1);
+                if ch == want {
+                    add_thread(code, pc + 5, pos + 1, len, &mut next, &mut seen, epoch);
+                }
+            } else if op == OP_ANY {
+                if ch != 10 {
+                    add_thread(code, pc + 1, pos + 1, len, &mut next, &mut seen, epoch);
+                }
+            } else if op == OP_ANY_ALL {
+                add_thread(code, pc + 1, pos + 1, len, &mut next, &mut seen, epoch);
+            } else if op == OP_CLASS {
+                let negated = code[pc + 1] != 0;
+                let count = code[pc + 2] as usize;
+                let mut hit = false;
+                let mut off = pc + 3;
+                let mut k: usize = 0;
+                while k < count {
+                    let lo = read_u32_le(code, off);
+                    let hi = read_u32_le(code, off + 4);
+                    if ch >= lo && ch <= hi {
+                        hit = true;
+                        break;
+                    }
+                    off += 8;
+                    k += 1;
+                }
+                if hit != negated {
+                    add_thread(code, pc + 3 + count * 8, pos + 1, len, &mut next, &mut seen, epoch);
+                }
+            }
+        }
+        current.clear();
+        for pc in &next {
+            current.push(*pc);
+        }
+        pos += 1;
+    }
+
+    for pc in &current {
+        if code[*pc] == OP_MATCH {
+            return true;
+        }
+    }
+    false
+}

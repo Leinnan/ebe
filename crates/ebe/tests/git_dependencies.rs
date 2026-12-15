@@ -148,6 +148,44 @@ fn a_git_dependency_is_fetched_pinned_and_used() {
     assert!(!project.lock().contains(&first));
 }
 
+/// The files of a checkout are compared with the hash in `ebe.lock` by `--locked` and by
+/// `ebe fetch`: one that was edited is restored.
+#[test]
+fn a_changed_checkout_is_restored_by_locked_and_fetch() {
+    let scratch = Scratch::new("restored");
+    let repo = scratch.repo("greet", "", "hello from v1");
+    let project = scratch.project(&format!("{{ git = \"{}\", tag = \"v1\" }}", repo.url()));
+    let out = project.ebe(&["run"]);
+    assert!(text(&out).contains("hello from v1"), "{}", text(&out));
+
+    let edit = || {
+        let checkouts = scratch.home().join("git/checkouts");
+        let mut found = Vec::new();
+        for repo in std::fs::read_dir(&checkouts).unwrap() {
+            for commit in std::fs::read_dir(repo.unwrap().path()).unwrap() {
+                found.push(commit.unwrap().path().join("src/greet.ebe"));
+            }
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        let source = std::fs::read_to_string(&found[0]).unwrap();
+        std::fs::write(&found[0], source.replace("hello from v1", "edited")).unwrap();
+    };
+    // `--locked` compares, and restores
+    edit();
+    let out = project.ebe(&["--locked", "run"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("Restored greet ") && text(&out).contains("its files differed from ebe.lock"), "{}", text(&out));
+    assert!(text(&out).contains("hello from v1"), "{}", text(&out));
+    // and so does `ebe fetch`
+    edit();
+    let out = project.ebe(&["fetch"]);
+    assert!(text(&out).contains("Restored greet "), "{}", text(&out));
+    let out = project.ebe(&["run"]);
+    assert!(text(&out).contains("hello from v1") && !text(&out).contains("Restored"), "{}", text(&out));
+    let out = project.ebe(&["fetch"]);
+    assert!(!text(&out).contains("Restored") && text(&out).contains("Every git dependency is fetched"), "{}", text(&out));
+}
+
 #[test]
 fn tags_revisions_and_directories_inside_a_repository() {
     let scratch = Scratch::new("refs");

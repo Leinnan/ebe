@@ -5,6 +5,7 @@
 
 use crate::kind::SyntaxKind::{self, *};
 use crate::kind::{SyntaxNode, SyntaxToken};
+use crate::unescape_string;
 
 pub trait AstNode: Sized {
     fn can_cast(kind: SyntaxKind) -> bool;
@@ -94,6 +95,20 @@ ast_node! {
     Trait = TRAIT;
     AssocType = ASSOC_TYPE;
     TypeAlias = TYPE_ALIAS;
+    SchemaNewtype = SCHEMA_NEWTYPE;
+    SchemaWhere = SCHEMA_WHERE;
+    SchemaConstraint = SCHEMA_CONSTRAINT;
+    SchemaTagClause = SCHEMA_TAG_CLAUSE;
+    ApiDecl = API_DECL;
+    ApiInfo = API_INFO;
+    ApiInfoField = API_INFO_FIELD;
+    ApiSecurity = API_SECURITY;
+    ApiRoute = API_ROUTE;
+    ApiParamList = API_PARAM_LIST;
+    ApiParam = API_PARAM;
+    ApiResponseList = API_RESPONSE_LIST;
+    ApiResponse = API_RESPONSE;
+    OpenApiImport = OPENAPI_IMPORT;
     TraitRef = TRAIT_REF;
     TypeBoundList = TYPE_BOUND_LIST;
     TypeBound = TYPE_BOUND;
@@ -126,6 +141,7 @@ ast_node! {
     StructExprBase = STRUCT_EXPR_BASE;
     BlockExpr = BLOCK_EXPR;
     UncheckedExpr = UNCHECKED_EXPR;
+    ConstBlockExpr = CONST_BLOCK_EXPR;
     IfExpr = IF_EXPR;
     LetCond = LET_COND;
     MatchExpr = MATCH_EXPR;
@@ -180,6 +196,9 @@ ast_enum!(Item {
     Use(Use),
     ExternBlock(ExternBlock),
     TypeAlias(TypeAlias),
+    SchemaNewtype(SchemaNewtype),
+    ApiDecl(ApiDecl),
+    OpenApiImport(OpenApiImport),
 });
 
 ast_enum!(Type {
@@ -201,6 +220,7 @@ ast_enum!(Stmt {
     Let(LetStmt),
     Expr(ExprStmt),
     Defer(DeferStmt),
+    Const(Const),
 });
 
 ast_enum!(Expr {
@@ -209,6 +229,7 @@ ast_enum!(Expr {
     Struct(StructExpr),
     Block(BlockExpr),
     Unchecked(UncheckedExpr),
+    ConstBlock(ConstBlockExpr),
     If(IfExpr),
     Match(MatchExpr),
     While(WhileExpr),
@@ -445,6 +466,9 @@ impl Fn {
     pub fn is_unchecked(&self) -> bool {
         has_token(&self.0, UNCHECKED_KW)
     }
+    pub fn is_const(&self) -> bool {
+        has_token(&self.0, CONST_KW)
+    }
     pub fn where_clause(&self) -> Option<WhereClause> {
         child(&self.0)
     }
@@ -647,6 +671,12 @@ impl DynType {
 }
 
 impl Struct {
+    pub fn is_schema(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .any(|t| t.kind() == IDENT && t.text() == "schema")
+    }
     pub fn name(&self) -> Option<Name> {
         child(&self.0)
     }
@@ -671,17 +701,253 @@ impl Field {
     pub fn ty(&self) -> Option<Type> {
         child(&self.0)
     }
+    pub fn schema_where(&self) -> Option<SchemaWhere> {
+        child(&self.0)
+    }
 }
 
 impl Enum {
+    pub fn is_schema(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .any(|t| t.kind() == IDENT && t.text() == "schema")
+    }
     pub fn name(&self) -> Option<Name> {
         child(&self.0)
     }
     pub fn generic_params(&self) -> Option<GenericParams> {
         child(&self.0)
     }
+    pub fn tag_clause(&self) -> Option<SchemaTagClause> {
+        child(&self.0)
+    }
     pub fn variants(&self) -> impl Iterator<Item = Variant> {
         child::<VariantList>(&self.0).into_iter().flat_map(|l| children::<Variant>(&l.0))
+    }
+}
+
+impl SchemaNewtype {
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn generic_params(&self) -> Option<GenericParams> {
+        child(&self.0)
+    }
+    pub fn ty(&self) -> Option<Type> {
+        child(&self.0)
+    }
+    pub fn schema_where(&self) -> Option<SchemaWhere> {
+        child(&self.0)
+    }
+}
+
+impl SchemaWhere {
+    pub fn constraints(&self) -> impl Iterator<Item = SchemaConstraint> {
+        children(&self.0)
+    }
+}
+
+impl SchemaConstraint {
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn value(&self) -> Option<Expr> {
+        child(&self.0)
+    }
+}
+
+/// Tagging clause on a `schema enum`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagClauseKind {
+    Untagged,
+    Internal { tag: String },
+    Adjacent { tag: String, content: String },
+}
+
+impl SchemaTagClause {
+    pub fn kind(&self) -> Option<TagClauseKind> {
+        let mut idents = self.0.children_with_tokens().filter_map(|e| e.into_token());
+        let first = idents.find(|t| t.kind() == IDENT)?;
+        if first.text() == "untagged" {
+            return Some(TagClauseKind::Untagged);
+        }
+        if first.text() == "by" {
+            let mut strings = self
+                .0
+                .children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .filter(|t| t.kind() == STRING)
+                .map(|t| unescape_string(t.text()).unwrap_or_default());
+            let tag = strings.next()?;
+            if let Some(content) = strings.next() {
+                return Some(TagClauseKind::Adjacent { tag, content });
+            }
+            return Some(TagClauseKind::Internal { tag });
+        }
+        None
+    }
+}
+
+impl OpenApiImport {
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn path(&self) -> Option<String> {
+        let tok = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == STRING)?;
+        unescape_string(tok.text()).ok()
+    }
+}
+
+impl ApiDecl {
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn info(&self) -> Option<ApiInfo> {
+        child(&self.0)
+    }
+    pub fn securities(&self) -> impl Iterator<Item = ApiSecurity> {
+        children(&self.0)
+    }
+    pub fn routes(&self) -> impl Iterator<Item = ApiRoute> {
+        children(&self.0)
+    }
+}
+
+impl ApiInfo {
+    pub fn fields(&self) -> impl Iterator<Item = ApiInfoField> {
+        children(&self.0)
+    }
+}
+
+impl ApiInfoField {
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn value(&self) -> Option<String> {
+        let tok = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == STRING)?;
+        unescape_string(tok.text()).ok()
+    }
+}
+
+impl ApiSecurity {
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    /// Raw `(kind, options)` tokens: e.g. `("http", [("bearer", None), ("format", Some("JWT"))])`
+    /// or `("api_key", [("header", Some("X-API-Key"))])`.
+    #[allow(clippy::type_complexity)]
+    pub fn spec(&self) -> Option<(String, Vec<(String, Option<String>)>)> {
+        let mut toks = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| !t.kind().is_trivia());
+        // Skip `security`, then skip `:` (the `Name` child is a node, not a direct token)
+        for t in toks.by_ref() {
+            if t.kind() == COLON {
+                break;
+            }
+        }
+        let kind = toks.find(|t| t.kind() == IDENT)?.text().to_string();
+        let mut opts = Vec::new();
+        while let Some(t) = toks.next() {
+            if t.kind() == IDENT {
+                let key = t.text().to_string();
+                let mut val = None;
+                let rest: Vec<_> = toks.clone().take(2).collect();
+                if rest.first().map(|x| x.kind()) == Some(COLON)
+                    && rest.get(1).map(|x| x.kind()) == Some(STRING)
+                {
+                    toks.next(); // :
+                    let s = toks.next().unwrap();
+                    val = unescape_string(s.text()).ok();
+                }
+                opts.push((key, val));
+            }
+        }
+        Some((kind, opts))
+    }
+}
+
+impl ApiRoute {
+    pub fn method(&self) -> Option<(String, crate::TextRange)> {
+        let tok = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == IDENT)?;
+        Some((tok.text().to_string(), tok.text_range()))
+    }
+    pub fn path(&self) -> Option<(String, crate::TextRange)> {
+        let tok = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == STRING)?;
+        Some((unescape_string(tok.text()).ok()?, tok.text_range()))
+    }
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn params(&self) -> impl Iterator<Item = ApiParam> {
+        child::<ApiParamList>(&self.0).into_iter().flat_map(|l| children::<ApiParam>(&l.0))
+    }
+    pub fn responses(&self) -> impl Iterator<Item = ApiResponse> {
+        child::<ApiResponseList>(&self.0).into_iter().flat_map(|l| children::<ApiResponse>(&l.0))
+    }
+}
+
+impl ApiParam {
+    /// `path`, `query`, `header`, `cookie`, or `body`.
+    pub fn kind(&self) -> Option<String> {
+        let tok = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == IDENT)?;
+        Some(tok.text().to_string())
+    }
+    /// Optional explicit wire name (e.g. `"X-Request-Id"`).
+    pub fn wire_name(&self) -> Option<String> {
+        let tok = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == STRING)?;
+        unescape_string(tok.text()).ok()
+    }
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn ty(&self) -> Option<Type> {
+        child(&self.0)
+    }
+    pub fn schema_where(&self) -> Option<SchemaWhere> {
+        child(&self.0)
+    }
+}
+
+impl ApiResponse {
+    /// Status code text (`"200"`, `"404"`, or `"default"`) and its range.
+    pub fn status(&self) -> Option<(String, crate::TextRange)> {
+        let tok = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| matches!(t.kind(), INT | IDENT))?;
+        Some((tok.text().to_string(), tok.text_range()))
+    }
+    pub fn ty(&self) -> Option<Type> {
+        child(&self.0)
     }
 }
 
@@ -724,6 +990,9 @@ impl Impl {
     /// `unchecked impl ..`: the impl says something the compiler cannot check.
     pub fn is_unchecked(&self) -> bool {
         has_token(&self.0, UNCHECKED_KW)
+    }
+    pub fn is_const(&self) -> bool {
+        has_token(&self.0, CONST_KW)
     }
     /// `impl !Trait for Type`: the type does not implement the trait.
     pub fn is_negative(&self) -> bool {
@@ -971,6 +1240,10 @@ pub fn parse_literal(kind: SyntaxKind, text: &str) -> Result<LiteralKind, String
                 },
             };
             let value: f64 = num.parse().map_err(|_| "invalid float literal".to_string())?;
+            // a number too large to write down is not infinity: `f64::INFINITY` is
+            if value.is_infinite() || (suffix.as_deref() == Some("f32") && (value as f32).is_infinite()) {
+                return Err(format!("literal out of range for `{}`", suffix.as_deref().unwrap_or("f64")));
+            }
             Ok(LiteralKind::Float { value, suffix })
         }
         STRING => {
@@ -1068,6 +1341,12 @@ impl BlockExpr {
 }
 
 impl UncheckedExpr {
+    pub fn block(&self) -> Option<BlockExpr> {
+        child(&self.0)
+    }
+}
+
+impl ConstBlockExpr {
     pub fn block(&self) -> Option<BlockExpr> {
         child(&self.0)
     }
@@ -1207,10 +1486,10 @@ impl OrPat {
 }
 
 impl RangePat {
-    pub fn start(&self) -> Option<LiteralPat> {
+    pub fn start(&self) -> Option<Pat> {
         child(&self.0)
     }
-    pub fn end(&self) -> Option<LiteralPat> {
+    pub fn end(&self) -> Option<Pat> {
         children(&self.0).nth(1)
     }
     pub fn is_inclusive(&self) -> bool {
@@ -1637,6 +1916,9 @@ pub fn item_name(item: &Item) -> Option<String> {
         Item::Static(it) => name_text(it.syntax()),
         Item::Trait(it) => name_text(it.syntax()),
         Item::TypeAlias(it) => name_text(it.syntax()),
+        Item::SchemaNewtype(it) => name_text(it.syntax()),
+        Item::ApiDecl(it) => name_text(it.syntax()),
+        Item::OpenApiImport(it) => name_text(it.syntax()),
         Item::Impl(_) | Item::Use(_) | Item::ExternBlock(_) => None,
     }
 }

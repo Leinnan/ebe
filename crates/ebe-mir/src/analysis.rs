@@ -238,6 +238,15 @@ fn collect_move_sites(body: &Body) -> Vec<(LocalIdx, Span)> {
 }
 
 pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
+    analyze_with_moves(body, &[], &[])
+}
+
+/// As [analyze]. `moves` says where the source moves each local (the span of the expression
+/// that names it), so that two moves of one local in one statement are reported at the
+/// operands and not at the whole statement. `once` lists the assignments to variables of a
+/// `let` without a value that are not `mut`: one to a variable that may have its value
+/// already is an error.
+pub(crate) fn analyze_with_moves(body: &mut Body, moves: &[(LocalIdx, Span)], once: &[crate::build::OnceAssign]) -> Vec<Diagnostic> {
     let n = body.locals.len();
     let mut entry = State::new_all_uninit(n);
     for l in 1..=body.arg_count {
@@ -291,6 +300,20 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
     let mut move_sites: Option<Vec<(LocalIdx, Span)>> = None;
     let mut diags = Vec::new();
     let mut reported: HashSet<(LocalIdx, Span)> = HashSet::new();
+    let mut again: Vec<Diagnostic> = Vec::new();
+    let mut assigned_again = |state: &State, block: usize, stmt: usize| {
+        for assign in once.iter().filter(|a| a.block as usize == block && a.stmt == stmt) {
+            if state.is_init(assign.local)
+                && let Some(name) = &body.locals[assign.local as usize].name
+                && !again.iter().any(|d| d.span == assign.span)
+            {
+                again.push(Diagnostic::error(
+                    assign.span,
+                    format!("cannot assign to `{name}` a second time: it is not declared `mut`"),
+                ));
+            }
+        }
+    };
     let mut decisions: HashMap<BlockIdx, DropDecision> = HashMap::new();
     let mut flagged: BTreeSet<LocalIdx> = BTreeSet::new();
     let mut has_dead_drop = false;
@@ -345,16 +368,60 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
                 }
                 diags.push(diag);
             }
+            // The operands of one statement are evaluated in order, and a move by an earlier
+            // one leaves nothing for a later one: `take(d, d)`, `(d, d)`, `[d, d]`. The state
+            // above is the one from before the statement and cannot see that.
+            if is_drop {
+                return;
+            }
+            for (at, (l, kind)) in uses.iter().enumerate() {
+                if *kind != UseKind::Move {
+                    continue;
+                }
+                let i = *l as usize;
+                if state.is_uninit(*l) || zero_sized(&body.locals[i].ty) {
+                    continue;
+                }
+                let earlier = uses[..at].iter().any(|(other, kind)| other == l && *kind == UseKind::Move);
+                if earlier || !uses[at + 1..].iter().any(|(other, _)| other == l) {
+                    continue;
+                }
+                // the expressions of this statement that move the local, in source order: the
+                // first is where the value went, the next is the use that finds it gone
+                let mut inside: Vec<Span> = moves
+                    .iter()
+                    .filter(|(local, at)| local == l && span.0 <= at.0 && at.1 <= span.1)
+                    .map(|(_, at)| *at)
+                    .collect();
+                inside.sort_unstable();
+                inside.dedup();
+                let first = inside.first().copied().unwrap_or(span);
+                let second = inside.get(1).copied().unwrap_or(span);
+                if !reported.insert((*l, second)) {
+                    continue;
+                }
+                let msg = match &body.locals[i].name {
+                    Some(n) => format!("use of moved value `{n}`"),
+                    None => "use of a moved temporary value".to_string(),
+                };
+                diags.push(Diagnostic::error(second, msg).with_note(first, "the value was moved here"));
+            }
         };
-        for (stmt, span) in block.stmts.iter().zip(&block.spans) {
+        for (at, (stmt, span)) in block.stmts.iter().zip(&block.spans).enumerate() {
             let init = stmt_effects(stmt, &mut uses);
             let is_forget = matches!(stmt, Stmt::Forget(_));
             check(&state, &uses, *span, is_forget);
+            if !once.is_empty() {
+                assigned_again(&state, b, at);
+            }
             apply(&mut state, &uses, init);
         }
         term_effects(&block.term, &mut uses);
         let whole_drop = matches!(&block.term, Term::Drop { place, .. } if place.proj.is_empty());
         check(&state, &uses, block.term_span, whole_drop);
+        if !once.is_empty() {
+            assigned_again(&state, b, block.stmts.len());
+        }
         if let Term::Drop { place, .. } = &block.term
             && place.proj.is_empty()
         {
@@ -372,6 +439,8 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
             decisions.insert(b as BlockIdx, decision);
         }
     }
+
+    diags.append(&mut again);
 
     // --- elaboration ------------------------------------------------------------------------
     if flagged.is_empty() {

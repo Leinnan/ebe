@@ -98,10 +98,89 @@ fn set_flag_word(settings: [mut u8], which: usize, value: u64) {
     }
 }
 
-/// The terminal in raw mode while this is alive: keys reach the program one at a time as
-/// they are pressed, without being shown, and Ctrl-C is a key rather than a signal. The
-/// settings it found are put back when it is dropped, also when the program panics no
-/// further than there; a newline still starts a new line.
+/// The settings to put back when the program ends while a [RawMode] is alive: those the
+/// first one found, the terminal they belong to, and how many are alive. Changed through
+/// raw pointers under `lock`, so that the static is `Sync`.
+struct Remembered {
+    lock: usize,
+    alive: usize,
+    registered: usize,
+    fd: i32,
+    saved: [u8; TERMIOS_ROOM],
+}
+
+static REMEMBERED: Remembered = Remembered { lock: 0, alive: 0, registered: 0, fd: 0, saved: [0; TERMIOS_ROOM] };
+
+/// Note that a `RawMode` for `fd` is alive, with the settings it found.
+fn remember(fd: i32, saved: &[u8; TERMIOS_ROOM]) {
+    unchecked {
+        let state = &REMEMBERED as *Remembered;
+        while atomic_cas(&(*state).lock as *usize, 0, 1) != 0 {
+            core::thread::yield_now();
+        }
+        if (*state).alive == 0 {
+            (*state).fd = fd;
+            (*state).saved = *saved;
+        }
+        (*state).alive += 1;
+        let first = (*state).registered == 0;
+        (*state).registered = 1;
+        atomic_store(&(*state).lock as *usize, 0);
+        if first {
+            core::set_terminal_restore(restore_at_end);
+        }
+    }
+}
+
+/// Note that a `RawMode` is gone.
+fn forget() {
+    unchecked {
+        let state = &REMEMBERED as *Remembered;
+        while atomic_cas(&(*state).lock as *usize, 0, 1) != 0 {
+            core::thread::yield_now();
+        }
+        if (*state).alive > 0 {
+            (*state).alive -= 1;
+        }
+        atomic_store(&(*state).lock as *usize, 0);
+    }
+}
+
+/// Restores the terminal's settings when the program ends by a panic or by `process::exit` while a
+/// `RawMode` is alive. It may run on any thread, and while another thread holds the lock, because a
+/// thread that panics does not wait for it. It therefore stops trying after a short time.
+fn restore_at_end() {
+    unchecked {
+        let state = &REMEMBERED as *Remembered;
+        let mut tries = 0;
+        while atomic_cas(&(*state).lock as *usize, 0, 1) != 0 {
+            tries += 1;
+            if tries > 1000 {
+                return;
+            }
+            core::thread::yield_now();
+        }
+        if (*state).alive > 0 {
+            let _ = set_settings((*state).fd, TCSANOW, (*state).saved.as_slice());
+            (*state).alive = 0;
+        }
+        atomic_store(&(*state).lock as *usize, 0);
+    }
+}
+
+/// A guard that keeps the terminal in raw mode while it is alive. Each key press reaches the
+/// program immediately and is not echoed to the screen. Ctrl-C is read as a key and does not send a
+/// signal. Printing a newline still starts a new line.
+///
+/// The terminal's settings are restored when the `RawMode` is dropped. They are also
+/// restored when the program ends while it is alive, by a panic (before the message is
+/// written), by `process::exit`, or by `main` returning while another thread holds it. They
+/// are not restored when a signal or `process::abort` ends the program.
+///
+/// Only the settings are restored. A program that hid the cursor or entered the alternate
+/// screen (`term::HIDE_CURSOR`, `term::ENTER_ALT_SCREEN`) leaves them that way when it
+/// panics. When several `RawMode`s are alive at once, the settings that the first one found
+/// are restored.
 ///
 /// ```no_run
 /// use core::term::{Key, Keys, RawMode};
@@ -139,21 +218,32 @@ impl RawMode {
         set_flag_word(raw.as_mut_slice(), OFLAG, output | OPOST);
         core::flush_stdout();
         set_settings(fd, TCSAFLUSH, raw.as_slice())?;
+        remember(fd, &saved);
         Ok(RawMode { fd, saved })
     }
 
-    /// Put the settings back now, and report what goes wrong.
+    /// Puts the settings back now, and reports what goes wrong.
     pub fn disable(self) -> Result<(), Error> {
-        let me = self;
+        let mut me = self;
+        me.put_back()
+    }
+
+    /// Puts the settings back, once.
+    fn put_back(&mut self) -> Result<(), Error> {
+        if self.fd < 0 {
+            return Ok(());
+        }
         core::flush_stdout();
-        set_settings(me.fd, TCSANOW, me.saved.as_slice())
+        let done = set_settings(self.fd, TCSANOW, self.saved.as_slice());
+        forget();
+        self.fd = -1;
+        done
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        core::flush_stdout();
-        let _ = set_settings(self.fd, TCSANOW, self.saved.as_slice());
+        let _ = self.put_back();
     }
 }
 
@@ -167,7 +257,7 @@ pub enum Key {
     Ctrl(char),
     /// A character with Alt (Option) held.
     Alt(char),
-    /// Enter (Return); a carriage return or a line feed.
+    /// Enter (Return): a carriage return or a line feed.
     Enter,
     /// Tab.
     Tab,
@@ -238,7 +328,7 @@ impl Fmt for Key {
 
 /// The keys pressed on a terminal, one at a time, from its own descriptor for standard
 /// input (or another), with escape sequences turned into `Key`s. Use it in raw mode: in the
-/// normal mode the terminal hands over a line at a time, after Enter.
+/// normal mode the terminal sends a line at a time, after Enter.
 pub struct Keys {
     fd: Fd,
     pending: Vec<u8>,
@@ -250,7 +340,8 @@ impl Keys {
         Keys::from_fd(0)
     }
 
-    /// The keys read from the terminal behind `fd`, through a descriptor of its own.
+    /// Creates a reader for the keys of the terminal `fd`. It reads through a duplicate of the
+    /// descriptor.
     #[cfg(family = "unix")]
     pub fn from_fd(fd: i32) -> Keys {
         Keys { fd: Fd::from_raw(unchecked { fcntl(fd, F_DUPFD_CLOEXEC, 0) }), pending: Vec::new() }
@@ -280,7 +371,7 @@ impl Keys {
         Ok(Some(self.decode()))
     }
 
-    /// Read what has arrived, waiting at most `millis` (-1: for ever) for something.
+    /// Reads what has arrived, waiting at most `millis` (-1: forever) for something.
     #[cfg(family = "unix")]
     fn fill(&mut self, millis: i32) -> Result<bool, Error> {
         let mut entry: [i32; 2] = [self.fd.raw(), 1];
@@ -311,7 +402,7 @@ impl Keys {
         Ok(true)
     }
 
-    /// Take the first key out of what has arrived.
+    /// Takes the first key out of what has arrived.
     fn decode(&mut self) -> Key {
         let (key, used) = decode_key(self.pending.as_slice());
         let mut i = 0;
@@ -452,7 +543,7 @@ fn tilde_key(number: u32) -> Key {
 
 // Questions.
 
-/// Print `question` and read the answer, a line of standard input without its newline.
+/// Prints `question` and reads the answer, a line of standard input without its newline.
 /// `ErrorKind::UnexpectedEof` when the input has ended.
 pub fn prompt(question: str) -> Result<String, Error> {
     print("{}", question);
@@ -462,8 +553,8 @@ pub fn prompt(question: str) -> Result<String, Error> {
     }
 }
 
-/// Ask a yes-or-no question, with `[Y/n]` or `[y/N]` after it; an empty answer is
-/// `default`. Asks again after an answer that is neither.
+/// Asks a yes-or-no question and returns whether the answer was yes. `[Y/n]` or `[y/N]` is added
+/// after the question. An empty answer returns `default`. Any other answer repeats the question.
 pub fn confirm(question: str, default: bool) -> Result<bool, Error> {
     let hint = if default { "[Y/n]" } else { "[y/N]" };
     loop {
@@ -481,9 +572,9 @@ pub fn confirm(question: str, default: bool) -> Result<bool, Error> {
     }
 }
 
-/// Print `question` to standard error and read a line from standard input without showing
-/// what is typed, as for a password. When standard input is not a terminal, the line is
-/// read as it is.
+/// Prints `question` to standard error and reads a line from standard input without showing the
+/// typed text, as for a password. When standard input is not a terminal, this reads the line
+/// normally.
 #[cfg(family = "unix")]
 pub fn read_password(question: str) -> Result<String, Error> {
     let mut err = io::stderr();

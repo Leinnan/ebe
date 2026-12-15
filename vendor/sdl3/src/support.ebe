@@ -1,9 +1,9 @@
 //! Helpers the safe functions share: C strings, SDL's error message, pointers to the value
 //! types.
 //!
-//! SDL copies the strings it is given or uses them during the call only. The wrappers copy
-//! their `str` arguments into one buffer per thread that only grows, so a call costs no
-//! allocation; the pointers stay valid until the next wrapper call on the thread. The buffer
+//! SDL either copies the strings it receives or uses them only during the call. The wrappers
+//! therefore copy their `str` arguments into one buffer per thread that only grows, so most calls
+//! allocate nothing. The pointers stay valid until the next wrapper call on the thread. The buffer
 //! is freed when its thread ends.
 
 use core::Cell;
@@ -50,7 +50,7 @@ fn scratch(size: usize) -> *u8 {
     ptr
 }
 
-/// `text` and a NUL at `at`; the address after the NUL.
+/// Writes `text` and a NUL at `at`. Returns the address after the NUL.
 unchecked fn put(at: *u8, text: str) -> *u8 {
     sys::SDL_memcpy(at, text.ptr(), text.len());
     at.add(text.len()).write(0);
@@ -87,7 +87,7 @@ pub fn cstr3(a: str, b: str, c: str) -> (*u8, *u8, *u8) {
     }
 }
 
-/// A NUL-terminated C string copied into a `String`; empty for a null pointer.
+/// Copies a NUL-terminated C string into a `String`. Returns an empty string for a null pointer.
 pub fn from_c(text: *u8) -> String {
     if unchecked { text.is_null() } {
         return String::new();
@@ -95,7 +95,7 @@ pub fn from_c(text: *u8) -> String {
     unchecked { String::from_utf8_lossy(slice_from_raw(text, sys::SDL_strlen(text))) }
 }
 
-/// What SDL says went wrong last on this thread.
+/// SDL's last error on this thread.
 pub fn error() -> String {
     from_c(unchecked { sys::SDL_GetError() })
 }
@@ -105,7 +105,7 @@ pub fn check(ok: bool) -> Result<(), String> {
     if ok { Ok(()) } else { Err(error()) }
 }
 
-/// Memory SDL allocated and hands over, as a `String`; the memory is freed.
+/// Text that SDL allocated, copied into a `String`. The memory SDL allocated is freed.
 fn take_c(text: *u8) -> String {
     let out = from_c(text);
     unchecked {

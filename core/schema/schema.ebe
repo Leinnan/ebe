@@ -1,0 +1,1045 @@
+//! First-party OpenAPI 3.1 schema types, compile-time metadata, runtime validation,
+//! and JSON Schema 2020-12 emission.
+//!
+//! `schema_info::<T>()` returns a static [&SchemaInfo] table that the compiler emits in
+//! read-only memory. `api_info::<Api>()` returns a static [&ApiInfo] table, and
+//! `openapi_json::<Api>()` returns the compile-time OpenAPI 3.1.0 document as `str`.
+
+use core::reflect;
+use core::reflect::{Kind, Ref, TypeInfo, VariantKind};
+
+/// A required property that explicitly allows `null` in JSON and OpenAPI 3.1.
+#[copy]
+#[reflect]
+pub enum Nullable<T> {
+    /// Explicit JSON `null`.
+    Null,
+    /// A non-null value.
+    Value(T),
+}
+
+impl<T> Nullable<T> {
+    /// Returns whether this value is `Null`.
+    pub fn is_null(&self) -> bool {
+        match self {
+            Nullable::Null => true,
+            Nullable::Value(_) => false,
+        }
+    }
+
+    /// Converts to `Option<T>`.
+    pub fn into_option(self) -> Option<T> {
+        match self {
+            Nullable::Null => None,
+            Nullable::Value(v) => Some(v),
+        }
+    }
+}
+
+/// Tri-state property for HTTP PATCH and JSON Merge Patch: distinguishes an omitted key,
+/// an explicit `null`, and a present value.
+#[copy]
+#[reflect]
+pub enum Patch<T> {
+    /// The property was omitted from the JSON object.
+    Absent,
+    /// The property was explicitly set to `null`.
+    Null,
+    /// The property was given a non-null value.
+    Value(T),
+}
+
+impl<T> Patch<T> {
+    /// Returns whether the property was omitted.
+    pub fn is_absent(&self) -> bool {
+        match self {
+            Patch::Absent => true,
+            _ => false,
+        }
+    }
+
+    /// Returns whether the property was explicitly `null`.
+    pub fn is_null(&self) -> bool {
+        match self {
+            Patch::Null => true,
+            _ => false,
+        }
+    }
+}
+
+/// Wire tagging representation of a `schema enum`.
+#[copy]
+pub enum TaggingKind {
+    /// Externally tagged: `{"Variant": ...}` or `"Unit"`.
+    External,
+    /// Internally tagged with OpenAPI `discriminator`: `{"kind": "card", ...}`.
+    Internal,
+    /// Adjacently tagged: `{"type": "Created", "payload": ...}`.
+    Adjacent,
+    /// Untagged (`anyOf` / `oneOf` without a discriminator).
+    Untagged,
+}
+
+/// One numeric bound (`min`, `max`, `exclusive_min`, or `exclusive_max`).
+#[copy]
+pub struct NumConstraint {
+    pub has_value: bool,
+    pub exclusive: bool,
+    pub value: f64,
+}
+
+/// Compiler-emitted OpenAPI 3.1 and JSON Schema 2020-12 constraints.
+#[copy]
+pub struct Constraints {
+    pub min: NumConstraint,
+    pub max: NumConstraint,
+    pub has_multiple_of: bool,
+    pub multiple_of: f64,
+    pub has_min_len: bool,
+    pub min_len: u64,
+    pub has_max_len: bool,
+    pub max_len: u64,
+    pub pattern: str,
+    pub pattern_nfa: [u8],
+    pub format: str,
+    pub has_min_items: bool,
+    pub min_items: u64,
+    pub has_max_items: bool,
+    pub max_items: u64,
+    pub unique_items: bool,
+    pub has_min_props: bool,
+    pub min_props: u64,
+    pub has_max_props: bool,
+    pub max_props: u64,
+    pub default_json: str,
+    pub example_json: str,
+}
+
+/// Wire and constraint metadata for one field of a struct or record variant.
+#[copy]
+pub struct FieldSchema {
+    pub name: str,
+    pub wire_name: str,
+    pub alias: str,
+    pub ty: &SchemaInfo,
+    pub constraints: Constraints,
+    pub read_only: bool,
+    pub write_only: bool,
+    pub flatten: bool,
+    pub skip: bool,
+    pub deprecated: bool,
+    pub deprecated_note: str,
+}
+
+/// Wire metadata for one variant of a `schema enum`.
+#[copy]
+pub struct VariantSchema {
+    pub name: str,
+    pub wire_name: str,
+    pub fields: [FieldSchema],
+    pub deprecated: bool,
+    pub deprecated_note: str,
+}
+
+/// Compiler-emitted OpenAPI 3.1 schema description of a concrete type.
+pub struct SchemaInfo {
+    pub type_info: &TypeInfo,
+    pub is_schema: bool,
+    pub is_newtype: bool,
+    pub strict: bool,
+    pub tagging: TaggingKind,
+    pub tag_name: str,
+    pub content_name: str,
+    pub constraints: Constraints,
+    pub fields: [FieldSchema],
+    pub variants: [VariantSchema],
+}
+
+unchecked impl Send for SchemaInfo {}
+
+unchecked impl Sync for SchemaInfo {}
+
+/// One parameter of an `api` operation.
+#[copy]
+pub struct ApiParamInfo {
+    pub name: str,
+    pub wire_name: str,
+    pub location: str,
+    pub required: bool,
+    pub schema: &SchemaInfo,
+    pub constraints: Constraints,
+}
+
+/// One declared response status of an `api` operation (`0` means `default`).
+#[copy]
+pub struct ApiResponseInfo {
+    pub status: u16,
+    pub schema: &SchemaInfo,
+}
+
+/// One operation declared inside an `api` contract.
+#[copy]
+pub struct ApiRouteInfo {
+    pub op_id: str,
+    pub method: str,
+    pub path: str,
+    pub params: [ApiParamInfo],
+    pub has_body: bool,
+    pub body_required: bool,
+    pub body_schema: &SchemaInfo,
+    pub responses: [ApiResponseInfo],
+    pub auth: [str],
+    pub doc: str,
+    pub deprecated: bool,
+}
+
+/// Compiler-emitted OpenAPI 3.1 contract metadata for an `api` item.
+pub struct ApiInfo {
+    pub name: str,
+    pub title: str,
+    pub version: str,
+    pub servers: [str],
+    pub routes: [ApiRouteInfo],
+    pub openapi_json: str,
+}
+
+unchecked impl Send for ApiInfo {}
+
+unchecked impl Sync for ApiInfo {}
+
+/// A schema validation failure at a JSON Pointer `path` (such as `"/users/0/email"`).
+#[reflect]
+pub struct ValidationError {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+impl Fmt for ValidationError {
+    fn fmt(&self, out: &mut String) {
+        if self.path.is_empty() {
+            format_into(out, "{}: {}", self.code, self.message);
+        } else {
+            format_into(out, "{} ({}): {}", self.path, self.code, self.message);
+        }
+    }
+}
+
+fn make_err(path: str, code: str, message: String) -> ValidationError {
+    ValidationError {
+        path: String::from(path),
+        code: String::from(code),
+        message,
+    }
+}
+
+fn push_seg(base: str, seg: str) -> String {
+    let mut out = String::from(base);
+    out.push_char('/');
+    out.push_str(seg);
+    out
+}
+
+/// Compiler hook invoked by `T::parse(raw)` and `T::from_str(s)` on `schema` newtypes.
+pub fn check_newtype<B>(schema: &SchemaInfo, value: &B) -> Option<ValidationError> {
+    let mut errs: Vec<ValidationError> = Vec::new();
+    let r = reflect::of(value);
+    check_constraints_on(schema.constraints, r, "", &mut errs);
+    if errs.is_empty() {
+        None
+    } else {
+        Some(errs.remove(0))
+    }
+}
+
+/// Validates `value` recursively against its compiler-emitted OpenAPI schema constraints.
+pub fn validate<T>(value: &T) -> Result<(), Vec<ValidationError>> {
+    let mut errs: Vec<ValidationError> = Vec::new();
+    validate_ref(schema_info::<T>(), reflect::of(value), "", &mut errs);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
+    }
+}
+
+/// Validates a reflected value against `schema`, appending errors into `errs`.
+pub fn validate_ref(schema: &SchemaInfo, value: Ref, path: str, errs: &mut Vec<ValidationError>) {
+    if schema.is_newtype {
+        let inner = value.field_at(0);
+        check_constraints_on(schema.constraints, inner, path, errs);
+        if !schema.fields.is_empty() {
+            validate_ref(schema.fields[0].ty, inner, path, errs);
+        }
+        return;
+    }
+
+    check_constraints_on(schema.constraints, value, path, errs);
+
+    match value.kind() {
+        Kind::Option => {
+            if let Some(inner) = value.some() {
+                // Option<T> carries no per-type SchemaInfo children; inner constraints are on the field.
+                let _ = inner;
+            }
+        }
+        Kind::Box | Kind::Ref => {
+            let _ = value.deref();
+        }
+        Kind::Struct => {
+            let mut i: usize = 0;
+            while i < schema.fields.len() {
+                let fs = schema.fields[i];
+                if !fs.skip {
+                    let fval = value.field_at(i);
+                    let fpath = push_seg(path, fs.wire_name);
+                    let target = unwrap_presence(fval);
+                    if let Some(inner) = target {
+                        check_constraints_on(fs.constraints, inner, fpath.as_str(), errs);
+                        validate_ref(fs.ty, inner, fpath.as_str(), errs);
+                    }
+                }
+                i += 1;
+            }
+        }
+        Kind::Enum => {
+            if is_nullable_or_patch(value.info()) {
+                if let Some(inner) = unwrap_presence(value) {
+                    check_constraints_on(schema.constraints, inner, path, errs);
+                }
+                return;
+            }
+            if let Some(v) = value.variant() {
+                let mut vi: usize = 0;
+                while vi < schema.variants.len() {
+                    if schema.variants[vi].name == v.name {
+                        let vs = schema.variants[vi];
+                        let mut fi: usize = 0;
+                        while fi < vs.fields.len() {
+                            let fs = vs.fields[fi];
+                            let fval = value.field_at(fi);
+                            let fpath = push_seg(path, fs.wire_name);
+                            if let Some(inner) = unwrap_presence(fval) {
+                                check_constraints_on(fs.constraints, inner, fpath.as_str(), errs);
+                                validate_ref(fs.ty, inner, fpath.as_str(), errs);
+                            }
+                            fi += 1;
+                        }
+                        break;
+                    }
+                    vi += 1;
+                }
+            }
+        }
+        Kind::List | Kind::Array | Kind::Slice => {
+            let n = value.len();
+            let mut i: usize = 0;
+            while i < n {
+                let el = value.at(i);
+                let ipath = format("{}/{}", path, i);
+                // Element constraints from schema if nested schema struct/newtype
+                if !schema.fields.is_empty() {
+                    validate_ref(schema.fields[0].ty, el, ipath.as_str(), errs);
+                }
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_nullable_or_patch(info: &TypeInfo) -> bool {
+    info.path.starts_with("core::schema::Nullable<")
+        || info.path.starts_with("core::schema::Patch<")
+        || info.name.starts_with("Nullable<")
+        || info.name.starts_with("Patch<")
+}
+
+fn unwrap_presence(value: Ref) -> Option<Ref> {
+    match value.kind() {
+        Kind::Option => value.some(),
+        Kind::Enum if is_nullable_or_patch(value.info()) => {
+            if let Some(v) = value.variant() {
+                if v.name == "Value" {
+                    return Some(value.field_at(0));
+                }
+            }
+            None
+        }
+        _ => Some(value),
+    }
+}
+
+fn ref_key(value: Ref) -> String {
+    match value.kind() {
+        Kind::Bool => format("b:{}", value.as_bool().unwrap_or(false)),
+        Kind::Int => format("i:{}", value.as_i64().unwrap_or(0)),
+        Kind::Uint => format("u:{}", value.as_u64().unwrap_or(0)),
+        Kind::Float => format("f:{}", value.as_f64().unwrap_or(0.0)),
+        Kind::Str | Kind::String => format("s:{}", value.as_str().unwrap_or("")),
+        Kind::Char => format("c:{}", value.as_char().unwrap_or('\0')),
+        _ => String::from(value.info().name),
+    }
+}
+
+/// Validates a single reflected value against `c`.
+pub fn check_constraints_on(c: Constraints, value: Ref, path: str, errs: &mut Vec<ValidationError>) {
+    match value.kind() {
+        Kind::Int | Kind::Uint | Kind::Float => {
+            let num = match value.kind() {
+                Kind::Int => value.as_i64().unwrap_or(0) as f64,
+                Kind::Uint => value.as_u64().unwrap_or(0) as f64,
+                Kind::Float => value.as_f64().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            if c.min.has_value {
+                if c.min.exclusive {
+                    if !(num > c.min.value) {
+                        errs.push(make_err(
+                            path,
+                            "exclusive_min",
+                            format("value {} must be > {}", num, c.min.value),
+                        ));
+                    }
+                } else if num < c.min.value {
+                    errs.push(make_err(
+                        path,
+                        "min",
+                        format("value {} must be >= {}", num, c.min.value),
+                    ));
+                }
+            }
+            if c.max.has_value {
+                if c.max.exclusive {
+                    if !(num < c.max.value) {
+                        errs.push(make_err(
+                            path,
+                            "exclusive_max",
+                            format("value {} must be < {}", num, c.max.value),
+                        ));
+                    }
+                } else if num > c.max.value {
+                    errs.push(make_err(
+                        path,
+                        "max",
+                        format("value {} must be <= {}", num, c.max.value),
+                    ));
+                }
+            }
+            if c.has_multiple_of && c.multiple_of > 0.0 {
+                let q = num / c.multiple_of;
+                let nearest = (q + 0.5) as i64 as f64;
+                let diff = if q >= nearest { q - nearest } else { nearest - q };
+                if diff > 0.000001 {
+                    errs.push(make_err(
+                        path,
+                        "multiple_of",
+                        format("value {} must be a multiple of {}", num, c.multiple_of),
+                    ));
+                }
+            }
+        }
+        Kind::String | Kind::Str => {
+            if let Some(s) = value.as_str() {
+                let char_len = count_chars(s);
+                if c.has_min_len && char_len < c.min_len {
+                    errs.push(make_err(
+                        path,
+                        "min_len",
+                        format("length {} is shorter than minimum {}", char_len, c.min_len),
+                    ));
+                }
+                if c.has_max_len && char_len > c.max_len {
+                    errs.push(make_err(
+                        path,
+                        "max_len",
+                        format("length {} exceeds maximum {}", char_len, c.max_len),
+                    ));
+                }
+                if !c.pattern_nfa.is_empty() && !nfa_matches(c.pattern_nfa, s) {
+                    errs.push(make_err(
+                        path,
+                        "pattern",
+                        format("value does not match pattern `{}`", c.pattern),
+                    ));
+                }
+                if !c.format.is_empty() && !check_format(c.format, s) {
+                    errs.push(make_err(
+                        path,
+                        "format",
+                        format("value is not a valid `{}`", c.format),
+                    ));
+                }
+            }
+        }
+        Kind::List | Kind::Array | Kind::Slice => {
+            let n = value.len() as u64;
+            if c.has_min_items && n < c.min_items {
+                errs.push(make_err(
+                    path,
+                    "min_items",
+                    format("item count {} is less than minimum {}", n, c.min_items),
+                ));
+            }
+            if c.has_max_items && n > c.max_items {
+                errs.push(make_err(
+                    path,
+                    "max_items",
+                    format("item count {} exceeds maximum {}", n, c.max_items),
+                ));
+            }
+            if c.unique_items && n > 1 {
+                let mut seen: Set<String> = Set::new();
+                let mut i: usize = 0;
+                while i < value.len() {
+                    let el = value.at(i);
+                    let key = ref_key(el);
+                    if !seen.insert(key) {
+                        errs.push(make_err(
+                            path,
+                            "unique_items",
+                            format("duplicate item at index {}", i),
+                        ));
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        Kind::Map => {
+            let n = value.len() as u64;
+            if c.has_min_props && n < c.min_props {
+                errs.push(make_err(
+                    path,
+                    "min_props",
+                    format("property count {} is less than minimum {}", n, c.min_props),
+                ));
+            }
+            if c.has_max_props && n > c.max_props {
+                errs.push(make_err(
+                    path,
+                    "max_props",
+                    format("property count {} exceeds maximum {}", n, c.max_props),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn count_chars(s: str) -> u64 {
+    let mut n: u64 = 0;
+    for _ in s.chars() {
+        n += 1;
+    }
+    n
+}
+
+// =============================================================================
+// Runtime JSON Schema 2020-12 emitter from `&SchemaInfo` (used by `core::schema` and `vendor/mcp`)
+// =============================================================================
+
+fn push_json_str(out: &mut String, s: str) {
+    out.push_char('"');
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push_str("\\\"");
+        } else if ch == '\\' {
+            out.push_str("\\\\");
+        } else if ch == '\n' {
+            out.push_str("\\n");
+        } else if ch == '\r' {
+            out.push_str("\\r");
+        } else if ch == '\t' {
+            out.push_str("\\t");
+        } else {
+            out.push_char(ch);
+        }
+    }
+    out.push_char('"');
+}
+
+/// Emits a JSON Schema 2020-12 JSON string for `T` from its compiler-emitted `SchemaInfo`.
+pub fn to_json_schema<T>() -> String {
+    schema_to_json(schema_info::<T>())
+}
+
+/// Emits a JSON Schema 2020-12 JSON string for `schema`.
+pub fn schema_to_json(schema: &SchemaInfo) -> String {
+    let mut out = String::new();
+    write_schema_object(schema, schema.constraints, false, 0, &mut out);
+    out
+}
+
+fn write_constraints_fields(c: Constraints, first: &mut bool, out: &mut String) {
+    if c.min.has_value {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        if c.min.exclusive {
+            format_into(out, "\"exclusiveMinimum\":{}", c.min.value);
+        } else {
+            format_into(out, "\"minimum\":{}", c.min.value);
+        }
+    }
+    if c.max.has_value {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        if c.max.exclusive {
+            format_into(out, "\"exclusiveMaximum\":{}", c.max.value);
+        } else {
+            format_into(out, "\"maximum\":{}", c.max.value);
+        }
+    }
+    if c.has_multiple_of {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        format_into(out, "\"multipleOf\":{}", c.multiple_of);
+    }
+    if c.has_min_len {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        format_into(out, "\"minLength\":{}", c.min_len);
+    }
+    if c.has_max_len {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        format_into(out, "\"maxLength\":{}", c.max_len);
+    }
+    if !c.pattern.is_empty() {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        out.push_str("\"pattern\":");
+        push_json_str(out, c.pattern);
+    }
+    if !c.format.is_empty() {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        out.push_str("\"format\":");
+        push_json_str(out, c.format);
+    }
+    if c.has_min_items {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        format_into(out, "\"minItems\":{}", c.min_items);
+    }
+    if c.has_max_items {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        format_into(out, "\"maxItems\":{}", c.max_items);
+    }
+    if c.unique_items {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        out.push_str("\"uniqueItems\":true");
+    }
+    if !c.default_json.is_empty() {
+        if !*first {
+            out.push_char(',');
+        }
+        *first = false;
+        format_into(out, "\"default\":{}", c.default_json);
+    }
+}
+
+fn write_type_prop(primary: str, nullable: bool, first: &mut bool, out: &mut String) {
+    if !*first {
+        out.push_char(',');
+    }
+    *first = false;
+    if nullable {
+        format_into(out, "\"type\":[\"{}\",\"null\"]", primary);
+    } else {
+        format_into(out, "\"type\":\"{}\"", primary);
+    }
+}
+
+fn write_schema_object(schema: &SchemaInfo, extra: Constraints, nullable: bool, depth: usize, out: &mut String) {
+    if depth > 24 {
+        out.push_str("{}");
+        return;
+    }
+    if schema.is_newtype && !schema.fields.is_empty() {
+        write_schema_object(schema.fields[0].ty, schema.constraints, nullable, depth + 1, out);
+        return;
+    }
+    let info = schema.type_info;
+    match info.kind {
+        Kind::Option => {
+            if !info.args.is_empty() {
+                write_type_info_fallback(info.args[0], extra, true, depth + 1, out);
+                return;
+            }
+        }
+        Kind::Box | Kind::Ref => {
+            if !info.args.is_empty() {
+                write_type_info_fallback(info.args[0], extra, nullable, depth + 1, out);
+                return;
+            }
+        }
+        _ => {}
+    }
+
+    out.push_char('{');
+    let mut first = true;
+    match info.kind {
+        Kind::Bool => write_type_prop("boolean", nullable, &mut first, out),
+        Kind::Int => write_type_prop("integer", nullable, &mut first, out),
+        Kind::Uint => {
+            write_type_prop("integer", nullable, &mut first, out);
+            out.push_str(",\"minimum\":0");
+        }
+        Kind::Float => write_type_prop("number", nullable, &mut first, out),
+        Kind::Char => {
+            write_type_prop("string", nullable, &mut first, out);
+            out.push_str(",\"minLength\":1,\"maxLength\":1");
+        }
+        Kind::Str | Kind::String => write_type_prop("string", nullable, &mut first, out),
+        Kind::Unit => write_type_prop("null", false, &mut first, out),
+        Kind::List | Kind::Slice | Kind::Array => {
+            write_type_prop("array", nullable, &mut first, out);
+            if !info.args.is_empty() {
+                out.push_str(",\"items\":");
+                write_type_info_fallback(info.args[0], empty_constraints(), false, depth + 1, out);
+            }
+            if info.kind == Kind::Array {
+                format_into(out, ",\"minItems\":{},\"maxItems\":{}", info.len, info.len);
+            }
+        }
+        Kind::Map => {
+            write_type_prop("object", nullable, &mut first, out);
+            if info.args.len() >= 2 {
+                out.push_str(",\"additionalProperties\":");
+                write_type_info_fallback(info.args[1], empty_constraints(), false, depth + 1, out);
+            }
+        }
+        Kind::Struct => {
+            write_type_prop("object", nullable, &mut first, out);
+            out.push_str(",\"properties\":{");
+            let mut pfirst = true;
+            let mut req: Vec<str> = Vec::new();
+            let mut i: usize = 0;
+            while i < schema.fields.len() {
+                let fs = schema.fields[i];
+                if !fs.skip {
+                    if !pfirst {
+                        out.push_char(',');
+                    }
+                    pfirst = false;
+                    push_json_str(out, fs.wire_name);
+                    out.push_char(':');
+                    let fnullable = is_nullable_or_patch(fs.ty.type_info) || fs.ty.type_info.kind == Kind::Option;
+                    write_schema_object(fs.ty, fs.constraints, fnullable, depth + 1, out);
+                    let is_opt = fs.ty.type_info.kind == Kind::Option
+                        || fs.ty.type_info.name.starts_with("Patch<")
+                        || !fs.constraints.default_json.is_empty();
+                    if !is_opt {
+                        req.push(fs.wire_name);
+                    }
+                }
+                i += 1;
+            }
+            out.push_char('}');
+            if !req.is_empty() {
+                out.push_str(",\"required\":[");
+                let mut ri: usize = 0;
+                while ri < req.len() {
+                    if ri > 0 {
+                        out.push_char(',');
+                    }
+                    push_json_str(out, req[ri]);
+                    ri += 1;
+                }
+                out.push_char(']');
+            }
+            if schema.strict {
+                out.push_str(",\"additionalProperties\":false");
+            }
+        }
+        Kind::Enum => {
+            if is_nullable_or_patch(info) && !info.args.is_empty() {
+                // Close empty `{` and re-emit inner as nullable
+                out.pop();
+                write_type_info_fallback(info.args[0], extra, true, depth + 1, out);
+                return;
+            }
+            let mut all_unit = true;
+            for v in info.variants {
+                if v.kind != VariantKind::Unit {
+                    all_unit = false;
+                }
+            }
+            if all_unit && schema.tagging == TaggingKind::External {
+                write_type_prop("string", nullable, &mut first, out);
+                out.push_str(",\"enum\":[");
+                let mut vi: usize = 0;
+                while vi < schema.variants.len() {
+                    if vi > 0 {
+                        out.push_char(',');
+                    }
+                    push_json_str(out, schema.variants[vi].wire_name);
+                    vi += 1;
+                }
+                out.push_char(']');
+            } else {
+                first = false;
+                if schema.tagging == TaggingKind::Untagged {
+                    out.push_str("\"anyOf\":[");
+                } else {
+                    out.push_str("\"oneOf\":[");
+                }
+                let mut vi: usize = 0;
+                while vi < schema.variants.len() {
+                    if vi > 0 {
+                        out.push_char(',');
+                    }
+                    let vs = schema.variants[vi];
+                    let vinfo = info.variants[vi];
+                    write_variant_schema(schema.tagging, schema.tag_name, schema.content_name, vs, vinfo.kind, depth + 1, out);
+                    vi += 1;
+                }
+                out.push_char(']');
+                if schema.tagging == TaggingKind::Internal || schema.tagging == TaggingKind::Adjacent {
+                    out.push_str(",\"discriminator\":{\"propertyName\":");
+                    push_json_str(out, schema.tag_name);
+                    out.push_char('}');
+                }
+            }
+        }
+        _ => {}
+    }
+    if !info.doc.trim().is_empty() {
+        if !first {
+            out.push_char(',');
+        }
+        first = false;
+        out.push_str("\"description\":");
+        push_json_str(out, info.doc.trim());
+    }
+    write_constraints_fields(schema.constraints, &mut first, out);
+    write_constraints_fields(extra, &mut first, out);
+    out.push_char('}');
+}
+
+fn write_variant_schema(
+    tagging: TaggingKind,
+    tag_name: str,
+    content_name: str,
+    vs: VariantSchema,
+    vkind: VariantKind,
+    depth: usize,
+    out: &mut String,
+) {
+    if tagging == TaggingKind::Internal {
+        out.push_str("{\"type\":\"object\",\"properties\":{");
+        push_json_str(out, tag_name);
+        out.push_str(":{\"const\":");
+        push_json_str(out, vs.wire_name);
+        out.push_char('}');
+        let mut req: Vec<str> = Vec::new();
+        req.push(tag_name);
+        for fs in vs.fields {
+            out.push_char(',');
+            push_json_str(out, fs.wire_name);
+            out.push_char(':');
+            write_schema_object(fs.ty, fs.constraints, fs.ty.type_info.kind == Kind::Option, depth + 1, out);
+            if fs.ty.type_info.kind != Kind::Option {
+                req.push(fs.wire_name);
+            }
+        }
+        out.push_str("},\"required\":[");
+        let mut i: usize = 0;
+        while i < req.len() {
+            if i > 0 {
+                out.push_char(',');
+            }
+            push_json_str(out, req[i]);
+            i += 1;
+        }
+        out.push_str("],\"additionalProperties\":false}");
+        return;
+    }
+    if tagging == TaggingKind::Adjacent {
+        out.push_str("{\"type\":\"object\",\"properties\":{");
+        push_json_str(out, tag_name);
+        out.push_str(":{\"const\":");
+        push_json_str(out, vs.wire_name);
+        out.push_char('}');
+        if vkind != VariantKind::Unit && !vs.fields.is_empty() {
+            out.push_char(',');
+            push_json_str(out, content_name);
+            out.push_char(':');
+            write_schema_object(vs.fields[0].ty, vs.fields[0].constraints, false, depth + 1, out);
+            out.push_str("},\"required\":[");
+            push_json_str(out, tag_name);
+            out.push_char(',');
+            push_json_str(out, content_name);
+            out.push_str("]}");
+        } else {
+            out.push_str("},\"required\":[");
+            push_json_str(out, tag_name);
+            out.push_str("]}");
+        }
+        return;
+    }
+    if tagging == TaggingKind::Untagged {
+        if vkind == VariantKind::Unit {
+            out.push_str("{\"type\":\"null\"}");
+        } else if vkind == VariantKind::Tuple && vs.fields.len() == 1 {
+            write_schema_object(vs.fields[0].ty, vs.fields[0].constraints, false, depth + 1, out);
+        } else {
+            out.push_str("{\"type\":\"object\"}");
+        }
+        return;
+    }
+    // External tagging
+    if vkind == VariantKind::Unit {
+        out.push_str("{\"const\":");
+        push_json_str(out, vs.wire_name);
+        out.push_char('}');
+    } else if vkind == VariantKind::Tuple && vs.fields.len() == 1 {
+        out.push_str("{\"type\":\"object\",\"properties\":{");
+        push_json_str(out, vs.wire_name);
+        out.push_char(':');
+        write_schema_object(vs.fields[0].ty, vs.fields[0].constraints, false, depth + 1, out);
+        out.push_str("},\"required\":[");
+        push_json_str(out, vs.wire_name);
+        out.push_str("],\"additionalProperties\":false}");
+    } else {
+        out.push_str("{\"type\":\"object\",\"properties\":{");
+        push_json_str(out, vs.wire_name);
+        out.push_str(":{\"type\":\"object\",\"properties\":{");
+        let mut first = true;
+        for fs in vs.fields {
+            if !first {
+                out.push_char(',');
+            }
+            first = false;
+            push_json_str(out, fs.wire_name);
+            out.push_char(':');
+            write_schema_object(fs.ty, fs.constraints, fs.ty.type_info.kind == Kind::Option, depth + 1, out);
+        }
+        out.push_str("}}},\"required\":[");
+        push_json_str(out, vs.wire_name);
+        out.push_str("],\"additionalProperties\":false}");
+    }
+}
+
+fn write_type_info_fallback(info: &TypeInfo, extra: Constraints, nullable: bool, depth: usize, out: &mut String) {
+    if depth > 24 {
+        out.push_str("{}");
+        return;
+    }
+    out.push_char('{');
+    let mut first = true;
+    match info.kind {
+        Kind::Bool => write_type_prop("boolean", nullable, &mut first, out),
+        Kind::Int => write_type_prop("integer", nullable, &mut first, out),
+        Kind::Uint => {
+            write_type_prop("integer", nullable, &mut first, out);
+            out.push_str(",\"minimum\":0");
+        }
+        Kind::Float => write_type_prop("number", nullable, &mut first, out),
+        Kind::Char => {
+            write_type_prop("string", nullable, &mut first, out);
+            out.push_str(",\"minLength\":1,\"maxLength\":1");
+        }
+        Kind::Str | Kind::String => write_type_prop("string", nullable, &mut first, out),
+        Kind::Unit => write_type_prop("null", false, &mut first, out),
+        Kind::List | Kind::Slice | Kind::Array => {
+            write_type_prop("array", nullable, &mut first, out);
+            if !info.args.is_empty() {
+                out.push_str(",\"items\":");
+                write_type_info_fallback(info.args[0], empty_constraints(), false, depth + 1, out);
+            }
+        }
+        Kind::Map => {
+            write_type_prop("object", nullable, &mut first, out);
+            if info.args.len() >= 2 {
+                out.push_str(",\"additionalProperties\":");
+                write_type_info_fallback(info.args[1], empty_constraints(), false, depth + 1, out);
+            }
+        }
+        Kind::Struct => {
+            write_type_prop("object", nullable, &mut first, out);
+            out.push_str(",\"properties\":{");
+            let mut pfirst = true;
+            let mut req: Vec<str> = Vec::new();
+            for f in info.fields {
+                if !pfirst {
+                    out.push_char(',');
+                }
+                pfirst = false;
+                push_json_str(out, f.name);
+                out.push_char(':');
+                write_type_info_fallback(f.ty, empty_constraints(), f.ty.kind == Kind::Option, depth + 1, out);
+                if f.ty.kind != Kind::Option {
+                    req.push(f.name);
+                }
+            }
+            out.push_char('}');
+            if !req.is_empty() {
+                out.push_str(",\"required\":[");
+                let mut i: usize = 0;
+                while i < req.len() {
+                    if i > 0 {
+                        out.push_char(',');
+                    }
+                    push_json_str(out, req[i]);
+                    i += 1;
+                }
+                out.push_char(']');
+            }
+        }
+        _ => {}
+    }
+    write_constraints_fields(extra, &mut first, out);
+    out.push_char('}');
+}
+
+fn empty_constraints() -> Constraints {
+    let none = NumConstraint { has_value: false, exclusive: false, value: 0.0 };
+    Constraints {
+        min: none,
+        max: none,
+        has_multiple_of: false,
+        multiple_of: 0.0,
+        has_min_len: false,
+        min_len: 0,
+        has_max_len: false,
+        max_len: 0,
+        pattern: "",
+        pattern_nfa: [].as_slice(),
+        format: "",
+        has_min_items: false,
+        min_items: 0,
+        has_max_items: false,
+        max_items: 0,
+        unique_items: false,
+        has_min_props: false,
+        min_props: 0,
+        has_max_props: false,
+        max_props: 0,
+        default_json: "",
+        example_json: "",
+    }
+}

@@ -1,28 +1,29 @@
-//! The traits the language itself knows: [Eq], [Ord] with its [Ordering], [Hash], [Fmt],
-//! [Clone] and [Drop]; [AsStr], [AsSlice] and [AsMutSlice], through which a type borrows
-//! the methods of a view; and [Send] and [Sync], which say what may cross between threads.
+//! The traits that the language uses itself:
 //!
-//! Every type compares, orders, hashes, prints and clones without an impl of these: the
-//! compiler derives each operation from the fields. A type that implements one of them
-//! replaces what is derived, for `==` and the like and for every value that holds it.
-//! An impl of one of these traits is written where the type is declared, for the type as a
-//! whole: `impl<T> Eq for Pair<T>`.
+//! - [Eq], [Ord] with its [Ordering], [Hash], [Fmt], [Clone] and [Drop].
+//! - [AsStr], [AsSlice] and [AsMutSlice], which give a type the methods of `str` or of a slice.
+//! - [Send] and [Sync], which mark the types that may cross between threads.
+//!
+//! Every type can be compared, ordered, hashed, printed and cloned without an impl, because the
+//! compiler derives each operation from the fields. If a type implements one of these traits, the
+//! impl replaces the derived operation, also for every value that contains the type. Write such an
+//! impl where the type is declared, and for the type as a whole: `impl<T> Eq for Pair<T>`.
 
-/// What `==` and `!=` do.
+/// Equality, for the operators `==` and `!=`.
 pub trait Eq {
-    /// Whether `self` and `other` are equal: what `self == other` gives.
+    /// Returns whether `self` and `other` are equal. `self == other` calls this.
     fn eq(&self, other: &Self) -> bool;
 }
 
-/// What `<`, `<=`, `>` and `>=` do: `Less` when `self` comes first, `Equal` when neither
-/// does, `Greater` when `other` does.
+/// Ordering, for the operators `<`, `<=`, `>` and `>=`. `cmp` returns `Less` when `self` comes
+/// first, `Greater` when `other` comes first, and `Equal` when neither does.
 pub trait Ord {
-    /// Where `self` comes relative to `other`.
+    /// Compares `self` with `other` and returns the position of `self` relative to `other`.
     fn cmp(&self, other: &Self) -> Ordering;
 }
 
-/// Which of two values comes first: what `cmp` gives, and what `sort_by`, `min_by` and
-/// `binary_search_by` take.
+/// The result of comparing two values. `cmp` returns it, and so do the comparison functions that
+/// `sort_by`, `min_by` and `binary_search_by` take.
 #[copy]
 pub enum Ordering {
     /// The first value comes before the second: `a < b`.
@@ -34,7 +35,8 @@ pub enum Ordering {
 }
 
 impl Ordering {
-    /// The other way round: `Less` for `Greater`.
+    /// Returns the opposite order: `Less` for `Greater`, `Greater` for `Less`, and `Equal` for
+    /// `Equal`.
     pub fn reverse(self) -> Ordering {
         match self {
             Ordering::Less => Ordering::Greater,
@@ -43,7 +45,8 @@ impl Ordering {
         }
     }
 
-    /// This, or when it is `Equal`, `other`: `a.x.cmp(&b.x).then(a.y.cmp(&b.y))`.
+    /// Returns this order, or `other` when this is `Equal`. Use it to compare by a second key:
+    /// `a.x.cmp(&b.x).then(a.y.cmp(&b.y))`.
     pub fn then(self, other: Ordering) -> Ordering {
         match self {
             Ordering::Equal => other,
@@ -51,7 +54,7 @@ impl Ordering {
         }
     }
 
-    /// This, or when it is `Equal`, what `next` gives.
+    /// Returns this order, or the result of calling `next` when this is `Equal`.
     pub fn then_with(self, next: || -> Ordering) -> Ordering {
         match self {
             Ordering::Equal => next(),
@@ -59,86 +62,91 @@ impl Ordering {
         }
     }
 
-    /// `Less`: the first value comes before the second.
+    /// Returns whether this is `Less`: the first value comes before the second.
     pub fn is_lt(self) -> bool {
         self == Ordering::Less
     }
 
-    /// `Less` or `Equal`: the first value does not come after the second.
+    /// Returns whether this is `Less` or `Equal`: the first value does not come after the second.
     pub fn is_le(self) -> bool {
         self != Ordering::Greater
     }
 
-    /// `Greater`: the first value comes after the second.
+    /// Returns whether this is `Greater`: the first value comes after the second.
     pub fn is_gt(self) -> bool {
         self == Ordering::Greater
     }
 
-    /// `Greater` or `Equal`: the first value does not come before the second.
+    /// Returns whether this is `Greater` or `Equal`: the first value does not come before the
+    /// second.
     pub fn is_ge(self) -> bool {
         self != Ordering::Less
     }
 
-    /// `Equal`.
+    /// Returns whether this is `Equal`.
     pub fn is_eq(self) -> bool {
         self == Ordering::Equal
     }
 
-    /// Not `Equal`.
+    /// Returns whether this is not `Equal`.
     pub fn is_ne(self) -> bool {
         self != Ordering::Equal
     }
 }
 
-/// What `hash_of` does, and with it where a key goes in a `Map`. Values that are equal
-/// have to hash alike: a type with an `Eq` of its own needs a `Hash` of its own to be hashed.
+/// Hashing, for `hash_of` and for the keys of a `Map`. Values that are equal must have the same
+/// hash, so a type that implements `Eq` must also implement `Hash` to be hashed.
 pub trait Hash {
-    /// `state` with this value folded in: each part folded in turn with
-    /// `hash_of(&part, state)`, starting from the `state` given.
+    /// Returns `state` combined with the hash of this value. An impl starts from `state` and
+    /// combines each part in turn with `hash_of(&part, state)`.
     fn hash(&self, state: u64) -> u64;
 }
 
-/// What `{}` prints.
+/// Formatting with `{}`.
 pub trait Fmt {
-    /// Append what `{}` shows of the value to `out`.
+    /// Appends the text that `{}` shows for the value to `out`.
     fn fmt(&self, out: &mut String);
 }
 
-/// What `.clone()` does. A type with a destructor owns something its fields do not
-/// describe, so it can only be cloned by an impl of its own.
+/// Cloning, for `.clone()`. The compiler derives no clone for a type that implements `Drop`,
+/// because such a type owns something that its fields do not describe. It can be cloned only if it
+/// implements `Clone` itself.
 pub trait Clone {
-    /// A new value equal to this one, owning copies of whatever this one owns.
+    /// Returns a new value equal to this one. The new value owns copies of everything that this one
+    /// owns.
     fn clone(&self) -> Self;
 }
 
-/// What happens when a value goes out of scope, before its fields are dropped in turn.
-/// The method runs exactly once and cannot be called.
+/// A destructor, which runs when a value goes out of scope, before its fields are dropped in turn.
+/// The method runs exactly once, and a program cannot call it.
 pub trait Drop {
-    /// Release what the value owns, before its fields are dropped. Only the compiler calls
-    /// it, once, as the value goes out of scope.
+    /// Releases the resources that the value owns. Only the compiler calls this, once, when the
+    /// value goes out of scope.
     fn drop(&mut self);
 }
 
-/// A type that can be seen as a `str` has the methods of `str` and can be sliced as one.
+/// Conversion to a `str`. A type that implements this has the methods of `str` and can be sliced
+/// like one.
 pub trait AsStr {
-    /// The value as a text view, borrowing from it.
+    /// Returns the value as a `str` that borrows from it.
     fn as_str(&self) -> str;
 }
 
-/// A type that can be seen as a `[Item]` can be indexed, sliced and looped over.
+/// Conversion to a slice. A type that implements this can be indexed, sliced and used in a `for`
+/// loop, and has the methods of `[T]`.
 pub trait AsSlice {
     /// The type of the elements.
     type Item;
-    /// The value as a view of its elements, borrowing from it.
+    /// Returns the value as a slice that borrows its elements.
     fn as_slice(&self) -> [Item];
 }
 
-/// A type that can be seen as a `[mut Item]` has the methods of `[mut T]`, such as `sort`,
-/// `reverse` and `fill`.
+/// Conversion to a mutable slice. A type that implements this has the methods of `[mut T]`, such as
+/// `sort`, `reverse` and `fill`.
 pub trait AsMutSlice {
     /// The type of the elements.
     type Item;
-    /// The value as a mutable view of its elements, borrowing from it.
+    /// Returns the value as a mutable slice that borrows its elements.
     fn as_mut_slice(&mut self) -> [mut Item];
 }
 
@@ -150,12 +158,12 @@ pub trait AsMutSlice {
 // the compiler takes on trust, and one that changes through `&self` without a lock takes
 // itself out with `impl !Sync for Type {}`. Both are written where the type is declared.
 
-/// A value of the type can be handed to another thread.
+/// Marks a type whose values can be moved to another thread.
 ///
-/// A `&T` is `Send` when `T` is `Sync`. A `&mut T` never is: it is copied, not moved, so
-/// both threads would have it. A closure is when it is written as a `send` closure.
+/// A `&T` is `Send` when `T` is `Sync`. A `&mut T` is never `Send`, because passing it copies it
+/// and both threads would then have it. A closure is `Send` when it is written as a `send` closure.
 pub trait Send {}
 
-/// A value of the type can be used by several threads at once through a `&`: nothing a
-/// thread can do with a shared reference to it disturbs another thread.
+/// Marks a type whose values several threads can use at once through a `&`. Nothing that a thread
+/// can do with a shared reference to such a value causes a data race with another thread.
 pub trait Sync {}

@@ -7,7 +7,7 @@ macOS or Windows.
 
 ```toml
 [dependencies]
-libui = { path = "../../vendor/libui" }
+libui = { vendor = true }
 ```
 
 ```rust
@@ -108,7 +108,7 @@ control in C (`uiAllocControl`, `uiFreeControl`, `uiControlVerifySetParent`,
 ## The vendored library
 
 `native/libui` is andlabs/libui at commit `fea45b2d5b75839be0af9acc842a147c5cba9295`
-(2 January 2021, the head of `master`), under the MIT licence in `native/libui/LICENSE`.
+(2 January 2021, the head of `master`), under the MIT license in `native/libui/LICENSE`.
 It holds `ui.h`, `ui_darwin.h`, `ui_unix.h` and the `common`, `darwin` and `unix`
 directories, unmodified. The Windows backend (C++, which Ebe does not build), the examples,
 the tests and upstream's notes are left out.

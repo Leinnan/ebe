@@ -1,0 +1,259 @@
+//! Motion duration tokens and pure-CPU HIG/WCAG UI layout and contrast audit checks over [Tree].
+
+use ebegine::app::SafeAreaInsets;
+use ebegine::kit::Ease;
+use ebegine::layout::NodeId;
+use gfx_core::{Color, Rect};
+
+/// Standard UI motion duration tokens, in milliseconds.
+pub const MOTION_INSTANT_MS: u32 = 0;
+/// Press-down feedback and micro-interactions.
+pub const MOTION_MICRO_MS: u32 = 90;
+/// Hover, release, exits, and short crossfades.
+pub const MOTION_SHORT_MS: u32 = 160;
+/// Panel and screen entrances and bar fills.
+pub const MOTION_BASE_MS: u32 = 240;
+/// Reward pops and emphasized state changes.
+pub const MOTION_EMPHASIS_MS: u32 = 400;
+/// Major celebratory beats.
+pub const MOTION_CELEBRATE_MS: u32 = 600;
+/// Delay between staggered sibling entrances, in milliseconds.
+pub const MOTION_STAGGER_MS: u32 = 40;
+/// Maximum number of staggered steps before later items join the final wave.
+pub const MOTION_STAGGER_MAX_ITEMS: usize = 5;
+
+/// Returns the stagger delay in milliseconds for the `index`-th item in a sequence.
+pub fn motion_stagger(index: usize) -> u32 {
+    let step = if index < MOTION_STAGGER_MAX_ITEMS { index } else { MOTION_STAGGER_MAX_ITEMS - 1 };
+    MOTION_STAGGER_MS * step as u32
+}
+
+/// Named UI motion easing curves.
+#[copy]
+#[reflect]
+pub enum MotionEase {
+    /// Elements appearing or responding to input.
+    Enter,
+    /// Elements leaving the screen.
+    Exit,
+    /// Elements moving between resting positions.
+    Move,
+    /// Subtle overshoot for emphasis.
+    Emphasis,
+    /// Elastic settle for major celebration beats.
+    Celebrate,
+}
+
+impl MotionEase {
+    /// Returns the underlying [Ease] curve for this motion role.
+    pub fn ease(self) -> Ease {
+        match self {
+            MotionEase::Enter => Ease::CubicOut,
+            MotionEase::Exit => Ease::QuadIn,
+            MotionEase::Move => Ease::SineInOut,
+            MotionEase::Emphasis => Ease::BackOut,
+            MotionEase::Celebrate => Ease::ElasticOut,
+        }
+    }
+}
+
+/// Configuration thresholds for [audit_tree].
+#[copy]
+pub struct UxAuditConfig {
+    /// Viewport bounds in logical UI units.
+    pub viewport: Rect,
+    /// Safe-area insets in logical UI units.
+    pub safe_area: SafeAreaInsets,
+    /// Sub-point tolerance for edge comparisons.
+    pub tolerance: f32,
+    /// Minimum touch target dimension for primary interactive controls (default 44 pt).
+    pub min_primary_target: f32,
+    /// Minimum touch target dimension for any interactive control (default 28 pt).
+    pub min_target: f32,
+    /// Minimum spacing between adjacent interactive controls (default 12 pt).
+    pub min_control_gap: f32,
+    /// Minimum legible text size in logical points (default 11 pt).
+    pub min_font_size: f32,
+}
+
+impl UxAuditConfig {
+    /// Creates an audit configuration with Apple HIG / WCAG defaults for `viewport` and `safe_area`.
+    pub fn new(viewport: Rect, safe_area: SafeAreaInsets) -> UxAuditConfig {
+        UxAuditConfig {
+            viewport,
+            safe_area,
+            tolerance: 0.5,
+            min_primary_target: 44.0,
+            min_target: 28.0,
+            min_control_gap: 12.0,
+            min_font_size: 11.0,
+        }
+    }
+}
+
+/// One measured finding from [audit_tree].
+pub struct UxFinding {
+    /// Short rule identifier (`L1`, `L5`, `L6`, `A2`, `A3`).
+    pub rule: str,
+    /// Whether the node passed the check.
+    pub pass: bool,
+    /// The evaluated node.
+    pub node: NodeId,
+    /// Accessible label of the node, if any.
+    pub label: String,
+    /// Measured bounding rectangle in logical UI units.
+    pub rect: Rect,
+    /// Human-readable measurement detail.
+    pub detail: String,
+}
+
+fn rect_overlap_area(a: Rect, b: Rect) -> f32 {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 <= x0 || y1 <= y0 { 0.0 } else { (x1 - x0) * (y1 - y0) }
+}
+
+fn rect_gap(a: Rect, b: Rect) -> f32 {
+    let dx = (a.x - (b.x + b.width)).max(b.x - (a.x + a.width)).max(0.0);
+    let dy = (a.y - (b.y + b.height)).max(b.y - (a.y + a.height)).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn safe_penetration(rect: Rect, viewport: Rect, insets: SafeAreaInsets) -> f32 {
+    let left_pen = (viewport.x + insets.left - rect.x).max(0.0);
+    let top_pen = (viewport.y + insets.top - rect.y).max(0.0);
+    let right_pen = ((rect.x + rect.width) - (viewport.x + viewport.width - insets.right)).max(0.0);
+    let bottom_pen = ((rect.y + rect.height) - (viewport.y + viewport.height - insets.bottom)).max(0.0);
+    left_pen.max(top_pen).max(right_pen).max(bottom_pen)
+}
+
+fn is_interactive_role(role: Role) -> bool {
+    match role {
+        Role::Button | Role::Toggle | Role::Slider | Role::TextInput | Role::Tab => true,
+        _ => false,
+    }
+}
+
+/// Runs automated HIG layout and touch-target checks on every visible accessible node in `tree`.
+pub fn audit_tree(tree: &Tree, config: &UxAuditConfig) -> Vec<UxFinding> {
+    let mut findings: Vec<UxFinding> = Vec::new();
+    let nodes = tree.accessible();
+    let mut controls: Vec<(NodeId, String, Rect)> = Vec::new();
+    let vp = config.viewport;
+    let tol = config.tolerance;
+
+    for entry in nodes.iter() {
+        let r = entry.rect;
+        if r.width <= 0.0 || r.height <= 0.0 {
+            continue;
+        }
+        // L5: Viewport clipping
+        let clip_x = (vp.x - r.x).max((r.x + r.width) - (vp.x + vp.width)).max(0.0);
+        let clip_y = (vp.y - r.y).max((r.y + r.height) - (vp.y + vp.height)).max(0.0);
+        let clip = clip_x.max(clip_y);
+        findings.push(UxFinding {
+            rule: "L5",
+            pass: clip <= tol,
+            node: entry.node,
+            label: entry.label.clone(),
+            rect: r,
+            detail: format("viewport overflow {:.1} pt (max {:.1} pt)", clip, tol),
+        });
+
+        // L1 / L2: Safe-area penetration
+        if !config.safe_area.is_zero() {
+            let pen = safe_penetration(r, vp, config.safe_area);
+            let rule = if is_interactive_role(entry.role) { "L1" } else { "L2" };
+            findings.push(UxFinding {
+                rule,
+                pass: pen <= tol,
+                node: entry.node,
+                label: entry.label.clone(),
+                rect: r,
+                detail: format("safe-area penetration {:.1} pt (max {:.1} pt)", pen, tol),
+            });
+        }
+
+        if is_interactive_role(entry.role) {
+            // A2: Minimum control touch target size
+            let min_side = r.width.min(r.height);
+            findings.push(UxFinding {
+                rule: "A2",
+                pass: min_side + tol >= config.min_target,
+                node: entry.node,
+                label: entry.label.clone(),
+                rect: r,
+                detail: format("control size {:.1}x{:.1} pt (min {:.1} pt)", r.width, r.height, config.min_target),
+            });
+            controls.push((entry.node, entry.label.clone(), r));
+        }
+    }
+
+    // L6: Control hit-area overlap & A3: Adjacent control spacing
+    for i in 0..controls.len() {
+        let node_a = controls[i].0;
+        let label_a = controls[i].1.clone();
+        let rect_a = controls[i].2;
+        let mut max_overlap: f32 = 0.0;
+        let mut min_gap: f32 = 1.0e9;
+        for j in 0..controls.len() {
+            if i == j {
+                continue;
+            }
+            let rect_b = controls[j].2;
+            let area = rect_overlap_area(rect_a, rect_b);
+            if area > max_overlap {
+                max_overlap = area;
+            }
+            let gap = rect_gap(rect_a, rect_b);
+            if gap > 0.0 && gap < min_gap {
+                min_gap = gap;
+            }
+        }
+        findings.push(UxFinding {
+            rule: "L6",
+            pass: max_overlap <= 1.0,
+            node: node_a,
+            label: label_a.clone(),
+            rect: rect_a,
+            detail: format("control overlap {:.1} pt^2 (max 1.0 pt^2)", max_overlap),
+        });
+        if controls.len() > 1 && min_gap < 1.0e8 {
+            findings.push(UxFinding {
+                rule: "A3",
+                pass: min_gap + tol >= config.min_control_gap,
+                node: node_a,
+                label: label_a,
+                rect: rect_a,
+                detail: format("nearest control gap {:.1} pt (min {:.1} pt)", min_gap, config.min_control_gap),
+            });
+        }
+    }
+
+    findings
+}
+
+/// Computes WCAG 2.1 relative luminance of an sRGB [Color] in `[0, 1]`.
+pub fn relative_luminance(c: Color) -> f32 {
+    let lin = c.linear();
+    0.2126 * lin.x + 0.7152 * lin.y + 0.0722 * lin.z
+}
+
+/// Computes the WCAG 2.1 contrast ratio between two sRGB colors (`1.0` to `21.0`).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let lighter = la.max(lb);
+    let darker = la.min(lb);
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Checks WCAG AA text contrast (`>= 4.5:1` normal text, `>= 3.0:1` for `>= 18 pt` or bold
+/// `>= 14 pt`). Returns `(pass, ratio)`.
+pub fn check_text_contrast(fg: Color, bg: Color, font_size: f32, bold: bool) -> (bool, f32) {
+    let ratio = contrast_ratio(fg, bg);
+    let threshold = if font_size >= 18.0 || (bold && font_size >= 14.0) { 3.0 } else { 4.5 };
+    (ratio >= threshold, ratio)
+}

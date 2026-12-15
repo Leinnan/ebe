@@ -1,50 +1,66 @@
-//! MessagePack: values as compact bytes, as Rust's `rmp-serde` writes them for `serde` types.
+//! Reads and writes MessagePack, a compact binary format, for any type marked `#[reflect]`.
 //!
-//! [to_vec] writes a `#[reflect]` value and [from_slice] reads one, the way `rmp_serde::to_vec`
-//! and `rmp_serde::from_slice` do, so that data written by a Rust program reads here and the
-//! other way round:
+//! The bytes match those that Rust's `rmp-serde` crate writes for `serde` types. So data
+//! written by a Rust program reads here, and data written here reads in Rust.
 //!
-//! - a struct is an array of its fields in order ([to_vec_named] writes a map of their names
-//!   instead, as `rmp_serde::to_vec_named` does), a tuple and a fixed array are arrays;
-//! - integers take the fewest bytes that hold them, an `f32` four and an `f64` eight;
-//! - `None` and `()` are nil, and `Some(x)` is `x`;
-//! - a variant without fields is its name, and one with fields a map from its name to them:
-//!   the one field, an array of several, or the fields of a record as a struct's are;
-//! - a `Map` is a map, with its keys sorted so the same map gives the same bytes.
+//! Start with these:
 //!
-//! Reading takes a struct as an array or as a map. Fields at the end of an array that is too
-//! short get their `#[default]`, so a struct can grow fields at its end and still read what
-//! was written before; elements past its fields, and keys of a map it has no fields for, are
-//! skipped. Fields named by `#[msgpack(..)]`:
-//!
-//! - `rename = "name"` and, on the type, `rename_all = "snake_case"` (and the other cases of
-//!   [core::reflect::recase]): the names of variants, and of fields in a map;
-//! - `skip`: neither written nor read; reading gives it its `#[default]`;
-//! - `skip_empty`: not written when empty (`None`, nothing in it, zero, `false`, or a struct
-//!   of such fields), as `serde`'s `skip_serializing_if` does. In an array that leaves the
-//!   element out, so use it at the end of a struct only, with a `#[default]`;
-//! - `transparent` on a struct of one field: written as that field, as a `serde` newtype is.
+//! * [to_vec] writes a value, as `rmp_serde::to_vec` does. [to_vec_named] writes structs as
+//!   maps of field names, as `rmp_serde::to_vec_named` does.
+//! * [from_slice] reads a value, as `rmp_serde::from_slice` does.
+//! * [Value] holds any MessagePack value, for data without a matching Ebe type.
+//! * [Reader] and the `write_*` functions, such as [write_int], read and write values one at
+//!   a time.
 //!
 //! ```
 //! use core::msgpack;
-//! use core::reflect;
 //!
 //! #[reflect]
 //! struct Player { name: String, level: u8, gold: Option<u32> }
 //!
-//! let bytes = msgpack::to_vec(&Player { name: String::from("Ana"), level: 3, gold: None }).unwrap();
-//! assert(bytes.as_slice() == [0x93, 0xa3, b'A', b'n', b'a', 3, 0xc0].as_slice());
-//! let back: Player = msgpack::from_slice(bytes.as_slice()).unwrap();
-//! assert(back.name.as_str() == "Ana" && back.gold.is_none());
+//! let bytes = msgpack::to_vec(&Player { name: String::from("Ana"), level: 3, gold: None })?;
+//! bytes.as_slice() == [0x93, 0xa3, b'A', b'n', b'a', 3, 0xc0].as_slice()   // => true
+//! let back: Player = msgpack::from_slice(bytes.as_slice())?;
+//! back.name                         // => "Ana"
+//! back.gold                         // => None
 //! ```
 //!
-//! [Value] is any MessagePack value, for data without a type of its own, and [Reader] and the
-//! `write_*` functions read and write values one at a time.
+//! ## How types map to MessagePack
+//!
+//! * A struct is an array of its fields in order. A tuple and a fixed-size array are arrays.
+//! * Integers take the fewest bytes that hold them. An `f32` takes four bytes and an `f64`
+//!   eight.
+//! * `None` and `()` are nil, and `Some(x)` is `x`.
+//! * A variant without fields is its name. A variant with fields is a map from its name to
+//!   its fields: the one field, an array of several, or the fields of a record variant
+//!   written as a struct's are.
+//! * A `Map` is a map, with its keys sorted, so the same map always produces the same bytes.
+//!
+//! Reading accepts a struct as an array or as a map. When an array is too short, the
+//! missing fields at its end get their `#[default]`. So a struct can gain fields at its end
+//! and still read data written before. Reading skips array elements past the last field, and
+//! map keys that match no field.
+//!
+//! ## Attributes
+//!
+//! Attributes in `#[msgpack(..)]` set how a type, a field or a variant is written:
+//!
+//! * `rename = "name"` on a field or a variant, and `rename_all = "snake_case"` on a type,
+//!   rename variants, and fields in a map. `rename_all` accepts every case of
+//!   [core::reflect::recase].
+//! * `skip` on a field leaves it out of writing and reading. Reading sets it to its
+//!   `#[default]`.
+//! * `skip_empty` on a field leaves it out of writing when it is empty: `None`, an empty
+//!   collection, zero, `false`, or a struct whose fields are all empty. `serde`'s
+//!   `skip_serializing_if` does the same. In an array, a skipped element shifts the ones
+//!   after it, so use `skip_empty` only on fields at the end of a struct, with a `#[default]`.
+//! * `transparent` on a struct of one field writes the struct as that field, as a `serde`
+//!   newtype is written.
 
 /// Why bytes could not be read or a value written.
 pub struct Error {
-    /// What went wrong, in words, after the path of the field when there is one:
-    /// `players[0].level: 300 does not fit in a `u8``.
+    /// A description of the failure, for a person to read. It starts with the path of the field
+    /// when there is one: ``players[0].level: 300 does not fit in a `u8` ``.
     pub message: String,
 }
 
@@ -71,17 +87,17 @@ fn push_be(out: &mut Vec<u8>, value: u64, bytes: u32) {
     }
 }
 
-/// Append nil: `None`, `()`.
+/// Appends nil: `None`, `()`.
 pub fn write_nil(out: &mut Vec<u8>) {
     out.push(0xc0);
 }
 
-/// Append `true` or `false`.
+/// Appends `true` or `false`.
 pub fn write_bool(out: &mut Vec<u8>, value: bool) {
     out.push(if value { 0xc3 } else { 0xc2 });
 }
 
-/// Append an integer in the fewest bytes, as a number without a sign when it is not
+/// Appends an integer in the fewest bytes, as a number without a sign when it is not
 /// negative.
 pub fn write_int(out: &mut Vec<u8>, value: i64) {
     if value >= 0 {
@@ -103,7 +119,7 @@ pub fn write_int(out: &mut Vec<u8>, value: i64) {
     }
 }
 
-/// Append a number without a sign in the fewest bytes.
+/// Appends a number without a sign in the fewest bytes.
 pub fn write_uint(out: &mut Vec<u8>, value: u64) {
     if value < 128 {
         out.push(value as u8);
@@ -122,19 +138,19 @@ pub fn write_uint(out: &mut Vec<u8>, value: u64) {
     }
 }
 
-/// Append an `f32`, in four bytes.
+/// Appends an `f32`, in four bytes.
 pub fn write_f32(out: &mut Vec<u8>, value: f32) {
     out.push(0xca);
     push_be(out, value.to_bits() as u64, 4);
 }
 
-/// Append an `f64`, in eight bytes.
+/// Appends an `f64`, in eight bytes.
 pub fn write_f64(out: &mut Vec<u8>, value: f64) {
     out.push(0xcb);
     push_be(out, value.to_bits(), 8);
 }
 
-/// Append text.
+/// Appends text.
 pub fn write_str(out: &mut Vec<u8>, text: str) {
     let n = text.len();
     if n < 32 {
@@ -152,7 +168,7 @@ pub fn write_str(out: &mut Vec<u8>, text: str) {
     out.extend_from_slice(text.bytes());
 }
 
-/// Append bytes as a binary value.
+/// Appends bytes as a binary value.
 pub fn write_bin(out: &mut Vec<u8>, bytes: [u8]) {
     let n = bytes.len();
     if n < 256 {
@@ -168,7 +184,7 @@ pub fn write_bin(out: &mut Vec<u8>, bytes: [u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// Append the start of an array of `len` values, which are appended next.
+/// Appends the start of an array of `len` values, which are appended next.
 pub fn write_array_len(out: &mut Vec<u8>, len: usize) {
     if len < 16 {
         out.push(0x90 | len as u8);
@@ -181,7 +197,7 @@ pub fn write_array_len(out: &mut Vec<u8>, len: usize) {
     }
 }
 
-/// Append the start of a map of `len` keys, each appended next followed by its value.
+/// Appends the start of a map of `len` keys, each appended next followed by its value.
 pub fn write_map_len(out: &mut Vec<u8>, len: usize) {
     if len < 16 {
         out.push(0x80 | len as u8);
@@ -194,8 +210,8 @@ pub fn write_map_len(out: &mut Vec<u8>, len: usize) {
     }
 }
 
-/// Append an extension value: bytes with a type number of the application's choosing
-/// (0 to 127; negative numbers are MessagePack's own, -1 for timestamps).
+/// Appends an extension value: bytes with a type number. Applications use the numbers 0 to 127.
+/// MessagePack reserves the negative numbers, such as -1 for timestamps.
 pub fn write_ext(out: &mut Vec<u8>, kind: i8, data: [u8]) {
     let n = data.len();
     if n == 1 {
@@ -224,8 +240,8 @@ pub fn write_ext(out: &mut Vec<u8>, kind: i8, data: [u8]) {
 
 // --- reading ------------------------------------------------------------------------------------
 
-/// The start of one value, as a [Reader] finds it. Text, bytes and extensions come whole; the
-/// values of an array or a map follow it, to be read one by one.
+/// The first part of a value, as a [Reader] returns it. Strings, bytes and extensions are returned
+/// whole. For an array or a map, the elements follow and must be read one by one.
 pub enum Head {
     /// Nil.
     Nil,
@@ -252,7 +268,7 @@ pub enum Head {
 }
 
 impl Head {
-    /// What sort of value it is, for messages: "an integer", "a map".
+    /// Returns the kind of the value as a phrase for messages, such as "an integer" or "a map".
     pub fn type_name(&self) -> str {
         match self {
             Head::Nil => "nil",
@@ -333,7 +349,7 @@ impl Reader {
         Ok(Head::Ext(kind, self.bytes(n)?))
     }
 
-    /// Read the start of the next value.
+    /// Reads the start of the next value.
     pub fn head(&mut self) -> Result<Head, Error> {
         if self.at >= self.data.len() {
             return self.short();
@@ -419,7 +435,7 @@ impl Reader {
         }
     }
 
-    /// Read past the next value, and everything in it.
+    /// Reads past the next value, and everything in it.
     pub fn skip(&mut self) -> Result<(), Error> {
         // the values still to skip, counted instead of recursing
         let mut left: u64 = 1;
@@ -434,7 +450,7 @@ impl Reader {
         Ok(())
     }
 
-    /// Read the next value whole.
+    /// Reads the next value whole.
     pub fn value(&mut self) -> Result<Value, Error> {
         self.value_at(1)
     }
@@ -480,8 +496,8 @@ impl Reader {
     }
 }
 
-/// A negative number as [Head::Int], any other as [Head::Uint], as written by `rmp`, which
-/// gives non-negative numbers no sign.
+/// Returns a negative number as [Head::Int] and any other as [Head::Uint]. `rmp` also writes
+/// non-negative numbers in the unsigned format.
 fn signed(n: i64) -> Head {
     if n < 0 { Head::Int(n) } else { Head::Uint(n as u64) }
 }
@@ -504,7 +520,8 @@ pub enum Value {
     Nil,
     /// A boolean.
     Bool(bool),
-    /// An integer; [parse] gives negative ones only, and non-negative ones as [Value::Uint].
+    /// An integer. [parse] uses this variant only for negative integers, and [Value::Uint] for the
+    /// others.
     Int(i64),
     /// An integer that is not negative.
     Uint(u64),
@@ -525,7 +542,7 @@ pub enum Value {
 }
 
 impl Value {
-    /// What sort of value it is, for messages: "an integer", "a map".
+    /// Returns the kind of the value as a phrase for messages, such as "an integer" or "a map".
     pub fn type_name(&self) -> str {
         match self {
             Value::Nil => "nil",
@@ -626,7 +643,7 @@ impl Value {
         }
     }
 
-    /// Append the value.
+    /// Appends the value.
     pub fn write(&self, out: &mut Vec<u8>) {
         match self {
             Value::Nil => write_nil(out),

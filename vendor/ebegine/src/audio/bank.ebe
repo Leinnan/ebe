@@ -16,12 +16,14 @@ pub struct CueOptions {
     pub falloff: Option<Falloff>,
     /// Reuse a cue's first playing until the next mixer update.
     pub once_a_frame: bool,
+    /// Minimum seconds between consecutive plays of this cue (0.0 disables cooldown).
+    pub cooldown: f32,
 }
 
 impl CueOptions {
     /// Full volume on the effects bus with the mixer's falloff.
     pub fn new() -> CueOptions {
-        CueOptions { bus: Bus::Effects, volume: 1.0, pitch_jitter: 0.0, falloff: None, once_a_frame: false }
+        CueOptions { bus: Bus::Effects, volume: 1.0, pitch_jitter: 0.0, falloff: None, once_a_frame: false, cooldown: 0.0 }
     }
 }
 
@@ -31,6 +33,7 @@ struct SoundCue {
     remaining: usize,
     last: Option<usize>,
     frame: Option<u64>,
+    last_time: f64,
     voice: VoiceId,
 }
 
@@ -57,7 +60,7 @@ impl SoundBank {
             cue.options = options;
         } else {
             self.cues.insert(String::from(name), SoundCue {
-                options, variations: Vec::new(), remaining: 0, last: None, frame: None, voice: VoiceId::none(),
+                options, variations: Vec::new(), remaining: 0, last: None, frame: None, last_time: -1.0e9, voice: VoiceId::none(),
             });
         }
     }
@@ -92,6 +95,10 @@ impl SoundBank {
         if cue.options.once_a_frame && cue.frame == Some(frame) {
             return cue.voice;
         }
+        let now = mixer.time();
+        if cue.options.cooldown > 0.0 && (now - cue.last_time) < cue.options.cooldown as f64 {
+            return VoiceId::none();
+        }
         if cue.remaining == 0 {
             self.rng.shuffle(cue.variations.as_mut_slice());
             cue.remaining = cue.variations.len();
@@ -108,6 +115,7 @@ impl SoundBank {
         if !voice.is_none() {
             cue.last = Some(sound.index);
             cue.frame = Some(frame);
+            cue.last_time = now;
             cue.voice = voice;
         }
         voice

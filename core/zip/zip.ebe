@@ -1,23 +1,37 @@
-//! Zip archives: [Archive] lists the entries of an archive held in memory and gives the bytes
-//! of any of them, stored or compressed with DEFLATE (through [core::compress]), checked
-//! against their CRC-32, and a [Writer] puts an archive together.
+//! Reads and writes zip archives.
 //!
-//! ```ebe,no_run
+//! Start with these:
+//!
+//! * [Archive] lists the entries of an archive and returns the bytes of any of them.
+//!   [Archive::open] reads an archive from a file, and [Archive::new] takes one in memory.
+//! * [Writer] puts an archive together in memory, one entry at a time.
+//! * [Entry] describes one file or directory of an archive.
+//! * [xor] hides an archive's bytes behind a one-byte key, and running it again restores them.
+//!
+//! ```
 //! use core::zip;
 //!
-//! let archive = zip::Archive::open("assets.pak")?;
-//! let map = archive.read_file("maps/alpine.map.ron")?;
+//! let mut writer = zip::Writer::new();
+//! writer.add("readme.txt", "read me, read me, read me".bytes(), zip::Method::Deflated)?;
+//! writer.add_dir("maps/")?;
+//! let archive = zip::Archive::new(writer.finish()?)?;
+//! archive.len()                         // => 2
+//! archive.read_text("readme.txt")?      // => "read me, read me, read me"
 //! ```
 //!
-//! Archives over 4 GiB (zip64), encrypted entries and methods other than stored and DEFLATE
-//! are reported as errors. [xor] hides an archive's bytes behind a key and gives them back.
+//! Entries are stored, or compressed with DEFLATE through [core::compress]. Reading checks
+//! each entry against its CRC-32 checksum. [Archive::from_ranges] indexes an archive without
+//! keeping its bytes in memory, and reads each entry's bytes when asked.
+//!
+//! Archives over 4 GiB (zip64), encrypted entries, and compression methods other than stored
+//! and DEFLATE are reported as errors.
 
 use core::compress;
 use core::fs;
 
 /// Why an archive or an entry could not be read.
 pub struct Error {
-    /// What went wrong, in words.
+    /// A description of the failure, for a person to read.
     pub message: String,
 }
 
@@ -31,12 +45,12 @@ fn fail<T>(message: String) -> Result<T, Error> {
     Err(Error { message })
 }
 
-/// How an entry's bytes are kept.
+/// The compression method of an entry.
 #[copy]
 pub enum Method {
-    /// As they are.
+    /// The bytes are stored without compression.
     Stored,
-    /// Compressed with DEFLATE.
+    /// The bytes are compressed with DEFLATE.
     Deflated,
     /// Another method, by its number in the zip format, which cannot be read.
     Other(u16),
@@ -46,14 +60,14 @@ pub enum Method {
 pub struct Entry {
     /// Its path in the archive, with `/` between the parts.
     pub name: String,
-    /// How its bytes are kept.
-    pub method: Method,
-    /// The CRC-32 of its bytes.
-    pub crc32: u32,
     /// How many bytes it takes in the archive.
     pub compressed_size: u64,
     /// How many bytes it holds.
     pub size: u64,
+    /// How its bytes are kept.
+    pub method: Method,
+    /// The CRC-32 of its bytes.
+    pub crc32: u32,
     /// Whether it is encrypted, which cannot be read.
     pub encrypted: bool,
     /// Where its local header starts in the archive.
@@ -82,7 +96,7 @@ pub struct Archive {
 }
 
 impl Archive {
-    /// Read the archive in the file at `path`.
+    /// Reads the archive in the file at `path`.
     pub fn open(path: str) -> Result<Archive, Error> {
         match fs::read(path) {
             Ok(bytes) => Archive::new(bytes),

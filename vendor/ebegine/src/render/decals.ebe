@@ -1,17 +1,17 @@
-//! Pictures laid onto what is already there: [Decal].
+//! Decals, images projected onto surfaces already in the scene: [Decal].
 //!
-//! A decal is a picture (and, if it likes, a normal map) laid down a box onto whatever
-//! solid surfaces are inside it: a crack on a wall, a puddle or a painted mark on a floor,
-//! a poster, scorch marks. It changes the colour and the way the surfaces it lies on face
-//! before they are lit, so it is lit as they are.
+//! A decal projects an image (and optionally a normal map) through a box onto the opaque surfaces
+//! inside it: a crack on a wall, a puddle or a painted mark on a floor, a poster, or scorch marks.
+//! It changes the color and the normal of the surfaces before lighting, so it is lit like them.
 //!
-//! On [Tier::High], in a view drawn after a prepass ([Renderer::render_view]), the boxes
-//! are drawn in a pass of their own (`scene decals`) after the prepass: each finds where
-//! the surface seen at a texel is, and what of its picture lies there, and leaves the two
-//! in layers of the view's pictures that the scene's shaders read before they light what
-//! they draw. Elsewhere, on Baseline and in views drawn without a prepass, a decal is drawn
-//! as a flat picture across the middle of its box, lit on its own: right on a flat
-//! surface there, wrong on anything bent.
+//! On [Tier::High], in a view with a depth prepass ([Renderer::render_view]), decals have a
+//! separate pass after the prepass, named `scene decals`. For each texel inside a box, the pass
+//! reconstructs the surface position from the depth and writes the decal's color and normal to two
+//! textures. The scene's shaders read these textures before lighting.
+//!
+//! On the Baseline tier, and in views without a prepass, a decal is drawn as a flat, separately lit
+//! quad through the center of its box. That looks correct on a flat surface there, and wrong on a
+//! curved one.
 
 use core::math3d::{Mat4, Vec2, Vec3, Vec4};
 use ebegine::gpu;
@@ -19,61 +19,60 @@ use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, Color
 use ebegine::shader::Library;
 use gfx_core::Color;
 
-/// How far off the surface the flat drawing of a decal is lifted, in the world's units,
-/// where it is not laid in its own pass.
+/// The distance, in world units, by which the flat drawing of a decal is raised off the surface. It
+/// applies where decals have no separate pass.
 pub const DECAL_LIFT: f32 = 0.002;
 
-/// How a [Decal] looks, made by [Renderer::decal].
+/// The description of a [Decal], for [Renderer::decal].
 #[copy]
 pub struct DecalDesc {
-    /// The colour its picture is multiplied by, in linear light; alpha says how much of it
-    /// covers what is under it.
+    /// The linear color that multiplies the image. Its alpha sets the opacity of the decal.
     pub color: Vec4,
-    /// How much its normal map bends the light of what it lies on: 0 when it has none, and
-    /// what is under it keeps its own way of facing.
+    /// The strength of the normal map. 0 means that the decal has no normal map and the surface
+    /// keeps its normal.
     pub normal_scale: f32,
-    /// The steepest a surface may be to the box's y, in radians, for the decal to lie on
-    /// it; it fades over the last tenth of a radian.
+    /// The largest angle between a surface's normal and the box's y axis, in radians, at which the
+    /// decal is still visible. It fades out near this angle.
     pub steepest: f32,
-    /// How much of the box's height, at its top and its bottom, it fades over: 0 for an edge
-    /// as sharp as the box's.
+    /// The share of the box's height, at its top and at its bottom, over which the decal fades out.
+    /// 0 gives it a sharp edge.
     pub fade: f32,
-    /// How rough the flat drawing is, where the decal is not laid in its own pass and is
-    /// lit as a surface of its own.
+    /// The roughness of the flat drawing, used where decals have no separate pass.
     pub roughness: f32,
 }
 
 impl DecalDesc {
-    /// Its picture as it is, tinted by `color`, on surfaces up to 60 degrees from the box's
-    /// y, fading over the top and bottom tenth of the box.
+    /// Returns a description with the image tinted by `color`. The decal covers surfaces up to 60
+    /// degrees from the box's y axis and fades over the top and bottom tenth of the box.
     pub fn new(color: Color) -> DecalDesc {
         let c = color.linear();
         DecalDesc { color: Vec4::new(c.x, c.y, c.z, color.a as f32 / 255.0), normal_scale: 0.0, steepest: 1.05, fade: 0.1, roughness: 0.7 }
     }
 
-    /// With a normal map that bends the light `scale` times as much as it says.
+    /// Returns the description with a normal map of strength `scale`: 1 uses its values unchanged.
     pub fn with_normal_map(self, scale: f32) -> DecalDesc {
         DecalDesc { normal_scale: scale, ..self }
     }
 
-    /// Lying on surfaces up to `steepest` radians from the box's y.
+    /// Returns the description with a largest surface angle of `steepest` radians from the box's y
+    /// axis.
     pub fn with_steepest(self, steepest: f32) -> DecalDesc {
         DecalDesc { steepest, ..self }
     }
 
-    /// Fading over `part` of the box's height at its top and bottom.
+    /// Returns the description with a fade over `part` of the box's height, at its top and bottom.
     pub fn with_fade(self, part: f32) -> DecalDesc {
         DecalDesc { fade: part.clamp(0.0, 1.0), ..self }
     }
 
-    /// The flat drawing `roughness` rough.
+    /// Returns the description with the given roughness for the flat drawing.
     pub fn with_roughness(self, roughness: f32) -> DecalDesc {
         DecalDesc { roughness, ..self }
     }
 }
 
-/// A picture to lay onto surfaces with [DrawList::decal], made by [Renderer::decal]. Copies
-/// are the same decal.
+/// An image to project onto surfaces with [DrawList::decal], created by [Renderer::decal]. Copies
+/// refer to the same decal.
 pub struct Decal {
     id: u64,
     // what its own pass binds, where there is one
@@ -85,7 +84,7 @@ pub struct Decal {
 }
 
 impl Decal {
-    /// How it looks.
+    /// Returns the description the decal was created with.
     pub fn desc(&self) -> DecalDesc {
         self.values
     }
@@ -100,9 +99,9 @@ struct Laid {
 }
 
 impl Renderer {
-    /// A decal that looks as `desc` has it: its picture is `color` (sRGB as the texture
-    /// has it, alpha how much covers), and its normal map `normal` where
-    /// [DecalDesc::normal_scale] is more than 0, both read through `sampler`.
+    /// Creates a decal from `desc`. `color` is its image: an sRGB texture whose alpha is the
+    /// opacity. `normal` is its normal map, used where [DecalDesc::normal_scale] is more than 0.
+    /// Both are sampled with `sampler`.
     pub fn decal(&self, gpu: &Gpu, desc: &DecalDesc, color: &TextureView, normal: Option<&TextureView>, sampler: &Sampler) -> Decal {
         let normal = match normal {
             Some(view) => view,
@@ -262,9 +261,10 @@ impl Decaler {
     }
 }
 
-/// The module `decals`: decals laid onto what a view's prepass saw, each a box drawn from
-/// the inside, left in two targets: their colour, its alpha how much covers, and the way
-/// they face, each multiplied by how much of it there is.
+/// The shader module `decals`, which projects decals onto the surfaces of a view's prepass.
+///
+/// It draws the back faces of each decal's box and writes two targets: the color and the normal,
+/// both multiplied by the opacity, with the opacity in alpha.
 pub const DECALS_WGSL: str = "
 struct Decals {
     clip_from_world: mat4x4f,

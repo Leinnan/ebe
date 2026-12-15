@@ -1,6 +1,6 @@
-//! The scene behind a menu or a panel blurred, drained and darkened, and the rest of it
-//! dimmed ([Backdrop]): one pass of pictures (`backdrop`), on the light before it is made a
-//! display's colours, of every tier.
+//! A backdrop for menus and panels ([Backdrop]): the part of the scene behind a panel is blurred,
+//! desaturated and darkened, and the rest can be dimmed. It is one fullscreen pass (`backdrop`)
+//! that runs on the linear light before tone mapping, on every tier.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -30,56 +30,60 @@ use ebegine::gpu::{Encoder, Format, Gpu, Texture};
 use ebegine::render::{Error, FrameGraph, ViewId};
 use ebegine::shader::Library;
 
-/// What a [Backdrop] does to the part of the picture a panel covers and to the rest.
+/// The settings of a [Backdrop]: the part of the image that a panel covers, and the effects on it
+/// and on the rest.
 #[copy]
 pub struct BackdropSettings {
-    /// Where the covered part begins, from the left, as a part of the picture's width.
+    /// The left edge of the covered part, as a fraction of the image's width.
     pub left: f32,
-    /// Where it ends.
+    /// The right edge of the covered part, as a fraction of the image's width.
     pub right: f32,
-    /// How wide the soft edge of the covered part is, as a part of the width.
+    /// The width of the soft edge of the covered part, as a fraction of the image's width.
     pub feather: f32,
-    /// How much of the effect the covered part has, from 0 to 1.
+    /// The strength of all effects on the covered part, 0 to 1.
     pub strength: f32,
-    /// How far the blur reaches, in the picture's pixels: 0 for none, leaving the tones.
+    /// The radius of the blur, in pixels of the image. 0 turns the blur off and keeps the color
+    /// changes.
     pub radius: f32,
-    /// How much of its colour the covered part loses, from 0 to 1.
+    /// The desaturation of the covered part, 0 to 1.
     pub desaturate: f32,
-    /// How much darker it is, from 0 to 1.
+    /// The darkening of the covered part, 0 to 1.
     pub darken: f32,
-    /// How much of its colour the rest loses, times [BackdropSettings::outside].
+    /// The desaturation of the rest of the image, multiplied by [BackdropSettings::outside].
     pub outside_desaturate: f32,
-    /// How much darker the rest is, times [BackdropSettings::outside].
+    /// The darkening of the rest of the image, multiplied by [BackdropSettings::outside].
     pub outside_darken: f32,
-    /// How much of its tones the rest takes, from 0 to 1.
+    /// The strength of the effects on the rest of the image, 0 to 1.
     pub outside: f32,
 }
 
 impl BackdropSettings {
-    /// A panel from `left` to `right` (parts of the width), its edges soft over 8% of it,
-    /// blurred over 14 pixels, 55% drained and 20% darker; the rest as it is.
+    /// Returns the settings for a panel from `left` to `right`, as fractions of the image's width.
+    /// The soft edges are 8% of the width, the blur radius is 14 pixels, the desaturation 55% and
+    /// the darkening 20%. The rest of the image is unchanged.
     pub fn panel(left: f32, right: f32) -> BackdropSettings {
         BackdropSettings { left, right, feather: 0.08, strength: 1.0, radius: 14.0, desaturate: 0.55, darken: 0.2, outside_desaturate: 0.35, outside_darken: 0.25, outside: 0.0 }
     }
 
-    /// The same without the blur, for small devices: the tones alone.
+    /// Returns the settings without the blur, for slow devices. The color changes stay.
     pub fn without_blur(self) -> BackdropSettings {
         BackdropSettings { radius: 0.0, ..self }
     }
 
-    /// The rest of the picture dimmed by `amount`, from 0 to 1.
+    /// Returns the settings with the rest of the image dimmed by `amount`, 0 to 1.
     pub fn dimming_the_rest(self, amount: f32) -> BackdropSettings {
         BackdropSettings { outside: amount, ..self }
     }
 }
 
-/// Blurs and tones the picture behind a panel. See the package's introduction.
+/// Blurs, desaturates and darkens the image behind a panel. The package documentation has an
+/// example.
 pub struct Backdrop {
     pass: FullscreenPass,
 }
 
 impl Backdrop {
-    /// What draws it, whose shader is put together in `library`, which gets the modules
+    /// Creates a backdrop. It composes its shader in `library`, to which it adds the modules
     /// `fullscreen` and `post_backdrop`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Backdrop, Error> {
         if !library.has("post_backdrop") {
@@ -89,10 +93,12 @@ impl Backdrop {
         Ok(Backdrop { pass })
     }
 
-    /// `light`, the light of the view `id`, with the covered part blurred and toned and
-    /// the rest dimmed as `settings` say, drawn into a picture of half floats of its size
-    /// (`backdrop`) that is given back, for the post-processing to take in its place. A
-    /// backdrop of no strength and no dimming gives `light` back.
+    /// Draws `light`, the linear color of the view `id`, with the effects of `settings` into a new
+    /// image.
+    ///
+    /// Returns that image (`backdrop`), which has the same size and the format
+    /// [Format::Rgba16Float]. Pass it to the post-processing in place of `light`. Returns `light`
+    /// itself if both [BackdropSettings::strength] and [BackdropSettings::outside] are 0.
     pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, settings: &BackdropSettings) -> Texture {
         if settings.strength <= 0.0 && settings.outside <= 0.0 {
             return light.clone();
@@ -108,7 +114,7 @@ impl Backdrop {
     }
 }
 
-/// The module `post_backdrop`: the pass of [Backdrop].
+/// The module `post_backdrop`, which contains the pass of [Backdrop].
 pub const BACKDROP_WGSL: str = "
 #import fullscreen
 

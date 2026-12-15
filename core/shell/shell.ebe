@@ -1,22 +1,41 @@
-//! Shell words: splitting a command line as a POSIX shell does, and quoting arguments so
-//! that a shell reads them back as they are.
+//! Splits command lines into words as a POSIX shell does, and quotes arguments so that a
+//! shell reads them back unchanged.
 //!
-//! [split] turns a line into words by the quoting rules of `sh`, [quote] writes one
-//! argument so that a shell reads it back unchanged, and [join] does that for a whole
-//! command line. Nothing is ever expanded or run: `$HOME`, `*` and `~` stay as they are.
+//! Start with these:
 //!
-//! No shell is needed to start a program: [core::process::Command] passes each argument to
-//! it as it is, and [core::process::Command::from_line] splits a line with [split] first.
-//! Quote only text that a shell will really read, such as a line written into a script or
-//! shown to a person to copy. The rules are those of POSIX shells, not of `cmd.exe` or
-//! PowerShell on Windows.
+//! * [split] turns a line into words by the quoting rules of `sh`.
+//! * [quote] writes one argument so that a shell reads it back unchanged.
+//! * [join] quotes several arguments and joins them into one command line.
+//!
+//! ```
+//! use core::shell;
+//!
+//! shell::split("cp 'my file' backup/")?     // => ["cp", "my file", "backup/"]
+//! shell::quote("it's")                      // => "'it'\\''s'"
+//! println("{}", shell::join(["cp", "my file", "backup/"].as_slice()));
+//! // Output:
+//! // cp 'my file' backup/
+//! ```
+//!
+//! Nothing is ever expanded or run: `$HOME`, `*` and `~` stay unchanged. The rules are those
+//! of POSIX shells, not of `cmd.exe` or PowerShell on Windows.
+//!
+//! No shell is needed to start a program. [core::process::Command] passes each argument to
+//! the program unchanged, and [core::process::Command::from_line] splits a line with [split]
+//! first. Quote only text that a shell will really read, such as a line written into a script
+//! or shown to a person to copy.
 
 use core::io::{Error, ErrorKind};
 
-/// The words of `line`, as `sh` splits them before running a command: spaces separate
-/// words, `'...'` keeps everything in it as it is, `"..."` keeps everything but `\"`, `\\`,
-/// `` \` `` and `\$`, a backslash outside quotes keeps the next character, and a `#` that
-/// starts a word starts a comment. Nothing is expanded: `$HOME` and `*` stay as they are.
+/// Splits `line` into words, as `sh` does before it runs a command:
+///
+/// - Spaces separate words.
+/// - `'...'` keeps every character inside it unchanged.
+/// - `"..."` keeps every character except in the escapes `\"`, `\\`, `` \` `` and `\$`.
+/// - A backslash outside quotes keeps the next character.
+/// - A `#` at the start of a word starts a comment.
+///
+/// Nothing is expanded: `$HOME` and `*` remain in the words as text.
 ///
 /// ```
 /// use core::shell;
@@ -25,7 +44,7 @@ use core::io::{Error, ErrorKind};
 /// shell::split(line)?     // => ["grep", "-n", "two words", "a \"b\""]
 /// ```
 ///
-/// A quote that is not closed is `ErrorKind::InvalidInput`.
+/// Fails with `ErrorKind::InvalidInput` if a quote is not closed.
 pub fn split(line: str) -> Result<Vec<String>, Error> {
     let chars = line.chars().collect::<Vec<_>>();
     let mut words: Vec<String> = Vec::new();
@@ -107,8 +126,9 @@ pub fn split(line: str) -> Result<Vec<String>, Error> {
     Ok(words)
 }
 
-/// `arg` written so that a shell reads it back as it is: as it is when it has only letters,
-/// digits and `_ @ % + = : , . / -`, in single quotes otherwise.
+/// Quotes `arg` so that a shell reads it as one word with the same text. An argument that contains
+/// only letters, digits and `_ @ % + = : , . / -` is returned unchanged. Any other argument is put
+/// in single quotes.
 ///
 /// ```
 /// use core::shell;

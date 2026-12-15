@@ -7,7 +7,7 @@ in zstd frames.
 
 ```toml
 [dependencies]
-zstd = { path = "../../vendor/zstd" }
+zstd = { vendor = true }
 ```
 
 ```rust

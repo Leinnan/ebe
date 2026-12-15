@@ -3,6 +3,7 @@
 use core::fs;
 use core::io::Error;
 use core::testing::Test;
+use core::time::{Duration, Instant};
 
 /// Whether `\` takes away the meaning of the character after it, as on Unix; on Windows it
 /// separates the parts of a path.
@@ -86,4 +87,146 @@ fn glob_finds_the_files_that_match(t: &mut Test) -> Result<(), Error> {
         assert_eq(format("{}", shown), expected, "{}", pattern);
     }
     Ok(())
+}
+
+/// A matcher for one part of a path that tries every way to split the name between the
+/// `*`s: slow, and plainly right. Its patterns are made of `a`, `b`, `*` and `?`.
+fn tries_every_split(pattern: [char], p: usize, name: [char], n: usize) -> bool {
+    if p == pattern.len() {
+        return n == name.len();
+    }
+    if pattern[p] == '*' {
+        for taken in n..name.len() + 1 {
+            if tries_every_split(pattern, p + 1, name, taken) {
+                return true;
+            }
+        }
+        return false;
+    }
+    n < name.len() && (pattern[p] == '?' || pattern[p] == name[n]) && tries_every_split(pattern, p + 1, name, n + 1)
+}
+
+/// Every text of up to `longest` characters taken from `alphabet`, the empty one left out.
+fn texts_of(alphabet: [char], longest: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0;
+    out.push(String::new());
+    for _length in 0..longest {
+        let until = out.len();
+        for i in from..until {
+            for c in alphabet {
+                let mut longer = out[i].clone();
+                longer.push_char(c);
+                out.push(longer);
+            }
+        }
+        from = until;
+    }
+    out.remove(0);
+    out
+}
+
+#[test]
+fn stars_match_what_trying_every_split_matches() {
+    let patterns = texts_of(['a', 'b', '*', '?'].as_slice(), 4);
+    let names = texts_of(['a', 'b'].as_slice(), 4);
+    assert_eq(patterns.len(), 340);
+    for pattern in &patterns {
+        let compiled = Pattern::new(pattern.as_str()).unwrap();
+        let wanted = pattern.as_str().chars().collect::<Vec<_>>();
+        for name in &names {
+            let expected = tries_every_split(wanted.as_slice(), 0, name.as_str().chars().collect::<Vec<_>>().as_slice(), 0);
+            assert_eq(compiled.matches(name.as_str()), expected, "{} {}", pattern, name);
+        }
+    }
+}
+
+#[test]
+fn stars_and_double_stars_find_their_split() {
+    let cases = [
+        ("a*b*c", "a-b-b-c", true),
+        ("a*b*c", "a-b-c-b", false),
+        ("*a*", "bab", true),
+        ("*a*b", "aab", true),
+        ("*ab", "aab", true),
+        ("*?", "", false),
+        ("*[ab]?", "xxbz", true),
+        ("**/a/**/b", "x/a/y/a/z/b", true),
+        ("**/a/**/b", "x/a/y/a/z", false),
+        ("**/a/**/b", "a/b", true),
+        ("**/a/**/a/b", "a/x/a/a/b", true),
+        ("**/a/**/b", "x/a/.h/b", false),
+        ("**/a/.h/**/b", "x/a/.h/y/b", true),
+        ("**/a/.h/**/b", "x/a/.h/a/.h/y/b", false),
+        ("**/**/x", "x", true),
+        ("a/**", "a", true),
+        ("a/**", "a/.h", false),
+    ];
+    for (pattern, path, expected) in cases {
+        assert_eq(matches(pattern, path), expected, "{} {}", pattern, path);
+    }
+}
+
+#[test]
+fn many_stars_do_not_take_exponential_time() {
+    // `*a` thirty times and then `*b`, against a thousand `a`s: no split can match, and
+    // trying each of them would not end
+    let mut text = String::new();
+    for _i in 0..30 {
+        text.push_str("*a");
+    }
+    text.push_str("*b");
+    let pattern = Pattern::new(text.as_str()).unwrap();
+    let mut name = "a".repeat(1000);
+    let started = Instant::now();
+    assert(!pattern.matches(name.as_str()));
+    name.push_str("b");
+    assert(pattern.matches(name.as_str()));
+    // the same with directories
+    let mut deep = String::new();
+    for _i in 0..30 {
+        deep.push_str("**/a/");
+    }
+    deep.push_str("b");
+    let pattern = Pattern::new(deep.as_str()).unwrap();
+    let mut path = "a/".repeat(200);
+    path.push_str("c");
+    assert(!pattern.matches(path.as_str()));
+    assert(started.elapsed() < Duration::from_secs(5), "{}", started.elapsed());
+}
+
+/// `{a,` written `depth` times, and as many `}`.
+fn nested_braces(depth: usize) -> String {
+    let mut text = String::new();
+    for _i in 0..depth {
+        text.push_str("{a,");
+    }
+    for _i in 0..depth {
+        text.push_str("}");
+    }
+    text
+}
+
+#[test]
+fn braces_have_a_limit_to_their_depth_and_to_what_they_stand_for() {
+    let nested = Pattern::new(nested_braces(100).as_str()).unwrap();
+    assert(nested.matches("a"));
+    assert(!nested.matches("b"));
+    assert(Pattern::new(nested_braces(256).as_str()).is_ok());
+    for depth in [257usize, 10000, 1000000] {
+        let error = Pattern::new(nested_braces(depth).as_str()).err().unwrap();
+        assert_eq(format("{}", error), "the pattern nests `{` more than 256 deep: invalid input");
+    }
+    // many groups in a row are not deep
+    let row = "{a}".repeat(3000);
+    assert(Pattern::new(row.as_str()).unwrap().matches("a".repeat(3000).as_str()));
+
+    // each `{a,b}` doubles the patterns
+    let twelve = "{a,b}".repeat(12);
+    assert(Pattern::new(twelve.as_str()).unwrap().matches("abababababab"));
+    let thirty = "{a,b}".repeat(30);
+    let error = Pattern::new(thirty.as_str()).err().unwrap();
+    assert_eq(format("{}", error), "the braces of the pattern stand for more than 4096 patterns: invalid input");
+    assert(!matches(thirty.as_str(), "a"));
+    assert_eq(glob(thirty.as_str()).is_err(), true);
 }

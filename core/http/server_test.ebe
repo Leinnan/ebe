@@ -1,11 +1,11 @@
 // Tests of connections kept for more requests, and of what a server answers to requests as
 // they are sent, good and bad.
 
-use core::io::{BufReader, Read, Write};
+use core::io::{BufReader, ErrorKind, Read, Write};
 use core::net::{Shutdown, TcpListener, TcpStream};
 use core::sync::Atomic;
 use core::thread;
-use core::time::Duration;
+use core::time::{Duration, Instant};
 
 static CONNECTIONS: Atomic<u32> = Atomic::new(0);
 
@@ -123,4 +123,241 @@ fn bad_requests_are_answered() {
     // a body shorter than promised gets no answer
     assert_eq(raw_exchange(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99\r\n\r\nshort"), "(nothing)");
     assert_eq(raw_exchange(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"), "HTTP/1.1 400 Bad Request|Content-Length: 58|Connection: close|Content-Type: text/plain; charset=utf-8||malformed HTTP: both Transfer-Encoding and Content-Length\n");
+    // a chunked body that breaks its framing
+    let bad_size = raw_exchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n");
+    assert(bad_size.as_str().starts_with("HTTP/1.1 400 Bad Request|") && bad_size.as_str().contains("`zz` is not the size of a chunk"), "{}", bad_size);
+    let signed = raw_exchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n");
+    assert(signed.as_str().starts_with("HTTP/1.1 400 Bad Request|"), "{}", signed);
+    let no_break = raw_exchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcde\r\n0\r\n\r\n");
+    assert(no_break.as_str().starts_with("HTTP/1.1 400 Bad Request|") && no_break.as_str().contains("a chunk longer than its size"), "{}", no_break);
+    let plus_length = raw_exchange(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +2\r\n\r\nhi");
+    assert(plus_length.as_str().starts_with("HTTP/1.1 400 Bad Request|"), "{}", plus_length);
+}
+
+/// Start a server that puts what the request names into a header of its answer, as a
+/// handler that trusts its input does.
+fn start_reflecting_server() -> u16 {
+    let server = Server::bind("127.0.0.1", 0).unwrap().timeout(Some(Duration::from_secs(5)));
+    let port = server.port();
+    thread::spawn_with(server, |server| {
+        let _ = server.serve(2, |request| {
+            let name = request.url.query_value("name").unwrap_or(String::from("you"));
+            if request.path() == "/go" {
+                return Response::redirect(302, name.as_str());
+            }
+            Response::text(200, "hello\n").header("X-Greeted", name.as_str())
+        });
+    }).detach();
+    port
+}
+
+#[test]
+fn a_response_whose_headers_would_split_it_is_not_sent() {
+    let port = start_reflecting_server();
+    let get = |target: str| -> String { raw_exchange(port, format("GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", target).as_str()) };
+    let refused = "HTTP/1.1 500 Internal Server Error|Content-Length: 47|Connection: close|Content-Type: text/plain; charset=utf-8||the server made a response that cannot be sent\n";
+    assert_eq(get("/?name=a%20b"), "HTTP/1.1 200 OK|Content-Length: 6|Connection: close|Content-Type: text/plain; charset=utf-8|X-Greeted: a b||hello\n");
+    // a line break from the request would make a header of the requester's choosing
+    assert_eq(get("/?name=a%0d%0aSet-Cookie:%20session=attacker"), refused);
+    assert_eq(get("/?name=a%0aSet-Cookie:%20session=attacker"), refused);
+    assert_eq(get("/?name=a%0dSet-Cookie:%20session=attacker"), refused);
+    assert_eq(get("/?name=a%00b"), refused);
+    assert_eq(get("/go?name=/next%0d%0a%0d%0a<p>a%20body</p>"), refused);
+    assert_eq(get("/go?name=/next"), "HTTP/1.1 302 Found|Content-Length: 0|Connection: close|Location: /next||");
+    // a connection that was to be kept is closed after the refusal
+    assert_eq(raw_exchange(port, "GET /?name=a%0ab HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"), refused);
+
+    // the same where a response is written by hand: nothing reaches the connection
+    let values = ["a\r\nSet-Cookie: session=attacker", "a\nb", "a\rb", "a\0b", "\n"];
+    for value in values {
+        let mut out: Vec<u8> = Vec::new();
+        let e = write_response(&mut out, &Response::text(200, "hi").header("X-Greeted", value), false, true).unwrap_err();
+        assert(e.is(ErrorKind::InvalidInput));
+        assert_eq(format("{}", e), "the value of the header `X-Greeted` has a line break or a NUL byte in it: invalid input");
+        assert(out.is_empty());
+        assert(write_response(&mut out, &Response::redirect(302, value), false, true).is_err());
+        let mut worded = Response::new(200);
+        worded.reason = String::from(value);
+        assert(write_response(&mut out, &worded, false, true).is_err());
+        assert(out.is_empty());
+    }
+    let names = ["X-A\r\nX-B", "X-A\nX-B", "X-A\rX-B", "X-A\0", "X A", "X-A:", ""];
+    for name in names {
+        let mut out: Vec<u8> = Vec::new();
+        let mut response = Response::text(200, "hi");
+        response.headers.add(name, "v");
+        let e = write_response(&mut out, &response, false, true).unwrap_err();
+        assert(e.is(ErrorKind::InvalidInput));
+        assert(format("{}", e).ends_with("is not a header name: invalid input"));
+        assert(out.is_empty());
+    }
+    // what is fine is written as before: tabs and bytes above ASCII in a value, any token for a name
+    let mut out: Vec<u8> = Vec::new();
+    write_response(&mut out, &Response::new(204).header("Date", "now").header("X-Turtle_1.a~!", "a\tb; ąę"), false, true).unwrap();
+    assert_eq(String::from_utf8(out.as_slice()).unwrap(), "HTTP/1.1 204 No Content\r\nDate: now\r\nX-Turtle_1.a~!: a\tb; ąę\r\n\r\n");
+}
+
+/// Start a server of `threads` threads that says hello, and give back its port and what
+/// stops it. `/slow` takes a while to answer.
+fn start_hello_server(server: Server, threads: usize) -> (u16, ServerHandle, thread::JoinHandle<bool>) {
+    let port = server.port();
+    let handle = server.handle();
+    let served = thread::spawn_with(server, |server| {
+        server.serve(threads, |request| {
+            if request.path() == "/slow" {
+                core::time::sleep(Duration::from_millis(300));
+            }
+            Response::text(200, "hello\n")
+        }).is_ok()
+    });
+    (port, handle, served)
+}
+
+/// The first line of what a connection says next, or `(closed)`.
+fn first_line(stream: &mut TcpStream) -> String {
+    let mut all: Vec<u8> = Vec::new();
+    let mut chunk: [u8; 512] = [0; 512];
+    loop {
+        match stream.read(chunk.as_mut_slice()) {
+            Ok(count) => {
+                if count == 0 {
+                    break;
+                }
+                all.extend_from_slice(chunk.as_slice()[0..count]);
+                if all.as_slice().contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) => return format("(error: {})", e.kind),
+        }
+    }
+    if all.is_empty() {
+        return String::from("(closed)");
+    }
+    let text = String::from_utf8_lossy(all.as_slice());
+    String::from(text.as_str().split("\r\n").next().unwrap_or(""))
+}
+
+fn connect(port: u16) -> TcpStream {
+    let stream = TcpStream::connect("127.0.0.1", port).unwrap();
+    stream.set_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+}
+
+const HELLO: str = "HTTP/1.1 200 OK|Content-Length: 6|Connection: close|Content-Type: text/plain; charset=utf-8||hello\n";
+
+#[test]
+fn connections_that_send_nothing_take_no_thread() {
+    let (port, handle, served) = start_hello_server(Server::bind("127.0.0.1", 0).unwrap(), 4);
+    // many more than the server has threads: 100 that say nothing, and 20 in the middle
+    // of a head
+    let mut silent: Vec<TcpStream> = Vec::new();
+    for i in 0..120 {
+        let mut stream = connect(port);
+        if i >= 100 {
+            stream.write_str("GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+        }
+        silent.push(stream);
+    }
+    let started = Instant::now();
+    for _ in 0..3 {
+        assert_eq(raw_exchange(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), HELLO);
+    }
+    assert(started.elapsed() < Duration::from_secs(1), "{}", started.elapsed());
+    // each of them is answered once its request is there
+    let mut i = 0;
+    for stream in silent.iter_mut() {
+        stream.write_str(if i < 100 { "GET / HTTP/1.1\r\nHost: x\r\n\r\n" } else { "\r\n" }).unwrap();
+        i += 1;
+    }
+    for stream in silent.iter_mut() {
+        assert_eq(first_line(stream), "HTTP/1.1 200 OK");
+    }
+    handle.stop();
+    assert(served.join());
+}
+
+#[test]
+fn a_request_that_takes_too_long_to_arrive_is_closed() {
+    let server = Server::bind("127.0.0.1", 0).unwrap().head_timeout(Some(Duration::from_millis(300))).idle_timeout(Some(Duration::from_millis(600)));
+    let (port, handle, served) = start_hello_server(server, 2);
+    // a head that comes a line at a time, each well within any limit for one read
+    let mut slow = connect(port);
+    let started = Instant::now();
+    slow.write_str("GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+    let mut lines = 0;
+    while lines < 30 && started.elapsed() < Duration::from_millis(900) {
+        if slow.write_str(format("X-{}: y\r\n", lines).as_str()).is_err() {
+            break;
+        }
+        lines += 1;
+        core::time::sleep(Duration::from_millis(50));
+    }
+    assert_eq(first_line(&mut slow), "HTTP/1.1 408 Request Timeout");
+    assert(started.elapsed() < Duration::from_secs(3), "{}", started.elapsed());
+
+    // a connection that says nothing is closed without a word, and one that was
+    // answered is closed when nothing follows
+    let mut quiet = connect(port);
+    let mut kept = connect(port);
+    kept.write_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq(first_line(&mut kept), "HTTP/1.1 200 OK");
+    let started = Instant::now();
+    assert_eq(first_line(&mut quiet), "(closed)");
+    assert(started.elapsed() >= Duration::from_millis(400) && started.elapsed() < Duration::from_secs(3), "{}", started.elapsed());
+    let mut rest = String::new();
+    loop {
+        let line = first_line(&mut kept);
+        if line.as_str() == "(closed)" {
+            break;
+        }
+        rest.push_str(line.as_str());
+    }
+    assert(!rest.as_str().contains("408"), "{}", rest);
+    handle.stop();
+    assert(served.join());
+}
+
+#[test]
+fn a_server_has_room_for_so_many_connections() {
+    let (port, handle, served) = start_hello_server(Server::bind("127.0.0.1", 0).unwrap().max_connections(3), 2);
+    let mut first = connect(port);
+    core::time::sleep(Duration::from_millis(30));
+    let mut second = connect(port);
+    let mut third = connect(port);
+    core::time::sleep(Duration::from_millis(30));
+    // one more closes the one that waited longest
+    assert_eq(raw_exchange(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), HELLO);
+    assert_eq(first_line(&mut first), "(closed)");
+    // connections in the middle of a request are not closed for another: it is refused
+    let mut fourth = connect(port);
+    for stream in [&mut second, &mut third, &mut fourth] {
+        stream.write_str("GET / HTTP/1.1\r\n").unwrap();
+    }
+    core::time::sleep(Duration::from_millis(100));
+    let refused = raw_exchange(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(refused.as_str().starts_with("HTTP/1.1 503 Service Unavailable|"), "{}", refused);
+    // and those are answered when the rest of the request comes
+    for stream in [&mut second, &mut third, &mut fourth] {
+        stream.write_str("Host: x\r\n\r\n").unwrap();
+        assert_eq(first_line(stream), "HTTP/1.1 200 OK");
+    }
+    handle.stop();
+    assert(served.join());
+}
+
+#[test]
+fn a_server_stops_when_told() {
+    let (port, handle, served) = start_hello_server(Server::bind("127.0.0.1", 0).unwrap(), 2);
+    assert(!handle.is_stopped());
+    let mut idle = connect(port);
+    // a request that is being answered when the server is stopped is answered
+    let asked = thread::spawn(|| raw_exchange(port, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"));
+    core::time::sleep(Duration::from_millis(100));
+    let other = handle.clone();
+    other.stop();
+    assert(served.join());
+    assert(handle.is_stopped());
+    assert_eq(asked.join(), HELLO);
+    assert_eq(first_line(&mut idle), "(closed)");
 }

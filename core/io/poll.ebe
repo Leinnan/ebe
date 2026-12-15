@@ -98,15 +98,16 @@ const EPOLL_EVENT_BYTES: usize = 16;
 #[cfg(linux_like, arch = "wasm32")]
 const EPOLL_DATA_AT: usize = 8;
 
-/// How many events one call of the system hands back at most.
+/// How many events one call of the system returns at most.
 const BATCH: usize = 256;
 
-/// What a `Poller` is to watch a source for.
+/// The events that a `Poller` reports for a source.
 #[copy]
 pub struct Interest {
-    /// Watch for something to read, or a connection to accept.
+    /// Whether to report that the source has data to read or a connection to accept.
     pub readable: bool,
-    /// Watch for room to write, or a connection being made that is made.
+    /// Whether to report that the source has room to write, or that a connection in progress is
+    /// established.
     pub writable: bool,
 }
 
@@ -137,18 +138,19 @@ pub struct Event {
     pub readable: bool,
     /// There is room to write.
     pub writable: bool,
-    /// The other side has closed: what is left can still be read, then reading gives zero.
+    /// The other side has closed the connection. Data that has already arrived can still be read.
+    /// After that, reading returns zero bytes.
     pub hangup: bool,
-    /// The source has an error; a read or write says which.
+    /// The source has an error. The next read or write returns it.
     pub error: bool,
 }
 
 #[cfg(family = "unix")]
 struct Shared {
-    fd: Fd,
-    /// One more than the key of the `Waker`, once one is made; zero before.
+    /// The key of the `Waker` plus one, or zero while the poller has no waker.
     waker: Atomic<u64>,
-    /// Linux wakes the poller through a counter of its own: its descriptor, once made.
+    fd: Fd,
+    /// The descriptor of the counter that wakes the poller on Linux. Negative until it is created.
     wake_fd: Atomic<i32>,
 }
 
@@ -162,8 +164,8 @@ impl Drop for Shared {
     }
 }
 
-/// Waits until one of many descriptors is ready: sockets, standard input, pipes. Each is
-/// added with a key, which the events it gives carry:
+/// Waits until one or more of many descriptors are ready, such as sockets, standard input or pipes.
+/// Each source is added with a key, and the events for that source carry the key:
 ///
 /// ```no_run
 /// use core::io::{Event, Interest, Poller};
@@ -184,10 +186,12 @@ impl Drop for Shared {
 /// }
 /// ```
 ///
-/// The poller tells whenever a source is ready, until it is not: what is not read stays
-/// readable. Sources should be set not to wait (`set_nonblocking(true)`), and read or
-/// written until `ErrorKind::WouldBlock`. A source that is dropped leaves the poller by
-/// itself; `delete` it before that when its descriptor may be reused.
+/// The poller is level-triggered: it reports a source as ready for as long as the source is ready,
+/// so data that you leave unread is reported again. Make sources non-blocking with
+/// `set_nonblocking(true)`, and read or write until the call fails with `ErrorKind::WouldBlock`.
+///
+/// A source that is dropped is removed from the poller automatically. Call `delete` before you drop
+/// it when its descriptor may be reused.
 pub struct Poller {
     shared: Arc<Shared>,
 }
@@ -198,17 +202,17 @@ impl Poller {
         Ok(Poller { shared: Arc::new(new_shared()?) })
     }
 
-    /// Watch `source` for `interest`; its events carry `key`.
+    /// Watches `source` for `interest`. The events for this source carry `key`.
     pub fn add<S: AsFd>(&self, source: &S, key: usize, interest: Interest) -> Result<(), Error> {
         self.add_fd(source.fd(), key, interest)
     }
 
-    /// Watch `source` for something else, or under another key.
+    /// Watches `source` for something else, or under another key.
     pub fn modify<S: AsFd>(&self, source: &S, key: usize, interest: Interest) -> Result<(), Error> {
         self.modify_fd(source.fd(), key, interest)
     }
 
-    /// Stop watching `source`.
+    /// Stops watching `source`.
     pub fn delete<S: AsFd>(&self, source: &S) -> Result<(), Error> {
         self.delete_fd(source.fd())
     }
@@ -228,9 +232,9 @@ impl Poller {
         unregister(self.shared.as_ref(), fd)
     }
 
-    /// Wait until a source is ready or `limit` runs out (`None`: no limit), and put what is
-    /// ready into `events`, which is emptied first. The result is how many there are; zero
-    /// when the time ran out.
+    /// Waits until a source is ready or `limit` elapses (`None` waits without a limit). Clears
+    /// `events` and then adds an event for each source that is ready. Returns the number of events,
+    /// which is zero when the time ran out.
     pub fn wait(&self, events: &mut Vec<Event>, limit: Option<Duration>) -> Result<usize, Error> {
         events.clear();
         let waker = waker_key(self.shared.as_ref());
@@ -238,8 +242,8 @@ impl Poller {
         Ok(events.len())
     }
 
-    /// A handle that other threads use to end a `wait` early: the wait gives an event with
-    /// `key`, readable. A poller has one waker at most.
+    /// Returns a handle that other threads use to end a `wait` early. The `wait` then reports a
+    /// readable event with `key`. A poller can have only one waker.
     pub fn waker(&self, key: usize) -> Result<Waker, Error> {
         if self.shared.waker.compare_exchange(0, key as u64 + 1).is_err() {
             return Err(Error::new(ErrorKind::AlreadyExists, "a waker of this poller"));
@@ -255,7 +259,7 @@ pub struct Waker {
 }
 
 impl Waker {
-    /// Make the poller's `wait` return, now or at its next call, with the waker's event.
+    /// Makes the poller's `wait` return, now or at its next call, with the waker's event.
     pub fn wake(&self) -> Result<(), Error> {
         wake_queue(self.shared.as_ref())
     }

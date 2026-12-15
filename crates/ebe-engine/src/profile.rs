@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ebe_codegen::{BuildProfile, FnConfig, Lto, OptLevel, ProfileName, TargetCpu};
+use ebe_codegen::{BuildOptions, BuildProfile, FnConfig, Lto, OptLevel, ProfileName, TargetCpu};
 use serde::Deserialize;
 
 use crate::workspace::Manifest;
@@ -127,6 +127,26 @@ impl Profile {
         }
         settings.apply(&mut config);
         config
+    }
+}
+
+impl Profile {
+    /// `options` with the profile's `cpu` and `lto` where the command line gave none. A
+    /// `--target-cpu generic` is one that was given: it used to count as none, so that no
+    /// command line could ask for a portable build of a profile with `cpu = "native"`.
+    pub fn tune(&self, mut options: BuildOptions) -> BuildOptions {
+        if !options.cpu_given
+            && options.cpu == TargetCpu::Generic
+            && let Some(cpu) = self.cpu
+        {
+            options.cpu = cpu;
+        }
+        if options.lto == Lto::None
+            && let Some(lto) = self.lto
+        {
+            options.lto = lto;
+        }
+        options
     }
 }
 
@@ -313,6 +333,24 @@ mod tests {
         let portable = resolve(&m, "portable").unwrap();
         assert_eq!(portable.cpu, Some(TargetCpu::Generic));
         assert_eq!(portable.lto, Some(Lto::None));
+    }
+
+    /// What the command line gives wins over the profile, a `--target-cpu generic` too.
+    #[test]
+    fn a_cpu_given_on_the_command_line_wins_over_the_profile() {
+        let m = manifest("[profile.release]\ncpu = \"native\"\n[profile.small]\ninherits = \"release\"\ncpu = \"generic\"\n");
+        let release = resolve(&m, "release").unwrap();
+        let llvm = BuildOptions { backend: ebe_codegen::Backend::Llvm, profile: BuildProfile::Release, ..BuildOptions::default() };
+        // none given: the profile's
+        assert_eq!(release.tune(llvm).variant_name(), "release+native");
+        // `--target-cpu generic`: a portable build, in the directory of one
+        let generic = BuildOptions { cpu_given: true, ..llvm };
+        assert_eq!(release.tune(generic).cpu, TargetCpu::Generic);
+        assert_eq!(release.tune(generic).variant_name(), "release");
+        // `--target-cpu native` over a profile that says `generic`
+        let native = BuildOptions { cpu: TargetCpu::Native, cpu_given: true, ..llvm };
+        assert_eq!(resolve(&m, "small").unwrap().tune(native).cpu, TargetCpu::Native);
+        assert_eq!(resolve(&m, "small").unwrap().tune(llvm).cpu, TargetCpu::Generic);
     }
 
     #[test]

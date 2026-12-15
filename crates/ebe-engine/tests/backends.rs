@@ -10,6 +10,7 @@ const RELEASE: BuildOptions = BuildOptions {
     standalone: false,
     custom_profile: None, instrument: ebe_engine::Instrument::None,
     cpu: ebe_engine::TargetCpu::Generic,
+    cpu_given: false,
     lto: ebe_engine::Lto::None,
 };
 
@@ -48,6 +49,7 @@ const LLVM_RELEASE: BuildOptions = BuildOptions {
     standalone: false,
     custom_profile: None, instrument: ebe_engine::Instrument::None,
     cpu: ebe_engine::TargetCpu::Generic,
+    cpu_given: false,
     lto: ebe_engine::Lto::None,
 };
 

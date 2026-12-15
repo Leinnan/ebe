@@ -21,7 +21,7 @@
         <option value="deps">+ Dependencies</option>
         <option value="all">All (+ core)</option>
       </select>
-      <label class="toggle" title="Color nodes by test coverage when loaded">
+      <label class="toggle" title="Show test coverage, when it is loaded (--coverage): on the package map, in the tables and on the lines of every source pane">
         <input type="checkbox" id="coverage-toggle" />
         <span>Coverage</span>
       </label>
@@ -46,16 +46,27 @@
         <div class="canvas-card">
           <div class="card-header">
             <h3>Package Dependency Map</h3>
-            <span class="muted" id="arch-hint">Click a package to inspect its symbols</span>
+            <div class="map-tools">
+              <input id="arch-filter" type="search" placeholder="Find a package…" aria-label="Find a package by name" autocomplete="off" />
+              <span class="muted" id="arch-filter-status" aria-live="polite"></span>
+              <button class="btn" type="button" id="arch-zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+              <span class="muted" id="arch-zoom-val">100%</span>
+              <button class="btn" type="button" id="arch-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+              <button class="btn" type="button" id="arch-zoom-fit" title="Bring the whole map into view">Fit</button>
+              <button class="btn" type="button" id="arch-zoom-full" title="Show the map at full size">100%</button>
+            </div>
           </div>
-          <div class="svg-host" id="arch-svg-host"></div>
+          <p class="muted map-hint"><span id="arch-hint">Click a package to see its symbols. Drag to pan; pinch or Ctrl+scroll to zoom. An arrow points at the package that is used; red dashed: in a cycle or against a rule.</span> <span id="arch-legend"></span></p>
+          <div class="svg-host pannable" id="arch-svg-host"></div>
           <div class="card-header" style="margin-top:16px">
             <h3>Complexity &amp; Fan-In Hotspots</h3>
+            <span class="muted">Click a column to sort by it</span>
           </div>
           <div class="table-wrap" id="hotspots-wrap"></div>
+          <div class="table-more" id="hotspots-more"></div>
         </div>
         <aside class="side-card" id="arch-detail">
-          <div class="empty">Select a package or hotspot to inspect details.</div>
+          <div class="empty">Loading the packages…</div>
         </aside>
       </div>
     </section>
@@ -68,13 +79,16 @@
           <ul id="call-symbol-list" class="picker-list" role="listbox" aria-label="Functions" hidden></ul>
         </div>
         <label>Depth <input id="call-depth" type="range" min="1" max="4" value="2" /><span id="call-depth-val">2</span></label>
-        <label class="toggle"><input type="checkbox" id="filter-direct" checked /> Direct</label>
-        <label class="toggle"><input type="checkbox" id="filter-trait" checked /> Trait</label>
-        <label class="toggle"><input type="checkbox" id="filter-extern" checked /> Extern C</label>
-        <label class="toggle"><input type="checkbox" id="filter-glue" /> Glue</label>
-        <label class="toggle"><input type="checkbox" id="filter-indirect" /> Indirect sites</label>
-        <label class="toggle" title="Leave out test functions"><input type="checkbox" id="filter-hide-tests" checked /> Hide tests</label>
-        <label class="toggle" title="Show calls into core, such as the formatting and printing a println makes"><input type="checkbox" id="filter-core" /> Core calls</label>
+        <label class="toggle" title="Calls written as calls of a named function"><input type="checkbox" id="filter-direct" checked /> Direct <span class="filter-hidden" id="filter-direct-hidden"></span></label>
+        <label class="toggle" title="Calls through a trait or a dyn value, and the impls such a call may run"><input type="checkbox" id="filter-trait" checked /> Trait <span class="filter-hidden" id="filter-trait-hidden"></span></label>
+        <label class="toggle"><input type="checkbox" id="filter-extern" checked /> Extern C <span class="filter-hidden" id="filter-extern-hidden"></span></label>
+        <label class="toggle" title="Destructors (impl Drop) that run when the function drops a value"><input type="checkbox" id="filter-drop" checked /> Drops <span class="filter-hidden" id="filter-drop-hidden"></span></label>
+        <label class="toggle" title="Functions passed or stored as values: not called here, but a call through the value may run them"><input type="checkbox" id="filter-value" checked /> Passed functions <span class="filter-hidden" id="filter-value-hidden"></span></label>
+        <label class="toggle" title="Statics the function uses; a static's initializer runs at its first use"><input type="checkbox" id="filter-static" checked /> Statics <span class="filter-hidden" id="filter-static-hidden"></span></label>
+        <label class="toggle" title="Code the compiler writes: formatting, comparing, hashing"><input type="checkbox" id="filter-glue" /> Glue <span class="filter-hidden" id="filter-glue-hidden"></span></label>
+        <label class="toggle" title="Calls through a closure or a function pointer: what they run is not known, so the graph stops there"><input type="checkbox" id="filter-indirect" checked /> Indirect sites <span class="filter-hidden" id="filter-indirect-hidden"></span></label>
+        <label class="toggle" title="Leave out test functions"><input type="checkbox" id="filter-hide-tests" checked /> Hide tests <span class="filter-hidden" id="filter-hide-tests-hidden"></span></label>
+        <label class="toggle" title="Show calls into core, such as the formatting and printing a println makes"><input type="checkbox" id="filter-core" /> Core calls <span class="filter-hidden" id="filter-core-hidden"></span></label>
         <button id="open-flow-from-call" class="btn">Inspect CFG &amp; Slice →</button>
       </div>
       <div class="split">
@@ -84,9 +98,19 @@
               <button class="view-btn active" data-view="graph" aria-pressed="true">Graph</button>
               <button class="view-btn" data-view="outline" aria-pressed="false">Outline</button>
             </div>
-            <nav class="trail" id="call-trail" aria-label="Recently focused functions"></nav>
+            <nav class="trail" id="call-trail" aria-label="Functions you looked at, oldest first"></nav>
           </div>
           <p class="muted call-limit" id="call-limit" aria-live="polite"></p>
+          <div class="legend" id="call-legend" aria-label="What the lines of the graph mean">
+            <span><i class="key call"></i>call</span>
+            <span><i class="key call branch"></i>only in a branch</span>
+            <span><i class="key call loop"></i>↻ in a loop · ×N sites</span>
+            <span><i class="key dispatch"></i>through a trait or dyn</span>
+            <span><i class="key impl"></i>impl that may run</span>
+            <span><i class="key drop"></i>drop runs a destructor</span>
+            <span><i class="key value"></i>passed, not called</span>
+            <span><i class="key static"></i>uses a static</span>
+          </div>
           <div class="svg-host" id="call-svg-host"></div>
           <div class="outline-host" id="call-outline-host" style="display:none"></div>
         </div>
@@ -112,6 +136,12 @@
       <div class="split">
         <div class="canvas-card">
           <div class="card-header"><h3>Type &amp; Trait Relationships</h3><span class="muted" id="type-limit"></span></div>
+          <div class="legend" aria-label="What the lines of the diagram mean">
+            <span><i class="key implements"></i>type → trait it implements</span>
+            <span><i class="key contains"></i>type → type of a field or variant it contains</span>
+            <span><i class="box trait"></i>trait</span>
+            <span><i class="box drop"></i>needs drop</span>
+          </div>
           <div class="svg-host" id="types-svg-host"></div>
         </div>
         <aside class="side-card" id="types-list"></aside>
@@ -122,10 +152,11 @@
     <section class="panel" id="panel-diff">
       <div class="toolbar">
         <label>Base git ref: <input id="diff-ref-input" type="text" value="HEAD~1" placeholder="main, HEAD~1, sha…" /></label>
-        <button id="diff-run-btn" class="btn primary">Compute Semantic Diff</button>
+        <button id="diff-run-btn" type="button" class="btn primary">Compute Semantic Diff</button>
         <label class="toggle"><input type="checkbox" id="diff-show-cosmetic" /> Show cosmetic-only</label>
         <span class="muted" id="diff-status" aria-live="polite"></span>
       </div>
+      <div id="diff-error" class="diff-error" role="alert" hidden></div>
       <div class="stats-bar" id="diff-stats"></div>
       <div class="split">
         <div class="canvas-card">
@@ -166,7 +197,15 @@
           <div class="canvas-card">
             <div class="card-header">
               <h3>Control-Flow Graph (MIR)</h3>
-              <span class="muted">Amber = loop header · Dashed = drop cleanup</span>
+              <span class="muted">Hover a block for all of its statements; click one that says “+N more”</span>
+            </div>
+            <div class="legend" aria-label="What the lines of the graph mean">
+              <span><i class="key cfg-next"></i>next / true</span>
+              <span><i class="key cfg-false"></i>false branch</span>
+              <span><i class="key cfg-loop"></i>back to a loop header</span>
+              <span><i class="key cfg-drop"></i>drop cleanup</span>
+              <span><i class="box loop"></i>loop header</span>
+              <span><i class="box diverge"></i>does not return</span>
             </div>
             <div class="svg-host" id="cfg-svg-host"></div>
             <div class="card-header" style="margin-top:16px"><h3>Ownership Lifecycle</h3></div>
@@ -184,7 +223,13 @@
       </div>
       <div id="flow-sub-errors" style="display:none">
         <div class="canvas-card">
-          <div class="card-header"><h3>Result / Option Error Propagation</h3></div>
+          <div class="card-header"><h3>Result / Option Error Propagation</h3><span class="muted" id="errors-limit"></span></div>
+          <div class="legend" aria-label="What the lines of the diagram mean">
+            <span>An arrow runs from the function that returns an error to the one that receives it:</span>
+            <span><i class="key err-propagates"></i>passes it on (?)</span>
+            <span><i class="key err-handles"></i>handles it</span>
+            <span><i class="key err-other"></i>discards it, or not known</span>
+          </div>
           <div class="svg-host" id="errors-svg-host"></div>
           <div class="table-wrap" id="errors-table-wrap"></div>
         </div>

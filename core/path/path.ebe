@@ -1,19 +1,40 @@
-//! Paths of files and directories, as the system writes them. On Unix parts are separated
-//! by `/`, and a path that starts with `/` begins at the root. On Windows `\` separates
-//! parts as well as `/`, and a path can start with a prefix: a drive (`C:`), a share
-//! (`\\server\share`) or a verbatim or device path (`\\?\..`, `\\.\..`).
+//! Paths of files and directories, taken apart and put together as text.
 //!
-//! [Path] is a view of a path in text that belongs to something else, and copies freely as
-//! a `str` does; [PathBuf] owns its text and is built up a part at a time with
-//! [PathBuf::push]. Both take a path apart ([Path::components], [Path::parent],
-//! [Path::file_name], [Path::extension]) and put one together ([Path::join],
-//! [Path::with_extension]). Two paths are equal when their parts are, so `a//b/` is `a/b`.
+//! Start with these:
 //!
-//! Everything here works on the text alone and never looks at the disk: [Path::normalize]
-//! cannot know that a part is a link, and nothing checks that a path exists. Reading,
-//! writing and listing is [core::fs], which takes any [AsPath] (a `str`, a `String`, a
-//! [Path] or a [PathBuf]) wherever it wants a path, and [core::glob] matches paths against
-//! wildcard patterns.
+//! * [Path] is a path whose text belongs to something else. It borrows that text and is
+//!   `#[copy]`, like a `str`.
+//! * [PathBuf] owns its text and grows one part at a time with [PathBuf::push].
+//! * [Path::components], [Path::parent], [Path::file_name] and [Path::extension] take a
+//!   path apart.
+//! * [Path::join] and [Path::with_extension] put a path together.
+//!
+//! ```
+//! use core::path::{Path, PathBuf};
+//!
+//! let p = Path::new("assets/maps/forest.ron");
+//! p.file_name()                                       // => Some("forest.ron")
+//! p.extension()                                       // => Some("ron")
+//! p.parent()                                          // => Some("assets/maps")
+//! p.with_extension("bin") == PathBuf::from("assets/maps/forest.bin")   // => true
+//! Path::new("a//b/") == Path::new("a/b")              // => true
+//! ```
+//!
+//! Two paths are equal when their parts are equal, so `a//b/` is the same path as `a/b`.
+//!
+//! ## Separators and prefixes
+//!
+//! On Unix, `/` separates the parts of a path, and a path that starts with `/` begins at the
+//! root. On Windows, `\` separates parts as well as `/`. A Windows path can also start with
+//! a prefix: a drive (`C:`), a share (`\\server\share`), or a verbatim or device path
+//! (`\\?\..`, `\\.\..`).
+//!
+//! ## Text only
+//!
+//! This package works on the text alone and never reads the disk. [Path::normalize] cannot
+//! know that a part is a symbolic link, and nothing checks that a path exists. [core::fs]
+//! reads, writes and lists files. It accepts any [AsPath] (a `str`, a `String`, a [Path] or
+//! a [PathBuf]) as a path. [core::glob] matches paths against wildcard patterns.
 
 use core::{fmt_str_debug, hash_mix, hash_str, str_cmp};
 
@@ -41,10 +62,10 @@ pub struct Path {
     text: str,
 }
 
-/// One part of a path.
+/// One component of a path.
 #[copy]
 pub enum Component {
-    /// What a Windows path starts with before its root: `C:`, `\\server\share`. Never on
+    /// The prefix of a Windows path before its root: `C:` or `\\server\share`. Does not occur on
     /// Unix.
     Prefix(str),
     /// The `/` (on Windows also `\`) an absolute path starts with, after its prefix.
@@ -156,8 +177,8 @@ impl Path {
         }
     }
 
-    /// What follows the last `.` of the file name: `gz` for `archive.tar.gz`. A name that
-    /// starts with its only `.`, such as `.bashrc`, has none.
+    /// Returns the part of the file name after its last `.`: `gz` for `archive.tar.gz`. Returns
+    /// `None` when the name has no `.`, or only one at the start, as in `.bashrc`.
     pub fn extension(&self) -> Option<str> {
         let name = self.file_name()?;
         let dot = extension_dot(name)?;
@@ -210,8 +231,8 @@ impl Path {
         true
     }
 
-    /// What is left of this path after `base`, when it starts with `base`:
-    /// `Path::new("/usr/lib/x").strip_prefix("/usr")` is `lib/x`.
+    /// Returns the rest of this path after `base`, or `None` if the path does not start with
+    /// `base`. `Path::new("/usr/lib/x").strip_prefix("/usr")` is `lib/x`.
     pub fn strip_prefix<P: AsPath>(&self, base: P) -> Option<Path> {
         let mut mine = self.components();
         let mut theirs = base.as_path().components();
@@ -319,7 +340,7 @@ impl Fmt for Path {
 }
 
 impl Path {
-    /// How `{:?}` shows the value; the compiler calls it.
+    /// Formats the value for `{:?}`. The compiler calls this method.
     fn fmt_debug(&self, out: &mut String) {
         fmt_str_debug(out, self.text);
     }
@@ -418,8 +439,8 @@ impl Iterator for Components {
 #[reflect]
 pub struct PathBuf {
     text: String,
-    /// The text as a `Path`, for `Deref`. It is made again after every change; the text
-    /// stays where it is when the `PathBuf` moves, so the view stays right.
+    /// The text as a `Path`, for `Deref`. It is recreated after every change to the text. It stays
+    /// valid when the `PathBuf` moves, because the text itself does not move in memory.
     view: Path,
 }
 
@@ -452,7 +473,7 @@ impl PathBuf {
         core::replace(&mut me.text, String::new())
     }
 
-    /// Add `more` at the end, with a separator between. An absolute `more` replaces the
+    /// Adds `more` at the end, with a separator between. An absolute `more` replaces the
     /// path. On Windows so does one with a prefix, and one that starts at the root keeps
     /// only the prefix of this path: `C:\a` with `\b` is `C:\b`.
     pub fn push<P: AsPath>(&mut self, more: P) {
@@ -472,7 +493,7 @@ impl PathBuf {
         self.refresh();
     }
 
-    /// Take the last part away; `false` when there is no parent to go to.
+    /// Takes the last part away; `false` when there is no parent to go to.
     pub fn pop(&mut self) -> bool {
         match self.view.parent() {
             Some(parent) => {
@@ -485,7 +506,7 @@ impl PathBuf {
         }
     }
 
-    /// Replace the file name, or add `name` when there is none.
+    /// Replaces the file name, or adds `name` when there is none.
     pub fn set_file_name(&mut self, name: str) {
         if self.view.file_name().is_some() {
             self.pop();
@@ -493,7 +514,7 @@ impl PathBuf {
         self.push(name);
     }
 
-    /// Replace the extension of the file name with `extension`, or take it away when
+    /// Replaces the extension of the file name with `extension`, or takes it away when
     /// `extension` is empty. `false` when there is no file name.
     pub fn set_extension(&mut self, extension: str) -> bool {
         let stem = match self.view.file_stem() {
@@ -537,7 +558,7 @@ impl Fmt for PathBuf {
 }
 
 impl PathBuf {
-    /// How `{:?}` shows the value; the compiler calls it.
+    /// Formats the value for `{:?}`. The compiler calls this method.
     fn fmt_debug(&self, out: &mut String) {
         fmt_str_debug(out, self.text.as_str());
     }
@@ -592,10 +613,10 @@ impl AsPath for PathBuf {
     }
 }
 
-/// What goes between the parts of a path this module puts together.
+/// The separator placed between components when this module joins paths.
 #[cfg(family = "unix")]
 pub const SEPARATOR: str = "/";
-/// What goes between the parts of a path this module puts together.
+/// The separator placed between components when this module joins paths.
 #[cfg(os = "windows")]
 pub const SEPARATOR: str = "\\";
 

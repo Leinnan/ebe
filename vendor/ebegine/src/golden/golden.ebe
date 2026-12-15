@@ -1,7 +1,19 @@
-//! Pictures kept beside a program's tests. A frame drawn now is compared with the picture
-//! of it that was kept when it was last looked at and found right, so that a change to a
-//! shader or to the order of a frame that moves what is on the screen is seen, where a
-//! test of a few texels would not see it.
+//! Golden image tests: compares a frame drawn now with a reference image stored beside the
+//! tests.
+//!
+//! A golden image is a reference image that someone checked and committed. Comparing whole
+//! frames with golden images catches changes that move what is on the screen, such as a
+//! change to a shader or to the order of render passes. A test of a few pixels would miss
+//! them.
+//!
+//! Start with these items:
+//!
+//! - [Golden]: a directory of golden images and the limits for a match. [Golden::new] uses
+//!   any directory, and [Golden::beside_tests] uses the `testdata` directory of the test's
+//!   package.
+//! - [Golden::check]: returns an error when an image does not match the golden image of
+//!   that name.
+//! - [difference]: returns the [Difference] between two images of the same size.
 //!
 //! ```ebe no_run
 //! # use ebegine::app::{App, AppDesc};
@@ -10,11 +22,25 @@
 //! golden.check("yard", &app.captured()?)?;
 //! ```
 //!
-//! GPUs round and filter each their own way, so two pictures are the same when they are
-//! near enough: the mean difference of their channels is small, and few pixels are far
-//! off ([Golden::mean], [Golden::share]). `ebe test --update`, or the environment variable
-//! `UPDATE_GOLDEN=1` for a program that is not a test, keeps what is drawn now instead of
-//! comparing it; look at the pictures before they are committed.
+//! GPUs round and filter values differently, so two images match when they are close
+//! enough. The mean difference of their channels must be small, and few pixels may differ
+//! by much ([Golden::mean], [Golden::share]). [difference] computes these numbers without a
+//! GPU:
+//!
+//! ```ebe
+//! use gfx_core::{Color, Image};
+//!
+//! let a = Image::filled(2, 2, Color::white());
+//! let mut b = Image::filled(2, 2, Color::white());
+//! b.set(0, 0, Color::black());
+//! let d = difference(&a, &b, 32).unwrap();
+//! d.share   // => 0.25
+//! d.worst   // => 255
+//! ```
+//!
+//! `ebe test --update`, or the environment variable `UPDATE_GOLDEN=1` for a program that is
+//! not a test, stores the current image instead of comparing it. Look at the new images
+//! before you commit them.
 
 use core::env;
 use core::fs;
@@ -67,23 +93,23 @@ pub fn difference(a: &Image, b: &Image, allowed: u8) -> Option<Difference> {
     Some(Difference { mean: sum as f32 / (pixels * 4) as f32, worst, share: off as f32 / pixels as f32 })
 }
 
-/// A directory of kept pictures, and how near a new one has to be.
+/// A directory of reference images, and how closely a new image has to match them.
 pub struct Golden {
-    /// Where the pictures are, each `name.png`.
+    /// The directory of the reference images, each `name.png`.
     pub dir: String,
-    /// The most the mean difference of a channel may be: 1.5 unless said.
+    /// The most the mean difference of a channel may be: 1.5 by default.
     pub mean: f32,
-    /// The difference of a channel past which a pixel counts as off: 32 unless said.
+    /// The difference of a channel past which a pixel counts as off: 32 by default.
     pub allowed: u8,
-    /// The most of the pixels that may be off, from 0 to 1: 0.01 unless said. Edges move
+    /// The most of the pixels that may be off, from 0 to 1: 0.01 by default. Edges move
     /// by a pixel between GPUs.
     pub share: f32,
-    /// Whether pictures are kept instead of compared: set by `UPDATE_GOLDEN`.
+    /// Whether images are saved as references instead of compared: set by `UPDATE_GOLDEN`.
     pub update: bool,
 }
 
 impl Golden {
-    /// The pictures kept in `dir`.
+    /// The reference images in `dir`.
     pub fn new(dir: str) -> Golden {
         let asked = match env::var("UPDATE_GOLDEN") {
             Some(value) => !value.is_empty() && value.as_str() != "0",
@@ -94,7 +120,7 @@ impl Golden {
         Golden { dir: String::from(dir), mean: 1.5, allowed: 32, share: 0.01, update }
     }
 
-    /// The pictures kept beside a test: in the directory `testdata` of the test's package,
+    /// The reference images beside a test: in the directory `testdata` of the test's package,
     /// where `Test::golden` keeps text. `ebe test --update` keeps what is drawn.
     pub fn beside_tests() -> Golden {
         match env::var("EBE_TEST_DIR") {
@@ -108,12 +134,12 @@ impl Golden {
         Golden { mean, share, ..self }
     }
 
-    /// The file of the picture called `name`.
+    /// The file of the reference image `name`.
     pub fn path(&self, name: str) -> String {
         format("{}/{}.png", self.dir, name)
     }
 
-    /// How far `image` is from the picture kept as `name`: an error when there is none, it
+    /// How far `image` is from the reference image `name`: an error when there is none, it
     /// cannot be read, or it is of another size.
     pub fn compare(&self, name: str, image: &Image) -> Result<Difference, String> {
         let path = self.path(name);
@@ -131,10 +157,10 @@ impl Golden {
         }
     }
 
-    /// Whether `image` is the picture kept as `name`, near enough. When it is not, what
-    /// was drawn is saved in the system's temporary directory and the error says where, to
-    /// be looked at beside the one kept. With `UPDATE_GOLDEN` set the image is kept as the
-    /// picture instead, and that is all.
+    /// Whether `image` matches the reference image `name` within the limits. When it is not, what
+    /// was drawn is saved in the system's temporary directory and the error names the file, to
+    /// compare with the reference. With `UPDATE_GOLDEN` set the image is saved as the reference
+    /// instead.
     pub fn check(&self, name: str, image: &Image) -> Result<(), String> {
         let path = self.path(name);
         if self.update {

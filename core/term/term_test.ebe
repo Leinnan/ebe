@@ -1,0 +1,122 @@
+// Tests of the parts of `core::term` that need no terminal: decoding keys, the width of
+// text, wrapping and padding, and the escape sequences of styles.
+
+/// The key the text decodes to and how many bytes it took, as `Key 3`.
+fn decoded(text: str) -> String {
+    let (key, used) = decode_key(text.bytes());
+    format("{} {}", key, used)
+}
+
+#[test]
+fn escape_sequences_are_keys() {
+    let cases = [
+        ("\x1b", "Esc 1"),
+        ("\x1b[A", "Up 3"),
+        ("\x1b[B", "Down 3"),
+        ("\x1b[C", "Right 3"),
+        ("\x1b[D", "Left 3"),
+        ("\x1b[H", "Home 3"),
+        ("\x1b[F", "End 3"),
+        ("\x1b[Z", "Shift+Tab 3"),
+        ("\x1b[1~", "Home 4"),
+        ("\x1b[2~", "Insert 4"),
+        ("\x1b[3~", "Delete 4"),
+        ("\x1b[4~", "End 4"),
+        ("\x1b[5~", "PageUp 4"),
+        ("\x1b[6~", "PageDown 4"),
+        ("\x1b[7~", "Home 4"),
+        ("\x1b[8~", "End 4"),
+        ("\x1b[11~", "F1 5"),
+        ("\x1b[15~", "F5 5"),
+        ("\x1b[17~", "F6 5"),
+        ("\x1b[24~", "F12 5"),
+        ("\x1bOP", "F1 3"),
+        ("\x1bOS", "F4 3"),
+        ("\x1bOA", "Up 3"),
+        ("\x1bOF", "End 3"),
+        // a modifier after `;` does not change the key
+        ("\x1b[1;5C", "Right 6"),
+        ("\x1b[3;2~", "Delete 6"),
+        // only the first key is taken
+        ("\x1b[Aabc", "Up 3"),
+        // sequences this does not know, or that are not whole yet
+        ("\x1b[99~", "Unknown 5"),
+        ("\x1b[x", "Unknown 3"),
+        ("\x1bOz", "Unknown 3"),
+        ("\x1b[", "Unknown 2"),
+        ("\x1b[1;", "Unknown 4"),
+        // Alt sends Esc before the key
+        ("\x1bx", "Alt+x 2"),
+        ("\x1bO", "Alt+O 2"),
+        ("\x1b\x1b", "Esc 1"),
+        ("\x1b\r", "Esc 1"),
+    ];
+    for (text, key) in cases {
+        assert_eq(decoded(text), key);
+    }
+}
+
+#[test]
+fn bytes_are_keys() {
+    assert_eq(decode_key("".bytes()), (Key::Unknown, 0));
+    assert_eq((decode_key("\r".bytes()), decode_key("\n".bytes())), ((Key::Enter, 1), (Key::Enter, 1)));
+    assert_eq(decode_key("\t".bytes()), (Key::Tab, 1));
+    assert_eq((decode_key([127u8].as_slice()), decode_key([8u8].as_slice())), ((Key::Backspace, 1), (Key::Backspace, 1)));
+    assert_eq(decode_key([0u8].as_slice()), (Key::Ctrl(' '), 1));
+    assert_eq((decode_key([3u8].as_slice()), decode_key([26u8].as_slice())), ((Key::Ctrl('c'), 1), (Key::Ctrl('z'), 1)));
+    assert_eq(decode_key([28u8].as_slice()), (Key::Ctrl('\\'), 1));
+    assert_eq(format("{} {}", Key::Ctrl('c'), Key::Ctrl(' ')), "Ctrl+C Ctrl+ ");
+    assert_eq(decode_key("ab".bytes()), (Key::Char('a'), 1));
+    // characters of two, three and four bytes
+    assert_eq(decode_key("éa".bytes()), (Key::Char('é'), 2));
+    assert_eq(decode_key("漢".bytes()), (Key::Char('漢'), 3));
+    assert_eq(decode_key("😀".bytes()), (Key::Char('😀'), 4));
+    // a character that has not arrived whole, and bytes that are no character
+    assert_eq(decode_key("漢".bytes()[0..2]), (Key::Unknown, 2));
+    assert_eq(decode_key([0x80u8, b'a'].as_slice()), (Key::Unknown, 1));
+    assert_eq(decode_key([0xC3u8, b'a'].as_slice()), (Key::Unknown, 1));
+}
+
+#[test]
+fn text_is_as_wide_as_its_characters() {
+    assert_eq((char_width('a'), char_width('é'), char_width('漢'), char_width('한'), char_width('😀'), char_width('Ａ')), (1, 1, 2, 2, 2, 2));
+    // control characters, combining marks and what has no width
+    let acute = core::char_from(0x301);
+    let zero_width_space = core::char_from(0x200B);
+    assert_eq((char_width('\t'), char_width('\x1b'), char_width(acute), char_width(zero_width_space)), (0, 0, 0, 0));
+    assert_eq((display_width(""), display_width("héllo"), display_width("日本語"), display_width("a日b")), (0, 5, 6, 4));
+    let mut combined = String::from("e");
+    combined.push_char(acute);
+    assert_eq((combined.len(), display_width(combined.as_str())), (3, 1));
+}
+
+#[test]
+fn text_is_wrapped_between_words_and_padded() {
+    let lines = |text: str, width: usize| format("{:?}", wrap(text, width));
+    assert_eq(lines("the quick brown fox", 10), "[\"the quick\", \"brown fox\"]");
+    assert_eq(lines("the quick brown fox", 9), "[\"the quick\", \"brown fox\"]");
+    assert_eq(lines("the quick brown fox", 8), "[\"the\", \"quick\", \"brown\", \"fox\"]");
+    assert_eq(lines("  spaced   out  ", 20), "[\"spaced out\"]");
+    // a word longer than a line is broken where the line is full
+    assert_eq(lines("abcdefghij", 4), "[\"abcd\", \"efgh\", \"ij\"]");
+    assert_eq(lines("hi abcdefgh", 4), "[\"hi\", \"abcd\", \"efgh\"]");
+    // wide characters count for two columns
+    assert_eq(lines("日本語日本", 4), "[\"日本\", \"語日\", \"本\"]");
+    assert_eq(lines("日本語", 3), "[\"日\", \"本\", \"語\"]");
+    // a newline always starts a line; no width is a width of one
+    assert_eq(lines("a\n\nb c", 5), "[\"a\", \"\", \"b c\"]");
+    assert_eq(lines("", 5), "[\"\"]");
+    assert_eq(lines("ab", 0), "[\"a\", \"b\"]");
+    assert_eq(format("[{}] [{}] [{}] [{}]", pad("ab", 5), pad("日本", 5), pad("abcdef", 3), pad("", 2)), "[ab   ] [日本 ] [abcdef] [  ]");
+}
+
+#[test]
+fn a_style_is_an_escape_sequence() {
+    assert_eq(Style::new().prefix(), "");
+    assert_eq(Style::new().bold().prefix(), "\x1b[1m");
+    assert_eq(Style::new().bold().dim().italic().underline().reverse().prefix(), "\x1b[1;2;3;4;7m");
+    assert_eq(Style::new().fg(Color::Red).bg(Color::BrightBlue).prefix(), "\x1b[31;104m");
+    assert_eq(Style::new().underline().fg(Color::Ansi256(208)).prefix(), "\x1b[4;38;5;208m");
+    assert_eq(Style::new().bg(Color::Rgb(1, 20, 255)).prefix(), "\x1b[48;2;1;20;255m");
+    assert_eq(format("{} {} {}", move_to(0, 0), move_to(4, 9), move_up(3)), "\x1b[1;1H \x1b[5;10H \x1b[3A");
+}

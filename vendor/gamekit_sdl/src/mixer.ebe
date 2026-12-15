@@ -1,6 +1,6 @@
-//! A mixer on SDL_mixer: buses with volumes, a pool of voices per sound, sounds placed in the
-//! world around a listener, looped sounds whose pitch and volume a game moves every frame (an
-//! engine), voices that pause and resume, and music that crossfades from one track to the next.
+//! A mixer on SDL_mixer. It has buses with volumes, a pool of voices per sound, and sounds
+//! placed in the world around a listener. Looped sounds can change pitch and volume every
+//! frame, as an engine does. Voices pause and resume, and music crossfades between tracks.
 
 use core::math3d::Vec3;
 use core::rand::Rng;
@@ -42,10 +42,10 @@ struct MusicTrack {
     seconds: f32,
 }
 
-/// Plays sounds on buses through pools of voices, places them around a [Listener], and
-/// crossfades music, on the default speakers. Open one with [Mixer::open], call `update` once
-/// a frame, and `unload` it when done. Each mixer is a device stream of its own: several
-/// (menus, a race) can play at once.
+/// A sound mixer for the default speakers. It plays sounds on buses through pools of voices,
+/// places them around a [Listener], and crossfades music. Open one with [Mixer::open], call
+/// `update` once per frame, and `unload` it when done. Each mixer uses a separate audio stream, so
+/// several can play at once, such as one for the menus and one for a race.
 pub struct Mixer {
     /// The volume of everything, from 0 to 1.
     pub master: f32,
@@ -64,8 +64,8 @@ pub struct Mixer {
 }
 
 impl Mixer {
-    /// A mixer on the default speakers with every volume at full; an error when SDL's audio
-    /// or SDL_mixer cannot start, or there is no device.
+    /// Opens a mixer on the default speakers with every volume at full. Returns an error when
+    /// SDL's audio or SDL_mixer cannot start, or when there is no audio device.
     pub fn open() -> Result<Mixer, String> {
         sdl3::init_subsystem(sdl3::INIT_AUDIO)?;
         if let Err(e) = sdl3_mixer::init() {
@@ -94,8 +94,8 @@ impl Mixer {
         })
     }
 
-    /// Decode the sound file in `bytes` (WAV, Ogg Vorbis, MP3, FLAC) onto `bus`, with `voices`
-    /// playings of it at once.
+    /// Decodes the sound file in `bytes` (WAV, Ogg Vorbis, MP3, FLAC) onto `bus`, with a pool of
+    /// `voices` voices, the number of copies that can play at once.
     pub fn load_bytes(&mut self, bytes: [u8], bus: Bus, voices: usize) -> Result<SoundId, String> {
         let audio = self.raw.load_bytes(bytes)?;
         let mut pool = Vec::new();
@@ -128,17 +128,17 @@ impl Mixer {
         Ok(Music { audio, bytes })
     }
 
-    /// Play a sound once, at full volume, in the middle.
+    /// Plays a sound once, at full volume, in the middle.
     pub fn play(&mut self, id: SoundId) -> VoiceId {
         self.play_with(id, Play::new())
     }
 
-    /// Play a sound once at `position` in the world.
+    /// Plays a sound once at `position` in the world.
     pub fn play_at(&mut self, id: SoundId, position: Vec3) -> VoiceId {
         self.play_with(id, Play::new().at(position))
     }
 
-    /// Play a sound as `play` says, on a free voice of its pool or else the oldest.
+    /// Plays a sound as `play` specifies, on a free voice of its pool or else the oldest.
     pub fn play_with(&mut self, id: SoundId, play: Play) -> VoiceId {
         self.plays += 1;
         let jitter = if play.pitch_jitter > 0.0 { self.rng.range_f32(-play.pitch_jitter, play.pitch_jitter) } else { 0.0 };
@@ -167,7 +167,8 @@ impl Mixer {
         voice
     }
 
-    /// Whether a playing has not ended or been stopped (a paused one still counts).
+    /// Returns whether a voice is still playing: its sound has not ended or been stopped. A paused
+    /// voice counts as playing.
     pub fn is_playing(&self, voice: VoiceId) -> bool {
         match self.voice(voice) {
             Some(v) => v.playing && (v.track.is_playing() || unchecked { sys::MIX_TrackPaused(v.track.raw()) }),
@@ -175,7 +176,7 @@ impl Mixer {
         }
     }
 
-    /// Stop a playing.
+    /// Stops a voice.
     pub fn stop(&mut self, voice: VoiceId) {
         if let Some(v) = self.voice_mut(voice) {
             v.playing = false;
@@ -183,7 +184,7 @@ impl Mixer {
         }
     }
 
-    /// Hold a playing where it is.
+    /// Pauses a voice at its current position.
     pub fn pause(&mut self, voice: VoiceId) {
         if let Some(v) = self.voice(voice) {
             if v.playing {
@@ -201,7 +202,7 @@ impl Mixer {
         }
     }
 
-    /// Change a playing's volume, as an engine's with its throttle.
+    /// Sets the volume of a voice, for example to follow an engine's throttle.
     pub fn set_volume(&mut self, voice: VoiceId, volume: f32) {
         if let Some(v) = self.voice_mut(voice) {
             v.volume = volume;
@@ -209,7 +210,7 @@ impl Mixer {
         self.apply(voice);
     }
 
-    /// Change a playing's pitch, as an engine's with its speed.
+    /// Sets the pitch of a voice, for example to follow an engine's speed.
     pub fn set_pitch(&mut self, voice: VoiceId, pitch: f32) {
         if let Some(v) = self.voice_mut(voice) {
             v.pitch = pitch;
@@ -217,7 +218,7 @@ impl Mixer {
         self.apply(voice);
     }
 
-    /// Move a playing in the world.
+    /// Sets the position of a voice in the world.
     pub fn set_position(&mut self, voice: VoiceId, position: Vec3) {
         if let Some(v) = self.voice_mut(voice) {
             v.position = Some(position);
@@ -225,12 +226,12 @@ impl Mixer {
         self.apply(voice);
     }
 
-    /// Set a bus's volume.
+    /// Sets a bus's volume.
     pub fn set_bus_volume(&mut self, bus: Bus, volume: f32) {
         self.buses[bus.index()] = volume.clamp(0.0, 1.0);
     }
 
-    /// Play `music` from its start, fading it in over `seconds` while what played before fades
+    /// Plays `music` from its start, fading it in over `seconds` while what played before fades
     /// out. The mixer frees each track once it has faded out.
     pub fn play_music(&mut self, music: Music, seconds: f32) {
         self.fade_out_music(seconds);
@@ -249,7 +250,7 @@ impl Mixer {
         self.update_music(0.0);
     }
 
-    /// Fade the music out over `seconds`.
+    /// Fades the music out over `seconds`.
     pub fn fade_out_music(&mut self, seconds: f32) {
         if let Some(old) = self.music.take() {
             let (out, _) = crossfade_gains(0.0, seconds);
@@ -257,8 +258,8 @@ impl Mixer {
         }
     }
 
-    /// Bring every playing up to date: forget playings that ended, follow the listener, apply
-    /// the volumes and step the music. Call once a frame.
+    /// Updates every voice: forgets voices that ended, follows the listener, applies the volumes
+    /// and advances the music. Call it once per frame.
     pub fn update(&mut self, dt: f32) {
         for s in 0..self.entries.len() {
             for k in 0..self.entries[s].voices.len() {
@@ -278,7 +279,7 @@ impl Mixer {
         self.update_music(dt);
     }
 
-    /// Stop and free every sound and track, and close the device stream.
+    /// Stops and frees every sound and track, and closes the device stream.
     pub fn unload(self) {
         let Mixer { raw, entries, music, leaving, .. } = self;
         for e in entries.iter() {
@@ -326,7 +327,7 @@ impl Mixer {
         }
     }
 
-    /// Set a voice's gain, frequency ratio and stereo gains from its own, its bus's and its
+    /// Sets a voice's gain, frequency ratio and stereo gains from its own, its bus's and its
     /// place.
     fn apply(&mut self, voice: VoiceId) {
         let listener = self.listener;

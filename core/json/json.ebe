@@ -1,69 +1,134 @@
-//! JSON for any type marked `#[reflect]`, written and read through its description.
+//! JSON reading and writing for any type marked `#[reflect]`, through the type's run-time
+//! description.
 //!
-//! A struct is an object and its fields are the members; a tuple, an array and a `Vec` are
-//! arrays; an `Option` is `null` or its value; a `Map` with text or integer keys is an
-//! object. An enum variant without fields is its name as a string, and one with fields is
-//! an object with the name as its only member: `{"Circle": 1.5}`,
-//! `{"Rect": {"w": 2.0, "h": 3.0}}`, `{"Pair": [1, 2]}`.
+//! - [to_string] writes a value as JSON text, and [from_str] reads one. [to_string_pretty]
+//!   writes indented text over several lines.
+//! - [read_into] updates an existing value field by field, and leaves unchanged what the text
+//!   does not mention. It checks the text to its end before it changes anything.
+//! - [write] and [read] do the same for a value whose type is known only at run time, by its
+//!   [core::reflect::TypeInfo].
+//! - [parse] reads text of unknown shape into a [Value]: `null`, a boolean, a number, a
+//!   string, an array or an object. `get`, `at` and `find` look inside it. A `Value` can also
+//!   be a field of a `#[reflect]` type, for a part of a message whose shape varies.
+//! - [Error] describes a failure, with the line and the column where reading stopped.
 //!
-//! Attributes say how a field or variant appears in the text, as `serde`'s do:
+//! ```
+//! use core::json;
+//!
+//! #[reflect]
+//! struct Window { title: String, width: u32, fullscreen: Option<bool> }
+//!
+//! let window = Window { title: String::from("Editor"), width: 1280, fullscreen: None };
+//! json::to_string(&window)?   // => "{\"title\":\"Editor\",\"width\":1280,\"fullscreen\":null}"
+//! let read: Window = json::from_str("{\"title\": \"Game\", \"width\": 640}")?;
+//! read.width        // => 640
+//! read.fullscreen   // => None
+//! ```
+//!
+//! ## How types map to JSON
+//!
+//! A struct is an object, and its fields are the members. A tuple, an array and a `Vec` are
+//! arrays. An `Option` is `null` or its value. A `Map` with text or integer keys is an object.
+//! An enum variant without fields is its name as a string. A variant with fields is an object
+//! with the name as its only member: `{"Circle": 1.5}`, `{"Rect": {"w": 2.0, "h": 3.0}}`,
+//! `{"Pair": [1, 2]}`.
+//!
+//! [to_string] writes compactly, without spaces or line breaks. Reading skips members that the
+//! type has no field for, and leaves a missing `Option` field `None`. Any other missing field
+//! without a default is an error. NaN, the infinities, pointers and functions cannot be
+//! written. A `str`, a slice or a reference cannot be read, because there is nothing for it to
+//! borrow from.
+//!
+//! ## Attributes
+//!
+//! Attributes on fields and variants set how they appear in the text, like the attributes of
+//! Rust's `serde`:
 //!
 //! * `#[json(rename = "other")]` on a field or a variant gives it another name.
-//! * `#[json(rename_all = "camelCase")]` on a struct renames its fields, on an enum its
-//!   variants, in any case [core::reflect::recase] knows (`snake_case`, `lowercase`,
-//!   `kebab-case`, `SCREAMING_SNAKE_CASE`, ..).
-//! * `#[json(alias = "old")]` on a field or a variant lets reading take another name too.
-//! * `#[json(skip)]` on a field leaves it out of the text; reading gives it its default.
-//! * `#[default]` on a field gives a missing field its type's `Default::default()`, and
-//!   `#[default(1.5)]` (or `#[default(Medium)]`, `#[default("text")]`) the value that RON
-//!   text is. On a struct it takes every missing field from the struct's own `Default`, as
+//! * `#[json(rename_all = "camelCase")]` on a struct renames its fields, and on an enum its
+//!   variants. It accepts any case that [core::reflect::recase] accepts (`snake_case`,
+//!   `lowercase`, `kebab-case`, `SCREAMING_SNAKE_CASE` and others).
+//! * `#[json(alias = "old")]` on a field or a variant lets reading accept another name too.
+//! * `#[json(skip)]` on a field leaves it out of the text, and reading sets it to its default.
+//! * `#[default]` on a field gives a missing field its type's `Default::default()`.
+//!   `#[default(1.5)]`, `#[default(Medium)]` or `#[default("text")]` sets it to the value of the
+//!   argument, read as RON (Rusty Object Notation) text.
+//! * `#[default]` on a struct takes every missing field from the struct's `Default`, as
 //!   `#[serde(default)]` on a struct does.
-//!
-//! [to_string] writes a value and [from_str] reads one; [write] and [read] do the same for
-//! a value known only by its [core::reflect::TypeInfo]. [read_into] changes a value that is
-//! already there, field by field, leaving what the text does not mention as it was. Text is
-//! written compactly, without spaces or line breaks. Reading skips members the type has no
-//! field for and leaves a missing `Option` field `None`; any other missing field without a
-//! default is an error. A failure is an [Error] that says where in the text reading stopped.
-//! NaN, the infinities, pointers and functions cannot be written, and a `str`, a slice or a
-//! reference cannot be read, having nothing to borrow from.
 
-use core::{char_from, fmt_float_json};
+use core::{char_from, fmt_float32_json, fmt_float_json};
 use core::reflect;
 use core::ron;
-use core::reflect::{Attr, Builder, Field, Kind, Mut, Ref, TypeInfo, Value, Variant, VariantKind};
+use core::schema;
+use core::schema::{SchemaInfo, TaggingKind};
+use core::reflect::{Attr, Builder, Field, Kind, Mut, Ref, TypeInfo, Variant, VariantKind};
 
 /// Why a value could not be written, or a text could not be read.
 pub struct Error {
-    /// What went wrong, in words.
+    /// A description of the failure, for a person to read.
     pub message: String,
     /// Where in the text reading stopped, in bytes. Zero for a value that cannot be written.
     pub offset: usize,
+    /// The line where reading stopped, from 1. Zero for a value that cannot be written.
+    pub line: usize,
+    /// The column where reading stopped, in characters from 1. Zero for a value that cannot
+    /// be written.
+    pub column: usize,
 }
 
 impl Fmt for Error {
     fn fmt(&self, out: &mut String) {
-        if self.offset == 0 {
+        if self.line == 0 {
             out.push_str(self.message.as_str());
         } else {
-            format_into(out, "{} at byte {}", self.message, self.offset);
+            format_into(out, "{} at line {}, column {}", self.message, self.line, self.column);
         }
     }
 }
 
 fn fail<T>(message: String, offset: usize) -> Result<T, Error> {
-    Err(Error { message, offset })
+    Err(Error { message, offset, line: 0, column: 0 })
+}
+
+/// `error` with the line and the column of its place in `text`, which it was read from.
+fn located(error: Error, text: [u8]) -> Error {
+    let mut error = error;
+    let end = if error.offset < text.len() { error.offset } else { text.len() };
+    let mut line = 1;
+    let mut column = 1;
+    let mut i = 0;
+    while i < end {
+        if text[i] == b'\n' {
+            line += 1;
+            column = 1;
+        } else if text[i] & 0xC0 != 0x80 {
+            // the first byte of a character; the bytes that follow it are not counted
+            column += 1;
+        }
+        i += 1;
+    }
+    error.line = line;
+    error.column = column;
+    error
+}
+
+/// A failure to read `text`, with its line and column.
+fn placed<T>(result: Result<T, Error>, text: str) -> Result<T, Error> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(e) => Err(located(e, text.bytes())),
+    }
 }
 
 /// A failure of the reflection library as a failure to read at `offset`.
 fn built<T>(result: Result<T, reflect::Error>, offset: usize) -> Result<T, Error> {
     match result {
         Ok(value) => Ok(value),
-        Err(e) => Err(Error { message: e.message(), offset }),
+        Err(e) => Err(Error { message: e.message(), offset, line: 0, column: 0 }),
     }
 }
 
-/// The value of `key` in a `#[json(..)]` attribute; `Some("")` for a flag such as `skip`.
+/// The value of `key` in a `#[json(..)]` or bare schema attribute (such as `#[rename("x")]`).
 fn json_arg(attrs: [Attr], key: str) -> Option<str> {
     for attr in attrs {
         if attr.name == "json" {
@@ -71,6 +136,15 @@ fn json_arg(attrs: [Attr], key: str) -> Option<str> {
                 Some(value) => return Some(value),
                 None => {}
             }
+        } else if attr.name == key {
+            if !attr.args.is_empty() {
+                let a = attr.args[0];
+                if !a.value.is_empty() {
+                    return Some(a.value);
+                }
+                return Some(a.key);
+            }
+            return Some("");
         }
     }
     None
@@ -78,6 +152,24 @@ fn json_arg(attrs: [Attr], key: str) -> Option<str> {
 
 fn json_flag(attrs: [Attr], key: str) -> bool {
     json_arg(attrs, key).is_some()
+}
+
+fn is_nullable_info(info: &TypeInfo) -> bool {
+    info.path.starts_with("core::schema::Nullable<") || info.name.starts_with("Nullable<")
+}
+
+fn is_patch_info(info: &TypeInfo) -> bool {
+    info.path.starts_with("core::schema::Patch<") || info.name.starts_with("Patch<")
+}
+
+fn is_patch_absent(val: Ref) -> bool {
+    if val.kind() != Kind::Enum || !is_patch_info(val.info()) {
+        return false;
+    }
+    match val.variant() {
+        Some(v) => v.name == "Absent",
+        None => false,
+    }
 }
 
 /// The case a type's `rename_all` asks for the names of its fields (a struct) or of its
@@ -117,8 +209,8 @@ fn is_named(name: str, attrs: [Attr], case: Option<str>, text: str) -> bool {
     false
 }
 
-/// The case the fields of a struct are renamed into; the fields of a variant keep theirs, as
-/// `serde`'s `rename_all` on an enum renames only the variants.
+/// Returns the case that the fields of a struct are renamed to. The fields of an enum variant keep
+/// their names, because `rename_all` on an enum renames only the variants, as in `serde`.
 fn fields_case(info: &TypeInfo) -> Option<str> {
     match info.kind {
         Kind::Struct => names_case(info),
@@ -145,6 +237,109 @@ pub fn to_string<T>(value: &T) -> Result<String, Error> {
     let mut out = String::new();
     write(reflect::of(value), &mut out)?;
     Ok(out)
+}
+
+/// Returns the value as JSON text over several lines, with each level indented by four
+/// spaces.
+///
+/// ```
+/// use core::json;
+///
+/// #[reflect]
+/// struct Window { title: String, size: (i32, i32), tags: Vec<String> }
+///
+/// let window = Window { title: String::from("Notes"), size: (800, 600), tags: Vec::new() };
+/// println("{}", json::to_string_pretty(&window).unwrap());
+/// // Output:
+/// // {
+/// //     "title": "Notes",
+/// //     "size": [
+/// //         800,
+/// //         600
+/// //     ],
+/// //     "tags": []
+/// // }
+/// ```
+pub fn to_string_pretty<T>(value: &T) -> Result<String, Error> {
+    let mut out = String::new();
+    write_pretty(reflect::of(value), &mut out)?;
+    Ok(out)
+}
+
+/// Appends the value as JSON text over several lines, as [to_string_pretty] writes it. An
+/// error leaves the original text unchanged.
+pub fn write_pretty(value: Ref, out: &mut String) -> Result<(), Error> {
+    let mut compact = String::new();
+    write(value, &mut compact)?;
+    lay_out(compact.as_str(), out);
+    Ok(())
+}
+
+/// Lays compact JSON text out over lines: a member or an element a line, a level deeper
+/// for each object and array, and empty ones as `{}` and `[]`.
+fn lay_out(compact: str, out: &mut String) {
+    let bytes = compact.bytes();
+    let mut level = 0;
+    let mut in_string = false;
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 1;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        let opens = b == b'{' || b == b'[';
+        let closes = b == b'}' || b == b']';
+        if !opens && !closes && b != b',' && b != b':' {
+            i += 1;
+            continue;
+        }
+        out.push_str(compact.slice(start, i));
+        start = i + 1;
+        if opens {
+            out.push_byte(b);
+            if i + 1 < bytes.len() && (bytes[i + 1] == b'}' || bytes[i + 1] == b']') {
+                // nothing in it: closed on the same line
+                out.push_byte(bytes[i + 1]);
+                i += 1;
+                start = i + 1;
+            } else {
+                level += 1;
+                new_line(out, level);
+            }
+        } else if closes {
+            level -= 1;
+            new_line(out, level);
+            out.push_byte(b);
+        } else if b == b',' {
+            out.push_byte(b',');
+            new_line(out, level);
+        } else {
+            out.push_str(": ");
+        }
+        i += 1;
+    }
+    out.push_str(compact.slice(start, bytes.len()));
+}
+
+fn new_line(out: &mut String, level: usize) {
+    out.push_byte(b'\n');
+    let mut i = 0;
+    while i < level {
+        out.push_str("    ");
+        i += 1;
+    }
 }
 
 fn write_string(text: str, out: &mut String) {
@@ -195,7 +390,12 @@ fn write_members(value: Ref, out: &mut String, depth: usize) -> Result<(), Error
     let mut first = true;
     let mut i = 0;
     while i < fields.len() {
-        if json_flag(fields[i].attrs, "skip") {
+        if json_flag(fields[i].attrs, "skip") || json_flag(fields[i].attrs, "write_only") {
+            i += 1;
+            continue;
+        }
+        let fval = value.field_at(i);
+        if is_patch_absent(fval) {
             i += 1;
             continue;
         }
@@ -205,7 +405,7 @@ fn write_members(value: Ref, out: &mut String, depth: usize) -> Result<(), Error
         first = false;
         write_string(json_name(fields[i].name, fields[i].attrs, case).as_str(), out);
         out.push_byte(b':');
-        write_value(value.field_at(i), out, depth)?;
+        write_value(fval, out, depth)?;
         i += 1;
     }
     out.push_byte(b'}');
@@ -227,8 +427,7 @@ fn write_parts(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> 
     Ok(())
 }
 
-/// What a key of a map is in the text: itself when it is text, its digits when it is an
-/// integer.
+/// The text of a map key: the key itself when it is text, its digits when it is an integer.
 fn key_text(key: Ref) -> Result<String, Error> {
     match key.kind() {
         Kind::Str | Kind::String => Ok(String::from(key.as_str().unwrap())),
@@ -238,7 +437,7 @@ fn key_text(key: Ref) -> Result<String, Error> {
     }
 }
 
-/// Append the value as JSON text. An error leaves the original text intact.
+/// Appends the value as JSON text. An error leaves the original text intact.
 pub fn write(value: Ref, out: &mut String) -> Result<(), Error> {
     let start = out.len();
     let result = write_value(value, out, 1);
@@ -253,11 +452,22 @@ fn write_value(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> 
         return fail(String::from("the value is nested too deeply"), 0);
     }
     let next = depth + 1;
+    if let Some(any) = value.downcast::<Value>() {
+        return write_any(any, out, depth);
+    }
     match value.kind() {
         Kind::Bool => out.push_str(if value.as_bool().unwrap() { "true" } else { "false" }),
         Kind::Int => format_into(out, "{}", value.as_i64().unwrap()),
         Kind::Uint => format_into(out, "{}", value.as_u64().unwrap()),
-        Kind::Float => write_float(value.as_f64().unwrap(), out)?,
+        Kind::Float => {
+            let number = value.as_f64().unwrap();
+            if value.info().size == 4 && number == number && number - number == 0.0 {
+                // the digits of the `f32`, not those of the `f64` it widens to
+                fmt_float32_json(out, number as f32);
+            } else {
+                write_float(number, out)?;
+            }
+        }
         Kind::Char => {
             let mut text = String::new();
             text.push_char(value.as_char().unwrap());
@@ -268,28 +478,37 @@ fn write_value(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> 
         Kind::Struct => write_members(value, out, next)?,
         Kind::Tuple => write_parts(value, out, next)?,
         Kind::Enum => {
-            let variant = value.variant().unwrap();
-            let named = json_name(variant.name, variant.attrs, names_case(value.info()));
-            let name = named.as_str();
-            match variant.kind {
-                VariantKind::Unit => write_string(name, out),
-                VariantKind::Tuple => {
-                    out.push_byte(b'{');
-                    write_string(name, out);
-                    out.push_byte(b':');
-                    if variant.fields.len() == 1 {
-                        write_value(value.field_at(0), out, next)?;
-                    } else {
-                        write_parts(value, out, next)?;
-                    }
-                    out.push_byte(b'}');
+            if is_nullable_info(value.info()) || is_patch_info(value.info()) {
+                let variant = value.variant().unwrap();
+                if variant.name == "Value" {
+                    write_value(value.field_at(0), out, next)?;
+                } else {
+                    out.push_str("null");
                 }
-                VariantKind::Record => {
-                    out.push_byte(b'{');
-                    write_string(name, out);
-                    out.push_byte(b':');
-                    write_members(value, out, next)?;
-                    out.push_byte(b'}');
+            } else {
+                let variant = value.variant().unwrap();
+                let named = json_name(variant.name, variant.attrs, names_case(value.info()));
+                let name = named.as_str();
+                match variant.kind {
+                    VariantKind::Unit => write_string(name, out),
+                    VariantKind::Tuple => {
+                        out.push_byte(b'{');
+                        write_string(name, out);
+                        out.push_byte(b':');
+                        if variant.fields.len() == 1 {
+                            write_value(value.field_at(0), out, next)?;
+                        } else {
+                            write_parts(value, out, next)?;
+                        }
+                        out.push_byte(b'}');
+                    }
+                    VariantKind::Record => {
+                        out.push_byte(b'{');
+                        write_string(name, out);
+                        out.push_byte(b':');
+                        write_members(value, out, next)?;
+                        out.push_byte(b'}');
+                    }
                 }
             }
         }
@@ -299,13 +518,13 @@ fn write_value(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> 
         },
         Kind::List | Kind::Array | Kind::Slice => {
             out.push_byte(b'[');
-            let mut i = 0;
-            while i < value.len() {
-                if i > 0 {
+            let mut first = true;
+            for item in value.elements() {
+                if !first {
                     out.push_byte(b',');
                 }
-                write_value(value.at(i), out, next)?;
-                i += 1;
+                first = false;
+                write_value(item, out, next)?;
             }
             out.push_byte(b']');
         }
@@ -331,7 +550,7 @@ fn write_value(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> 
             }
             out.push_byte(b'}');
         }
-        Kind::Ref => write_value(value.deref(), out, next)?,
+        Kind::Ref | Kind::Box => write_value(value.deref(), out, next)?,
         Kind::Pointer | Kind::Opaque => {
             return fail(format("a `{}` cannot be written as JSON", value.info().name), 0);
         }
@@ -387,7 +606,7 @@ impl Parser {
         }
     }
 
-    /// Skip blanks, then take `byte` if it is next.
+    /// Skips blanks, then takes `byte` if it is next.
     fn eat(&mut self, byte: u8) -> bool {
         self.skip_space();
         if self.peek() == byte && self.pos < self.bytes.len() {
@@ -406,7 +625,7 @@ impl Parser {
         }
     }
 
-    /// Skip blanks, then take `word` if it is next.
+    /// Skips blanks, then takes `word` if it is next.
     fn word(&mut self, word: str) -> bool {
         self.skip_space();
         let letters = word.bytes();
@@ -506,7 +725,7 @@ impl Parser {
         }
     }
 
-    /// A number as it is written. `whole` says whether it has neither fraction nor exponent.
+    /// A number as it is written. `whole` is `true` when it has neither fraction nor exponent.
     fn number(&mut self) -> Result<(str, bool), Error> {
         self.skip_space();
         let start = self.pos;
@@ -560,7 +779,7 @@ impl Parser {
         Ok(())
     }
 
-    /// Read past a value nobody asked for: the member of an object that the type has no
+    /// Reads past a value nobody asked for: the member of an object that the type has no
     /// field for.
     fn skip_value(&mut self) -> Result<(), Error> {
         self.enter()?;
@@ -601,14 +820,15 @@ impl Parser {
         Ok(())
     }
 
-    /// The members of an object, each into the field of `builder` that has its name. `owner`
-    /// is the struct, or the enum of a variant, the fields belong to; `name` names it in
-    /// messages. Members the type has no field for are skipped; fields the text does not
-    /// mention are filled by [Parser::fill_missing].
+    /// Parses the members of an object into the fields of `builder` with the same names. `owner` is
+    /// the type that the fields belong to: the struct, or the enum of a variant. Error messages
+    /// refer to it as `name`. Members without a matching field are skipped. [Parser::fill_missing]
+    /// fills the fields that the text does not contain.
     fn members(&mut self, builder: &mut Builder, owner: &TypeInfo, name: str) -> Result<(), Error> {
         let at = self.pos;
         self.expect(b'{', "`{`")?;
         let case = fields_case(owner);
+        let strict = json_flag(owner.attrs, "strict") || json_flag(owner.attrs, "deny_unknown_fields");
         if !self.eat(b'}') {
             loop {
                 let key_at = self.pos;
@@ -619,6 +839,8 @@ impl Parser {
                 if found < fields.len() {
                     let value = self.value(fields[found].ty)?;
                     built(builder.set(found, value), key_at)?;
+                } else if strict {
+                    return fail(format("unknown field `{}` on strict type `{}`", key, name), key_at);
                 } else {
                     self.skip_value()?;
                 }
@@ -632,7 +854,7 @@ impl Parser {
     }
 
     /// The value a missing field gets from its `#[default]`, if it has one.
-    fn field_default(&self, field: Field, at: usize) -> Result<Option<Value>, Error> {
+    fn field_default(&self, field: Field, at: usize) -> Result<Option<reflect::Value>, Error> {
         let attr = match field.attr("default") {
             Some(attr) => attr,
             None => return Ok(None),
@@ -642,7 +864,7 @@ impl Parser {
                 let why = format("`{}` does not implement `Default`", field.ty.name);
                 return fail(format("field `{}` is `#[default]`, but {}", field.name, why), at);
             }
-            return Ok(Some(built(Value::default_of(field.ty), at)?));
+            return Ok(Some(built(reflect::Value::default_of(field.ty), at)?));
         }
         // `#[default(1.5)]` and `#[default(Medium)]` keep the text after the name, a
         // `#[default("text")]` the text inside the quotes; RON reads them, as it does for
@@ -650,7 +872,7 @@ impl Parser {
         let arg = attr.args[0];
         let text = if arg.value.is_empty() { arg.key } else { arg.value };
         match field.ty.kind {
-            Kind::String => return Ok(Some(Value::of(String::from(text)))),
+            Kind::String => return Ok(Some(reflect::Value::of(String::from(text)))),
             _ => {}
         }
         match ron::read(text, field.ty) {
@@ -659,7 +881,7 @@ impl Parser {
         }
     }
 
-    /// Give the fields the text left out what their attributes or their type say: their
+    /// Gives the fields the text left out what their attributes or their type specify: their
     /// `#[default]`, the field of `T::default()` for a struct marked `#[default]`, the default
     /// of a `skip` field's type, or `None`. Any other missing field is an error.
     fn fill_missing(&self, builder: &mut Builder, owner: &TypeInfo, name: str, at: usize) -> Result<(), Error> {
@@ -668,7 +890,7 @@ impl Parser {
             Kind::Struct => owner.attr("default").is_some(),
             _ => false,
         };
-        let mut whole: Option<Value> = None;
+        let mut whole: Option<reflect::Value> = None;
         let mut i = 0;
         while i < fields.len() {
             if builder.is_set(i) {
@@ -685,7 +907,7 @@ impl Parser {
                                 let why = format("`{}` does not implement `Default`", owner.name);
                                 return fail(format("`{}` is `#[default]`, but {}", owner.name, why), at);
                             }
-                            whole = Some(built(Value::default_of(owner), at)?);
+                            whole = Some(built(reflect::Value::default_of(owner), at)?);
                         }
                         let copy = match &whole {
                             Some(made) => made.as_ref().field_at(i).to_value(),
@@ -699,10 +921,14 @@ impl Parser {
                             }
                         }
                     } else if json_flag(field.attrs, "skip") && field.ty.has_default() {
-                        built(Value::default_of(field.ty), at)?
+                        built(reflect::Value::default_of(field.ty), at)?
                     } else {
                         match field.ty.kind {
-                            Kind::Option => built(Value::none(field.ty), at)?,
+                            Kind::Option => built(reflect::Value::none(field.ty), at)?,
+                            Kind::Enum if is_patch_info(field.ty) => {
+                                let pb = built(Builder::variant(field.ty, "Absent"), at)?;
+                                built(pb.finish(), at)?
+                            }
                             _ => {
                                 let shown = json_name(field.name, field.attrs, fields_case(owner));
                                 return fail(format("missing field `{}` of `{}`", shown, name), at);
@@ -733,9 +959,19 @@ impl Parser {
         self.expect(b']', "`]`: the array is too long")
     }
 
-    fn variant(&mut self, info: &TypeInfo) -> Result<Value, Error> {
+    fn variant(&mut self, info: &TypeInfo) -> Result<reflect::Value, Error> {
         self.skip_space();
         let at = self.pos;
+        if is_nullable_info(info) || is_patch_info(info) {
+            if self.word("null") {
+                let b = built(Builder::variant(info, "Null"), at)?;
+                return built(b.finish(), at);
+            }
+            let inner = self.value(info.args[0])?;
+            let mut b = built(Builder::variant(info, "Value"), at)?;
+            built(b.set(0, inner), at)?;
+            return built(b.finish(), at);
+        }
         let bare = self.peek() == b'"';
         if !bare {
             self.expect(b'{', "the name of a variant, or an object with one")?;
@@ -778,16 +1014,19 @@ impl Parser {
         built(builder.finish(), at)
     }
 
-    fn value(&mut self, info: &TypeInfo) -> Result<Value, Error> {
+    fn value(&mut self, info: &TypeInfo) -> Result<reflect::Value, Error> {
+        if info.is(type_info::<Value>()) {
+            return Ok(reflect::Value::of(self.any()?));
+        }
         self.enter()?;
         self.skip_space();
         let at = self.pos;
         let value = match info.kind {
             Kind::Bool => {
                 if self.word("true") {
-                    built(Value::from_bool(info, true), at)?
+                    built(reflect::Value::from_bool(info, true), at)?
                 } else if self.word("false") {
-                    built(Value::from_bool(info, false), at)?
+                    built(reflect::Value::from_bool(info, false), at)?
                 } else {
                     return self.fail(String::from("expected `true` or `false`"));
                 }
@@ -796,7 +1035,7 @@ impl Parser {
                 let (text, whole) = self.number()?;
                 let number = if whole { text.parse_int().ok() } else { None };
                 match number {
-                    Some(n) => built(Value::from_i64(info, n), at)?,
+                    Some(n) => built(reflect::Value::from_i64(info, n), at)?,
                     None => {
                         self.pos = at;
                         return self.fail(format("`{}` is not a whole number that fits in a `{}`", text, info.name));
@@ -807,7 +1046,7 @@ impl Parser {
                 let (text, whole) = self.number()?;
                 let number = if whole { text.parse_uint().ok() } else { None };
                 match number {
-                    Some(n) => built(Value::from_u64(info, n), at)?,
+                    Some(n) => built(reflect::Value::from_u64(info, n), at)?,
                     None => {
                         self.pos = at;
                         return self.fail(format("`{}` is not a whole number that fits in a `{}`", text, info.name));
@@ -823,7 +1062,7 @@ impl Parser {
                         if stored < -limit || stored > limit {
                             return fail(format("the number does not fit in a `{}`", info.name), at);
                         }
-                        built(Value::from_f64(info, stored), at)?
+                        built(reflect::Value::from_f64(info, stored), at)?
                     }
                     Err(_) => {
                         self.pos = at;
@@ -838,17 +1077,17 @@ impl Parser {
                     self.pos = at;
                     return self.fail(String::from("expected a string of one character"));
                 }
-                built(Value::from_char(info, chars[0]), at)?
+                built(reflect::Value::from_char(info, chars[0]), at)?
             }
             Kind::String => {
                 let text = self.string()?;
-                Value::of(text)
+                reflect::Value::of(text)
             }
             Kind::Unit => {
                 if !self.word("null") {
                     return self.fail(String::from("expected `null`"));
                 }
-                built(Value::unit(info), at)?
+                built(reflect::Value::unit(info), at)?
             }
             Kind::Struct => {
                 let mut builder = built(Builder::new(info), at)?;
@@ -863,14 +1102,14 @@ impl Parser {
             Kind::Enum => self.variant(info)?,
             Kind::Option => {
                 if self.word("null") {
-                    built(Value::none(info), at)?
+                    built(reflect::Value::none(info), at)?
                 } else {
                     let inner = self.value(info.args[0])?;
-                    built(Value::some(info, inner), at)?
+                    built(reflect::Value::some(info, inner), at)?
                 }
             }
             Kind::List => {
-                let mut list = built(Value::list(info), at)?;
+                let mut list = built(reflect::Value::list(info), at)?;
                 self.expect(b'[', "`[`")?;
                 if !self.eat(b']') {
                     loop {
@@ -885,7 +1124,7 @@ impl Parser {
                 list
             }
             Kind::Map => {
-                let mut map = built(Value::map(info), at)?;
+                let mut map = built(reflect::Value::map(info), at)?;
                 self.expect(b'{', "`{`")?;
                 if !self.eat(b'}') {
                     loop {
@@ -894,13 +1133,13 @@ impl Parser {
                         let name = self.string()?;
                         let key_info = info.args[0];
                         let key = match key_info.kind {
-                            Kind::String => Value::of(name),
+                            Kind::String => reflect::Value::of(name),
                             Kind::Int => match name.as_str().parse_int() {
-                                Ok(n) => built(Value::from_i64(key_info, n), key_at)?,
+                                Ok(n) => built(reflect::Value::from_i64(key_info, n), key_at)?,
                                 Err(_) => return fail(format("the key `{}` is not a `{}`", name, key_info.name), key_at),
                             },
                             Kind::Uint => match name.as_str().parse_uint() {
-                                Ok(n) => built(Value::from_u64(key_info, n), key_at)?,
+                                Ok(n) => built(reflect::Value::from_u64(key_info, n), key_at)?,
                                 Err(_) => return fail(format("the key `{}` is not a `{}`", name, key_info.name), key_at),
                             },
                             _ => return fail(format("a `{}` cannot be read from the key of a JSON object", key_info.name), key_at),
@@ -916,6 +1155,10 @@ impl Parser {
                 }
                 map
             }
+            Kind::Box => {
+                let inner = self.value(info.args[0])?;
+                built(reflect::Value::boxed(info, inner), at)?
+            }
             Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
                 let why = "it borrows from, or points at, something else";
                 return self.fail(format("a `{}` cannot be read from JSON: {}", info.name, why));
@@ -926,25 +1169,24 @@ impl Parser {
     }
 }
 
-/// Read a value of the described type from JSON text.
-pub fn read(text: str, info: &TypeInfo) -> Result<Value, Error> {
+/// Reads a value of the described type from JSON text.
+pub fn read(text: str, info: &TypeInfo) -> Result<reflect::Value, Error> {
     let mut parser = Parser { bytes: text.bytes(), pos: 0, depth: 0 };
-    let value = parser.value(info)?;
-    parser.skip_space();
-    if parser.pos < parser.bytes.len() {
-        return parser.fail(String::from("unexpected text after the value"));
-    }
-    Ok(value)
+    placed(parser.whole(info), text)
 }
 
-/// Read JSON text into a value that is already there, changing only what the text mentions.
+/// Reads JSON text into an existing value, and changes only what the text mentions.
 ///
-/// The members of an object go into the fields of the same names, into a struct field by
-/// field, so a field the text leaves out keeps what it holds and a member the value has no
-/// field for is skipped. Anything else is read whole and replaces what was there. A member
-/// whose value does not fit its field (its type changed, say) leaves the field as it was;
-/// what is returned says which, as `field: why` (`config.width: expected a number at byte
-/// 40`). Text that is not JSON, or does not fit the value at all, is an error.
+/// The members of an object are stored in the fields of the same names, and a struct inside
+/// a struct is updated field by field. Fields that the text leaves out keep their values,
+/// and members without a field are skipped. Any other value is read whole and replaces the
+/// old one.
+///
+/// A member whose value does not fit its field leaves the field unchanged. The returned
+/// list names each such field with the reason, as in
+/// `config.width: expected a number at line 3, column 14`. Text that is not JSON, or that
+/// does not fit the value at all, is an error and leaves the value unchanged, because the
+/// text is checked to its end before anything changes.
 ///
 /// ```
 /// use core::json;
@@ -959,18 +1201,40 @@ pub fn read(text: str, info: &TypeInfo) -> Result<Value, Error> {
 /// assert(skipped.len() == 1);
 /// ```
 pub fn read_into(text: str, target: Mut) -> Result<Vec<String>, Error> {
+    // the whole text first, so that text cut short does not leave half of it applied
+    let mut check = Parser { bytes: text.bytes(), pos: 0, depth: 0 };
+    placed(check.skip_value(), text)?;
+    placed(check.end(), text)?;
     let mut parser = Parser { bytes: text.bytes(), pos: 0, depth: 0 };
     let mut skipped = Vec::new();
-    parser.into(target, "", &mut skipped)?;
-    parser.skip_space();
-    if parser.pos < parser.bytes.len() {
-        return parser.fail(String::from("unexpected text after the value"));
-    }
+    placed(parser.whole_into(target, &mut skipped), text)?;
     Ok(skipped)
 }
 
 impl Parser {
-    /// Read the next value into `target`: an object into a struct member by member, anything
+    /// The one value the text is, of the described type.
+    fn whole(&mut self, info: &TypeInfo) -> Result<reflect::Value, Error> {
+        let value = self.value(info)?;
+        self.end()?;
+        Ok(value)
+    }
+
+    /// The one value the text is, read into `target`.
+    fn whole_into(&mut self, target: Mut, skipped: &mut Vec<String>) -> Result<(), Error> {
+        self.into(target, "", skipped)?;
+        self.end()
+    }
+
+    /// Nothing but blanks may follow the value.
+    fn end(&mut self) -> Result<(), Error> {
+        self.skip_space();
+        if self.pos < self.bytes.len() {
+            return self.fail(String::from("unexpected text after the value"));
+        }
+        Ok(())
+    }
+
+    /// Reads the next value into `target`: an object into a struct member by member, anything
     /// else whole. `path` names `target` in what is skipped.
     fn into(&mut self, target: Mut, path: str, skipped: &mut Vec<String>) -> Result<(), Error> {
         self.skip_space();
@@ -999,7 +1263,7 @@ impl Parser {
                         Ok(_) => {}
                         Err(e) => {
                             // the field keeps what it held; the text goes on after the member
-                            skipped.push(format("{}: {}", inner, e));
+                            skipped.push(format("{}: {}", inner, located(e, self.bytes)));
                             self.pos = start;
                             self.depth = depth;
                             self.skip_value()?;
@@ -1019,10 +1283,784 @@ impl Parser {
     }
 }
 
-/// Read a `T` from JSON text.
+/// Reads a `T` from JSON text.
 pub fn from_str<T>(text: str) -> Result<T, Error> {
     match read(text, type_info::<T>())?.take::<T>() {
         Ok(value) => Ok(value),
         Err(other) => fail(format("read a `{}` where a different type was asked for", other.info().name), 0),
+    }
+}
+
+// --- text of any shape --------------------------------------------------------------------------
+
+/// A JSON value of any shape. [parse] returns one, for text that no type describes.
+///
+/// ```
+/// use core::json;
+///
+/// let reply = json::parse("{\"id\": 7, \"result\": {\"items\": [\"a\", \"b\"]}, \"error\": null}").unwrap();
+/// assert(reply.get("id").and_then(|id| id.as_i64()) == Some(7));
+/// assert(reply.find("result.items[1]").and_then(|item| item.as_str()) == Some("b"));
+/// assert(reply.get("error").unwrap().is_null());
+/// assert(reply.get("missing").is_none());
+/// ```
+///
+/// A `Value` can be a field of a `#[reflect]` type, for a part of a message whose shape
+/// varies. [from_str] stores that part of the text in the field, and [to_string] writes it
+/// back. [to_string] and [to_string_pretty] also write a `Value` by itself, and `{}` prints
+/// it as compact JSON. Two values are equal when their contents are equal, with the members
+/// in the same order.
+#[reflect]
+pub enum Value {
+    /// `null`.
+    Null,
+    /// `true` or `false`.
+    Bool(bool),
+    /// A whole number that fits an `i64`, written without a fraction or an exponent.
+    Int(i64),
+    /// Any other number.
+    Number(f64),
+    /// A string.
+    String(String),
+    /// An array.
+    Array(Vec<Value>),
+    /// An object, with its members in the order they are written.
+    Object(Vec<(String, Value)>),
+}
+
+impl Value {
+    /// The kind of the value, for messages: "a number", "an object".
+    pub fn type_name(&self) -> str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "a boolean",
+            Value::Int(_) => "a number",
+            Value::Number(_) => "a number",
+            Value::String(_) => "a string",
+            Value::Array(_) => "an array",
+            Value::Object(_) => "an object",
+        }
+    }
+
+    /// Returns whether the value is `null`.
+    pub fn is_null(&self) -> bool {
+        match self {
+            Value::Null => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the value as a boolean, or `None` for another kind of value.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Returns the value as a whole number, also when it is written with a fraction of
+    /// zero, such as `3.0`. Returns `None` for another kind of value.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            Value::Number(n) => {
+                let whole = *n as i64;
+                if whole as f64 == *n && *n > -9.3e18 && *n < 9.3e18 { Some(whole) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the value as a number, or `None` for another kind of value.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(n) => Some(*n as f64),
+            Value::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Returns the text of a string, or `None` for another kind of value.
+    pub fn as_str(&self) -> Option<str> {
+        match self {
+            Value::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the elements of an array, or `None` for another kind of value.
+    pub fn as_array(&self) -> Option<[Value]> {
+        match self {
+            Value::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the members of an object in the order they are written, or `None` for
+    /// another kind of value.
+    pub fn as_object(&self) -> Option<[(String, Value)]> {
+        match self {
+            Value::Object(members) => Some(members.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the number of elements of an array or members of an object, and 0 for any
+    /// other value.
+    pub fn len(&self) -> usize {
+        match self {
+            Value::Array(items) => items.len(),
+            Value::Object(members) => members.len(),
+            _ => 0,
+        }
+    }
+
+    /// Returns the member `key` of an object, or `None`. When the text has the member more
+    /// than once, it returns the last one.
+    pub fn get(&self, key: str) -> Option<&Value> {
+        match self {
+            Value::Object(members) => {
+                let mut i = members.len();
+                while i > 0 {
+                    i -= 1;
+                    if members[i]._0.as_str() == key {
+                        return Some(&members[i]._1);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the element `index` of an array, or `None`.
+    pub fn at(&self, index: usize) -> Option<&Value> {
+        match self {
+            Value::Array(items) => {
+                if index < items.len() { Some(&items[index]) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the value at a path of member names and element numbers, such as
+    /// `"result.items[1].name"`, or `None` when a step does not exist. Use `get` for a
+    /// member whose name contains a `.` or a `[`.
+    pub fn find(&self, path: str) -> Option<&Value> {
+        let bytes = path.bytes();
+        let mut here = self;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'.' {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'[' {
+                let start = i + 1;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let index = path.slice(start, i).parse_uint().ok()?;
+                here = here.at(index as usize)?;
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                i += 1;
+            }
+            here = here.get(path.slice(start, i))?;
+        }
+        Some(here)
+    }
+}
+
+impl Fmt for Value {
+    /// Prints the value as compact JSON. A number that JSON cannot write (NaN, an infinity)
+    /// prints as `null`.
+    fn fmt(&self, out: &mut String) {
+        let start = out.len();
+        if write_any(self, out, 1).is_err() {
+            out.truncate(start);
+            out.push_str("null");
+        }
+    }
+}
+
+fn write_any(value: &Value, out: &mut String, depth: usize) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return fail(String::from("the value is nested too deeply"), 0);
+    }
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(n) => format_into(out, "{}", *n),
+        Value::Number(n) => write_float(*n, out)?,
+        Value::String(text) => write_string(text.as_str(), out),
+        Value::Array(items) => {
+            out.push_byte(b'[');
+            let mut i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    out.push_byte(b',');
+                }
+                write_any(&items[i], out, depth + 1)?;
+                i += 1;
+            }
+            out.push_byte(b']');
+        }
+        Value::Object(members) => {
+            out.push_byte(b'{');
+            let mut i = 0;
+            while i < members.len() {
+                if i > 0 {
+                    out.push_byte(b',');
+                }
+                write_string(members[i]._0.as_str(), out);
+                out.push_byte(b':');
+                write_any(&members[i]._1, out, depth + 1)?;
+                i += 1;
+            }
+            out.push_byte(b'}');
+        }
+    }
+    Ok(())
+}
+
+/// Reads JSON text of any shape.
+pub fn parse(text: str) -> Result<Value, Error> {
+    let mut parser = Parser { bytes: text.bytes(), pos: 0, depth: 0 };
+    placed(parser.whole_any(), text)
+}
+
+impl Parser {
+    fn whole_any(&mut self) -> Result<Value, Error> {
+        let value = self.any()?;
+        self.end()?;
+        Ok(value)
+    }
+
+    /// The next value, whatever it is.
+    fn any(&mut self) -> Result<Value, Error> {
+        self.enter()?;
+        self.skip_space();
+        let next = self.peek();
+        let value = if next == b'"' {
+            Value::String(self.string()?)
+        } else if next == b'{' {
+            self.pos += 1;
+            let mut members: Vec<(String, Value)> = Vec::new();
+            if !self.eat(b'}') {
+                loop {
+                    let key = self.string()?;
+                    self.expect(b':', "`:`")?;
+                    let value = self.any()?;
+                    members.push((key, value));
+                    if self.eat(b'}') {
+                        break;
+                    }
+                    self.expect(b',', "`,` or `}`")?;
+                }
+            }
+            Value::Object(members)
+        } else if next == b'[' {
+            self.pos += 1;
+            let mut items: Vec<Value> = Vec::new();
+            if !self.eat(b']') {
+                loop {
+                    items.push(self.any()?);
+                    if self.eat(b']') {
+                        break;
+                    }
+                    self.expect(b',', "`,` or `]`")?;
+                }
+            }
+            Value::Array(items)
+        } else if next == b'-' || is_digit(next) {
+            let at = self.pos;
+            let (text, whole) = self.number()?;
+            let exact = if whole { text.parse_int().ok() } else { None };
+            match exact {
+                Some(n) => Value::Int(n),
+                None => match text.parse_float() {
+                    Ok(n) => Value::Number(n),
+                    Err(_) => return fail(String::from("expected a number"), at),
+                },
+            }
+        } else if self.word("true") {
+            Value::Bool(true)
+        } else if self.word("false") {
+            Value::Bool(false)
+        } else if self.word("null") {
+            Value::Null
+        } else {
+            return self.fail(String::from("expected a value"));
+        };
+        self.depth -= 1;
+        Ok(value)
+    }
+}
+
+// --- schema-aware serialization and validated deserialization ----------------------------------
+
+/// Serializes `value` as JSON following its compiler-emitted OpenAPI schema representation
+/// (transparent `schema` newtypes, `by "tag"` / `content` / `untagged` enums, `Nullable`,
+/// `Patch`, `rename`, `rename_all`, and `write_only` / `skip`).
+pub fn to_string_schema<T>(value: &T) -> Result<String, Error> {
+    let mut out = String::new();
+    write_schema(schema_info::<T>(), reflect::of(value), &mut out, 1)?;
+    Ok(out)
+}
+
+fn write_schema(si: &SchemaInfo, value: Ref, out: &mut String, depth: usize) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return fail(String::from("the value is nested too deeply"), 0);
+    }
+    let next = depth + 1;
+    if si.is_newtype && !si.fields.is_empty() {
+        return write_schema(si.fields[0].ty, value.field_at(0), out, next);
+    }
+    match value.kind() {
+        Kind::Struct => {
+            out.push_byte(b'{');
+            let mut first = true;
+            let mut i: usize = 0;
+            while i < si.fields.len() {
+                let fs = si.fields[i];
+                if fs.skip || fs.write_only {
+                    i += 1;
+                    continue;
+                }
+                let fval = value.field_at(i);
+                if is_patch_absent(fval) {
+                    i += 1;
+                    continue;
+                }
+                if !first {
+                    out.push_byte(b',');
+                }
+                first = false;
+                write_string(fs.wire_name, out);
+                out.push_byte(b':');
+                write_schema(fs.ty, fval, out, next)?;
+                i += 1;
+            }
+            out.push_byte(b'}');
+            Ok(())
+        }
+        Kind::Enum => {
+            if is_nullable_info(value.info()) || is_patch_info(value.info()) {
+                let variant = value.variant().unwrap();
+                if variant.name == "Value" {
+                    return write_value(value.field_at(0), out, next);
+                }
+                out.push_str("null");
+                return Ok(());
+            }
+            let variant = value.variant().unwrap();
+            let mut vs_idx: usize = 0;
+            while vs_idx < si.variants.len() {
+                if si.variants[vs_idx].name == variant.name {
+                    break;
+                }
+                vs_idx += 1;
+            }
+            let wire_vname = if vs_idx < si.variants.len() {
+                si.variants[vs_idx].wire_name
+            } else {
+                variant.name
+            };
+            if si.tagging == TaggingKind::Internal {
+                out.push_byte(b'{');
+                write_string(si.tag_name, out);
+                out.push_byte(b':');
+                write_string(wire_vname, out);
+                if vs_idx < si.variants.len() {
+                    let vs = si.variants[vs_idx];
+                    let mut fi: usize = 0;
+                    while fi < vs.fields.len() {
+                        let fs = vs.fields[fi];
+                        if !fs.skip && !fs.write_only {
+                            let fval = value.field_at(fi);
+                            if !is_patch_absent(fval) {
+                                out.push_byte(b',');
+                                write_string(fs.wire_name, out);
+                                out.push_byte(b':');
+                                write_schema(fs.ty, fval, out, next)?;
+                            }
+                        }
+                        fi += 1;
+                    }
+                }
+                out.push_byte(b'}');
+                return Ok(());
+            }
+            if si.tagging == TaggingKind::Adjacent {
+                out.push_byte(b'{');
+                write_string(si.tag_name, out);
+                out.push_byte(b':');
+                write_string(wire_vname, out);
+                if variant.kind != VariantKind::Unit && vs_idx < si.variants.len() {
+                    let vs = si.variants[vs_idx];
+                    out.push_byte(b',');
+                    write_string(si.content_name, out);
+                    out.push_byte(b':');
+                    if variant.kind == VariantKind::Tuple && vs.fields.len() == 1 {
+                        write_schema(vs.fields[0].ty, value.field_at(0), out, next)?;
+                    } else {
+                        out.push_byte(b'{');
+                        let mut first = true;
+                        let mut fi: usize = 0;
+                        while fi < vs.fields.len() {
+                            let fs = vs.fields[fi];
+                            if !fs.skip && !fs.write_only {
+                                if !first {
+                                    out.push_byte(b',');
+                                }
+                                first = false;
+                                write_string(fs.wire_name, out);
+                                out.push_byte(b':');
+                                write_schema(fs.ty, value.field_at(fi), out, next)?;
+                            }
+                            fi += 1;
+                        }
+                        out.push_byte(b'}');
+                    }
+                }
+                out.push_byte(b'}');
+                return Ok(());
+            }
+            if si.tagging == TaggingKind::Untagged {
+                if variant.kind == VariantKind::Unit {
+                    out.push_str("null");
+                    return Ok(());
+                }
+                if variant.kind == VariantKind::Tuple && variant.fields.len() == 1 && vs_idx < si.variants.len() {
+                    return write_schema(si.variants[vs_idx].fields[0].ty, value.field_at(0), out, next);
+                }
+            }
+            write_value(value, out, next)
+        }
+        _ => write_value(value, out, next),
+    }
+}
+
+/// Parses JSON text into `T` following its OpenAPI schema wire format and validates all
+/// compiler-checked `where { .. }` constraints, NFA patterns, and standard formats.
+pub fn from_str_validated<T>(text: str) -> Result<T, String> {
+    let dom = match parse(text) {
+        Ok(v) => v,
+        Err(e) => return Err(format("{}", e)),
+    };
+    let built_val = decode_schema_dom(schema_info::<T>(), &dom)?;
+    let value = match built_val.take::<T>() {
+        Ok(v) => v,
+        Err(_) => return Err(String::from("internal error: schema decoded unexpected type")),
+    };
+    match schema::validate(&value) {
+        Ok(_) => Ok(value),
+        Err(errs) => {
+            let mut msg = String::new();
+            let mut i: usize = 0;
+            while i < errs.len() {
+                if i > 0 {
+                    msg.push_str("; ");
+                }
+                format_into(&mut msg, "{}", errs[i]);
+                i += 1;
+            }
+            Err(msg)
+        }
+    }
+}
+
+fn decode_schema_dom(si: &SchemaInfo, dom: &Value) -> Result<reflect::Value, String> {
+    let info = si.type_info;
+    if si.is_newtype && !si.fields.is_empty() {
+        let inner = decode_schema_dom(si.fields[0].ty, dom)?;
+        let mut b = match Builder::new(info) {
+            Ok(b) => b,
+            Err(e) => return Err(e.message()),
+        };
+        if let Err(e) = b.set(0, inner) {
+            return Err(e.message());
+        }
+        return match b.finish() {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e.message()),
+        };
+    }
+
+    match info.kind {
+        Kind::Option => {
+            if dom.is_null() {
+                return match reflect::Value::none(info) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(e.message()),
+                };
+            }
+            let text = match to_string(dom) {
+                Ok(t) => t,
+                Err(e) => return Err(format("{}", e)),
+            };
+            let inner = match read(text.as_str(), info.args[0]) {
+                Ok(v) => v,
+                Err(e) => return Err(format("{}", e)),
+            };
+            match reflect::Value::some(info, inner) {
+                Ok(v) => Ok(v),
+                Err(e) => Err(e.message()),
+            }
+        }
+        Kind::Struct => {
+            let Some(members) = dom.as_object() else {
+                return Err(format("expected a JSON object for `{}`", info.name));
+            };
+            let mut b = match Builder::new(info) {
+                Ok(b) => b,
+                Err(e) => return Err(e.message()),
+            };
+            for pair in &members {
+                let key = pair.0.as_str();
+                let mut found: Option<usize> = None;
+                let mut fi: usize = 0;
+                while fi < si.fields.len() {
+                    let fs = si.fields[fi];
+                    if !fs.skip && (fs.wire_name == key || (!fs.alias.is_empty() && fs.alias == key)) {
+                        found = Some(fi);
+                        break;
+                    }
+                    fi += 1;
+                }
+                match found {
+                    Some(idx) => {
+                        let fv = decode_schema_dom(si.fields[idx].ty, &pair.1)?;
+                        if let Err(e) = b.set(idx, fv) {
+                            return Err(e.message());
+                        }
+                    }
+                    None => {
+                        if si.strict {
+                            return Err(format("unknown field `{}` on strict schema `{}`", key, info.name));
+                        }
+                    }
+                }
+            }
+            let mut fi: usize = 0;
+            while fi < si.fields.len() {
+                if !b.is_set(fi) {
+                    let fs = si.fields[fi];
+                    let fty = fs.ty.type_info;
+                    if fty.kind == Kind::Option {
+                        let none_v = match reflect::Value::none(fty) {
+                            Ok(v) => v,
+                            Err(e) => return Err(e.message()),
+                        };
+                        if let Err(e) = b.set(fi, none_v) {
+                            return Err(e.message());
+                        }
+                    } else if fty.kind == Kind::Enum && is_patch_info(fty) {
+                        let pb = match Builder::variant(fty, "Absent") {
+                            Ok(pb) => pb,
+                            Err(e) => return Err(e.message()),
+                        };
+                        let pv = match pb.finish() {
+                            Ok(v) => v,
+                            Err(e) => return Err(e.message()),
+                        };
+                        if let Err(e) = b.set(fi, pv) {
+                            return Err(e.message());
+                        }
+                    } else if !fs.constraints.default_json.is_empty() {
+                        let def_dom = match parse(fs.constraints.default_json) {
+                            Ok(d) => d,
+                            Err(e) => return Err(format("{}", e)),
+                        };
+                        let dv = decode_schema_dom(fs.ty, &def_dom)?;
+                        if let Err(e) = b.set(fi, dv) {
+                            return Err(e.message());
+                        }
+                    } else {
+                        return Err(format("missing required field `{}` of `{}`", fs.wire_name, info.name));
+                    }
+                }
+                fi += 1;
+            }
+            match b.finish() {
+                Ok(v) => Ok(v),
+                Err(e) => Err(e.message()),
+            }
+        }
+        Kind::Enum => {
+            if is_nullable_info(info) || is_patch_info(info) {
+                if dom.is_null() {
+                    let b = match Builder::variant(info, "Null") {
+                        Ok(b) => b,
+                        Err(e) => return Err(e.message()),
+                    };
+                    return match b.finish() {
+                        Ok(v) => Ok(v),
+                        Err(e) => Err(e.message()),
+                    };
+                }
+                let text = match to_string(dom) {
+                    Ok(t) => t,
+                    Err(e) => return Err(format("{}", e)),
+                };
+                let inner = match read(text.as_str(), info.args[0]) {
+                    Ok(v) => v,
+                    Err(e) => return Err(format("{}", e)),
+                };
+                let mut b = match Builder::variant(info, "Value") {
+                    Ok(b) => b,
+                    Err(e) => return Err(e.message()),
+                };
+                if let Err(e) = b.set(0, inner) {
+                    return Err(e.message());
+                }
+                return match b.finish() {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(e.message()),
+                };
+            }
+            if si.tagging == TaggingKind::Internal {
+                let Some(tag_val) = dom.get(si.tag_name).and_then(|v| v.as_str()) else {
+                    return Err(format("missing discriminator tag `{}` for `{}`", si.tag_name, info.name));
+                };
+                let mut vi: usize = 0;
+                while vi < si.variants.len() {
+                    if si.variants[vi].wire_name == tag_val {
+                        let vs = si.variants[vi];
+                        let mut b = match Builder::variant(info, vs.name) {
+                            Ok(b) => b,
+                            Err(e) => return Err(e.message()),
+                        };
+                        let mut fi: usize = 0;
+                        while fi < vs.fields.len() {
+                            let fs = vs.fields[fi];
+                            match dom.get(fs.wire_name) {
+                                Some(fdom) => {
+                                    let fv = decode_schema_dom(fs.ty, fdom)?;
+                                    if let Err(e) = b.set(fi, fv) {
+                                        return Err(e.message());
+                                    }
+                                }
+                                None => {
+                                    if fs.ty.type_info.kind == Kind::Option {
+                                        let nv = match reflect::Value::none(fs.ty.type_info) {
+                                            Ok(v) => v,
+                                            Err(e) => return Err(e.message()),
+                                        };
+                                        if let Err(e) = b.set(fi, nv) {
+                                            return Err(e.message());
+                                        }
+                                    } else {
+                                        return Err(format("missing field `{}` for variant `{}`", fs.wire_name, vs.name));
+                                    }
+                                }
+                            }
+                            fi += 1;
+                        }
+                        return match b.finish() {
+                            Ok(v) => Ok(v),
+                            Err(e) => Err(e.message()),
+                        };
+                    }
+                    vi += 1;
+                }
+                return Err(format("unknown discriminator `{}` for `{}`", tag_val, info.name));
+            }
+            if si.tagging == TaggingKind::Adjacent {
+                let Some(tag_val) = dom.get(si.tag_name).and_then(|v| v.as_str()) else {
+                    return Err(format("missing discriminator tag `{}` for `{}`", si.tag_name, info.name));
+                };
+                let mut vi: usize = 0;
+                while vi < si.variants.len() {
+                    if si.variants[vi].wire_name == tag_val {
+                        let vs = si.variants[vi];
+                        let mut b = match Builder::variant(info, vs.name) {
+                            Ok(b) => b,
+                            Err(e) => return Err(e.message()),
+                        };
+                        if !vs.fields.is_empty() {
+                            let Some(payload) = dom.get(si.content_name) else {
+                                return Err(format("missing payload `{}` for variant `{}`", si.content_name, vs.name));
+                            };
+                            if info.variants[vi].kind == VariantKind::Tuple && vs.fields.len() == 1 {
+                                let fv = decode_schema_dom(vs.fields[0].ty, payload)?;
+                                if let Err(e) = b.set(0, fv) {
+                                    return Err(e.message());
+                                }
+                            } else {
+                                let mut fi: usize = 0;
+                                while fi < vs.fields.len() {
+                                    let fs = vs.fields[fi];
+                                    let Some(fdom) = payload.get(fs.wire_name) else {
+                                        return Err(format("missing field `{}` in payload", fs.wire_name));
+                                    };
+                                    let fv = decode_schema_dom(fs.ty, fdom)?;
+                                    if let Err(e) = b.set(fi, fv) {
+                                        return Err(e.message());
+                                    }
+                                    fi += 1;
+                                }
+                            }
+                        }
+                        return match b.finish() {
+                            Ok(v) => Ok(v),
+                            Err(e) => Err(e.message()),
+                        };
+                    }
+                    vi += 1;
+                }
+                return Err(format("unknown discriminator `{}` for `{}`", tag_val, info.name));
+            }
+            if si.tagging == TaggingKind::Untagged {
+                let mut vi: usize = 0;
+                while vi < si.variants.len() {
+                    let vs = si.variants[vi];
+                    if info.variants[vi].kind == VariantKind::Tuple && vs.fields.len() == 1 {
+                        if let Ok(fv) = decode_schema_dom(vs.fields[0].ty, dom) {
+                            if let Ok(mut b) = Builder::variant(info, vs.name) {
+                                if b.set(0, fv).is_ok() {
+                                    if let Ok(done) = b.finish() {
+                                        return Ok(done);
+                                    }
+                                }
+                            }
+                        }
+                    } else if info.variants[vi].kind == VariantKind::Unit && dom.is_null() {
+                        if let Ok(b) = Builder::variant(info, vs.name) {
+                            if let Ok(done) = b.finish() {
+                                return Ok(done);
+                            }
+                        }
+                    }
+                    vi += 1;
+                }
+                return Err(format("JSON value did not match any variant of untagged `{}`", info.name));
+            }
+            let text = match to_string(dom) {
+                Ok(t) => t,
+                Err(e) => return Err(format("{}", e)),
+            };
+            match read(text.as_str(), info) {
+                Ok(v) => Ok(v),
+                Err(e) => Err(format("{}", e)),
+            }
+        }
+        _ => {
+            let text = match to_string(dom) {
+                Ok(t) => t,
+                Err(e) => return Err(format("{}", e)),
+            };
+            match read(text.as_str(), info) {
+                Ok(v) => Ok(v),
+                Err(e) => Err(format("{}", e)),
+            }
+        }
     }
 }

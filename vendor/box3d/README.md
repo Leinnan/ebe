@@ -6,7 +6,7 @@ alpha software.
 
 ```toml
 [dependencies]
-box3d = { path = "../vendor/box3d" }
+box3d = { vendor = true }
 ```
 
 ```ebe

@@ -18,7 +18,7 @@ if file.is_basis() {
 ```
 
 - `Ktx2::parse` reads the sizes, layers, faces, levels, Vulkan format, supercompression and
-  the colour model and transfer function of the data format descriptor.
+  the color model and transfer function of the data format descriptor.
 - `transcode(level, layer, face, target)` turns one image of Basis data into BC7, BC3,
   BC1, BC4, BC5, ASTC 4×4, ETC2 or plain RGBA texels.
 - `image(level, layer, face)` gives other data as stored, Zstandard-decompressed when the

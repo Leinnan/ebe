@@ -24,9 +24,9 @@ impl Clone for Instance {
 }
 
 impl Instance {
-    /// The instance of this system. On the desktop the environment variable
-    /// `EBE_WGPU_BACKEND` narrows what it uses: `vulkan`, `metal`, `dx12` or `gl` (several
-    /// with commas); without it wgpu picks the system's own.
+    /// Creates an instance for the current system. Outside a browser, the environment variable
+    /// `EBE_WGPU_BACKEND` restricts the backends to `vulkan`, `metal`, `dx12` or `gl` (or several,
+    /// separated by commas). Without it, wgpu picks the system's default.
     #[cfg(not(arch = "wasm32"))]
     pub fn new() -> Instance {
         match env::var("EBE_WGPU_BACKEND") {
@@ -41,8 +41,8 @@ impl Instance {
         Instance { raw: unchecked { sys::wgpuCreateInstance(null::<sys::WGPUInstanceDescriptor>()) } }
     }
 
-    /// An instance that uses only these backends, a sum of `wgpu::INSTANCE_BACKEND_..`. The
-    /// desktop only.
+    /// An instance that uses only these backends, a sum of `wgpu::INSTANCE_BACKEND_..`. Not
+    /// available in browsers.
     #[cfg(not(arch = "wasm32"))]
     pub fn with_backends(backends: u64) -> Instance {
         let extras = sys::WGPUInstanceExtras {
@@ -98,8 +98,8 @@ impl Instance {
         }
     }
 
-    /// Lets the library call back for what has finished, without waiting. The desktop's
-    /// devices do so in [Device::poll] too; a browser calls back by itself.
+    /// Runs the callbacks of finished operations, without waiting. Outside a browser,
+    /// [Device::poll] does this too. A browser runs the callbacks by itself.
     pub fn process_events(&self) {
         unchecked {
             sys::wgpuInstanceProcessEvents(self.raw);
@@ -112,8 +112,8 @@ impl Instance {
     }
 }
 
-/// The backends of a list of names as `EBE_WGPU_BACKEND` gives them. A name that is not
-/// one is said on the standard error and skipped; no name left means all.
+/// Parses a comma-separated list of backend names, the format of `EBE_WGPU_BACKEND`. An unknown
+/// name is reported on standard error and skipped. When no name is left, all backends are used.
 #[cfg(not(arch = "wasm32"))]
 fn backends_named(names: str) -> u64 {
     let mut backends = 0u64;
@@ -194,7 +194,7 @@ impl Clone for Adapter {
 }
 
 impl Adapter {
-    /// The adapter's names and kind. A browser tells little.
+    /// The adapter's names and kind. A browser reports little.
     pub fn info(&self) -> AdapterInfo {
         unchecked {
             let mut raw = sys::WGPUAdapterInfo::init();
@@ -234,8 +234,8 @@ impl Adapter {
         unchecked { sys::wgpuAdapterHasFeature(self.raw, feature as i32) != 0 }
     }
 
-    /// Whether a device of this adapter can be asked for one of wgpu's own features. The
-    /// desktop only.
+    /// Returns whether a device of this adapter can be requested with the given wgpu-specific
+    /// feature. Not available in browsers.
     #[cfg(not(arch = "wasm32"))]
     pub fn has_native_feature(&self, feature: NativeFeature) -> bool {
         unchecked { sys::wgpuAdapterHasFeature(self.raw, feature as i32) != 0 }
@@ -342,7 +342,7 @@ fn native_features(descriptor: &DeviceDescriptor, features: &mut Vec<i32>) {
 #[cfg(arch = "wasm32")]
 fn native_features(_descriptor: &DeviceDescriptor, _features: &mut Vec<i32>) {}
 
-/// wgpu's own limits, beyond WebGPU's: what binding arrays may hold. The desktop only.
+/// wgpu's own limits, beyond WebGPU's: what binding arrays may hold. Not available in browsers.
 /// [NativeLimits::unset] asks for the defaults.
 #[cfg(not(arch = "wasm32"))]
 #[copy]
@@ -436,19 +436,20 @@ fn chain_of(_native: &u8) -> *sys::WGPUChainedStruct {
     null::<sys::WGPUChainedStruct>()
 }
 
-/// What an adapter says of itself.
+/// The information an adapter reports about itself.
 pub struct AdapterInfo {
-    /// Who made it, as a name: `apple`, `nvidia`. May be empty.
+    /// The name of its vendor, such as `apple` or `nvidia`. May be empty.
     pub vendor: String,
-    /// Its family of chips. May be empty.
+    /// The family of GPUs it belongs to. May be empty.
     pub architecture: String,
     /// Its name: `Apple M2`, `NVIDIA GeForce RTX 3060`. May be empty.
     pub device: String,
-    /// More words on it, such as the driver's version. May be empty.
+    /// Further details, such as the driver's version. May be empty.
     pub description: String,
-    /// What draws for it: Metal, Vulkan, Direct3D 12, OpenGL, or the browser's WebGPU.
+    /// The graphics API behind the adapter: Metal, Vulkan, Direct3D 12, OpenGL, or the browser's
+    /// WebGPU.
     pub backend: BackendType,
-    /// A card of its own, graphics built into the processor, or software.
+    /// The type of adapter: a discrete GPU, an integrated GPU, or a software renderer.
     pub adapter_type: AdapterType,
     /// The maker's PCI number, 0 when not known.
     pub vendor_id: u32,
@@ -456,21 +457,21 @@ pub struct AdapterInfo {
     pub device_id: u32,
 }
 
-/// What [Adapter::request_device] is to make.
+/// The parameters of [Adapter::request_device].
 pub struct DeviceDescriptor {
     /// A name for the device in the library's messages.
     pub label: str,
     /// The features the device is to have beyond WebGPU's base. The request fails when the
     /// adapter lacks one ([Adapter::has_feature]).
     pub required_features: [FeatureName],
-    /// Those of wgpu's own features the device is to have. The desktop only.
+    /// The wgpu-specific features to request. Not available in browsers.
     #[cfg(not(arch = "wasm32"))]
     pub required_native_features: [NativeFeature],
     /// The limits the device is to have at least; `None` is WebGPU's defaults, which every
     /// adapter has. Start from [Limits::unset] or from [Adapter::limits].
     pub required_limits: Option<Limits>,
-    /// wgpu's own limits the device is to have, chained onto `required_limits`: how many
-    /// textures binding arrays may hold. The desktop only.
+    /// The wgpu-specific limits to request in addition to `required_limits`: the number of textures
+    /// that binding arrays may hold. Not available in browsers.
     #[cfg(not(arch = "wasm32"))]
     pub required_native_limits: Option<NativeLimits>,
 }
@@ -489,9 +490,9 @@ impl DeviceDescriptor {
     }
 }
 
-/// What a device can do at most (and the alignments it asks for), as [Adapter::limits] and
-/// [Device::limits] report it; and what a program asks of a device in a
-/// [DeviceDescriptor], where a field left as [Limits::unset] made it takes the default.
+/// The limits of a device and its alignment requirements. [Adapter::limits] and [Device::limits]
+/// return them, and a program requests them in a [DeviceDescriptor]. A field left as
+/// [Limits::unset] sets it takes WebGPU's default.
 #[copy]
 pub struct Limits {
     /// WebGPU's `maxTextureDimension1D`.

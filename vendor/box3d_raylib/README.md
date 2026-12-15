@@ -5,9 +5,9 @@ between the two packages' vectors and rotations.
 
 ```toml
 [dependencies]
-box3d = { path = "../vendor/box3d" }
-box3d_raylib = { path = "../vendor/box3d_raylib" }
-raylib = { path = "../vendor/raylib" }
+box3d = { vendor = true }
+box3d_raylib = { vendor = true }
+raylib = { vendor = true }
 ```
 
 ```ebe

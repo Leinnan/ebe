@@ -236,7 +236,7 @@ fn main() {
         out,
         "src/main.ebe:8: Error: non-exhaustive patterns: `Empty` is not covered\n\
          src/main.ebe:13: Error: non-exhaustive patterns: `false` is not covered\n\
-         src/main.ebe:17: Error: non-exhaustive patterns: not all possible values are covered; add a `_` arm\n\
+         src/main.ebe:17: Error: non-exhaustive patterns: `-2147483648` is not covered; add an arm for it or a `_` arm\n\
          src/main.ebe:22: Error: non-exhaustive patterns: `One(..)` is not covered\n\
          src/main.ebe:28: Error: non-exhaustive patterns: not all possible values are covered; add a `_` arm\n\
          src/main.ebe:32: Error: non-exhaustive patterns: not all possible values are covered; add a `_` arm\n\
@@ -296,4 +296,53 @@ fn main() {
     let unknown: Vec<_> = diags.iter().filter(|d| d.code == Some(Code::UnknownName)).filter_map(|d| d.data.as_ref()?.name.clone()).collect();
     assert!(unknown.contains(&"undefined".to_string()) && unknown.contains(&"Mutex".to_string()), "{unknown:?}");
     assert_eq!(find(Code::UnusedImport).data.as_ref().and_then(|d| d.name.clone()).as_deref(), Some("Cell"));
+}
+
+/// What the language does not have is one error that names it, where it was a run of
+/// "expected an expression", and the checker says nothing of a function that did not parse.
+#[test]
+fn an_unsupported_construct_is_one_error_that_names_it() {
+    let cases: [(&str, &str); 6] = [
+        (
+            "fn f(a: [i32; 2]) -> i32 {\n    match a { [1, x] => x, [_, _] => 0 }\n}\nfn main() { println(\"{}\", f([1, 2])); }\n",
+            "src/main.ebe:2: Error: array patterns are not supported; index the array (`a[0]`) or compare it with `==`\n",
+        ),
+        (
+            "fn main() {\n    static X: i32 = 1;\n    println(\"{}\", X);\n}\n",
+            "src/main.ebe:2: Error: a static cannot be declared inside a function; declare it in the file\n",
+        ),
+        (
+            "struct Wrap(i32);\nfn main() {}\n",
+            "src/main.ebe:1: Error: tuple structs are not supported; name the fields: `struct Wrap { value: i32 }`\n",
+        ),
+        (
+            "fn main() {\n    let async = 1;\n    println(\"{}\", async);\n}\n",
+            "src/main.ebe:2: Error: `async` and `await` are reserved for a later version of the language and cannot be names\n",
+        ),
+        (
+            "fn f(x: Option<i32>) -> i32 { match x { Some::<i32>(v) => v, None => 0 } }\nfn main() { println(\"{}\", f(Some(3))); }\n",
+            "src/main.ebe:1: Error: type arguments cannot be written in a pattern; the type of the matched value gives them\n",
+        ),
+        (
+            "struct R { lo: i32, hi: i32 }\nimpl R { fn count(&self) -> i32 { self.hi - self.lo } }\nfn main() {\n    for i in 0..R { lo: 1, hi: 4 }.count() { println(\"{}\", i); }\n}\n",
+            "src/main.ebe:4: Error: a struct literal cannot stand here, before the `{` of a block; put it in parentheses: `(Point { x: 1 })`\n",
+        ),
+    ];
+    for (program, expected) in cases {
+        assert_eq!(common::diagnostics(program), expected, "{program}");
+    }
+}
+
+/// A function that did not parse hides only what the checker says of it: a mistake in
+/// another function of the file is still reported.
+#[test]
+fn a_syntax_error_in_one_function_leaves_the_errors_of_another() {
+    let out = common::diagnostics(
+        "fn a() {\n    static X: i32 = 1;\n    println(\"{}\", X);\n}\nfn b() -> i32 { \"text\" }\nfn main() { a(); b(); }\n",
+    );
+    assert_eq!(
+        out,
+        "src/main.ebe:2: Error: a static cannot be declared inside a function; declare it in the file\n\
+         src/main.ebe:5: Error: mismatched types: expected `i32`, found `str`\n"
+    );
 }

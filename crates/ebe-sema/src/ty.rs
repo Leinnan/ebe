@@ -52,6 +52,10 @@ pub enum Code {
     Private,
     /// A use of a `#[deprecated]` definition.
     Deprecated,
+    /// A struct with padding that another order of its fields would not have.
+    AvoidablePadding,
+    /// An enum one variant of which makes every value much larger than the others need.
+    LargeEnumVariant,
 }
 
 impl Code {
@@ -69,6 +73,8 @@ impl Code {
             Code::NoMethod => "no-method",
             Code::Private => "private",
             Code::Deprecated => "deprecated",
+            Code::AvoidablePadding => "avoidable-padding",
+            Code::LargeEnumVariant => "large-enum-variant",
         }
     }
 }

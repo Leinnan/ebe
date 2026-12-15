@@ -3,9 +3,11 @@
 //! per-function call outline of `ebe inspect --serve`.
 
 use ebe_inspect_model::{CallKind, CallOutline, InspectScope, LoopKind, OutlineKind, OutlineNode};
-use ebe_mir::mir::{Body, Callee, Term};
-use ebe_sema::scope::Env;
-use ebe_sema::ty::DefId;
+use std::collections::{BTreeSet, HashSet};
+
+use ebe_mir::mir::{Body, Callee, Const, Glue, Operand, Stmt, Term, place_ty};
+use ebe_sema::scope::{AdtKind, Env};
+use ebe_sema::ty::{DefId, Ty};
 use ebe_syntax::ast::{self, AstNode, ElseBranch};
 use ebe_syntax::{SyntaxKind, SyntaxNode};
 
@@ -125,6 +127,47 @@ pub(crate) fn control_regions(root: &SyntaxNode, text: &str) -> Vec<Region> {
     regions
 }
 
+/// Whether the closure body at `span` is a closure the source writes. One that is not was
+/// made by the compiler for a function passed where a closure is taken, and only calls it.
+pub(crate) fn written_closure(regions: &[Region], span: (u32, u32)) -> bool {
+    regions.iter().any(|r| matches!(r.kind, OutlineKind::Closure { .. }) && r.range.0 == span.0)
+}
+
+/// Where the decisions of the file under `root` are written, in order: each `if` (an
+/// `else if` is one more), `while` and `for`, each arm of a `match` after its first, each
+/// guard of an arm, each `&&` and `||`, and each `?`. A `loop` decides nothing by itself.
+pub(crate) fn decision_points(root: &SyntaxNode) -> Vec<u32> {
+    let mut out = Vec::new();
+    for node in root.descendants() {
+        let start = range(&node).0;
+        match node.kind() {
+            SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::FOR_EXPR | SyntaxKind::TRY_EXPR | SyntaxKind::MATCH_GUARD => {
+                out.push(start);
+            }
+            SyntaxKind::BIN_EXPR => {
+                if matches!(ast::BinExpr::cast(node).and_then(|e| e.op()), Some(ast::BinaryOp::And | ast::BinaryOp::Or)) {
+                    out.push(start);
+                }
+            }
+            SyntaxKind::MATCH_ARM_LIST => {
+                out.extend(node.children().filter(|arm| arm.kind() == SyntaxKind::MATCH_ARM).skip(1).map(|arm| range(&arm).0));
+            }
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// The cyclomatic complexity of the function written at `span`: the decisions in it, those
+/// of its closures included, plus one. Code the compiler adds (bounds and division checks,
+/// drops) is not counted, and neither is an early `return`, which decides nothing.
+pub(crate) fn complexity(decisions: &[u32], span: (u32, u32)) -> usize {
+    let from = decisions.partition_point(|at| *at < span.0);
+    let to = decisions.partition_point(|at| *at < span.1);
+    to.saturating_sub(from) + 1
+}
+
 /// How many loops the call starting at `offset` is in, and whether a branch or `match` arm
 /// decides if it runs.
 pub(crate) fn site_context(regions: &[Region], offset: u32) -> (u8, bool) {
@@ -227,8 +270,9 @@ fn simplify(node: OutlineNode) -> OutlineNode {
     node
 }
 
-/// Each call of `body` as `(callee, kind, term span)`: symbol callees with their [CallKind],
-/// calls through a value as `<indirect>`, compiler glue as `glue::…`.
+/// Each call of `body` as `(callee, kind, term span)`: symbol callees with their [CallKind]
+/// (a call for a type parameter or a `dyn` value ends at the method its trait declares),
+/// calls of closures and function pointers as `<indirect>`, compiler glue as `glue::…`.
 pub(crate) fn body_calls(body: &Body, env: &Env) -> Vec<(CallTarget, (u32, u32))> {
     let mut out = Vec::new();
     for block in &body.blocks {
@@ -239,12 +283,90 @@ pub(crate) fn body_calls(body: &Body, env: &Env) -> Vec<(CallTarget, (u32, u32))
                 CallTarget::Def(*def, kind)
             }
             Callee::TraitFn(def, _) => CallTarget::Def(*def, CallKind::TraitDispatch),
-            Callee::Ptr(_) | Callee::Value(_) => CallTarget::Indirect,
+            // a method of a `dyn` value is a known method of a known trait; what a closure
+            // or a function pointer runs is not known
+            Callee::Ptr(function) | Callee::Value(function) => {
+                match ebe_mir::dynamic::called_method(body, block, function, env) {
+                    Some(def) => CallTarget::Def(def, CallKind::DynDispatch),
+                    None => CallTarget::Indirect,
+                }
+            }
             Callee::Glue(g, ty) => CallTarget::Glue(format!("glue::{g:?}<{}>", env.display(ty, &body.generics))),
+            Callee::ConstAssert => continue,
         };
         out.push((target, block.term_span));
     }
     out
+}
+
+/// What `body` uses without calling it, as `(definition, kind, span)`: the destructors of
+/// the values it drops ([CallKind::ImplicitDrop]), the functions it uses as values
+/// ([CallKind::FnValue]) and the statics it uses ([CallKind::StaticUse]).
+pub(crate) fn body_uses(body: &Body, env: &Env) -> Vec<(DefId, CallKind, (u32, u32))> {
+    let mut out = Vec::new();
+    let operand = |operand: &Operand, span: (u32, u32), out: &mut Vec<(DefId, CallKind, (u32, u32))>| match operand {
+        // a static is read through its initializer, which is passed to the runtime by name
+        Operand::Const(Const::Fn(def, _)) if env.static_sig(*def).is_some() => out.push((*def, CallKind::StaticUse, span)),
+        Operand::Const(Const::Fn(def, _)) => out.push((*def, CallKind::FnValue, span)),
+        Operand::Const(Const::StaticBlock(def)) => out.push((*def, CallKind::StaticUse, span)),
+        _ => {}
+    };
+    let dropped = |ty: &Ty, span: (u32, u32), out: &mut Vec<(DefId, CallKind, (u32, u32))>| {
+        let mut found = BTreeSet::new();
+        destructors(ty, env, 0, &mut HashSet::new(), &mut found);
+        out.extend(found.into_iter().map(|def| (def, CallKind::ImplicitDrop, span)));
+    };
+    for block in &body.blocks {
+        for (stmt, &span) in block.stmts.iter().zip(&block.spans) {
+            if let Stmt::Assign(_, rvalue) = stmt {
+                ebe_mir::inspect::for_each_rvalue_operand(rvalue, |op| operand(op, span, &mut out));
+            }
+        }
+        let span = block.term_span;
+        match &block.term {
+            Term::Switch { value, .. } => operand(value, span, &mut out),
+            Term::Call { callee, args, .. } => {
+                match callee {
+                    Callee::Ptr(function) | Callee::Value(function) => operand(function, span, &mut out),
+                    Callee::Glue(Glue::Drop, ty) => dropped(ty, span, &mut out),
+                    _ => {}
+                }
+                for arg in args {
+                    operand(arg, span, &mut out);
+                }
+            }
+            Term::Drop { place, .. } => dropped(&place_ty(&body.locals, place, env), span, &mut out),
+            Term::Goto(_) | Term::Return | Term::Unreachable => {}
+        }
+    }
+    out
+}
+
+/// The destructors that dropping a value of type `ty` runs or may run: its own, those of
+/// its fields, and those of its type arguments (a `Vec<Guard>` drops its `Guard`s, though
+/// no field of it is one).
+fn destructors(ty: &Ty, env: &Env, depth: usize, seen: &mut HashSet<Ty>, out: &mut BTreeSet<DefId>) {
+    if depth > 32 || !seen.insert(ty.clone()) {
+        return;
+    }
+    match ty {
+        Ty::Adt(id, targs) => {
+            let Some(adt) = env.adt(*id) else { return };
+            out.extend(adt.drop_fn);
+            let fields: Vec<&ebe_sema::scope::FieldDef> = match &adt.kind {
+                AdtKind::Struct(fields) => fields.iter().collect(),
+                AdtKind::Enum(variants) => variants.iter().flat_map(|v| v.fields.iter()).collect(),
+            };
+            for field in fields {
+                destructors(&field.ty.subst(targs), env, depth + 1, seen, out);
+            }
+            for targ in targs {
+                destructors(targ, env, depth + 1, seen, out);
+            }
+        }
+        Ty::Array(elem, _) => destructors(elem, env, depth + 1, seen, out),
+        _ => {}
+    }
 }
 
 pub(crate) enum CallTarget {
@@ -287,11 +409,14 @@ impl Session<'_> {
 
         let mut calls = Vec::new();
         for b in std::iter::once(&body).chain(&closures) {
+            // as in the graph: a function passed where a closure is taken is used as a value
+            let passed = b.def != def && !written_closure(&regions, b.span);
             for (target, span) in body_calls(b, &env) {
                 let kind = match target {
                     CallTarget::Def(target_def, call_kind) => {
                         let Some((id, q)) = symbol_ids.get(&target_def) else { continue };
                         let in_scope = self.logical_of(target_def.file).is_some_and(|file| scope.wants(&file));
+                        let call_kind = if passed && call_kind == CallKind::Direct { CallKind::FnValue } else { call_kind };
                         OutlineKind::Call { target: id.clone(), target_qualified: q.clone(), call_kind, in_scope }
                     }
                     CallTarget::Indirect => OutlineKind::Call {
@@ -307,6 +432,17 @@ impl Session<'_> {
                         in_scope: true,
                     },
                 };
+                calls.push(OutlineNode { line: line_of(span.0), span, kind, children: Vec::new() });
+            }
+            // what runs or is named there without a call of it being written, as the graph
+            // has it: destructors the scope can show, functions used as values, statics
+            for (target, call_kind, span) in body_uses(b, &env) {
+                let Some((id, q)) = symbol_ids.get(&target) else { continue };
+                let in_scope = self.logical_of(target.file).is_some_and(|file| scope.wants(&file));
+                if call_kind == CallKind::ImplicitDrop && !in_scope {
+                    continue;
+                }
+                let kind = OutlineKind::Call { target: id.clone(), target_qualified: q.clone(), call_kind, in_scope };
                 calls.push(OutlineNode { line: line_of(span.0), span, kind, children: Vec::new() });
             }
         }

@@ -2,18 +2,20 @@
 
 use core::math3d::{Frustum, Mat4, Ray3, Transform, Vec2, Vec3, Vec4};
 
-/// How a camera projects the scene: with perspective, things far away look smaller.
+/// How a camera projects the scene onto a target.
 #[copy]
 #[reflect]
 pub enum Projection {
-    /// Perspective with a vertical field of view of `fov_y` radians.
+    /// A perspective projection, in which distant objects look smaller. `fov_y` is the vertical
+    /// field of view in radians.
     Perspective { fov_y: f32, near: f32, far: f32 },
-    /// No perspective: the view is `height` world units tall, as for a map or a 2.5D game.
+    /// An orthographic projection, in which distance does not change size. The view is `height`
+    /// world units tall. It suits maps and 2.5D games.
     Orthographic { height: f32, near: f32, far: f32 },
 }
 
 impl Projection {
-    /// The distance to the near plane, in front of which nothing is drawn.
+    /// Returns the distance to the near plane. Nothing closer is drawn.
     pub fn near(self) -> f32 {
         match self {
             Projection::Perspective { near, .. } => near,
@@ -21,7 +23,7 @@ impl Projection {
         }
     }
 
-    /// The distance to the far plane, beyond which nothing is drawn.
+    /// Returns the distance to the far plane. Nothing beyond it is drawn.
     pub fn far(self) -> f32 {
         match self {
             Projection::Perspective { far, .. } => far,
@@ -29,8 +31,8 @@ impl Projection {
         }
     }
 
-    /// The projection matrix for a view `aspect` times wider than tall, with depth from 0
-    /// (near) to 1 (far), as WebGPU has it.
+    /// Returns the projection matrix for an aspect ratio (width divided by height) of `aspect`.
+    /// Depth runs from 0 (near) to 1 (far), as WebGPU expects.
     pub fn matrix(self, aspect: f32) -> Mat4 {
         match self {
             Projection::Perspective { fov_y, near, far } => Mat4::perspective_rh(fov_y, aspect, near, far),
@@ -57,30 +59,31 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    /// The whole of a target of this size.
+    /// Returns a viewport that covers a whole target of the given size.
     pub fn new(width: u32, height: u32) -> Viewport {
         Viewport { x: 0, y: 0, width: (width as i32).max(1), height: (height as i32).max(1) }
     }
 
-    /// How many times wider than tall it is.
+    /// Returns the aspect ratio: the width divided by the height.
     pub fn aspect(self) -> f32 {
         if self.height <= 0 { 1.0 } else { self.width as f32 / self.height as f32 }
     }
 
-    /// The size, in pixels.
+    /// Returns the size, in pixels.
     pub fn size(self) -> Vec2 {
         Vec2::new(self.width as f32, self.height as f32)
     }
 
-    /// Whether `point`, in pixels of the target, is in the viewport.
+    /// Returns whether `point`, in pixels of the target, is in the viewport.
     pub fn contains(self, point: Vec2) -> bool {
         point.x >= self.x as f32 && point.y >= self.y as f32 && point.x < (self.x + self.width) as f32 && point.y < (self.y + self.height) as f32
     }
 
-    /// The part of this viewport that player `index` of `count` sees in split screen: one
-    /// player has all of it, two are side by side, three or four have a quarter each (the
-    /// bottom right is left empty with three). The parts meet without gaps;
-    /// [Viewport::inset] makes a border.
+    /// Returns the part of this viewport for player `index` of `count` in split screen.
+    ///
+    /// One player has all of it, two are side by side, and three or four have a quarter each (the
+    /// bottom right is left empty with three). The parts meet without gaps. Use [Viewport::inset]
+    /// to add a border.
     ///
     /// ```ebe no_run
     /// # use ebegine::app::{App, AppDesc};
@@ -104,7 +107,8 @@ impl Viewport {
         Viewport { x: self.x + x0, y: self.y + y0, width: (x1 - x0).max(1), height: (y1 - y0).max(1) }
     }
 
-    /// The viewport `pixels` smaller on every side, at least a pixel across.
+    /// Returns the viewport made `pixels` smaller on every side, but at least one pixel wide and
+    /// tall.
     pub fn inset(self, pixels: i32) -> Viewport {
         Viewport { x: self.x + pixels, y: self.y + pixels, width: (self.width - 2 * pixels).max(1), height: (self.height - 2 * pixels).max(1) }
     }
@@ -115,31 +119,32 @@ impl Viewport {
 #[copy]
 #[reflect]
 pub struct Camera {
-    /// Where the camera is and where it looks; its scale is not used.
+    /// The position and orientation of the camera. The scale is not used.
     pub transform: Transform,
-    /// How it projects the scene.
+    /// The projection of the camera.
     pub projection: Projection,
 }
 
 impl Camera {
-    /// A perspective camera at the origin looking down -Z, with a vertical field of view of
-    /// `fov_y` radians, drawing from 0.1 to 1000 units away.
+    /// Returns a perspective camera at the origin looking down -Z, with a vertical field of view of
+    /// `fov_y` radians. It draws from 0.1 to 1000 units away.
     pub fn perspective(fov_y: f32) -> Camera {
         Camera { transform: Transform::IDENTITY, projection: Projection::Perspective { fov_y, near: 0.1, far: 1000.0 } }
     }
 
-    /// An orthographic camera at the origin looking down -Z, showing `height` units from top
-    /// to bottom.
+    /// Returns an orthographic camera at the origin looking down -Z, showing `height` units from
+    /// top to bottom.
     pub fn orthographic(height: f32) -> Camera {
         Camera { transform: Transform::IDENTITY, projection: Projection::Orthographic { height, near: 0.1, far: 1000.0 } }
     }
 
-    /// The camera at `eye`, looking at `target` with its up as near `up` as it can be.
+    /// Returns the camera moved to `eye` and looking at `target`, with its up direction as close to
+    /// `up` as possible.
     pub fn looking_at(self, eye: Vec3, target: Vec3, up: Vec3) -> Camera {
         Camera { transform: Transform::from_translation(eye).looking_at(target, up), ..self }
     }
 
-    /// The camera drawing from `near` to `far` units away.
+    /// Returns the camera with its near plane at `near` and its far plane at `far`, in world units.
     pub fn with_range(self, near: f32, far: f32) -> Camera {
         let projection = match self.projection {
             Projection::Perspective { fov_y, .. } => Projection::Perspective { fov_y, near, far },
@@ -148,37 +153,38 @@ impl Camera {
         Camera { projection, ..self }
     }
 
-    /// Where the camera is.
+    /// Returns the position of the camera.
     pub fn position(self) -> Vec3 {
         self.transform.translation
     }
 
-    /// The direction it looks in.
+    /// Returns the direction the camera looks in.
     pub fn forward(self) -> Vec3 {
         self.transform.forward()
     }
 
-    /// The view matrix: from the world to the camera's space.
+    /// Returns the view matrix, which transforms world space to camera space.
     pub fn view(self) -> Mat4 {
         Mat4::look_to_rh(self.transform.translation, self.transform.forward(), self.transform.up())
     }
 
-    /// The projection matrix for a view `aspect` times wider than tall.
+    /// Returns the projection matrix for an aspect ratio (width divided by height) of `aspect`.
     pub fn projection_matrix(self, aspect: f32) -> Mat4 {
         self.projection.matrix(aspect)
     }
 
-    /// The projection times the view: from the world to clip space.
+    /// Returns the projection matrix times the view matrix, which transforms world space to clip
+    /// space.
     pub fn view_projection(self, aspect: f32) -> Mat4 {
         self.projection.matrix(aspect) * self.view()
     }
 
-    /// What the camera sees, to leave out what is outside it.
+    /// Returns the camera's view frustum, for culling objects outside it.
     pub fn frustum(self, aspect: f32) -> Frustum {
         Frustum::from_view_proj(self.view_projection(aspect))
     }
 
-    /// What a pass that draws as this camera sees into `viewport` needs: see [View].
+    /// Returns the [View] of this camera for `viewport`: the matrices and bounds that a pass needs.
     pub fn seen_in(self, viewport: Viewport) -> View {
         let view_from_world = self.view();
         let clip_from_view = self.projection_matrix(viewport.aspect());
@@ -197,8 +203,8 @@ impl Camera {
         }
     }
 
-    /// The ray from the camera through `point`, in pixels of the target, for picking what is
-    /// under the mouse.
+    /// Returns the ray from the camera through `point`, in pixels of the target, for picking the
+    /// object under the mouse.
     pub fn ray_through(self, point: Vec2, viewport: Viewport) -> Ray3 {
         let ndc_x = (point.x - viewport.x as f32) / viewport.width as f32 * 2.0 - 1.0;
         let ndc_y = 1.0 - (point.y - viewport.y as f32) / viewport.height as f32 * 2.0;
@@ -210,8 +216,8 @@ impl Camera {
         Ray3::new(a, b - a)
     }
 
-    /// Where `point` of the world is on the target, in pixels, or `None` when it is behind
-    /// the camera.
+    /// Returns the position of the world-space `point` on the target, in pixels, or `None` when it
+    /// is behind the camera.
     pub fn world_to_screen(self, point: Vec3, viewport: Viewport) -> Option<Vec2> {
         let clip = self.view_projection(viewport.aspect()) * point.extend(1.0);
         if clip.w <= 0.0 {
@@ -222,34 +228,35 @@ impl Camera {
     }
 }
 
-/// A camera's matrices for one viewport: what a pass is drawn with. From
-/// [Camera::seen_in], or made by hand for views no camera has, such as a light's.
+/// The matrices and bounds that a pass draws with, for one camera and viewport. Get one from
+/// [Camera::seen_in], or build one for a view without a camera, such as a light's.
 #[copy]
 pub struct View {
-    /// From the world to the camera's space.
+    /// The matrix from world space to camera space.
     pub view_from_world: Mat4,
-    /// From the camera's space to clip space, depth from 0 to 1.
+    /// The matrix from camera space to clip space, with depth from 0 to 1.
     pub clip_from_view: Mat4,
-    /// The two together.
+    /// The matrix from world space to clip space: the product of the other two.
     pub clip_from_world: Mat4,
-    /// Where the camera is.
+    /// The position of the camera.
     pub position: Vec3,
-    /// The direction to the right of what it sees: with `up`, what billboards are laid along.
+    /// The camera's right direction in world space. Billboards are oriented along it and `up`.
     pub right: Vec3,
-    /// The direction to the top of what it sees.
+    /// The camera's up direction in world space.
     pub up: Vec3,
     /// The distance to the near plane.
     pub near: f32,
     /// The distance to the far plane.
     pub far: f32,
-    /// The part of the target drawn into.
+    /// The part of the target that is drawn into.
     pub viewport: Viewport,
-    /// What is seen, to leave out what is outside it.
+    /// The view frustum, for culling objects outside it.
     pub frustum: Frustum,
 }
 
 impl View {
-    /// A view from matrices alone, at `position`, over the whole of a target of this size.
+    /// Returns a view from matrices, seen from `position`, that covers a whole target of the given
+    /// size.
     pub fn from_matrices(view_from_world: Mat4, clip_from_view: Mat4, position: Vec3, near: f32, far: f32, width: u32, height: u32) -> View {
         let clip_from_world = clip_from_view * view_from_world;
         // the rows of the view's rotation are the camera's axes in the world

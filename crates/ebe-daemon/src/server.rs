@@ -116,6 +116,58 @@ fn same_lock(lock: File, path: &Path) -> Result<WorkspaceLock, String> {
     }
 }
 
+/// What a client needs to stop a daemon it cannot reach at the endpoint its own environment
+/// computes: the process, and where that process listens.
+///
+/// A daemon takes the environment of the terminal that started it, so `TMPDIR` and
+/// `XDG_RUNTIME_DIR` differ from another terminal's. Its record says where it bound anyway.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DaemonInfo {
+    /// The process that holds the workspace lock.
+    pub pid: u32,
+    /// The socket (Unix) or endpoint file (Windows) the daemon bound.
+    pub endpoint: PathBuf,
+}
+
+/// The file in which the daemon of a compiler build records itself.
+fn info_path(root: &Path, build_id: &str) -> PathBuf {
+    ebe_engine::state_dir(root, build_id).join("daemon.info")
+}
+
+/// The record of the daemon that holds the workspace lock of `build_id`, if it left one. A
+/// daemon that was killed outright leaves a stale record, which a client reads only while a
+/// process still holds the lock.
+pub fn read_daemon_info(root: &Path, build_id: &str) -> Option<DaemonInfo> {
+    let text = fs::read_to_string(info_path(root, build_id)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The record of this process as the daemon of a build, removed when the daemon releases its
+/// workspace lock.
+struct InfoFile {
+    path: PathBuf,
+}
+
+impl InfoFile {
+    /// Write the record of this process, under another name and renamed so that a client
+    /// never reads half of it.
+    fn write(root: &Path, build_id: &str, endpoint: &Path) -> Option<InfoFile> {
+        let path = info_path(root, build_id);
+        let info = DaemonInfo { pid: std::process::id(), endpoint: endpoint.to_owned() };
+        let text = serde_json::to_string(&info).ok()?;
+        let partial = path.with_extension("partial");
+        fs::write(&partial, text).and_then(|()| fs::rename(&partial, &path)).ok()?;
+        Some(InfoFile { path })
+    }
+}
+
+impl Drop for InfoFile {
+    fn drop(&mut self) {
+        // A client that finds the lock busy has a record to read, so the record goes first.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub(crate) fn detach_generated(root: &Path, _lock: &File) -> Result<PathBuf, String> {
     for sequence in 0.. {
         let detached = root.join(format!(".ebe-clean-{}-{sequence}", std::process::id()));
@@ -138,7 +190,24 @@ pub(crate) fn detach_generated(root: &Path, _lock: &File) -> Result<PathBuf, Str
 }
 
 pub(crate) fn remove_detached(path: &Path) -> Result<(), String> {
-    fs::remove_dir_all(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+    // with the core library's sources, which are read-only
+    ebe_cache::shared::remove_tree(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+}
+
+/// Set when a signal asks the daemon to stop before its runtime waits for one: opening a large
+/// workspace can take longer than the client that wants the daemon gone waits for it.
+#[cfg(unix)]
+static TERMINATION_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make `SIGTERM` ask this process to drain and exit before its runtime exists, so that a
+/// client's stop request never kills a daemon that is still opening its workspace.
+#[cfg(unix)]
+fn handle_termination_early() {
+    extern "C" fn on_signal(_: libc::c_int) {
+        TERMINATION_REQUESTED.store(true, Ordering::SeqCst);
+    }
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe { libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t) };
 }
 
 enum Shutdown {
@@ -148,7 +217,7 @@ enum Shutdown {
 
 /// Run the daemon for `root` until it is stopped or idle. Returns immediately when another
 /// daemon already serves the workspace.
-pub fn run(root: &Path, config: Configuration, background: bool, build: bool) -> Result<(), String> {
+pub fn run(root: &Path, config: Configuration, background: bool, build: bool, editor: bool) -> Result<(), String> {
     let root = dunce::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let startup = lifecycle_lock(&root)?;
     config.apply()?;
@@ -168,6 +237,8 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool) ->
     let build_id = config.instance(&version);
     let socket = transport::endpoint(&root, &build_id);
     transport::secure_dir(&socket)?;
+    #[cfg(unix)]
+    handle_termination_early();
     let waiting = Instant::now();
     let lock = loop {
         if let WorkspaceLock::Held(lock) = try_lock_workspace(&root, &build_id, true)? {
@@ -179,6 +250,10 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool) ->
         std::thread::sleep(Duration::from_millis(5));
     };
     let own = ebe_engine::state_dir(&root, &build_id);
+    // A client whose `TMPDIR` or `XDG_RUNTIME_DIR` differs from this daemon's cannot compute
+    // the endpoint below, and stops the daemon by this record and a signal instead. It is
+    // written at once, so that a record of a daemon that is gone is never read as this one's.
+    let info = InfoFile::write(&root, &build_id, &socket);
     mark_used(&own);
     let log_path = background.then(|| own.join("daemon.log"));
     let mut log = if let Some(path) = &log_path {
@@ -189,7 +264,9 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool) ->
         None
     };
     let opening = Instant::now();
-    let engine = match Engine::open_instance(&root, &version, &build_id, build_context.clone()) {
+    // an editor is served also when the manifest cannot be read: it shows what is wrong
+    let open = if editor { Engine::open_instance_tolerant } else { Engine::open_instance };
+    let engine = match open(&root, &version, &build_id, build_context.clone()) {
         Ok(engine) => Arc::new(engine),
         Err(error) => {
             if let Some(log) = &mut log {
@@ -239,6 +316,9 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool) ->
     #[cfg(windows)]
     release_log(log.take());
     drop(log);
+    // The record goes before the lock: a client that finds the lock busy reads the record of
+    // the daemon that holds it.
+    drop(info);
     drop(lock);
     for command in requests {
         if let Shutdown::Stop(stream) = command {
@@ -294,6 +374,24 @@ fn send_shutdown_reply(mut stream: StdStream, result: &Result<(), String>, messa
     }
 }
 
+/// Resolves when the platform asks the daemon to stop: a client sends `SIGTERM` when it cannot
+/// reach the daemon's control socket, which it may not be able to compute from its own
+/// environment. The stop drains the same way as a `Request::Stop`.
+#[cfg(unix)]
+async fn termination_requested(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn termination_requested(_signal: &mut ()) {
+    std::future::pending::<()>().await
+}
+
 async fn serve(
     engine: Arc<Engine>,
     listener: Listener,
@@ -329,11 +427,25 @@ async fn serve(
 
     let idle = tokio::spawn(maintain_cache(shared.clone()));
     let refresh = tokio::spawn(refresh_disk(shared.clone(), saves));
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(not(unix))]
+    let mut terminate = ();
     let mut clients = JoinSet::new();
     let first = loop {
+        // A signal that arrived before this runtime could wait for one
+        #[cfg(unix)]
+        if TERMINATION_REQUESTED.load(Ordering::SeqCst) {
+            eprintln!("ebe daemon: asked to stop by a signal, draining");
+            break Shutdown::Exit;
+        }
         tokio::select! {
             biased;
             Some(command) = commands.recv() => break command,
+            _ = termination_requested(&mut terminate) => {
+                eprintln!("ebe daemon: asked to stop by a signal, draining");
+                break Shutdown::Exit;
+            }
             Some(result) = clients.join_next(), if !clients.is_empty() => {
                 if let Err(e) = result {
                     eprintln!("ebe daemon: {e}");
@@ -443,7 +555,7 @@ fn remove_stale_builds(root: &Path, own_id: &str) {
         }
         // a build whose daemon still runs keeps its directory
         if let Ok(WorkspaceLock::Held(lock)) = try_lock_workspace(root, id, false) {
-            let removed = fs::remove_dir_all(path);
+            let removed = ebe_cache::shared::remove_tree(path);
             drop(lock);
             if removed.is_ok() {
                 eprintln!("ebe daemon: removed the files of compiler build {id}, unused since {}", age_text(now, *used));
@@ -456,7 +568,7 @@ fn remove_stale_builds(root: &Path, own_id: &str) {
         let _ = fs::remove_file(dot_ebe.join(file));
     }
     for dir in ["core", "build/obj", "build/.objects"] {
-        let _ = fs::remove_dir_all(dot_ebe.join(dir));
+        let _ = ebe_cache::shared::remove_tree(&dot_ebe.join(dir));
     }
     #[cfg(unix)]
     if let Ok(lock) = OpenOptions::new().write(true).open(dot_ebe.join("daemon.lock"))
@@ -1002,6 +1114,14 @@ fn handle(engine: &Engine, version: &str, config: &Configuration, request: Reque
                     revision,
                     ..Response::default()
                 },
+                InspectRequest::Layout { query } => match engine.inspect_layout(View::Disk, &query) {
+                    Ok(layouts) => Response {
+                        inspect: Some(InspectResponse::Layout { layouts }),
+                        revision,
+                        ..Response::default()
+                    },
+                    Err(error) => Response { error: Some(error), revision, ..Response::default() },
+                },
                 InspectRequest::Source { file } => match engine.inspect_source(View::Disk, &file) {
                     Ok(contents) => Response {
                         inspect: Some(InspectResponse::Source { file, contents }),
@@ -1034,6 +1154,27 @@ fn handle(engine: &Engine, version: &str, config: &Configuration, request: Reque
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_record_of_a_daemon_names_its_process_and_endpoint() {
+        let root = std::env::temp_dir().join(format!("ebe-daemon-info-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(ebe_engine::state_dir(&root, "0.1.0-test")).unwrap();
+        let endpoint = Path::new("/run/user/1000/ebe/0123456789abcdef.sock");
+        let written = InfoFile::write(&root, "0.1.0-test", endpoint).unwrap();
+        let info = read_daemon_info(&root, "0.1.0-test").unwrap();
+        assert_eq!(info.pid, std::process::id());
+        assert_eq!(info.endpoint, endpoint);
+        // no half-written file is left beside it
+        assert!(!info_path(&root, "0.1.0-test").with_extension("partial").exists());
+
+        drop(written);
+        assert!(read_daemon_info(&root, "0.1.0-test").is_none());
+        // a record another program truncated is not one to act on
+        fs::write(info_path(&root, "0.1.0-test"), "{").unwrap();
+        assert!(read_daemon_info(&root, "0.1.0-test").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn logs_are_rotated_and_emptied() {

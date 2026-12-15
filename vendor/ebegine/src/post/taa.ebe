@@ -1,22 +1,20 @@
-//! Frames joined over time: [Taa].
+//! Temporal anti-aliasing (TAA), which blends each frame with the previous ones: [Taa].
 //!
-//! A frame has one colour a texel, taken at its middle, so an edge that crosses texels
-//! shows as stairs and whatever is finer than a texel flickers as it moves. Drawing each
-//! frame moved by another part of a pixel ([SceneSettings::jitter]) takes the colour at
-//! another place in the texel each time; the frames mixed together are what many samples a
-//! texel would have given, at the cost of one pass.
+//! A frame has one color per texel, taken at the texel's center. Edges therefore look jagged, and
+//! details smaller than a texel flicker as they move. With [SceneSettings::jitter], each frame is
+//! shifted by a different fraction of a pixel and samples another point in the texel. Blending the
+//! frames gives nearly the result of many samples per texel, for the cost of one pass.
 //!
-//! Mixing needs to know where each texel's colour was a frame ago, which is what a view
-//! drawn after a prepass says ([SceneTargets::motion]), and when what is remembered is no
-//! longer true: where it differs from this frame's colours around the texel by more than
-//! they differ from each other, it is pulled back to them.
+//! To find each texel's color in the previous frames, the pass reads the motion from the depth
+//! prepass ([SceneTargets::motion]). The accumulated color can be outdated, for example where an
+//! object has moved away. If it differs too much from the colors around the texel in this frame, it
+//! is clamped toward them.
 //!
-//! The frames can also be joined into a picture bigger than each was drawn
-//! ([TaaSettings::upscaled_to]): a scene drawn at two thirds of the size in each direction
-//! costs less than half as much to light, and as each frame is moved by another part of a
-//! texel, its texels fall in other places of the bigger picture each time and fill it in.
-//! [scaled_size] is the size to draw at for a scale, and [DynamicScale] finds a scale that
-//! keeps the frame within the time it has.
+//! The frames can also be blended into an image larger than the scene (temporal upscaling,
+//! [TaaSettings::upscaled_to]). A scene drawn at two thirds of the width and height costs less than
+//! half as much to shade. Because of the jitter, its texels fall on different points of the larger
+//! image each frame and fill it over time. [scaled_size] returns the size to draw at for a scale,
+//! and [DynamicScale] finds a scale that keeps the GPU time of a frame near a target.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec3;
@@ -48,66 +46,68 @@ use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachm
 use ebegine::render::{Error, FrameGraph, SceneTargets, ViewId};
 use ebegine::shader::Library;
 
-/// How [Taa::resolve] joins a frame to the ones before.
+/// The settings of [Taa::resolve].
 #[copy]
 pub struct TaaSettings {
-    /// How much of the picture is this frame's where nothing moves, 0 to 1: less is
-    /// smoother, and slower to follow light that changes. What moves fast takes up to a
-    /// quarter.
+    /// The weight of the current frame where nothing moves, 0 to 1. A lower value is smoother and
+    /// follows changes of the light more slowly. Where the image moves fast, the weight rises to as
+    /// much as 0.25.
     pub blend: f32,
-    /// How far what is remembered may be from the colours around a texel, in their
-    /// spreads, before it is pulled back to them: less leaves fewer trails behind what
-    /// moves, and more flicker in what is finer than a texel.
+    /// The allowed difference between the accumulated color and the colors around a texel, in
+    /// standard deviations of those colors. Beyond it, the accumulated color is clamped. A lower
+    /// value leaves fewer trails behind moving objects and lets fine details flicker more.
     pub tolerance: f32,
-    /// Forget the frames before: after a cut to another camera.
+    /// Whether to discard the previous frames. Set it for the first frame after a camera cut.
     pub forget: bool,
-    /// The width of the picture the frames are joined into, in texels: 0 for the width
-    /// of the scene, more for a scene drawn smaller ([TaaSettings::upscaled_to]).
+    /// The width of the output image, in texels. 0 uses the width of the scene. Use a larger value
+    /// for upscaling ([TaaSettings::upscaled_to]).
     pub width: u32,
-    /// The height of that picture, in texels: 0 for the height of the scene.
+    /// The height of the output image, in texels. 0 uses the height of the scene.
     pub height: u32,
 }
 
 impl TaaSettings {
-    /// A tenth of each frame, and what is remembered kept within one and a quarter
-    /// spreads.
+    /// Returns the default settings: a weight of 0.1 for the current frame and a tolerance of 1.25
+    /// standard deviations.
     pub fn new() -> TaaSettings {
         TaaSettings { blend: 0.1, tolerance: 1.25, forget: false, width: 0, height: 0 }
     }
 
-    /// The frames joined into a picture `width` by `height`, which a scene drawn smaller
-    /// is made as big as: each frame's texels go where they were taken, which is another
-    /// place each frame.
+    /// Returns the settings with an output image of `width` by `height`, to which a smaller scene
+    /// is upscaled. Each texel of a frame contributes at the point where it was sampled, which
+    /// changes every frame.
     pub fn upscaled_to(self, width: u32, height: u32) -> TaaSettings {
         TaaSettings { width, height, ..self }
     }
 }
 
-/// The size to draw a scene at for a picture `width` by `height` at `scale` of it in each
-/// direction: never less than a texel, and even, so that the halves of the steps after
-/// fall on texels.
+/// Returns the size at which to draw a scene for an image of `width` by `height`, with `scale`
+/// applied to both. `scale` is limited to 0.05 to 1. Below 1, the result is rounded up to even
+/// numbers, so that the half-size textures of later passes align with its texels, but it never
+/// exceeds the image.
 pub fn scaled_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
     let scale = scale.clamp(0.05, 1.0);
     let (w, h) = (((width as f32 * scale).round() as u32).max(1), ((height as f32 * scale).round() as u32).max(1));
     if scale >= 1.0 { (width, height) } else { (((w + 1) / 2 * 2).min(width), ((h + 1) / 2 * 2).min(height)) }
 }
 
-/// Finds the scale a scene is drawn at for its frames to take the time they have: a
-/// frame that took longer than [DynamicScale::target] milliseconds on the GPU makes the
-/// scene smaller, one that took less makes it bigger again. The scale moves in steps of
-/// [DynamicScale::step], and only once the frames have kept off the target for a while,
-/// so that the targets the scene is drawn into are not made again every frame.
+/// Finds the scale at which to draw a scene so that frames stay near a target GPU time (dynamic
+/// resolution).
+///
+/// Frames that take longer than [DynamicScale::target] lower the scale, and faster ones raise it
+/// again. The scale changes in steps of [DynamicScale::step], and only after frames have missed the
+/// target for a while. The render targets are therefore not recreated every frame.
 #[copy]
 pub struct DynamicScale {
-    /// The time a frame has on the GPU, in milliseconds.
+    /// The target GPU time of a frame, in milliseconds.
     pub target: f32,
-    /// The least the scene is drawn at, as a share of its full size.
+    /// The lowest scale, as a fraction of the full width and height.
     pub least: f32,
-    /// The most the scene is drawn at, as a share of its full size.
+    /// The highest scale, as a fraction of the full width and height.
     pub most: f32,
-    /// How much the scale changes at once.
+    /// The change of the scale per step.
     pub step: f32,
-    /// The scale now.
+    /// The current scale.
     pub scale: f32,
     // the frames' time, followed smoothly, and for how many frames it has kept over or
     // under the target: more than nothing over, less under
@@ -116,18 +116,18 @@ pub struct DynamicScale {
 }
 
 impl DynamicScale {
-    /// A frame of `target` milliseconds, the scene drawn at from half the size to the full
-    /// size in steps of a twentieth, at the full size to begin with.
+    /// Returns a dynamic scale for frames of `target` milliseconds. The scale starts at 1 and
+    /// ranges from 0.5 to 1 in steps of 0.05.
     pub fn new(target: f32) -> DynamicScale {
         DynamicScale { target, least: 0.5, most: 1.0, step: 0.05, scale: 1.0, followed: 0.0, kept: 0 }
     }
 
-    /// The scale kept between `least` and `most`.
+    /// Returns the dynamic scale limited to `least` to `most`.
     pub fn within(self, least: f32, most: f32) -> DynamicScale {
         DynamicScale { least, most, scale: self.scale.clamp(least.min(most), most), ..self }
     }
 
-    /// The scale for the next frame, after one that took `milliseconds` on the GPU.
+    /// Returns the scale for the next frame, after a frame that took `milliseconds` on the GPU.
     pub fn update(&mut self, milliseconds: f32) -> f32 {
         if milliseconds > 0.0 {
             self.followed = if self.followed <= 0.0 { milliseconds } else { self.followed + (milliseconds - self.followed) * 0.2 };
@@ -172,12 +172,12 @@ struct TaaView {
     groups: Vec<TaaGroup>,
 }
 
-/// Joins the frames of a view over time, which smooths every edge in it and what flickers
-/// within its surfaces. What it remembers of each view is kept in the [FrameGraph] it is
-/// given (`taa`, and `taa 1` and so on for the other views).
+/// Blends the frames of a view over time, which smooths edges and reduces flicker within surfaces.
+/// The [FrameGraph] stores the accumulated image of each view (`taa` for the main view, `taa 1` and
+/// so on for the others).
 ///
-/// It needs what a prepass leaves, so it joins nothing on a device of the Baseline tier,
-/// nor for a view of several samples a texel: there [Taa::resolve] gives the scene back.
+/// It needs the motion from a depth prepass. On a device of the Baseline tier, and for a view with
+/// several samples per texel, [Taa::resolve] returns the scene unchanged.
 pub struct Taa {
     layout: BindLayout,
     pipeline: Pipeline,
@@ -203,7 +203,7 @@ fn taa_pipeline(gpu: &Gpu, shader: &gpu::Shader, layout: &BindLayout, label: str
 }
 
 impl Taa {
-    /// What joins frames, whose shader is put together in `library`, which gets the module
+    /// Creates the effect. It composes its shader in `library`, to which it adds the module
     /// `post_taa`.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Taa, Error> {
         let layout = gpu.bind_layout(
@@ -230,15 +230,18 @@ impl Taa {
         Ok(Taa { layout, pipeline, upscale, linear: gpu.sampler(&SamplerDesc::linear()), views: Vec::new() })
     }
 
-    /// Joins this frame of the view `id`, as [Renderer::render_view] drew it into `scene`,
-    /// to what is remembered of its frames before, in a pass named `taa` on `encoder`, and
-    /// gives the result: light as half floats of the scene's size, or of the size
-    /// [TaaSettings::upscaled_to] asks for, for the post-processing to take in place of
-    /// [SceneTargets::color]. Once a frame for each view.
+    /// Blends this frame of the view `id` with its accumulated previous frames and returns the
+    /// result.
     ///
-    /// The first frame of a view is given as it is, as is one after a frame in which the
-    /// view was not joined, or after its size changed. A scene drawn without a prepass
-    /// has nothing to join it by, and `scene.color` comes back, of its own size.
+    /// `scene` is the result of [Renderer::render_view]. The returned image has the format
+    /// [Format::Rgba16Float] and the size of the scene, or the size set with
+    /// [TaaSettings::upscaled_to]. Pass it to the post-processing in place of
+    /// [SceneTargets::color]. The pass on `encoder` is named `taa`. Call it once per frame and
+    /// view.
+    ///
+    /// The first frame of a view is not blended, and neither is a frame after one without this call
+    /// or after a change of size. If the scene was drawn without a prepass, the call returns
+    /// `scene.color` in its original size.
     pub fn resolve(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, scene: &SceneTargets, settings: &TaaSettings) -> Texture {
         let motion = match &scene.motion {
             Some(motion) => motion.clone(),

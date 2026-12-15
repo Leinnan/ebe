@@ -8,13 +8,13 @@ rest of the character follows the animation.
 
 It covers what [`bevy_mev_ragdoll`](https://github.com/Leinnan/bevy_mev_toolkit) does for
 Avian, with the same profile format and defaults, and adds powered and partial ragdolls (see
-[the comparison](#compared-with-bevy_mev_ragdoll)). It depends only on `box3d`;
+"Compared with bevy_mev_ragdoll" below). It depends only on `box3d`;
 [box3d_raylib](../box3d_raylib/README.md) reads a raylib model's skeleton and pose for it.
 
 ```toml
 [dependencies]
-box3d = { path = "../vendor/box3d" }
-box3d_ragdoll = { path = "../vendor/box3d_ragdoll" }
+box3d = { vendor = true }
+box3d_ragdoll = { vendor = true }
 ```
 
 ## Quick start
@@ -79,9 +79,11 @@ which names did not match.
 
 Box3D's own joints hold the limits; nothing in Box3D is patched.
 
-- A joint whose twist and tilt ranges are both 5° wide or less (a knee, an elbow), or whose
-  kind is `JointKind::Hinge`, becomes a **revolute joint** about the tilt axis, with exactly
-  the swing range as its limits.
+- A joint becomes a **revolute joint** when its kind is `JointKind::Hinge`, or when its twist
+  range and at least one of its swing and tilt ranges are 5° wide or less (a knee, an elbow).
+  The joint turns through the wider of swing and tilt, with that range as its limits: about the
+  tilt axis for swing, or about the axis perpendicular to the twist and tilt axes for tilt. The
+  other two angles are fixed at the middle of their ranges.
 - Every other joint becomes a **spherical joint**. Its cone points at the middle of the swing
   and tilt ranges and is as wide as the wider half of them, so it covers both ranges and a
   little more where they differ. Its twist limits are the twist range.

@@ -4,17 +4,18 @@
 use core::sync::{Arc, Atomic};
 use box3d::{Body, BodyDef, BodyState, Capsule, Joint, QueryFilter, Quat, RevoluteJointDef, ShapeDef, Sphere, SphericalJointDef, Transform, Vec3, World, KINEMATIC_BODY};
 
-/// The collision groups handed out so far; see [Ragdoll::group].
+/// The collision groups assigned so far. See [Ragdoll::group].
 static GROUPS: Atomic<i32> = Atomic::new(0);
 
-/// The first collision group a ragdoll gets; the next ones count down from it.
+/// The collision group of the first activated ragdoll. Each later activation uses the next lower
+/// number.
 pub const FIRST_GROUP: i32 = -1000001;
 
 /// How ragdolls behave. The defaults are bevy_mev_ragdoll's.
 #[reflect]
 pub struct RagdollSettings {
-    /// How many ragdolls a [RagdollSet] simulates at once; activating one more freezes the
-    /// one activated longest ago.
+    /// The number of ragdolls that a [RagdollSet] simulates at once. Activating one more freezes
+    /// the ragdoll that was activated longest ago.
     #[default(16)]
     pub max_active: i32,
     /// Seconds a limp ragdoll is simulated before it is frozen, settled or not.
@@ -29,7 +30,7 @@ pub struct RagdollSettings {
     /// How long every body must be at rest before the ragdoll is frozen.
     #[default(0.6)]
     pub settle_seconds: f32,
-    /// The least mass of a body, in kilograms, whatever the profile says.
+    /// The least mass of a body, in kilograms, whatever the profile specifies.
     #[default(1.0)]
     pub min_body_mass: f32,
     /// The bodies' linear damping.
@@ -130,7 +131,7 @@ impl Default for RagdollSettings {
 pub struct Impulse {
     /// The impulse.
     pub impulse: Vec3,
-    /// Where it pushes; the limb closest to it takes it.
+    /// The point where the impulse is applied. The limb closest to it receives the impulse.
     pub point: Vec3,
 }
 
@@ -150,7 +151,8 @@ pub struct Activation {
     /// Whether to raise the ragdoll out of the ground first (at most
     /// [RagdollSettings::max_lift]).
     pub lift: bool,
-    /// Which bones are simulated; the others follow the animation (a partial ragdoll).
+    /// The bones that are simulated. The others follow the animation, which makes a partial
+    /// ragdoll.
     pub mask: BoneMask,
     /// How strongly the joints follow the animation from the start (see
     /// [Ragdoll::set_strength]); 0 for limp.
@@ -191,7 +193,8 @@ impl Activation {
         Activation { lift: false, ..self }
     }
 
-    /// The activation of only the bones `mask` takes; the others follow the animation.
+    /// Returns the activation with only the bones in `mask` simulated. The others follow the
+    /// animation.
     pub fn with_mask(self, mask: BoneMask) -> Activation {
         Activation { mask, ..self }
     }
@@ -203,7 +206,7 @@ impl Activation {
     }
 }
 
-/// What a ragdoll is doing.
+/// The simulation state of a ragdoll.
 #[copy]
 #[reflect]
 pub enum RagdollState {
@@ -231,17 +234,24 @@ pub enum SettleReason {
     NonFinite,
     /// A [RagdollSet] made room for another ragdoll.
     Evicted,
-    /// It went back to the animation after [Ragdoll::recover]; it is animated, not frozen.
+    /// The ragdoll returned to the animation after [Ragdoll::recover]. Its state is
+    /// [RagdollState::Animated], not [RagdollState::Frozen].
     Recovered,
 }
 
-/// A ragdoll of a [RagdollBlueprint]. It has no bodies until [Ragdoll::activate] makes them
-/// in a world from a pose; then call [Ragdoll::after_step] after each step of the world, and
-/// read its pose back with [Ragdoll::model_pose] (or [Ragdoll::world_pose],
-/// [Ragdoll::local_pose]) to put on the skeleton.
+/// One ragdoll of a [RagdollBlueprint]. It has no bodies until [Ragdoll::activate] creates them in
+/// a world from a pose.
+///
+/// While it is active, call [Ragdoll::after_step] after each step of the world. Then apply the pose
+/// that [Ragdoll::model_pose] returns to the skeleton. [Ragdoll::world_pose] and
+/// [Ragdoll::local_pose] return the same pose in other frames.
 pub struct Ragdoll {
     blueprint: Arc<RagdollBlueprint>,
-    /// How it behaves; changes count from its next activation.
+    /// The settings of the ragdoll. Changes to the mass, damping, friction, constraint stiffness
+    /// and start speed limits take effect at the next activation. The settings that decide when the
+    /// ragdoll freezes are read at each step, and the `drive_*` settings at each
+    /// [Ragdoll::animate]. The `follow_*` settings are read when [Ragdoll::set_follow] starts
+    /// following.
     pub settings: RagdollSettings,
     state: RagdollState,
     world: Option<World>,
@@ -341,7 +351,7 @@ impl Ragdoll {
         &*self.blueprint
     }
 
-    /// What it is doing.
+    /// Returns the ragdoll's simulation state.
     pub fn state(&self) -> RagdollState {
         self.state
     }
@@ -360,9 +370,10 @@ impl Ragdoll {
         self.seconds
     }
 
-    /// Its collision group: a negative group of its own, so its limbs never collide with each
-    /// other, and they collide with everything else (other ragdolls too). Groups count down
-    /// from [FIRST_GROUP]; 0 before the first activation.
+    /// Returns the ragdoll's collision group, or 0 before the first activation. Each activation
+    /// uses a different negative group, counting down from [FIRST_GROUP]. The ragdoll's limbs
+    /// therefore never collide with each other, but collide with everything else, including other
+    /// ragdolls.
     pub fn group(&self) -> i32 {
         self.group
     }
@@ -396,8 +407,8 @@ impl Ragdoll {
         None
     }
 
-    /// Make its bodies and joints in `world` from `pose`, the skeleton's pose in the model's
-    /// frame (one transform per bone), and start simulating it as `activation` says. An
+    /// Makes its bodies and joints in `world` from `pose`, the skeleton's pose in the model's
+    /// frame (one transform per bone), and starts simulating it as `activation` specifies. An
     /// active ragdoll starts again.
     pub fn activate(&mut self, world: World, pose: [Transform], activation: &Activation) {
         if self.is_active() {
@@ -572,11 +583,13 @@ impl Ragdoll {
         }
     }
 
-    /// How far to raise a ragdoll whose bones are at `bones` so its lowest limbs are out of
-    /// the ground: rays go down from the root body's height to each limb within
-    /// [RagdollSettings::lift_band] of the lowest point, and surfaces facing up (normal y
-    /// above 0.5) above a limb's lowest point lift the ragdoll, at most
-    /// [RagdollSettings::max_lift].
+    /// Returns how far to raise a ragdoll whose bones are at `bones` so that its lowest limbs are
+    /// above the ground.
+    ///
+    /// A ray is cast down from the height of the root body to each limb that is within
+    /// [RagdollSettings::lift_band] of the lowest point. A surface above a limb's lowest point
+    /// raises the ragdoll when the surface faces up (the y component of its normal is above 0.5).
+    /// The result is at most [RagdollSettings::max_lift].
     pub fn lift_onto_ground(&self, world: World, bones: [Transform], scale: f32) -> f32 {
         let blueprint = &self.blueprint;
         if blueprint.bodies.is_empty() {
@@ -614,7 +627,7 @@ impl Ragdoll {
         lift.min(self.settings.max_lift)
     }
 
-    /// Push the limb nearest to `point` (a point in the world) with `impulse`, in
+    /// Pushes the limb nearest to `point` (a point in the world) with `impulse`, in
     /// newton-seconds.
     pub fn apply_impulse(&self, point: Vec3, impulse: Vec3) {
         if let Some(i) = self.nearest_body(point) {
@@ -642,9 +655,12 @@ impl Ragdoll {
         best
     }
 
-    /// Call after each step of the world, `dt` seconds long. It keeps the bodies' transforms
-    /// for [Ragdoll::world_pose] and freezes the ragdoll once it settles, times out, falls off
-    /// the world or stops being numbers, which it says.
+    /// Updates the ragdoll after a step of the world. Call it after each step, where `dt` is the
+    /// length of the step in seconds.
+    ///
+    /// It stores the bodies' transforms for [Ragdoll::world_pose]. It freezes the ragdoll when it
+    /// settles, times out or falls off the world, or when a transform is no longer a finite number.
+    /// Returns the reason when the simulation of the ragdoll ended in this step.
     pub fn after_step(&mut self, dt: f32) -> Option<SettleReason> {
         if !self.is_active() {
             return None;
@@ -704,7 +720,7 @@ impl Ragdoll {
         None
     }
 
-    /// Stop simulating it and keep its last pose: its bodies and joints are destroyed.
+    /// Stops simulating it and keeps its last pose: its bodies and joints are destroyed.
     pub fn freeze(&mut self) {
         self.freeze_as(true);
     }
@@ -718,7 +734,7 @@ impl Ragdoll {
         self.state = RagdollState::Frozen;
     }
 
-    /// Stop simulating it and go back to the animation: its bodies and joints are destroyed.
+    /// Stops simulating it and goes back to the animation: its bodies and joints are destroyed.
     pub fn deactivate(&mut self) {
         self.remove_bodies();
         self.state = RagdollState::Animated;
@@ -745,11 +761,13 @@ impl Ragdoll {
         self.bodies = Vec::new();
     }
 
-    /// The pose of every bone in the world's frame, `alpha` of the way from the step before
-    /// the last one to the last (the fraction of a fixed step that has passed since, for
-    /// smooth drawing; 1 for the last step). Bones without a body keep their pose relative to
-    /// their parent from the activation. A frozen ragdoll gives the pose it froze in, and one
-    /// never activated gives none.
+    /// Returns the pose of every bone in the world's frame, interpolated between the last two
+    /// steps. `alpha` is the fraction of a fixed step that has passed since the last one. Pass 1
+    /// for the pose of the last step.
+    ///
+    /// Bones without a body keep the pose relative to their parent that they had at the activation.
+    /// A frozen ragdoll returns the pose it froze in. A ragdoll that was never activated returns an
+    /// empty vector.
     pub fn world_pose(&self, alpha: f32) -> Vec<Transform> {
         match self.state {
             RagdollState::Active => self.pose_between(alpha),
@@ -820,7 +838,7 @@ impl Ragdoll {
         states
     }
 
-    /// Put each body back in the state `states` captured.
+    /// Puts each body back in the state `states` captured.
     pub fn apply_state(&mut self, states: [BodyState]) {
         for (i, b) in self.bodies.iter().enumerate() {
             if i < states.len() {

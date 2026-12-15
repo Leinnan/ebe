@@ -1,0 +1,313 @@
+//! Standard OpenAPI 3.1 and JSON Schema 2020-12 string format validators.
+
+use core::encoding;
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fn parse_two(bytes: [u8], at: usize) -> Option<u32> {
+    if at + 2 > bytes.len() || !is_ascii_digit(bytes[at]) || !is_ascii_digit(bytes[at + 1]) {
+        return None;
+    }
+    Some(((bytes[at] - b'0') as u32) * 10 + ((bytes[at + 1] - b'0') as u32))
+}
+
+fn parse_four(bytes: [u8], at: usize) -> Option<u32> {
+    let hi = parse_two(bytes, at)?;
+    let lo = parse_two(bytes, at + 2)?;
+    Some(hi * 100 + lo)
+}
+
+/// Returns whether `text` is a valid UUID (`8-4-4-4-12` hex digits).
+pub fn is_uuid(text: str) -> bool {
+    let b = text.bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b[i] != b'-' {
+                return false;
+            }
+        } else if !is_ascii_hex(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Returns whether `text` is a syntactically valid email address (`local@domain`).
+pub fn is_email(text: str) -> bool {
+    let b = text.bytes();
+    if b.len() < 3 || b.len() > 254 {
+        return false;
+    }
+    let mut at_pos: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if ch <= 32 || ch >= 127 {
+            return false;
+        }
+        if ch == b'@' {
+            if at_pos.is_some() {
+                return false;
+            }
+            at_pos = Some(i);
+        }
+        i += 1;
+    }
+    let Some(at) = at_pos else { return false };
+    if at == 0 || at > 64 || at + 1 >= b.len() {
+        return false;
+    }
+    if b[0] == b'.' || b[at - 1] == b'.' {
+        return false;
+    }
+    let domain = text[at + 1..];
+    is_hostname(domain) && domain.contains(".")
+}
+
+/// Returns whether `text` is a valid DNS hostname.
+pub fn is_hostname(text: str) -> bool {
+    let b = text.bytes();
+    if b.is_empty() || b.len() > 253 {
+        return false;
+    }
+    let mut label_len: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if ch == b'.' {
+            if label_len == 0 || label_len > 63 || b[i - 1] == b'-' {
+                return false;
+            }
+            label_len = 0;
+        } else if is_ascii_alnum(ch) || ch == b'-' {
+            if label_len == 0 && ch == b'-' {
+                return false;
+            }
+            label_len += 1;
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    label_len > 0 && label_len <= 63 && b[b.len() - 1] != b'-'
+}
+
+/// Returns whether `text` is an RFC 3339 calendar date (`YYYY-MM-DD`).
+pub fn is_date(text: str) -> bool {
+    let b = text.bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let Some(year) = parse_four(b, 0) else { return false };
+    let Some(month) = parse_two(b, 5) else { return false };
+    let Some(day) = parse_two(b, 8) else { return false };
+    if month < 1 || month > 12 || day < 1 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    };
+    day <= max_day
+}
+
+/// Returns whether `text` is an RFC 3339 time with offset (`HH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`).
+pub fn is_time(text: str) -> bool {
+    let b = text.bytes();
+    if b.len() < 9 || b[2] != b':' || b[5] != b':' {
+        return false;
+    }
+    let Some(hour) = parse_two(b, 0) else { return false };
+    let Some(min) = parse_two(b, 3) else { return false };
+    let Some(sec) = parse_two(b, 6) else { return false };
+    if hour > 23 || min > 59 || sec > 60 {
+        return false;
+    }
+    let mut i: usize = 8;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && is_ascii_digit(b[i]) {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i >= b.len() {
+        return false;
+    }
+    if b[i] == b'Z' || b[i] == b'z' {
+        return i + 1 == b.len();
+    }
+    if (b[i] == b'+' || b[i] == b'-') && i + 6 == b.len() && b[i + 3] == b':' {
+        let Some(oh) = parse_two(b, i + 1) else { return false };
+        let Some(om) = parse_two(b, i + 4) else { return false };
+        return oh <= 23 && om <= 59;
+    }
+    false
+}
+
+/// Returns whether `text` is an RFC 3339 date-time (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn is_date_time(text: str) -> bool {
+    let b = text.bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    if b[10] != b'T' && b[10] != b't' && b[10] != b' ' {
+        return false;
+    }
+    is_date(text[..10]) && is_time(text[11..])
+}
+
+/// Returns whether `text` is a dotted-quad IPv4 address.
+pub fn is_ipv4(text: str) -> bool {
+    let b = text.bytes();
+    let mut parts: u32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if parts >= 4 {
+            return false;
+        }
+        let start = i;
+        let mut val: u32 = 0;
+        while i < b.len() && is_ascii_digit(b[i]) {
+            val = val * 10 + ((b[i] - b'0') as u32);
+            if val > 255 {
+                return false;
+            }
+            i += 1;
+        }
+        if i == start || (i - start > 1 && b[start] == b'0') {
+            return false;
+        }
+        parts += 1;
+        if i < b.len() {
+            if b[i] != b'.' || i + 1 == b.len() {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    parts == 4
+}
+
+/// Returns whether `text` is a syntactically valid IPv6 address.
+pub fn is_ipv6(text: str) -> bool {
+    let b = text.bytes();
+    if b.len() < 2 || b.len() > 45 || !text.contains(":") {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut double_colon = false;
+    while i < b.len() {
+        let ch = b[i];
+        if ch == b':' {
+            if i + 1 < b.len() && b[i + 1] == b':' {
+                if double_colon {
+                    return false;
+                }
+                double_colon = true;
+                i += 2;
+                continue;
+            }
+        } else if !is_ascii_hex(ch) && ch != b'.' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Returns whether `text` is a URI with an RFC 3986 scheme (`scheme:...`).
+pub fn is_uri(text: str) -> bool {
+    let b = text.bytes();
+    if b.len() < 3 || !((b[0] >= b'a' && b[0] <= b'z') || (b[0] >= b'A' && b[0] <= b'Z')) {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < b.len() && b[i] != b':' {
+        let ch = b[i];
+        if !is_ascii_alnum(ch) && ch != b'+' && ch != b'-' && ch != b'.' {
+            return false;
+        }
+        i += 1;
+    }
+    if i >= b.len() || b[i] != b':' || i + 1 >= b.len() {
+        return false;
+    }
+    let mut j = i + 1;
+    while j < b.len() {
+        if b[j] <= 32 || b[j] >= 127 {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Checks a string against a named OpenAPI 3.1 / JSON Schema 2020-12 `format`.
+/// Unknown custom formats are accepted per the JSON Schema specification.
+pub fn check_format(format_name: str, text: str) -> bool {
+    if format_name == "" || format_name == "password" || format_name == "binary" {
+        return true;
+    }
+    if format_name == "uuid" {
+        return is_uuid(text);
+    }
+    if format_name == "email" || format_name == "idn-email" {
+        return is_email(text);
+    }
+    if format_name == "hostname" {
+        return is_hostname(text);
+    }
+    if format_name == "date" {
+        return is_date(text);
+    }
+    if format_name == "time" {
+        return is_time(text);
+    }
+    if format_name == "date-time" {
+        return is_date_time(text);
+    }
+    if format_name == "ipv4" {
+        return is_ipv4(text);
+    }
+    if format_name == "ipv6" {
+        return is_ipv6(text);
+    }
+    if format_name == "uri" {
+        return is_uri(text);
+    }
+    if format_name == "uri-reference" {
+        for ch in text.bytes() {
+            if ch <= 32 || ch >= 127 {
+                return false;
+            }
+        }
+        return true;
+    }
+    if format_name == "byte" {
+        return encoding::base64_decode(text).is_some();
+    }
+    true
+}

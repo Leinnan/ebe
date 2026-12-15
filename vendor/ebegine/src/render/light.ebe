@@ -1,131 +1,132 @@
-//! Lights: the sun, lights at points and spots, the sky's light and fog, and the views
-//! their shadows are drawn from.
+//! Lights and fog: the sun, point and spot lights, the sky's light, and the views from which shadow
+//! maps are drawn.
 
 use core::math3d::{Mat4, Vec3, Vec4};
 use gfx_core::Color;
 
-/// How many point lights light a scene at once where lights are not sorted into clusters
-/// ([Tier::Baseline]); with clusters, [MAX_CLUSTERED_LIGHTS] lights of both sorts do.
+/// The maximum number of point lights in a scene on [Tier::Baseline], where lights are not sorted
+/// into clusters. With clusters, [MAX_CLUSTERED_LIGHTS] limits all kinds of lights together.
 pub const MAX_POINT_LIGHTS: usize = 16;
 
-/// How many spots light a scene at once where lights are not sorted into clusters.
+/// The maximum number of spot lights in a scene where lights are not sorted into clusters.
 pub const MAX_SPOT_LIGHTS: usize = 8;
 
-/// How many slices the sun's shadows are cut into at most.
+/// The maximum number of cascades of the sun's shadow maps.
 pub const MAX_CASCADES: usize = 4;
 
-/// How many point lights cast shadows at once where each has a cube of maps of its own
-/// ([Tier::Baseline]); with the atlas, as many lights as it has room for.
+/// The maximum number of point lights with shadows on [Tier::Baseline], where each has a separate
+/// cube of shadow maps. On [Tier::High] the space in the shadow atlas sets the limit.
 pub const MAX_POINT_SHADOWS: usize = 4;
 
-/// Light from far away, the same direction everywhere.
+/// A directional light: light from far away with the same direction everywhere.
 #[copy]
 pub struct Sun {
-    /// The direction the light travels in, from the sun down to the scene; any length.
+    /// The direction the light travels in, from the sun toward the scene. Its length does not
+    /// matter.
     pub direction: Vec3,
-    /// Its colour.
+    /// The color of the light.
     pub color: Color,
-    /// How bright it is: 1 lights a surface facing it with its colour.
+    /// The brightness. 1 lights a surface facing the sun with the light's color.
     pub intensity: f32,
-    /// Whether it casts shadows.
+    /// Whether the sun casts shadows.
     pub shadows: bool,
 }
 
 impl Sun {
-    /// A nearly white sun of intensity 1 shining down `direction`, with shadows.
+    /// Returns a nearly white sun of intensity 1 that shines along `direction` and casts shadows.
     pub fn new(direction: Vec3) -> Sun {
         Sun { direction, color: Color::rgb(255, 250, 240), intensity: 1.0, shadows: true }
     }
 }
 
-/// Light from a point, fading with distance and gone at `range`.
+/// A light that shines from a point in all directions. It fades with distance and ends at `range`.
 #[copy]
 pub struct PointLight {
-    /// Where it is.
+    /// The position of the light.
     pub position: Vec3,
-    /// Its colour.
+    /// The color of the light.
     pub color: Color,
-    /// How bright it is a unit away.
+    /// The brightness at a distance of one unit.
     pub intensity: f32,
-    /// How far it reaches.
+    /// The distance the light reaches, in world units.
     pub range: f32,
-    /// Whether it casts shadows: the first [MAX_POINT_SHADOWS] of a scene's lights that
-    /// ask do, and on [Tier::High] the first the shadow atlas has six squares for.
+    /// Whether the light requests shadows. On [Tier::Baseline] the first [MAX_POINT_SHADOWS] lights
+    /// that request them get them. On [Tier::High] a light gets them if the shadow atlas has room
+    /// for its six shadow maps.
     pub shadows: bool,
 }
 
 impl PointLight {
-    /// A light at `position` that casts no shadows.
+    /// Returns a light at `position` that casts no shadows.
     pub fn new(position: Vec3, color: Color, intensity: f32, range: f32) -> PointLight {
         PointLight { position, color, intensity, range, shadows: false }
     }
 
-    /// The light casting shadows.
+    /// Returns the light with shadows turned on.
     pub fn with_shadows(self) -> PointLight {
         PointLight { shadows: true, ..self }
     }
 }
 
-/// Light from a point into a cone, fading with distance and gone at `range`: a torch, a
-/// headlamp, a lamp under a shade.
+/// A light that shines from a point into a cone, such as a flashlight or a headlamp. It fades with
+/// distance and ends at `range`.
 #[copy]
 pub struct SpotLight {
-    /// Where it is.
+    /// The position of the light.
     pub position: Vec3,
-    /// The way it shines; any length.
+    /// The direction the light shines in. Its length does not matter.
     pub direction: Vec3,
-    /// Its colour.
+    /// The color of the light.
     pub color: Color,
-    /// How bright it is a unit away, in the middle of its cone.
+    /// The brightness at a distance of one unit, in the center of the cone.
     pub intensity: f32,
-    /// How far it reaches.
+    /// The distance the light reaches, in world units.
     pub range: f32,
-    /// The angle from the middle of the cone within which it is as bright as it gets, in
-    /// radians.
+    /// The angle from the cone's axis within which the light has its full brightness, in radians.
     pub inner: f32,
-    /// The angle from the middle past which there is none of it, in radians: under a
+    /// The angle from the cone's axis at which the light ends, in radians. It must be less than a
     /// quarter turn.
     pub outer: f32,
-    /// Whether it casts shadows: on [Tier::High], the first of a scene's lights that the
-    /// shadow atlas has a square for. On [Tier::Baseline] a spot casts none.
+    /// Whether the light requests shadows. On [Tier::High] it gets them if the shadow atlas has
+    /// room for its shadow map. On [Tier::Baseline] spot lights cast no shadows.
     pub shadows: bool,
-    /// A picture it shines through ([Renderer::add_cookie]), on [Tier::High].
+    /// The image that masks the light ([Renderer::add_cookie]), on [Tier::High].
     pub cookie: Cookie,
 }
 
 impl SpotLight {
-    /// A spot at `position` shining along `direction` into a cone `outer` radians from its
-    /// middle, soft over the outer fifth of it, that casts no shadows.
+    /// Returns a light at `position` that shines along `direction` into a cone of `outer` radians
+    /// from its axis. It fades over the outer fifth of the cone and casts no shadows.
     pub fn new(position: Vec3, direction: Vec3, color: Color, intensity: f32, range: f32, outer: f32) -> SpotLight {
         SpotLight { position, direction, color, intensity, range, inner: outer * 0.8, outer, shadows: false, cookie: Cookie::none() }
     }
 
-    /// The spot casting shadows.
+    /// Returns the light with shadows turned on.
     pub fn with_shadows(self) -> SpotLight {
         SpotLight { shadows: true, ..self }
     }
 
-    /// The spot as bright as it gets within `inner` radians of its middle.
+    /// Returns the light with full brightness within `inner` radians of its axis.
     pub fn with_inner(self, inner: f32) -> SpotLight {
         SpotLight { inner, ..self }
     }
 
-    /// The spot shining through `cookie`, which spans its cone.
+    /// Returns the light masked by `cookie`, whose image spans the cone.
     pub fn with_cookie(self, cookie: Cookie) -> SpotLight {
         SpotLight { cookie, ..self }
     }
 }
 
-/// The numbers of the shader's `Light` for a light at a point: `face` is the first of its
-/// six shadow maps in the atlas, or -1.
+/// Returns the parameters of a point light packed for the shader struct `Light`. `face` is the
+/// index of the first of its six shadow maps in the atlas, or -1 without shadows.
 pub fn point_light_numbers(light: &PointLight, face: f32) -> [f32; 16] {
     let color = light.color.linear() * light.intensity;
     [light.position.x, light.position.y, light.position.z, light.range.max(0.0001), color.x, color.y, color.z, face, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 }
 
-/// The numbers of the shader's `Light` for a spot: `face` is its shadow map in the atlas,
-/// or -1. The last two are which cookie it shines through, from 1, and how far across its
-/// cone is a unit along its axis, turned over.
+/// Returns the parameters of a spot light packed for the shader struct `Light`. `face` is the index
+/// of its shadow map in the atlas, or -1 without shadows. The last two values are the number of its
+/// cookie, from 1, and the inverse of the cone's radius at one unit along its axis.
 pub fn spot_light_numbers(light: &SpotLight, face: f32) -> [f32; 16] {
     let color = light.color.linear() * light.intensity;
     let along = light.direction.normalize_or(Vec3::NEG_Y);
@@ -136,9 +137,9 @@ pub fn spot_light_numbers(light: &SpotLight, face: f32) -> [f32; 16] {
     [light.position.x, light.position.y, light.position.z, light.range.max(0.0001), color.x, color.y, color.z, face, along.x, along.y, along.z, 1.0, scale, -cos_outer * scale, light.cookie.number as f32, 1.0 / outer.tan()]
 }
 
-/// The numbers of the shader's `Spots`, what a scene's spots are given as where lights are
-/// not sorted into clusters: how many, then the first [MAX_SPOT_LIGHTS] of them. 132 in
-/// all.
+/// Returns the shader struct `Spots`, which holds a scene's spot lights where lights are not sorted
+/// into clusters. Its 132 values are the number of lights, then the first [MAX_SPOT_LIGHTS] of
+/// them.
 pub fn spots_numbers(lighting: &Lighting) -> Vec<f32> {
     let count = if lighting.spots.len() < MAX_SPOT_LIGHTS { lighting.spots.len() } else { MAX_SPOT_LIGHTS };
     let mut out: Vec<f32> = Vec::with_capacity(4 + MAX_SPOT_LIGHTS * 16);
@@ -153,155 +154,161 @@ pub fn spots_numbers(lighting: &Lighting) -> Vec<f32> {
     out
 }
 
-/// The sky's colours, which also light the scene: from above with `zenith`, from the sides
-/// with `horizon` and from below with `ground`, as light bounced around would.
+/// A sky with a gradient of three colors, which also lights the scene. Light of the color `zenith`
+/// comes from above, `horizon` from the sides, and `ground` from below.
 #[copy]
 pub struct Sky {
-    /// The colour straight up.
+    /// The color straight up.
     pub zenith: Color,
-    /// The colour at the horizon.
+    /// The color at the horizon.
     pub horizon: Color,
-    /// The colour below the horizon, and of the light bounced up from the ground.
+    /// The color below the horizon, also used for the light reflected up from the ground.
     pub ground: Color,
-    /// How much the sky lights the scene: 0 not at all, 1 as bright as it looks.
+    /// The strength of the sky's light on the scene: 0 for none, 1 for the brightness of its
+    /// colors.
     pub ambient: f32,
-    /// How big the sun's disc is in the sky, 0 for none; about 0.01 looks right.
+    /// The size of the sun's disc in the sky: one minus the cosine of its angular radius. About
+    /// 0.01 looks right, and 0 hides the disc.
     pub sun_size: f32,
-    /// How bright the colours are when the sky is drawn ([Renderer::draw_sky]), 1 as
-    /// they are.
+    /// The multiplier of the colors when the sky is drawn ([Renderer::draw_sky]). 1 leaves them
+    /// unchanged.
     pub brightness: f32,
 }
 
 impl Sky {
-    /// A clear day's sky.
+    /// Returns the sky of a clear day.
     pub fn day() -> Sky {
         Sky { zenith: Color::rgb(70, 120, 200), horizon: Color::rgb(185, 205, 225), ground: Color::rgb(90, 85, 80), ambient: 0.6, sun_size: 0.01, brightness: 1.0 }
     }
 
-    /// A black sky that lights nothing.
+    /// Returns a black sky that does not light the scene.
     pub fn none() -> Sky {
         Sky { zenith: Color::rgb(0, 0, 0), horizon: Color::rgb(0, 0, 0), ground: Color::rgb(0, 0, 0), ambient: 0.0, sun_size: 0.0, brightness: 1.0 }
     }
 
-    /// A sky of one colour, lighting the scene with `ambient` of it.
+    /// Returns a sky of a single color that lights the scene with the strength `ambient`.
     pub fn plain(color: Color, ambient: f32) -> Sky {
         Sky { zenith: color, horizon: color, ground: color, ambient, sun_size: 0.0, brightness: 1.0 }
     }
 }
 
-/// Fog: what is far away fades into `color` from `start` to `end`, and fog that lies low
-/// thickens towards `height_base`.
+/// Distance fog and height fog. Objects fade into `color` between the distances `start` and `end`.
+/// Height fog gets denser toward the height `height_base`.
 #[copy]
 pub struct Fog {
-    /// The colour things fade into.
+    /// The color of the fog.
     pub color: Color,
-    /// How bright the colour is, 1 as it is.
+    /// The multiplier of the color. 1 leaves it unchanged.
     pub brightness: f32,
-    /// The distance from the camera the fog begins at.
+    /// The distance from the camera at which the fog starts.
     pub start: f32,
-    /// The distance past which the fog hides everything.
+    /// The distance from the camera beyond which the fog hides everything.
     pub end: f32,
-    /// How thick the low fog is at `height_base`; 0 for none.
+    /// The density of the height fog at `height_base`. 0 turns it off.
     pub height_density: f32,
-    /// The height the low fog is thickest at, thinning upwards.
+    /// The reference height of the height fog. Above it the fog gets thinner.
     pub height_base: f32,
-    /// How fast the low fog thins with height.
+    /// The rate at which the height fog gets thinner with height.
     pub height_falloff: f32,
-    /// How much the fog glows towards the sun when looking at it; 0 not at all.
+    /// The strength of the fog's glow when looking toward the sun. 0 turns the glow off.
     pub sun_scatter: f32,
 }
 
 impl Fog {
-    /// No fog: it begins 100,000 units away.
+    /// Returns settings without visible fog: it starts 100,000 units away.
     pub fn none() -> Fog {
         Fog { color: Color::rgb(185, 205, 225), brightness: 1.0, start: 100000.0, end: 100001.0, height_density: 0.0, height_base: 0.0, height_falloff: 0.5, sun_scatter: 0.0 }
     }
 
-    /// Fog from `start` to `end`, in `color`.
+    /// Returns distance fog of the given color from `start` to `end`.
     pub fn distance(color: Color, start: f32, end: f32) -> Fog {
         Fog { color, start, end, ..Fog::none() }
     }
 
-    /// The fog with a low layer as thick as `density` at the height `base`, thinning
-    /// upwards by `falloff`.
+    /// Returns the fog with height fog of the given `density` at the height `base`. `falloff` is
+    /// the rate at which it gets thinner above.
     pub fn with_height(self, density: f32, base: f32, falloff: f32) -> Fog {
         Fog { height_density: density, height_base: base, height_falloff: falloff, ..self }
     }
 }
 
-/// How shadows are made. The sun's: the view is cut into `cascades` slices by distance,
-/// each with a shadow map of `size` texels, so that near shadows are sharp and far ones
-/// still there. A point light's: six maps of `point_size` texels around it. On
-/// [Tier::High] the maps of point lights and spots are squares of one texture, the atlas.
+/// The shadow settings of a scene.
+///
+/// The sun uses cascaded shadow maps: the view is divided by distance into `cascades` parts, each
+/// with its own shadow map of `size` texels per side. Near shadows are therefore sharp, and distant
+/// shadows are still drawn. A point light uses six shadow maps of `point_size` texels per side. On
+/// [Tier::High] the shadow maps of point and spot lights are tiles of one texture, the shadow
+/// atlas.
 #[copy]
 pub struct Shadows {
-    /// How many slices, 1 to [MAX_CASCADES].
+    /// The number of cascades, 1 to [MAX_CASCADES].
     pub cascades: u32,
-    /// Texels on a side of each slice's shadow map.
+    /// The width and height of each cascade's shadow map, in texels.
     pub size: u32,
-    /// How far from the camera the sun's shadows reach.
+    /// The distance from the camera that the sun's shadows reach.
     pub distance: f32,
-    /// How the slices are cut, from 0 (all as deep) to 1 (each much deeper than the one in
-    /// front, so the near ones are sharper).
+    /// The distribution of the cascades over the distance, from 0 (all equally deep) to 1 (a
+    /// logarithmic split, in which near cascades are shallow and therefore sharper).
     pub split: f32,
-    /// How far towards the sun a surface is moved, in shadow-map texels, before it is
-    /// looked up: against shadows a surface casts on itself.
+    /// The offset of a surface toward the sun before the shadow map lookup, in shadow map texels.
+    /// It prevents a surface from shadowing itself (shadow acne).
     pub bias: f32,
-    /// How far along its normal it is moved as well, in shadow-map texels.
+    /// The offset of a surface along its normal before the shadow map lookup, in shadow map texels.
     pub normal_bias: f32,
-    /// How soft the edges are, in shadow-map texels.
+    /// The softness of the shadow edges, in shadow map texels.
     pub softness: f32,
-    /// Texels on a side of each of the six maps of a point light.
+    /// The width and height of each of the six shadow maps of a point light, in texels.
     pub point_size: u32,
-    /// How much nearer to a point light than its map a surface must be to count as lit,
-    /// in units of the world.
+    /// The depth bias of point light shadows, in world units. A surface counts as lit if it is
+    /// nearer to the light than the shadow map's depth plus this bias.
     pub point_bias: f32,
-    /// How soft the edges of a point light's shadows are: the lookups are spread this far
-    /// apart a unit from the light.
+    /// The softness of the shadow edges of a point light: the spacing of the filter samples at a
+    /// distance of one unit from the light.
     pub point_softness: f32,
-    /// Texels on a side of a spot's shadow map.
+    /// The width and height of a spot light's shadow map, in texels.
     pub spot_size: u32,
-    /// Texels on a side of the atlas that holds the shadow maps of point lights and spots
-    /// on [Tier::High]: lights that ask for shadows get them in the order they are given,
-    /// while there is room.
+    /// The width and height of the shadow atlas for point and spot lights on [Tier::High], in
+    /// texels. Lights that request shadows get space in their order in the list, while there is
+    /// room.
     pub atlas_size: u32,
-    /// How wide the sun's disc is, as the tangent of half its angle. With more than 0 its
-    /// shadows on [Tier::High] are sharp where they begin and wider the further what
-    /// casts them is from where they fall; 0 is an edge of one width, as the Baseline
-    /// tier always draws it.
+    /// The size of the sun's disc for soft shadows: the tangent of half its angle. With a value
+    /// above 0, shadows on [Tier::High] are sharp near the object that casts them and blurrier
+    /// farther away. With 0 the edges have the same width everywhere, as they always do on the
+    /// Baseline tier.
     pub sun_size: f32,
-    /// How big a point light or a spot is, as a radius in units: the same for their
-    /// shadows on [Tier::High].
+    /// The radius of point and spot lights for soft shadows, in world units. It has the same effect
+    /// on their shadows as `sun_size` has on the sun's, on [Tier::High].
     pub lamp_size: f32,
-    /// How far, in units, each texel looks towards the sun through what the view itself
-    /// saw, for the small shadows of things that lie on other things, which the maps are
-    /// too coarse for. Only where [Renderer::render_view] draws after a prepass; 0 is not
-    /// at all.
+    /// The length of the rays for screen-space contact shadows, in world units. 0 turns them off.
+    ///
+    /// Contact shadows add the small shadows where objects touch, for which shadow maps are too
+    /// coarse. For each texel, the shader follows a ray toward the sun through the view's depth
+    /// buffer. They need a view that [Renderer::render_view] draws after a prepass.
     pub contact: f32,
-    /// How much of the end of each of the sun's slices is mixed with the next one on
-    /// [Tier::High], so that no line shows where the maps change: a part of the slice's
-    /// reach, 0 for none.
+    /// The share of each cascade's depth, at its far end, that is blended with the next cascade on
+    /// [Tier::High]. The blend hides the line where the shadow maps change. 0 turns it off.
     pub blend: f32,
 }
 
 impl Shadows {
-    /// Three slices of 2048 texels reaching 80 units, point lights with maps of 512 and
-    /// spots with maps of 1024, in an atlas of 4096.
+    /// Returns the default settings: three cascades of 2048 texels over 80 units, shadow maps of
+    /// 512 texels for point lights and 1024 for spot lights, and an atlas of 4096 texels.
     pub fn new() -> Shadows {
         Shadows { cascades: 3, size: 2048, distance: 80.0, split: 0.75, bias: 1.0, normal_bias: 1.5, softness: 1.0, point_size: 512, point_bias: 0.05, point_softness: 0.01, spot_size: 1024, atlas_size: 4096, sun_size: 0.0, lamp_size: 0.0, contact: 0.0, blend: 0.0 }
     }
 
-    /// These shadows as [Tier::High] draws them at its best: edges that widen with
-    /// distance, under a sun some three degrees across and lamps a twelfth of a unit big,
-    /// the small shadows of what lies on other things within a third of a unit, and the
-    /// last tenth of each slice mixed with the next. The Baseline tier draws them as
-    /// before.
+    /// Returns these settings with the soft shadows of [Tier::High] turned on.
+    ///
+    /// Shadow edges widen with distance, for a sun about three degrees across and lamps with a
+    /// radius of 0.08 units. Contact shadows reach 0.3 units, and the last tenth of each cascade is
+    /// blended with the next. The Baseline tier ignores these additions.
     pub fn softened(self) -> Shadows {
         Shadows { sun_size: 0.025, lamp_size: 0.08, contact: 0.3, blend: 0.1, ..self }
     }
 }
 
-/// Everything that lights a scene, given to [Renderer::set_lighting].
+/// All the lights of a scene with its sky, fog and shadow settings, passed to
+/// [Renderer::set_lighting].
 ///
 /// ```ebe
 /// # use core::math3d::Vec3;
@@ -311,55 +318,56 @@ impl Shadows {
 /// lighting.fog = Fog::distance(Color::rgb(160, 180, 200), 30.0, 120.0);
 /// ```
 pub struct Lighting {
-    /// Light from everywhere, the same on every side, in linear light.
+    /// The ambient light, in linear color. It lights every surface equally from all directions.
     pub ambient: Vec3,
-    /// The sky's colours and how much they light.
+    /// The sky's colors and the strength of its light.
     pub sky: Sky,
     /// The sun, if there is one.
     pub sun: Option<Sun>,
-    /// The lights at points: the first [MAX_POINT_LIGHTS] light, and on [Tier::High]
-    /// the first [MAX_CLUSTERED_LIGHTS] of these and the spots together.
+    /// The point lights. On the Baseline tier the first [MAX_POINT_LIGHTS] are used. On
+    /// [Tier::High] the first [MAX_CLUSTERED_LIGHTS] are used.
     pub points: Vec<PointLight>,
-    /// The spots: the first [MAX_SPOT_LIGHTS] light, and on [Tier::High] as many as are
-    /// left of [MAX_CLUSTERED_LIGHTS] after the lights at points.
+    /// The spot lights. On the Baseline tier the first [MAX_SPOT_LIGHTS] are used. On [Tier::High]
+    /// the limit is what remains of [MAX_CLUSTERED_LIGHTS] after the point lights.
     pub spots: Vec<SpotLight>,
-    /// The rectangles that glow: on [Tier::High], as many as are left of
-    /// [MAX_CLUSTERED_LIGHTS] after the lights at points and the spots. Below it each is
-    /// a light at a point ([AreaLight::as_point]) after `points`, while there is room
-    /// among [MAX_POINT_LIGHTS].
+    /// The area lights. On [Tier::High] the limit is what remains of [MAX_CLUSTERED_LIGHTS] after
+    /// the point and spot lights. On lower tiers each becomes a point light ([AreaLight::as_point])
+    /// after those in `points`, up to [MAX_POINT_LIGHTS] in total.
     pub areas: Vec<AreaLight>,
-    /// The fog.
+    /// The distance and height fog.
     pub fog: Fog,
-    /// Mist in all of the air that the lights light: only on [Tier::High].
+    /// The volumetric fog in the whole scene, which scatters the light of the lamps. It needs
+    /// [Tier::High].
     pub mist: Mist,
-    /// Boxes with mist of their own, or with none: the first [MAX_MIST_BOXES], in order.
+    /// Boxes with a different volumetric fog, or with none. The first [MAX_MIST_BOXES] are used, in
+    /// order.
     pub mist_boxes: Vec<MistBox>,
-    /// How shadows are made.
+    /// The shadow settings.
     pub shadows: Shadows,
-    /// How bright the [Environment] given to the renderer lights and is mirrored, 1 as it
-    /// is.
+    /// The multiplier of the light and the reflections of the renderer's [Environment]. 1 leaves
+    /// them unchanged.
     pub environment: f32,
 }
 
 impl Lighting {
-    /// As bright from everywhere as if nothing were lit: white ambient light, no sun, no
-    /// lights, no fog. A scene with lights of its own turns `ambient` down.
+    /// Returns lighting that shows colors as if they were unlit: white ambient light, without sun,
+    /// lamps or fog. Lower `ambient` in a scene with other lights.
     pub fn new() -> Lighting {
         Lighting { ambient: Vec3::ONE, sky: Sky::none(), sun: None, points: Vec::new(), spots: Vec::new(), areas: Vec::new(), fog: Fog::none(), mist: Mist::none(), mist_boxes: Vec::new(), shadows: Shadows::new(), environment: 1.0 }
     }
 
-    /// No light at all: for a scene lit by what is added to it.
+    /// Returns lighting without any light, for a scene that adds all its lights.
     pub fn dark() -> Lighting {
         Lighting { ambient: Vec3::ZERO, ..Lighting::new() }
     }
 
-    /// A day outside: the sun shining down `direction` with shadows, and a clear sky.
+    /// Returns daylight: a sun that shines along `direction` with shadows, and a clear sky.
     pub fn day(direction: Vec3) -> Lighting {
         Lighting { ambient: Vec3::ZERO, sky: Sky::day(), sun: Some(Sun::new(direction)), ..Lighting::new() }
     }
 
-    /// Which point lights cast shadows: the places in `points` of the first
-    /// [MAX_POINT_SHADOWS] that ask to, among those that light at all.
+    /// Returns the indices in `points` of the lights that cast shadows on the Baseline tier: the
+    /// first [MAX_POINT_SHADOWS] that request them, among the first [MAX_POINT_LIGHTS].
     pub fn shadowed_points(&self) -> Vec<usize> {
         let mut places: Vec<usize> = Vec::new();
         let count = if self.points.len() < MAX_POINT_LIGHTS { self.points.len() } else { MAX_POINT_LIGHTS };
@@ -372,20 +380,22 @@ impl Lighting {
     }
 }
 
-/// One slice of the sun's shadows: what the sun sees of it.
+/// One cascade of the sun's shadow maps.
 #[copy]
 pub struct Cascade {
-    /// The view its shadow map is drawn from.
+    /// The view from which the cascade's shadow map is drawn.
     pub view: View,
-    /// The distance from the camera the slice ends at.
+    /// The distance from the camera at which the cascade ends.
     pub split: f32,
-    /// The size of a texel of its shadow map, in units of the world.
+    /// The size of a shadow map texel, in world units.
     pub texel: f32,
 }
 
-/// The views the sun's shadows are drawn from for what `view` sees: `shadows.cascades`
-/// slices from the camera out to `shadows.distance`, each a box around its slice that only
-/// moves by whole texels, so that shadows do not shimmer as the camera moves.
+/// Returns the cascades of the sun's shadow maps for `view`.
+///
+/// There are `shadows.cascades` of them, from the camera to the distance `shadows.distance`. Each
+/// has an orthographic view around its part of the camera's view. The view moves only in steps of
+/// whole texels, so that shadow edges do not shimmer when the camera moves.
 pub fn fit_cascades(view: &View, sun_direction: Vec3, shadows: &Shadows) -> Vec<Cascade> {
     let count = shadows.cascades.clamp(1, MAX_CASCADES as u32) as usize;
     let size = shadows.size.max(16);
@@ -442,10 +452,12 @@ fn depth_at(view: &View, distance: f32) -> f32 {
     clip.z / clip.w
 }
 
-/// The view from `position` through one face of a cube around it, as a cube texture has
-/// its faces: 0 to 5 are +X, -X, +Y, -Y, +Z and -Z. What a point light's shadows and a
-/// probe's sides are drawn from. The picture is mirrored (a cube is looked at from
-/// inside), so what is drawn through it has its triangles the other way round.
+/// Returns the view from `position` through one face of a cube texture around it, for the shadow
+/// maps of a point light or the faces of a reflection probe. Faces 0 to 5 are +X, -X, +Y, -Y, +Z
+/// and -Z.
+///
+/// The image is mirrored, because a cube texture is seen from the inside. Triangles drawn through
+/// this view therefore have the opposite winding order.
 pub fn cube_face_view(position: Vec3, face: u32, near: f32, far: f32, size: u32) -> View {
     // which way the face looks, and what is to the right and to the top of its image
     let (forward, right, up) = match face {
@@ -467,17 +479,19 @@ pub fn cube_face_view(position: Vec3, face: u32, near: f32, far: f32, size: u32)
     View::from_matrices(view_from_world, projection, position, near, far, size, size)
 }
 
-/// Says in the numbers of the shader's `Scene`, as [scene_numbers] made them, that the
-/// environment's soft light is in the level `level` of its texture
-/// ([Environment::soft_level]), and not in the nine coefficients.
+/// Changes the shader struct `Scene` made by [scene_numbers] so that the shader reads the
+/// environment's diffuse light from mip level `level` of its texture ([Environment::soft_level])
+/// instead of the nine coefficients.
 pub fn gather_from_level(numbers: &mut Vec<f32>, level: u32) {
     // the fourth number of the first coefficient, which nothing else uses
     numbers[24 + MAX_CASCADES * 18 + 20 + 3] = level as f32 + 1.0;
 }
 
-/// The numbers of the shader's `Scene`: 280 of them, as WGSL lays the struct out.
-/// `cascades` are the sun's this frame, `environment_levels` the mip levels of the
-/// environment's cube (0 without one) and `sh` its light from every side.
+/// Returns the shader struct `Scene` as its 280 values in WGSL layout.
+///
+/// `cascades` are the sun's shadow cascades in this frame. `environment_levels` is the number of
+/// mip levels of the environment's cube texture (0 without one), and `sh` holds the nine
+/// coefficients of its diffuse light.
 pub fn scene_numbers(lighting: &Lighting, cascades: [Cascade], environment_levels: u32, sh: [Vec3; 9], environment_as_sky: bool) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::with_capacity(280);
     let sky = lighting.sky;
@@ -544,5 +558,6 @@ pub fn scene_numbers(lighting: &Lighting, cascades: [Cascade], environment_level
     out
 }
 
-/// The nearest a point light's shadow maps see: what is closer to the light casts none.
+/// The distance of the near plane of shadow maps for point and spot lights. Anything closer to the
+/// light casts no shadow.
 pub const POINT_SHADOW_NEAR: f32 = 0.05;

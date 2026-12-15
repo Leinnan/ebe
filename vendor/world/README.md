@@ -8,7 +8,7 @@ that ask for it, on several.
 
 ```toml
 [dependencies]
-world = { path = "../../vendor/world" }
+world = { vendor = true }
 ```
 
 ```rust

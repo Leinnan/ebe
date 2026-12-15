@@ -113,7 +113,10 @@ pub(crate) struct Linker {
     style: Style,
     /// Each documented thing by its qualified name: `shapes::Circle`, `shapes::Circle::area`.
     targets: Vec<(String, Address)>,
-    warnings: RefCell<Vec<String>>,
+    /// The links that named nothing: the package whose documentation has one, and the name.
+    unresolved: RefCell<Vec<(String, String)>>,
+    /// The name of the project the documentation is of, which `doc show` takes as a prefix.
+    root: String,
     /// Brackets are text, not links, while this is on: in the comments of generated
     /// bindings, which come from a C header and use brackets for other things.
     quiet: Cell<bool>,
@@ -141,6 +144,48 @@ pub(crate) struct Place<'a> {
     pub(crate) kind: &'static str,
     pub(crate) address: Address,
     pub(crate) doc: Option<&'a str>,
+}
+
+/// The comments of package `package` that have the link `[name]`, in the order the pages
+/// show them: `` `Stack::push` (src/stack.ebe:12) ``, or the package with the file whose
+/// comment it is.
+fn link_sites(docs: &Docs, package: &str, name: &str) -> Vec<String> {
+    let has = |doc: &Option<String>| doc.as_deref().is_some_and(|doc| doc.contains(&format!("[{name}]")) || doc.contains(&format!("[`{name}`]")));
+    let mut sites = Vec::new();
+    for found in docs.packages.iter().filter(|p| p.path == package) {
+        let whole = if package.is_empty() { "the root package".to_string() } else { format!("package `{}`", package.replace('/', "::")) };
+        let before = sites.len();
+        for file in found.files.iter().filter(|file| has(&file.doc)) {
+            sites.push(format!("{whole} ({})", file.path));
+        }
+        if sites.len() == before && has(&found.doc) {
+            sites.push(whole);
+        }
+        for item in &found.items {
+            let place = |source: &Option<ebe_doc_model::DocSource>| match source.as_ref().or(item.source.as_ref()) {
+                Some(source) => format!(" ({}:{})", source.file, source.line),
+                None => String::new(),
+            };
+            if has(&item.doc) {
+                sites.push(format!("`{}`{}", item.name, place(&None)));
+            }
+            fn members(of: &str, list: &[ebe_doc_model::DocMember], has: &dyn Fn(&Option<String>) -> bool, place: &str, sites: &mut Vec<String>) {
+                for member in list {
+                    let name = format!("{of}::{}", member.name);
+                    if has(&member.doc) {
+                        sites.push(format!("`{name}`{place}"));
+                    }
+                    members(&name, &member.fields, has, place, sites);
+                }
+            }
+            members(&item.name, &item.fields, &has, &place(&None), &mut sites);
+            members(&item.name, &item.variants, &has, &place(&None), &mut sites);
+            for method in item.methods.iter().filter(|method| has(&method.doc)) {
+                sites.push(format!("`{}::{}`{}", item.name, method.name, place(&method.source)));
+            }
+        }
+    }
+    sites
 }
 
 /// Every documented thing of a package, in the order the pages list them: the package, then
@@ -272,7 +317,15 @@ impl Linker {
             }
         }
         let libraries = docs.packages.iter().map(|p| (p.path.clone(), p.library.clone())).collect();
-        Linker { style, targets, warnings: RefCell::new(Vec::new()), quiet: Cell::new(false), libraries, example_files }
+        Linker {
+            style,
+            targets,
+            unresolved: RefCell::new(Vec::new()),
+            root: docs.name.clone(),
+            quiet: Cell::new(false),
+            libraries,
+            example_files,
+        }
     }
 
     pub(crate) fn style(&self) -> Style {
@@ -284,8 +337,25 @@ impl Linker {
         self.quiet.set(quiet);
     }
 
-    pub(crate) fn take_warnings(&self) -> Vec<String> {
-        std::mem::take(&mut self.warnings.borrow_mut())
+    /// A warning for each link that named nothing, with the comment it is in and where
+    /// that is, as far as `docs` says.
+    pub(crate) fn take_warnings(&self, docs: &Docs) -> Vec<String> {
+        let unresolved = std::mem::take(&mut *self.unresolved.borrow_mut());
+        // the same broken link in two comments of a package: one warning for each, in order
+        let mut told: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut warnings = Vec::new();
+        for (package, name) in unresolved {
+            let nth = told.entry((package.clone(), name.clone())).or_insert(0);
+            let sites = link_sites(docs, &package, &name);
+            let at = match sites.get((*nth).min(sites.len().saturating_sub(1))) {
+                Some(site) => site.clone(),
+                None if package.is_empty() => "the root package".to_string(),
+                None => format!("package `{}`", package.replace('/', "::")),
+            };
+            *nth += 1;
+            warnings.push(format!("the link `[{name}]` in the documentation of {at} names nothing that is documented"));
+        }
+        warnings
     }
 
     /// What a name in a doc comment of `here` names: an item of the package, a qualified
@@ -314,7 +384,17 @@ impl Linker {
             return vec![(q.as_str(), address)];
         }
         let tail = format!("::{query}");
-        self.targets.iter().filter(|(q, _)| q.ends_with(&tail)).map(|(q, a)| (q.as_str(), a)).collect()
+        let found: Vec<(&str, &Address)> =
+            self.targets.iter().filter(|(q, _)| q.ends_with(&tail)).map(|(q, a)| (q.as_str(), a)).collect();
+        // the project's own things under its name, as its dependants and its examples
+        // write them: `app::Stack::push` for `Stack::push`
+        if found.is_empty()
+            && !self.root.is_empty()
+            && let Some(rest) = query.strip_prefix(self.root.as_str()).and_then(|rest| rest.strip_prefix("::"))
+        {
+            return self.candidates(rest);
+        }
+        found
     }
 
     /// The thing called exactly `qualified`.
@@ -353,12 +433,7 @@ impl Linker {
             Some(_) if self.style == Style::Plain => None,
             Some(address) => Some(self.address(from, address)),
             None => {
-                let at = if from.package.is_empty() {
-                    "the root package".to_string()
-                } else {
-                    format!("package `{}`", from.package.replace('/', "::"))
-                };
-                self.warnings.borrow_mut().push(format!("the link `[{name}]` in the documentation of {at} names nothing that is documented"));
+                self.unresolved.borrow_mut().push((from.package.to_string(), name.to_string()));
                 None
             }
         }

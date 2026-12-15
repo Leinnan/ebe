@@ -92,14 +92,16 @@ const TRACE_AT_USED: usize = 2;
 const TRACE_AT_CLAIM: usize = 3;
 const TRACE_AT_DROPPED: usize = 4;
 
-/// Not handed to the writer yet.
+/// The block has not been passed to the writer yet.
 const TRACE_CLAIM_NONE: usize = 0;
-/// Handed over by its thread, full or as the thread ended: the writer frees it.
+/// The thread passed the block to the writer, because it was full or the thread ended. The writer
+/// frees it.
 const TRACE_CLAIM_QUEUED: usize = 1;
-/// Handed over by `trace_write` while its thread may still hold it: the writer keeps it.
+/// `trace_write` passed the block to the writer while its thread may still use it. The writer does
+/// not free it.
 const TRACE_CLAIM_FINAL: usize = 2;
 
-/// How many blocks may wait for the writer (256 MB) before the threads wait for it.
+/// How many blocks may wait for the writer (256 MiB) before the threads wait for it.
 const TRACE_MAX_QUEUED: usize = 4096;
 /// How many times a recording can be paused and resumed.
 const TRACE_MAX_MARKS: usize = 1024;
@@ -121,7 +123,8 @@ const TRACE_KIND_FRAME_END: u8 = 7;
 const TRACE_KIND_REGION_BEGIN: u8 = 8;
 const TRACE_KIND_REGION_END: u8 = 9;
 
-/// Slots of the table an events block refers to functions through; the byte 255 defines one.
+/// The number of slots in the table through which an events block refers to functions. The byte 255
+/// defines a slot.
 const TRACE_SLOTS: usize = 254;
 /// Room left for the end block when the size limit is checked.
 const TRACE_END_ROOM: u64 = 512;
@@ -134,7 +137,7 @@ static TRACE_QUEUE: usize = 0;
 static TRACE_QUEUED: usize = 0;
 /// Every `TraceThread`, newest first.
 static TRACE_THREADS: usize = 0;
-/// The writer thread, the thread ID it runs as, and whether it is to write what is left
+/// The writer thread, the thread ID it runs as, and whether it should write the remaining blocks
 /// and end.
 static TRACE_WRITER: usize = 0;
 static TRACE_WRITER_ID: usize = 0;
@@ -147,10 +150,10 @@ static TRACE_LIMIT: usize = 0;
 static TRACE_MARKS: usize = 0;
 static TRACE_MARK_COUNT: usize = 0;
 static TRACE_MARK_LOCK: usize = 0;
-/// `trace_write`, once a recording started, for a panic to call.
+/// The address of `trace_write` once a recording has started, so that a panic can call it.
 static TRACE_ON_PANIC: usize = 0;
 
-/// What the recording knows of a thread that made traced calls.
+/// The recording state of a thread that made traced calls.
 struct TraceThread {
     /// The `TraceThread` registered before this one.
     next: usize,
@@ -266,7 +269,7 @@ unchecked fn trace_join_writer(thread: usize) {
     trace_win_close(thread);
 }
 
-/// The name the calling thread was given, into `name`; how many bytes it has.
+/// Writes the name of the calling thread to `name` and returns its length in bytes.
 #[cfg(family = "unix")]
 unchecked fn trace_thread_name(name: *u8, room: usize) -> usize {
     if trace_pthread_getname(pthread_self(), name, room) != 0 {
@@ -292,8 +295,8 @@ extern "C" {
     fn trace_gettid_aarch64() -> i32;
 }
 
-/// Whether the calling thread is the one that runs `main`, where the system says so.
-/// Linux names that thread after the program, so it is never without a name there.
+/// Whether the calling thread is the one that runs `main`, where the system reports it. Linux names
+/// that thread after the program, so it always has a name there.
 #[cfg(linux_like, arch = "x86_64")]
 unchecked fn trace_is_main_thread() -> bool {
     trace_gettid_x86_64() == trace_getpid()
@@ -319,7 +322,7 @@ unchecked fn trace_is_main_thread() -> bool {
     false
 }
 
-/// Record entry into function `fn_id` for runtime call tracing.
+/// Records entry into function `fn_id` for runtime call tracing.
 #[optimize(speed)]
 pub fn trace_enter(fn_id: u64) {
     unchecked {
@@ -327,7 +330,7 @@ pub fn trace_enter(fn_id: u64) {
     }
 }
 
-/// Record return from function `fn_id` for runtime call tracing.
+/// Records return from function `fn_id` for runtime call tracing.
 #[optimize(speed)]
 pub fn trace_exit(fn_id: u64) {
     unchecked {
@@ -365,8 +368,8 @@ unchecked fn trace_record(word: u64) {
     }
 }
 
-/// Start recording: open the file and start the writer. Calls on other threads meanwhile
-/// are not recorded.
+/// Starts recording: opens the file and starts the writer. Calls on other threads are not recorded
+/// until it is done.
 unchecked fn trace_start() -> bool {
     let state = &TRACE_STATE as *usize;
     if atomic_cas(state, TRACE_NEW, TRACE_STARTING) != TRACE_NEW {
@@ -430,14 +433,14 @@ unchecked fn trace_start() -> bool {
     true
 }
 
-/// Open the trace before the program or test setup allocates any Ebe heap memory.
+/// Opens the trace before the program or test setup allocates any Ebe heap memory.
 pub fn trace_init() {
     unchecked {
         trace_start();
     }
 }
 
-/// Register the calling thread, the first time it records a call.
+/// Registers the calling thread, the first time it records a call.
 unchecked fn trace_thread_new() -> *TraceThread {
     let me = trace_alloc_raw(size_of::<TraceThread>(), true) as *TraceThread;
     if me.is_null() {
@@ -484,10 +487,11 @@ unchecked fn trace_block_new(me: *TraceThread) -> *u64 {
     block
 }
 
-/// Hand a full block to the writer and record into a new one. When the writer is far
-/// behind, wait for it: a trace with every call in it is worth a slower program. When there
-/// is no memory, the events of the block are dropped instead and it is filled again; the
-/// writer learns how many were dropped.
+/// Passes a full block to the writer and continues recording in a new one. When the writer is far
+/// behind, the thread waits for it, because a complete trace is worth a slower program.
+///
+/// When there is no memory for a new block, the events of the full block are dropped and the block
+/// is filled again. The writer receives the number of dropped events.
 unchecked fn trace_block_full(me: *TraceThread, full: *u64) {
     while atomic_load(&TRACE_QUEUED as *usize) >= TRACE_MAX_QUEUED && atomic_load(&TRACE_STATE as *usize) == TRACE_ON {
         trace_sleep_ms(1);
@@ -506,7 +510,8 @@ unchecked fn trace_block_full(me: *TraceThread, full: *u64) {
     }
 }
 
-/// Put `block` in the writer's queue, unless it was handed over already.
+/// Puts `block` in the writer's queue and returns whether it did. Returns `false` when the block
+/// was queued before.
 unchecked fn trace_push(block: *u64, claim: usize) -> bool {
     if atomic_cas(block.add(TRACE_AT_CLAIM) as usize as *usize, TRACE_CLAIM_NONE, claim) != TRACE_CLAIM_NONE {
         return false;
@@ -523,8 +528,8 @@ unchecked fn trace_push(block: *u64, claim: usize) -> bool {
     true
 }
 
-/// Called by the system when a thread that recorded calls ends: what it recorded last goes
-/// to the writer.
+/// Passes the last events of a thread to the writer. The system calls this when a thread that
+/// recorded calls ends.
 fn trace_thread_end(kept: *u8) {
     unchecked {
         let me = kept as *TraceThread;
@@ -545,24 +550,24 @@ fn trace_thread_end(kept: *u8) {
     }
 }
 
-/// Stop writing traced calls until [trace_resume]: calls made in between are left out of the
-/// trace, and so are their returns. Does nothing in a program that does not record a trace,
-/// or that is paused already.
+/// Pauses the recording of calls until [trace_resume]. The trace contains neither the calls made
+/// during the pause nor their returns. Does nothing in a program that does not record a trace, or
+/// when the recording is already paused.
 pub fn trace_pause() {
     unchecked {
         trace_mark(0);
     }
 }
 
-/// Write traced calls again after [trace_pause]. A recording started with
-/// `ebe run --trace --trace-paused` starts out paused.
+/// Resumes the recording of calls after [trace_pause]. A recording started with
+/// `ebe run --trace --trace-paused` begins paused.
 pub fn trace_resume() {
     unchecked {
         trace_mark(1);
     }
 }
 
-/// Note a pause (`parity` 0) or a resume (1) at the current tick, if it changes anything.
+/// Records a pause (`parity` 0) or a resume (1) at the current tick, if it changes the state.
 unchecked fn trace_mark(parity: usize) {
     if atomic_load(&TRACE_STATE as *usize) != TRACE_ON {
         return;
@@ -582,8 +587,8 @@ unchecked fn trace_mark(parity: usize) {
     trace_structure_unlock();
 }
 
-/// Write what is left of the trace and end the recording: what the program's entry point
-/// calls before it returns, and `process::exit` before it ends the program.
+/// Writes the rest of the trace and ends the recording. The program's entry point calls this before
+/// it returns, and `process::exit` calls it before it ends the program.
 pub fn trace_write() {
     unchecked {
         let state = &TRACE_STATE as *usize;
@@ -621,8 +626,9 @@ pub fn trace_write() {
     }
 }
 
-/// Before a panic aborts the program: write what was recorded. Through an address that
-/// `trace_start` sets, so that programs that record no trace do not carry the writer.
+/// Writes the recorded trace before a panic aborts the program. It calls the writer through an
+/// address that `trace_start` sets, so that programs that record no trace do not contain the
+/// writer.
 fn trace_panic() {
     unchecked {
         let write = atomic_load(&TRACE_ON_PANIC as *usize);
@@ -639,8 +645,8 @@ fn trace_panic() {
 // in its loop over the events: a development build's generic instances are not optimised,
 // and Cranelift does not inline.
 
-/// What the writer keeps of a thread: its open calls, by function ID, with
-/// `TRACE_EXIT_BIT` set for a call made while paused, which is not written.
+/// The writer's state for one thread: a stack of its open calls, by function ID. `TRACE_EXIT_BIT`
+/// is set for a call made while the recording was paused, which is not written.
 struct TraceLane {
     id: u64,
     stack: *u64,
@@ -650,7 +656,7 @@ struct TraceLane {
 
 struct TraceWriter {
     out: *u8,
-    /// What waits to be written to the file, and how much room it has.
+    /// The bytes waiting to be written to the file, their number, and the capacity of the buffer.
     buf: *u8,
     len: usize,
     room: usize,
@@ -668,7 +674,7 @@ struct TraceWriter {
     last_tick: u64,
     /// Calls written of each function.
     counts: Map<u64, u64>,
-    /// The functions the slots of an events block stand for, and their calls in it.
+    /// The functions the slots of an events block represent, and their calls in it.
     slots: [u64; 254],
     slot_counts: [u64; 254],
 }
@@ -763,7 +769,7 @@ fn trace_writer_main(arg: *u8) -> *u8 {
 }
 
 impl TraceWriter {
-    /// Make room for `more` bytes in `buf`.
+    /// Makes room for `more` bytes in `buf`.
     fn reserve(&mut self, more: usize) {
         if self.len + more <= self.room {
             return;
@@ -826,7 +832,7 @@ impl TraceWriter {
         }
     }
 
-    /// Start a block of `kind`; where its length goes.
+    /// Starts a block of `kind` and returns the position at which its length must be written.
     fn begin(&mut self, kind: u8) -> usize {
         self.put(kind);
         let at = self.len;
@@ -854,8 +860,8 @@ impl TraceWriter {
         self.put_u64(unchecked { (&TRACE_START_TICK as *u64).read() });
     }
 
-    /// The lane of the thread `owner` stands for, made the first time with a block that
-    /// names the thread.
+    /// Returns the index of the lane for the thread of `owner`. The first time, this creates the
+    /// lane and writes a block that names the thread.
     fn lane(&mut self, owner: *TraceThread) -> usize {
         let id = unchecked { (*owner).id };
         let mut i = self.lanes.len();
@@ -884,7 +890,7 @@ impl TraceWriter {
         self.lanes.len() - 1
     }
 
-    /// Write a queued call block or copy a serialized frame or region marker.
+    /// Writes a queued call block or copies a serialized frame or region marker.
     #[optimize(speed)]
     fn block(&mut self, block: *u64) {
         let (owner, used, dropped) = unchecked {
@@ -1113,7 +1119,7 @@ impl TraceWriter {
         }
     }
 
-    /// Write the block that ends the recording: its totals and the functions called most.
+    /// Writes the block that ends the recording: its totals and the functions called most.
     fn end(&mut self) {
         if self.ended {
             return;

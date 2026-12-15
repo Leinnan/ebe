@@ -70,8 +70,14 @@ struct Bad {
 #[reflect]
 enum AlsoBad { One(Hidden), Two { items: [Hidden; 2] } }
 
+trait Named { fn name(&self) -> str; }
+
 #[reflect]
 struct Fine {
+    boxed: Box<Shown>,
+    tree: Option<Box<Fine>>,
+    sets: (Set<Shown>, SortedSet<i32>, Deque<Shown>, Heap<i32>, SortedMap<String, Shown>),
+    named: &dyn Named,
     shown: Shown,
     many: Map<String, Vec<Shown>>,
     pair: (i32, Shown),
@@ -82,8 +88,37 @@ struct Fine {
     text: str,
 }
 
-fn main() {}
+#[reflect]
+struct Boxes {
+    hidden: Box<Hidden>,
+    in_set: Set<Hidden>,
+    in_map: SortedMap<String, Deque<Hidden>>,
+    any: Option<Box<dyn Named>>,
+}
+
+fn main() {
+    let info = type_info::<Box<dyn Named>>();
+}
 "#,
+    );
+    for field in ["hidden", "in_set", "in_map"] {
+        assert_contains(
+            &out,
+            &format!(
+                "src/main.ebe:39: Error: `#[reflect]` type `Boxes` has a field that cannot be \
+                 described: `{field}` holds a `Hidden`, which is not marked `#[reflect]`"
+            ),
+        );
+    }
+    assert_contains(
+        &out,
+        "src/main.ebe:39: Error: `#[reflect]` type `Boxes` has a field that cannot be described: `any` holds \
+         a `Box` of a `dyn` value, whose type is only known when the program runs",
+    );
+    assert_contains(
+        &out,
+        "src/main.ebe:47: Error: cannot describe the type `Box<dyn Named>`: a `Box` of a `dyn` value holds a \
+         type that is only known when the program runs",
     );
     for field in ["direct", "nested", "behind"] {
         assert_contains(
@@ -225,7 +260,12 @@ fn main() {
 }
 "#,
     );
-    assert_contains(&out, "error: cannot describe the type `Hidden`: `Hidden` is not marked `#[reflect]`");
+    assert_contains(
+        &out,
+        "src/main.ebe:9: Error: cannot describe the type `Hidden`: `Hidden` is not marked `#[reflect]`\n  \
+         `main` needs `describe<Hidden>` at src/main.ebe:9\n  \
+         `describe<Hidden>` needs the description of `Hidden` at src/main.ebe:6\n",
+    );
 }
 
 #[test]
@@ -288,9 +328,9 @@ fn main() {
         let offset = main.rfind(needle).unwrap() as u32 + 1;
         engine.hover(&path, offset).map(|h| h.contents)
     };
-    assert_eq!(hover("name, p.hp").as_deref(), Some("```ebe\nname: String\n```\n\nShown on the scoreboard."));
-    assert_eq!(hover("hp, type_info").as_deref(), Some("```ebe\nhp: i32\n```"));
-    assert_eq!(hover("Idle;").as_deref(), Some("```ebe\nState::Idle\n```\n\nStanding still."));
+    assert_eq!(hover("name, p.hp").as_deref(), Some("```ebe\nname: String  // offset 0, size 24, align 8\n```\n\nShown on the scoreboard."));
+    assert_eq!(hover("hp, type_info").as_deref(), Some("```ebe\nhp: i32  // offset 24, size 4, align 4\n```"));
+    assert_eq!(hover("Idle;").as_deref(), Some("```ebe\nState::Idle  // uses 4 of 8 bytes\n```\n\nStanding still."));
     let builtin = hover("type_info::<Player>").unwrap();
     assert!(builtin.contains("the description of a `#[reflect]` type"), "{builtin}");
     let labels: Vec<String> = engine
@@ -305,4 +345,28 @@ fn main() {
 fn an_attribute_of_a_type_needs_a_reflect_type() {
     let out = errors("#[about(\"x\")]\nstruct Plain { x: i32 }\nfn main() {}\n");
     assert!(out.contains("unknown attribute `about`"), "{out}");
+}
+
+/// `#[default]` on an array, which has no `Default`, is found when the type is compiled and
+/// not when a document first leaves the field out.
+#[test]
+fn a_bare_default_on_an_array_field_is_an_error() {
+    let out = common::diagnostics(
+        r#"
+#[reflect]
+struct Grid {
+    #[default]
+    cells: [u16; 2],
+    #[default]
+    origin: (i32, f32),
+}
+
+fn main() {}
+"#,
+    );
+    assert_eq!(
+        out,
+        "src/main.ebe:3: Error: field `cells` of `Grid` is `#[default]`, but an array does not implement \
+         `Default`; write the value in the attribute, or make the field an `Option`\n"
+    );
 }

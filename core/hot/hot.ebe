@@ -1,52 +1,66 @@
-//! Keep values across the restarts of `ebe watch`.
+//! Keeps values across the restarts of `ebe watch`, and receives the patches of hot reload.
 //!
-//! `ebe watch` builds the program again whenever a file changes and starts the new build in
-//! place of the old one. What the old one held is lost, unless it is kept: [keep] hands a
-//! value over from one build to the next. The first time a name is kept, the value saved
-//! under it (if the last build saved one) is read into it; when `ebe watch` is about to
-//! restart the program, each kept value is saved, and the program ends once all of them are.
+//! - [keep] saves a value before a restart and restores it in the next build.
+//! - [restore] reads a saved value early, before the first [keep].
+//! - [active] returns whether the program runs under `ebe watch`.
+//! - [start] and [poll] receive patches in a hot build.
 //!
-//! ```no_run
+//! ```
 //! use core::hot;
 //!
 //! #[reflect]
 //! struct Game { score: i32, level: i32 }
 //!
-//! fn main() {
-//!     let mut game = Game { score: 0, level: 1 };
-//!     loop {
-//!         hot::keep("game", &mut game);
-//!         // ... a frame of the game
-//!     }
+//! let mut game = Game { score: 0, level: 1 };
+//! for frame in 0..3 {
+//!     hot::keep("game", &mut game);
+//!     game.score += 10;   // the rest of the frame
 //! }
+//! game.score      // => 30
+//! hot::active()   // => false
 //! ```
 //!
-//! A kept type is marked `#[reflect]`, and is saved as JSON through [core::json]. The
-//! saved value goes into the value the new build made, field by field
-//! ([core::json::read_into]): a field the new build added keeps the value it was made with,
-//! a field it removed is forgotten, and a field whose type changed keeps its new value (and
-//! a note on standard error says so). Raw pointers, functions and closures cannot be saved,
-//! and handles to things outside the program (windows, textures, sockets) are numbers that
-//! mean nothing to the next build: keep the plain data, and make the rest again.
+//! ## Keeping values across restarts
 //!
-//! Outside `ebe watch` (and on Windows, where `ebe watch` cannot ask a program to stop)
+//! `ebe watch` builds the program again whenever a file changes, and starts the new build in
+//! place of the old one. The old build's values are lost unless the program keeps them with
+//! [keep]. The first time a name is kept, [keep] reads into the value whatever the last build
+//! saved under that name, if anything. When `ebe watch` is about to restart the program, each
+//! kept value is saved, and the program ends once all of them are.
+//!
+//! A kept type is marked `#[reflect]`, and is saved as JSON through [core::json]. The saved
+//! value is read into the value that the new build created, field by field
+//! ([core::json::read_into]):
+//!
+//! - A field that the new build added keeps the value it was created with.
+//! - A field that the new build removed is dropped.
+//! - A field whose type changed keeps its new value, and a note on standard error reports it.
+//!
+//! Raw pointers, functions and closures cannot be saved. Handles to things outside the program
+//! (windows, textures, sockets) are numbers that mean nothing to the next build. Keep the
+//! plain data, and create the rest again.
+//!
+//! Outside `ebe watch`, and on Windows (where `ebe watch` cannot ask a program to stop),
 //! [keep] does nothing and costs one check.
 //!
 //! ## Patches
 //!
 //! `ebe watch --hot` makes a hot build, in which every function of the project is called
-//! through a slot, and changes the running program instead of restarting it: an edit inside
-//! functions becomes a patch, a library the program loads, and the slots are pointed at the
-//! new code. [start], which a hot build's `main` calls before anything else, waits for
-//! patches on a thread of its own. A function that is running when its patch arrives
-//! finishes in its old code; the next call runs the new. `main` itself, having been called
-//! already, goes on in its old code, and so does a loop that never returns: call what
-//! changes from it.
+//! through a slot (a pointer to the function's current code). Instead of restarting the
+//! program, `ebe watch --hot` changes it while it runs. Each edit inside functions becomes a
+//! patch, a library that the program loads, and the slots then point to the new code. A hot
+//! build's `main` calls [start] before anything else, and [start] waits for patches on a
+//! separate thread.
 //!
-//! A patch arrives between any two calls, on any thread. A program that would rather take
-//! it at a moment of its choosing calls [poll] there (once a frame, say): once it has,
-//! patches wait for the next [poll], which says whether one came, so that the program can
-//! load what depends on the code again.
+//! A function that is running when its patch arrives finishes in its old code, and the next
+//! call runs the new code. `main` has already been called, so it continues in its old code.
+//! A loop that never returns also continues in its old code. Put the code that changes in a
+//! function that the loop calls.
+//!
+//! A patch arrives between any two calls, on any thread. To take patches at a moment of its
+//! choosing, a program calls [poll] there (once per frame, for example). After the first
+//! [poll], patches wait for the next one. [poll] returns whether a patch arrived, so that the
+//! program can load again what depends on the code.
 
 use core::dylib::Library;
 use core::env;
@@ -59,14 +73,16 @@ use core::signal::{Signal, Signals};
 use core::sync::Mutex;
 use core::thread;
 
-/// What this program keeps, and whether it has been asked to stop.
+/// The state behind [keep]: the names of the kept values, and whether the program has been asked to
+/// stop.
 struct Keeper {
-    /// Where the values are saved: what `ebe watch` gave in `EBE_HOT_STATE`.
+    /// The directory where the values are saved, from the variable `EBE_HOT_STATE` that `ebe watch`
+    /// sets.
     dir: Option<String>,
-    /// `SIGTERM`, which is how `ebe watch` asks for a restart.
+    /// The `SIGTERM` signal, which `ebe watch` sends to request a restart.
     stop: Option<Signals>,
     stopping: bool,
-    /// The names kept so far, each restored the first time.
+    /// The names passed to [keep] so far. The first call for a name restores its value.
     seen: Vec<String>,
     /// The names saved since the program was asked to stop.
     saved: Vec<String>,
@@ -110,9 +126,11 @@ fn file_of(dir: str, name: str) -> String {
     format("{}/{}.json", dir, file)
 }
 
-/// Read the value the last build saved under `name` into `value`, as [keep] does the first
-/// time; whether there was one. The saved value is used up. Use it to restore before
-/// the first [keep], when something depends on the value early.
+/// Reads the value that the previous build saved under `name` into `value`, and returns whether a
+/// value was restored.
+///
+/// The first call of [keep] for a name does the same. Call `restore` yourself when something needs
+/// the value before the first [keep]. The saved value is deleted, so it can be restored only once.
 pub fn restore<T>(name: str, value: &mut T) -> bool {
     let dir = match &KEEPER.lock().dir {
         Some(dir) => dir.clone(),
@@ -138,7 +156,7 @@ pub fn restore<T>(name: str, value: &mut T) -> bool {
     }
 }
 
-/// What a call of [keep] is to do.
+/// The action that a call of [keep] performs.
 enum Step {
     Nothing,
     Restore,
@@ -146,7 +164,7 @@ enum Step {
     Exit,
 }
 
-/// What a call of [keep] for `name` is to do, noting the call.
+/// Returns the action for a call of [keep] with `name`, and records the call.
 fn step(name: str) -> Step {
     let mut keeper = KEEPER.lock();
     let dir = match &keeper.dir {
@@ -178,12 +196,13 @@ fn step(name: str) -> Step {
     Step::Save(dir)
 }
 
-/// Keep `value` under `name` across the restarts of `ebe watch`; call it once in each round
-/// of the program's loop (each frame of a game, say), for each value to keep.
+/// Keeps `value` under `name` across the restarts of `ebe watch`. Call it once per iteration of the
+/// program's main loop (per frame in a game) for each value to keep.
 ///
-/// The first call for a name reads the value the last build saved into `value`. After
-/// that, a call saves `value` once `ebe watch` has asked the program to stop, and ends the
-/// program when every kept value has been saved: when a name comes round a second time.
+/// The first call for a name reads the value that the previous build saved into `value`. Once
+/// `ebe watch` has asked the program to stop, the next call for each name saves its `value`. When
+/// `keep` is then called again for a name that is already saved, every value has been saved, and
+/// the call ends the program.
 pub fn keep<T>(name: str, value: &mut T) {
     match step(name) {
         Step::Nothing => {}
@@ -195,7 +214,7 @@ pub fn keep<T>(name: str, value: &mut T) {
     }
 }
 
-/// Write the value where the next build looks for it.
+/// Writes the value where the next build looks for it.
 fn save<T>(dir: str, name: str, value: &T) {
     let text = match json::to_string(value) {
         Ok(text) => text,
@@ -217,19 +236,21 @@ fn save<T>(dir: str, name: str, value: &T) {
 
 // --- patches -----------------------------------------------------------------------------------
 
-/// What has been patched so far, and what waits for [poll].
+/// The functions patched so far, and the patches that wait for [poll].
 struct Patcher {
-    /// The end of the connection to `ebe watch --hot`: a line `load <library>` asks for a
-    /// patch, and is answered `ok <functions>` or `error <why>`.
-    conn: i32,
-    /// Every function patched, with all its slots: the program's, and those of the patches
-    /// that had it, whose stale addresses may still be called.
+    /// The name of every patched function. `slots` holds the addresses of its slots in the program
+    /// and in each patch that contains the function, because stale addresses into earlier patches
+    /// may still be called.
     names: Vec<String>,
     slots: Vec<Vec<usize>>,
-    /// [poll] was called: patches wait for it.
-    polled: bool,
+    /// The libraries of the patches that wait for [poll].
     waiting: Vec<String>,
-    /// A patch arrived since the last [poll].
+    /// The connection to `ebe watch --hot`. A line `load <library>` requests a patch, and the reply
+    /// is `ok <functions>` or `error <why>`.
+    conn: i32,
+    /// Whether [poll] has been called. If so, patches wait for the next call.
+    polled: bool,
+    /// Whether a patch was applied since the last [poll].
     applied: bool,
 }
 
@@ -242,7 +263,7 @@ static PATCHER: Mutex<Patcher> = Mutex::new(Patcher {
     applied: false,
 });
 
-/// Let patches in: called by a hot build's `main` before the program's own. Under
+/// Lets patches in: called by a hot build's `main` before the program's own. Under
 /// `ebe watch --hot` (`EBE_HOT_FD` names the connection) a thread waits for them.
 pub fn start() {
     let conn = match env::var("EBE_HOT_FD") {
@@ -256,7 +277,7 @@ pub fn start() {
     thread::spawn(|| serve(conn)).detach();
 }
 
-/// Read the requests of `ebe watch --hot`, a line each, until it goes away.
+/// Reads the requests of `ebe watch --hot`, a line each, until it goes away.
 fn serve(conn: i32) {
     let link = Fd::from_raw(conn);
     let mut line = String::new();
@@ -287,7 +308,7 @@ fn serve(conn: i32) {
     }
 }
 
-/// Apply a patch now, or keep it for [poll] when the program polls.
+/// Applies a patch now, or keeps it for [poll] when the program polls.
 fn take(library: String) {
     let waits = {
         let mut patcher = PATCHER.lock();
@@ -301,7 +322,7 @@ fn take(library: String) {
     }
 }
 
-/// Tell `ebe watch --hot` how a patch went.
+/// Tells `ebe watch --hot` how a patch went.
 fn answer(result: Result<usize, String>) {
     let conn = PATCHER.lock().conn;
     if conn < 0 {
@@ -316,7 +337,8 @@ fn answer(result: Result<usize, String>) {
     link.into_raw();
 }
 
-/// Load a patch and point the slots of the functions it has at its code; how many.
+/// Loads a patch and points the slots of the functions it contains at its code. Returns the number
+/// of functions patched.
 fn apply(library: str) -> Result<usize, String> {
     let patch = Library::open(library)?;
     let list = match fs::read_to_string(format("{}.symbols", library).as_str()) {
@@ -364,8 +386,9 @@ fn apply(library: str) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Take the patches that arrived since the last call, here and now; whether one did. Once a
-/// program has called it, patches wait for it (see the package's documentation).
+/// Applies the patches that arrived since the last call, and returns whether any was applied. Once
+/// a program has called `poll`, later patches wait for the next call (see the package's
+/// documentation).
 pub fn poll() -> bool {
     let waiting = {
         let mut patcher = PATCHER.lock();

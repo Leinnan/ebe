@@ -1,21 +1,22 @@
-//! The light a room keeps: [IrradianceVolume], [Renderer::set_irradiance] and
-//! [Renderer::bake_irradiance].
+//! Precomputed indirect diffuse light in a grid of irradiance probes: [IrradianceVolume],
+//! [Renderer::set_irradiance] and [Renderer::bake_irradiance].
 //!
-//! Light that comes straight from a lamp is worked out for every texel. The light that
-//! comes by way of everything else (the sky through a window, the floor in the sun, a red
-//! wall) is far too much to follow each frame, and a scene has stood in for it with one
-//! colour or one image for all of it ([Lighting::ambient], the [Environment]). A volume
-//! is a box of the scene with places in rows through it, and at each place the light that
-//! arrives there from every side, worked out ahead of time by looking: the scene is
-//! drawn from the place to six sides, and what is seen is kept as four numbers a colour,
-//! how much light and which way most of it comes from. A surface in the box takes the
-//! light of the places around it in place of the light from all around.
+//! The renderer computes direct light from a lamp for every texel. Indirect light (the sky through
+//! a window, or light reflected by a sunny floor or a red wall) is too expensive to compute each
+//! frame. Without a volume, a scene approximates it with one color or one image for the whole scene
+//! ([Lighting::ambient], the [Environment]).
 //!
-//! What the places see is the scene as it is lit, the volume's own light included: after
-//! the first time through, a place has the light that comes straight from the lamps and
-//! the sky by way of one surface; every further time adds a surface on the way.
+//! An irradiance volume is a box with a regular grid of probes. Each probe stores the light that
+//! arrives at its position from all directions, baked ahead of time. To bake a probe, the renderer
+//! draws the scene from its position in six directions. It stores four values per color channel:
+//! the average light and the main direction it comes from. A surface inside the box uses the
+//! interpolated light of the nearby probes instead of the ambient light.
 //!
-//! Only on [Tier::High].
+//! A probe captures the scene as it is lit at that time, including the light of the volumes. The
+//! first bake therefore stores light that was reflected once by a surface. Each further bake adds
+//! one more bounce.
+//!
+//! Requires [Tier::High].
 //!
 //! ```ebe no_run
 //! # use core::fs;
@@ -44,10 +45,10 @@ use core::math3d::Vec3;
 use ebegine::gpu;
 use ebegine::gpu::{Buffer, BufferKind, Error, Format, Gpu, Texture, TextureDesc, TextureKind, ViewDesc};
 
-/// The most volumes a scene has ([Renderer::set_irradiance]).
+/// The maximum number of volumes in a scene ([Renderer::set_irradiance]).
 pub const MAX_VOLUMES: usize = 8;
 
-/// The most places a volume has along each of its sides.
+/// The maximum number of probes along each side of a volume.
 pub const MAX_VOLUME_PLACES: u32 = 64;
 
 // how many numbers the shader's Volume is
@@ -56,31 +57,32 @@ const VOLUME_NUMBERS: usize = 16;
 // the texels on a side of what a place sees
 const PLACE_SIDE: u32 = 32;
 
-/// A box of the scene and the rows of places in it where the light from every side is
-/// kept.
+/// A box in the scene with a regular grid of irradiance probes.
 #[copy]
 pub struct IrradianceVolume {
-    /// The middle of the box.
+    /// The center of the box.
     pub center: Vec3,
-    /// From the middle of the box to its sides.
+    /// Half the size of the box: the distances from its center to its sides.
     pub half: Vec3,
-    /// How many places there are along X, each in the middle of its part of the box.
+    /// The number of probes along X. Each probe is at the center of its cell of the grid.
     pub across: u32,
-    /// How many along Y.
+    /// The number of probes along Y.
     pub high: u32,
-    /// How many along Z.
+    /// The number of probes along Z.
     pub deep: u32,
-    /// How far beyond the box's sides the volume still lights, less and less.
+    /// The distance beyond the sides of the box over which the volume's light fades out.
     pub fade: f32,
-    /// How far a place sees.
+    /// The far plane distance when a probe captures the scene.
     pub reach: f32,
 }
 
 impl IrradianceVolume {
-    /// A volume for a room of `size` around `center`, with a place about every `spacing`
-    /// units: the room is cut into parts no bigger than that, and a place is in the middle
-    /// of each, so none is in a wall. It gives way over a unit beyond the walls, and its
-    /// places see 200 units far.
+    /// Returns a volume for a room of `size` around `center`, with probes at most `spacing` units
+    /// apart.
+    ///
+    /// The room is divided into cells with a probe at the center of each, so no probe is inside a
+    /// wall. Each side has at most [MAX_VOLUME_PLACES] probes. The light fades out over one unit
+    /// beyond the walls, and the probes capture surfaces up to 200 units away.
     pub fn room(center: Vec3, size: Vec3, spacing: f32) -> IrradianceVolume {
         let step = spacing.max(0.01);
         let along = |length: f32| -> u32 {
@@ -90,27 +92,27 @@ impl IrradianceVolume {
         IrradianceVolume { center, half: size * 0.5, across: along(size.x), high: along(size.y), deep: along(size.z), fade: 1.0, reach: 200.0 }
     }
 
-    /// Giving way over `fade` units beyond the sides of its box.
+    /// Returns the volume with its light fading out over `fade` units beyond the sides of its box.
     pub fn with_fade(self, fade: f32) -> IrradianceVolume {
         IrradianceVolume { fade, ..self }
     }
 
-    /// How many places it has.
+    /// Returns the number of probes in the volume.
     pub fn places(self) -> u32 {
         self.across * self.high * self.deep
     }
 
-    /// Where the place number `index` is: they are counted along X first, then up, then
-    /// along Z.
+    /// Returns the position of the probe with index `index`. Probes are numbered along X first,
+    /// then along Y, then along Z.
     pub fn place(self, index: u32) -> Vec3 {
         let (x, y, z) = (index % self.across, index / self.across % self.high, index / (self.across * self.high));
         let part = |i: u32, count: u32, half: f32| -> f32 { ((i as f32 + 0.5) / count as f32 * 2.0 - 1.0) * half };
         self.center + Vec3::new(part(x, self.across, self.half.x), part(y, self.high, self.half.y), part(z, self.deep, self.half.z))
     }
 
-    /// How much of the light from all around the volume answers for at `point`, 0 to 1:
-    /// all of it in the box and on its sides, none further beyond them than
-    /// [IrradianceVolume::fade].
+    /// Returns the weight of the volume at `point`, from 0 to 1: the share of the ambient light
+    /// that it replaces there. The weight is 1 inside the box and falls to 0 at the distance
+    /// [IrradianceVolume::fade] outside it.
     pub fn weight_at(self, point: Vec3) -> f32 {
         let outside = (point - self.center).abs() - self.half;
         let beyond = outside.x.max(outside.y).max(outside.z).max(0.0);
@@ -167,12 +169,14 @@ fn float_at(bytes: [u8], at: usize) -> f32 {
 }
 
 impl Renderer {
-    /// Sets the volumes the scene keeps its light in, in place of those it had: at most
-    /// [MAX_VOLUMES], each with [MAX_VOLUME_PLACES] places along a side at most. They
-    /// hold no light until it is looked for ([Renderer::bake_irradiance]) or read
-    /// ([Renderer::set_irradiance_from]): what is in their boxes has none from all
-    /// around until then. With none, or on a tier under [Tier::High], the scene has no
-    /// volumes. It makes textures, so not in every frame.
+    /// Replaces the irradiance volumes of the scene. A scene has at most [MAX_VOLUMES], each with
+    /// at most [MAX_VOLUME_PLACES] probes per side.
+    ///
+    /// The new volumes are black until they are baked ([Renderer::bake_irradiance]) or loaded
+    /// ([Renderer::set_irradiance_from]), so surfaces inside them have no ambient light until then.
+    /// An empty slice removes all volumes. Below [Tier::High] the scene never has volumes.
+    ///
+    /// This creates textures, so do not call it every frame.
     pub fn set_irradiance(&mut self, gpu: &Gpu, volumes: [IrradianceVolume]) {
         if !self.clustered || volumes.len() == 0 {
             if self.irradiance.is_some() {
@@ -203,7 +207,7 @@ impl Renderer {
         self.regroup(gpu);
     }
 
-    /// The volumes the scene keeps its light in ([Renderer::set_irradiance]).
+    /// Returns the irradiance volumes of the scene ([Renderer::set_irradiance]).
     pub fn irradiance(&self) -> Vec<IrradianceVolume> {
         match &self.irradiance {
             Some(set) => set.list.clone(),
@@ -211,16 +215,19 @@ impl Renderer {
         }
     }
 
-    /// Looks for the light at `count` places of the volume number `volume`, from the
-    /// place number `first` on ([IrradianceVolume::place]): all of `list` as it is seen
-    /// from each to six sides, lit by `lighting`, with the sky and shadows, gathered by
-    /// `filter` into the place's texels. After [Renderer::begin], at any time in a frame:
-    /// it is drawn and sent at once, not with the frame's passes, and waits for nothing.
-    /// Six small views of the scene a place: a few places a frame while a game goes on,
-    /// or all of them before it starts.
+    /// Bakes `count` probes of the volume with index `volume`, starting with probe `first`
+    /// ([IrradianceVolume::place]).
     ///
-    /// Going through all the places once gives the light that reaches them by way of one
-    /// surface; each further time adds a surface on the way.
+    /// For each probe, the renderer draws `list` in six directions, lit by `lighting`, with the sky
+    /// and shadows. `filter` then integrates the result into the probe's texels. Call it at any
+    /// time after [Renderer::begin]. The work is submitted to the GPU immediately, separately from
+    /// the frame's passes, and the call does not wait for it.
+    ///
+    /// Each probe costs six small views of the scene. Bake a few probes per frame while the game
+    /// runs, or all of them before it starts.
+    ///
+    /// Baking all the probes once stores light that was reflected by one surface. Each further bake
+    /// adds one more bounce.
     pub fn bake_irradiance(&mut self, gpu: &Gpu, filter: &EnvironmentFilter, volume: usize, first: u32, count: u32, lighting: &Lighting, list: &DrawList) {
         let mut set = match self.irradiance.take() {
             Some(set) => set,
@@ -251,10 +258,9 @@ impl Renderer {
         }
     }
 
-    /// The volumes and their light as the bytes of a file, for
-    /// [Renderer::set_irradiance_from]: nothing when the scene has no volumes. This waits
-    /// for the GPU, so it is for what bakes a scene's light ahead of time, not for every
-    /// frame.
+    /// Returns the volumes and their baked light as the bytes of a file for
+    /// [Renderer::set_irradiance_from]. The result is empty when the scene has no volumes. This
+    /// waits for the GPU, so use it in a baking tool and not in every frame.
     pub fn irradiance_bytes(&self, gpu: &Gpu) -> Result<Vec<u8>, Error> {
         let mut bytes: Vec<u8> = Vec::new();
         let set = match &self.irradiance {
@@ -280,9 +286,9 @@ impl Renderer {
         Ok(bytes)
     }
 
-    /// Sets the volumes the scene keeps its light in from the bytes of a file
-    /// ([Renderer::irradiance_bytes]), with their light. On a tier under [Tier::High]
-    /// the file is read and the scene has no volumes.
+    /// Replaces the irradiance volumes of the scene with those of a file, including their baked
+    /// light ([Renderer::irradiance_bytes]). Below [Tier::High] the file is checked, but the scene
+    /// gets no volumes.
     pub fn set_irradiance_from(&mut self, gpu: &Gpu, bytes: [u8]) -> Result<(), String> {
         if bytes.len() < 12 || word_at(bytes, 0) != VOLUMES_MAGIC {
             return Err(String::from("not a file of irradiance volumes"));

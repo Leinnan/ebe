@@ -1,5 +1,16 @@
-//! Box3D on the engine: what a physics world holds, drawn as the engine's gizmos, and
-//! ragdolls of the engine's models.
+//! Box3D physics with ebegine: debug drawing of a physics world through ebegine's gizmos,
+//! and ragdolls for ebegine's models.
+//!
+//! The library connects the `box3d` and `box3d_ragdoll` libraries to `ebegine::gizmos` and
+//! `ebegine::render`. Start with these items:
+//!
+//! - [PhysicsDraw]: draws the bodies, shapes and joints of a Box3D world into an
+//!   `ebegine::gizmos::Gizmos` batch.
+//! - [PhysicsDraw::labels]: the names and numbers that Box3D writes while it draws, for the
+//!   game to draw with its own font.
+//! - [skeleton_of]: reads a model's skeleton, to bind a ragdoll profile to.
+//! - [pose_of] and [set_pose]: convert between an `ebegine::render::Pose` and the
+//!   transforms of a ragdoll's bones.
 //!
 //! ```ebe no_run
 //! # use box3d::{DrawOptions, Vec3, World, WorldDef};
@@ -22,7 +33,7 @@
 //! // each frame, between `gizmos.begin()` and `gizmos.flush(..)`:
 //! physics_draw.eye = camera.position();
 //! physics_draw.draw(world, &mut gizmos, &DrawOptions::around(Vec3::from_math3d(camera.position()), 40.0));
-//! // after the pass, the names and numbers Box3D wrote, with the game's own font:
+//! // after the render pass, draw the labels that Box3D wrote, in the game's own font:
 //! for label in physics_draw.labels().iter() {
 //!     if let Some(at) = camera.world_to_screen(label.at, viewport) {
 //!         font.draw(&mut draw, label.text.as_str(), at, 16.0, 0.0, label.color);
@@ -30,15 +41,16 @@
 //! }
 //! ```
 //!
-//! [PhysicsDraw::draw] is `World::draw` with a `box3d::DebugDraw` that adds to a
-//! [Gizmos]: solids see-through with their outlines, the triangles of meshes and height
-//! fields shaded by how they face a light. Box3D's vectors, rotations, transforms and boxes
-//! turn into those of `core::math3d`, which the engine uses, with their own `to_math3d` and
-//! `from_math3d`.
+//! # Debug drawing
 //!
-//! For ragdolls of the engine's models, [skeleton_of] reads a model's skeleton for
-//! `box3d_ragdoll`, [pose_of] gives a pose as a ragdoll takes one, and [set_pose] puts a
-//! pose where a ragdoll is.
+//! [PhysicsDraw::draw] calls Box3D's `World::draw` with a `box3d::DebugDraw` that adds to
+//! the gizmos. Solids are filled semi-transparently ([PhysicsDraw::fill_alpha]) and drawn
+//! with their outlines. The triangles of meshes and height fields are shaded by the angle
+//! between their normal and [PhysicsDraw::light].
+//!
+//! Box3D's vectors, rotations, transforms and bounding boxes convert to and from the
+//! `core::math3d` types that ebegine uses, with their `to_math3d` and `from_math3d`
+//! methods.
 
 use box3d;
 use box3d::{AABB, DebugDraw, DrawOptions, World};
@@ -48,18 +60,18 @@ use ebegine::gizmos::Gizmos;
 use ebegine::render::{Model, Pose};
 use gfx_core::Color;
 
-/// A Box3D colour (`0xRRGGBB`) as the engine's, `alpha` opaque (0 to 1).
+/// A Box3D color (`0xRRGGBB`) as the engine's, `alpha` opaque (0 to 1).
 pub fn color(rgb: u32, alpha: f32) -> Color {
     Color::hex(rgb & 0xFFFFFF).fade(alpha.max(0.0).min(1.0))
 }
 
 /// Text Box3D wrote at a place in the world: a body's name, a joint's number.
 pub struct Label {
-    /// Where, in the world.
-    pub at: Vec3,
     /// What.
     pub text: String,
-    /// In which colour.
+    /// Where, in the world.
+    pub at: Vec3,
+    /// In which color.
     pub color: Color,
 }
 
@@ -80,7 +92,8 @@ pub struct PhysicsDraw {
     labels: Vec<Label>,
 }
 
-/// What `World::draw` draws with: the settings, and the gizmos added to.
+/// The [DebugDraw] implementation that `World::draw` calls. It holds the drawing settings and the
+/// gizmos it adds to.
 struct Painter {
     how: &mut PhysicsDraw,
     gizmos: &mut Gizmos,
@@ -189,8 +202,8 @@ pub fn skeleton_of(model: &Model) -> Result<SkeletonDef, BlueprintError> {
     SkeletonDef::new(names, parents, bind)
 }
 
-/// `pose` as a ragdoll takes one: a transform a bone, in the model's space. What a ragdoll
-/// is started from and follows.
+/// Returns `pose` in the form a ragdoll takes: one transform per bone, in the model's space. Use it
+/// to activate a ragdoll or to give a powered ragdoll the pose to follow.
 pub fn pose_of(pose: &Pose) -> Vec<box3d::Transform> {
     let mut out: Vec<box3d::Transform> = Vec::with_capacity(pose.len());
     let mut i = 0;
@@ -201,8 +214,8 @@ pub fn pose_of(pose: &Pose) -> Vec<box3d::Transform> {
     out
 }
 
-/// Puts the bones of `pose` where `transforms` has them (a transform a bone in the
-/// model's space, as a ragdoll's `model_pose` gives), each keeping its size.
+/// Sets the bones of `pose` to `transforms`: one transform per bone in the model's space, as
+/// returned by a ragdoll's `model_pose`. Each bone keeps its scale.
 pub fn set_pose(pose: &mut Pose, transforms: [box3d::Transform]) {
     let count = pose.len().min(transforms.len());
     let mut i = 0;

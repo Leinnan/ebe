@@ -196,6 +196,13 @@ pub fn check_match(
     }
     let mut missing = None;
     let mut missing_arms = Vec::new();
+    // the arms of a match on a whole number or a `char` are compared by the values they
+    // cover: ranges and literals that leave no value out are exhaustive
+    let uncovered = match first_uncovered(&matrix, scrut_ty) {
+        Some(Covered::All) => return MatchReport { missing, missing_arms, unreachable },
+        Some(Covered::AllBut(value)) => Some(value),
+        None => None,
+    };
     if useful(env, &matrix, &[P::Wild], &tys) {
         // Name a concrete uncovered constructor when the type is an enum or bool.
         let mut witness = "not all possible values are covered; add a `_` arm".to_string();
@@ -219,6 +226,9 @@ pub fn check_match(
                     break;
                 }
             }
+        }
+        if let Some(value) = uncovered {
+            witness = format!("`{value}` is not covered; add an arm for it or a `_` arm");
         }
         missing = Some(witness);
         missing_arms = arms_for(env, scrut_ty, &matrix, &tys);
@@ -258,4 +268,66 @@ fn arms_for(env: &Env, scrut_ty: &Ty, matrix: &[Vec<P>], tys: &[Ty]) -> Vec<Stri
         out.push("_".to_string());
     }
     out
+}
+
+enum Covered {
+    All,
+    /// The smallest value no arm covers, as a pattern names it.
+    AllBut(String),
+}
+
+/// What the rows of a match on an integer or a `char` cover between them, when each is a
+/// literal or a range: `None` for any other match.
+fn first_uncovered(matrix: &[Vec<P>], scrut_ty: &Ty) -> Option<Covered> {
+    let (min, max) = match strip_refs(scrut_ty) {
+        Ty::Int(int) => int.range(),
+        Ty::Char => (0, char::MAX as i128),
+        _ => return None,
+    };
+    let number = |lit: &Lit| match lit {
+        Lit::Int(v) => Some(*v),
+        Lit::Char(c) => Some(*c as i128),
+        _ => None,
+    };
+    let mut spans: Vec<(i128, i128)> = Vec::new();
+    for row in matrix {
+        match row.first()? {
+            // a `_` arm: the usual check has the answer
+            P::Wild => return None,
+            P::Ctor(Ctor::Lit(lit), _) => {
+                let v = number(lit)?;
+                spans.push((v, v));
+            }
+            P::Ctor(Ctor::Range(low, high, inclusive), _) => {
+                let (low, high) = (number(low)?, number(high)?);
+                spans.push((low, if *inclusive { high } else { high - 1 }));
+            }
+            P::Ctor(..) => return None,
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut next = min;
+    for (low, high) in spans {
+        if low > next {
+            break;
+        }
+        next = next.max(high + 1);
+    }
+    // the surrogates are not `char`s: a range up to `'\u{D7FF}'` goes on at `'\u{E000}'`
+    if matches!(strip_refs(scrut_ty), Ty::Char) && (0xD800..0xE000).contains(&next) {
+        return None;
+    }
+    if next > max {
+        return Some(Covered::All);
+    }
+    Some(Covered::AllBut(match strip_refs(scrut_ty) {
+        Ty::Char => match char::from_u32(next as u32) {
+            Some(c) if !c.is_control() => format!("'{c}'"),
+            _ => format!("'\\u{{{next:X}}}'"),
+        },
+        _ => next.to_string(),
+    }))
 }

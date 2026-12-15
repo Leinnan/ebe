@@ -1,214 +1,214 @@
-//! A whole view of a lit scene in one call: [Renderer::render_view].
+//! Drawing a complete view of a lit scene in one call: [Renderer::render_view].
 //!
-//! The renderer's own calls ([Renderer::set_lighting], [Renderer::draw_shadows],
-//! [Renderer::draw_solid] and the rest) leave the passes to the game. That is right for a
-//! game that mixes its own drawing in, and it is all a device of the Baseline tier can do.
-//! A device of the High tier draws a view in more passes than a game should have to write
-//! out, and keeps textures from one frame to the next for them; `render_view` owns those
-//! passes and targets, and gives back what it drew into for the game and the
-//! post-processing to go on with.
+//! With the renderer's separate calls ([Renderer::set_lighting], [Renderer::draw_shadows],
+//! [Renderer::draw_solid] and others), the game creates the render passes. This suits a game that
+//! adds its own drawing between them, and it covers everything a device of the Baseline tier can
+//! do.
+//!
+//! On the High tier a view takes more passes, and some textures are kept from one frame to the
+//! next. `render_view` manages these passes and targets. It returns the textures it drew into, for
+//! the game and the post-processing.
 
 use core::math3d::{Mat4, Vec2, Vec4};
 use ebegine::gpu;
 use ebegine::gpu::{ColorAttachment, DepthAttachment, Encoder, Format, Gpu, PassDesc, Texture, TextureDesc, TextureKind};
 
-/// Which of a game's views a call of [Renderer::render_view] draws: the targets a view is
-/// drawn into, and what is kept of it from frame to frame, are the view's own. A game with
-/// one camera uses [ViewId::MAIN]; a screen split between players gives each a number.
+/// Identifies a view of the game in [Renderer::render_view]. Each view has separate targets and
+/// separate data from previous frames. A game with one camera uses [ViewId::MAIN]. A split screen
+/// uses one number per player.
 #[copy]
 pub struct ViewId {
     index: u32,
 }
 
 impl ViewId {
-    /// The view of a game that has one.
+    /// The view of a game with a single view.
     pub const MAIN: ViewId = ViewId { index: 0 };
 
-    /// The view number `index`: 0 is [ViewId::MAIN].
+    /// Returns the view with the number `index`. 0 is [ViewId::MAIN].
     pub fn new(index: u32) -> ViewId {
         ViewId { index }
     }
 
-    /// Its number.
+    /// Returns the number of the view.
     pub fn index(self) -> u32 {
         self.index
     }
 }
 
-/// How [Renderer::render_view] draws a view.
+/// The settings for how [Renderer::render_view] draws a view.
 #[copy]
 pub struct SceneSettings {
-    /// The format of the scene's colour: half floats for light that post-processing makes
-    /// a picture of ([Format::Rgba16Float]), or the format of what is shown as it is.
-    pub format: Format,
-    /// Samples a texel: 1 without multisampling.
-    pub samples: u32,
-    /// What the target is cleared to before anything is drawn, in linear light.
+    /// The linear color to which the target is cleared before drawing.
     pub clear: Vec4,
-    /// Whether the sky is drawn behind the solid things.
-    pub sky: bool,
-    /// Whether the lights' shadow maps are drawn. Without them, lights that cast shadows
-    /// read the maps of the frame before.
-    pub shadows: bool,
-    /// Whether the view is drawn after a prepass where it can be: on [Tier::High], with
-    /// one sample a texel. The prepass leaves [SceneTargets::normal] and
-    /// [SceneTargets::motion], and depth that shaders can read.
-    pub prepass: bool,
-    /// Whether the picture is moved by a part of a pixel, another each frame
-    /// ([jitter_of]), for the frames to be joined into one that has no stairs along its
-    /// edges ([ebegine::post::Taa]). Only a view drawn after a prepass is moved, since
-    /// only there is it known how to put the frames together again;
-    /// [SceneTargets::jitter] says how far.
-    pub jitter: bool,
-    /// Whether, and how, the light from all around is kept out of corners and creases:
-    /// what stands in its way is looked for in what the view itself saw, so only a view
-    /// drawn after a prepass has it ([SceneTargets::occlusion]).
+    /// The format of the scene's color. Use [Format::Rgba16Float] (half floats) for high dynamic
+    /// range light that post-processing turns into the final image, or the format of the screen to
+    /// show it directly.
+    pub format: Format,
+    /// The samples per texel. 1 means no multisampling.
+    pub samples: u32,
+    /// The settings of screen-space ambient occlusion, which darkens the ambient light in corners
+    /// and creases. Only views with a depth prepass have it ([SceneTargets::occlusion]).
     pub occlusion: Occlusion,
-    /// Whether, and how, smooth surfaces mirror what else is in the picture: followed
-    /// through what the view itself saw, so only a view drawn after a prepass has it
-    /// ([SceneTargets::reflections]).
+    /// The settings of screen-space reflections, in which smooth surfaces reflect other parts of
+    /// the image. Only views with a depth prepass have them ([SceneTargets::reflections]).
     pub reflections: Reflections,
-    /// Whether, and how, what is lit in the picture lights what is beside it: followed
-    /// through what the view itself saw, so only a view drawn after a prepass has it
-    /// ([SceneTargets::bounced]).
+    /// The settings of screen-space global illumination, in which lit surfaces illuminate nearby
+    /// ones. Only views with a depth prepass have it ([SceneTargets::bounced]).
     pub bounce: Bounce,
-    /// Whether the light's mist is drawn ([Lighting::mist]), where it can be: on
-    /// [Tier::High].
-    pub mist: bool,
-    /// How see-through things are put over what is behind them: one by one from the
-    /// farthest ([Transparency::Sorted]), or all at once whatever their order
-    /// ([Transparency::Weighted]).
+    /// The method that blends transparent objects: sorted from far to near
+    /// ([Transparency::Sorted]), or independent of their order ([Transparency::Weighted]).
     pub transparency: Transparency,
-    /// How far in front of the solid things see-through things fade into them, in the
-    /// world's units, so that smoke and glows do not end in a hard line where they meet a
-    /// wall: 0 for not at all. Only a view drawn after a prepass has it.
+    /// The distance over which transparent objects fade out in front of opaque ones, in world
+    /// units. It prevents hard edges where smoke and glows meet a wall (soft particles). 0 turns it
+    /// off. Only views with a depth prepass have it.
     pub soft_edges: f32,
-    /// Whether the GPU finds which solid things are in view and draws them indirectly, one
-    /// draw for each material and mesh, from meshes it keeps together
-    /// ([Renderer::culls_on_gpu]): for scenes of many instances. What is skinned, morphed,
-    /// see-through, refracting, in an order of its own or of a [DynamicMesh] is still
-    /// culled by the CPU. Only a view drawn after a prepass has it.
+    /// Whether the sky is drawn behind the opaque objects.
+    pub sky: bool,
+    /// Whether the shadow maps of the lights are drawn. If not, lights that cast shadows use the
+    /// maps of the previous frame.
+    pub shadows: bool,
+    /// Whether the view uses a depth prepass where possible: on [Tier::High] with one sample per
+    /// texel. The prepass provides [SceneTargets::normal], [SceneTargets::motion] and a depth
+    /// texture that shaders can read.
+    pub prepass: bool,
+    /// Whether the image is shifted by a different fraction of a pixel each frame ([jitter_of]), as
+    /// temporal anti-aliasing needs ([ebegine::post::Taa]). Only views with a depth prepass are
+    /// shifted, because combining the frames needs the motion it provides. [SceneTargets::jitter]
+    /// holds the shift.
+    pub jitter: bool,
+    /// Whether volumetric fog ([Lighting::mist]) is drawn. Requires [Tier::High].
+    pub mist: bool,
+    /// Whether the GPU culls the opaque objects and draws the visible ones with indirect draws, one
+    /// per material and mesh ([Renderer::culls_on_gpu]). Use it for scenes with many instances.
+    ///
+    /// The CPU still culls some draws: those that are skinned, morphed, transparent or refractive,
+    /// those with an explicit order, and those of a [DynamicMesh]. Only views with a depth prepass
+    /// have GPU culling.
     pub gpu_culling: bool,
-    /// With [SceneSettings::gpu_culling], whether what is hidden behind other solid things
-    /// is left out too: first what was hidden in the frame before (against the farthest
-    /// depth of each part of its picture, kept as `scene hzb`), drawn into the prepass, and
-    /// then what of that the solid things now in front do not hide, drawn after it
-    /// (`scene cull late`, `scene prepass late`). The picture stays the same.
+    /// Whether [SceneSettings::gpu_culling] also skips objects hidden behind other opaque objects.
+    ///
+    /// The first culling pass tests the objects against the depth of the previous frame, kept as a
+    /// hierarchical depth buffer (`scene hzb`). Objects that were visible there are drawn into the
+    /// prepass. The second one tests the rejected objects against the new depth and draws the
+    /// visible ones (`scene cull late`, `scene prepass late`). The image stays the same.
     pub occlusion_culling: bool,
-    /// With [SceneSettings::gpu_culling], on a device with [Caps::multi_draw], whether the
-    /// draws the GPU fills that follow each other with one pipeline and one group of
-    /// textures are made in one call (`multi_draw_indexed_indirect`): those of one
-    /// material, or with [Renderer::set_bindless] all of one pipeline. Fewer calls, the
-    /// same picture. Metal makes the draws of a call one by one all the same.
+    /// Whether [SceneSettings::gpu_culling] merges consecutive indirect draws into one call
+    /// (`multi_draw_indexed_indirect`), on a device with [Caps::multi_draw].
+    ///
+    /// Draws can be merged if they share a pipeline and a group of textures. These are the draws of
+    /// one material, or with [Renderer::set_bindless] all draws of one pipeline. The image is the
+    /// same with fewer calls. Metal still performs the draws of a call one by one.
     pub multi_draw: bool,
 }
 
-/// How a view puts its see-through things ([Queue::Transparent]) over what is behind them
-/// ([SceneSettings::transparency]). What adds light ([Queue::Additive]) is added in any
-/// order either way.
+/// How a view blends its transparent objects ([Queue::Transparent]) with the objects behind them
+/// ([SceneSettings::transparency]). Additive objects ([Queue::Additive]) do not depend on the order
+/// and are added either way.
 #[copy]
 pub enum Transparency {
-    /// One by one, the farthest first: right where they do not cross, wrong where one
-    /// reaches through another, and a thing seen through itself is drawn in its
-    /// triangles' order.
+    /// Sorted from far to near. This is correct for objects that do not intersect and wrong where
+    /// one reaches through another. The triangles within one object are drawn in the order of the
+    /// mesh.
     Sorted,
-    /// All at once, each one's colour and how much it covers added into sums weighted by
-    /// how near it is, and the sums put over what is behind in a pass after
-    /// (`scene weighted`, `scene weighted over`): the same whatever the order, close for
-    /// things of about the same colour and cover, washed out where a bright thing is
-    /// behind a dark one. With one sample a texel; with more, see-through things are
-    /// sorted.
+    /// Weighted blended order-independent transparency. All objects are added into sums of color
+    /// and opacity, weighted by their closeness to the camera (`scene weighted`). A second pass
+    /// blends the sums over the image (`scene weighted over`).
+    ///
+    /// The result does not depend on the order. It is close to the correct one for objects of
+    /// similar color and opacity, and washed out where a bright object is behind a dark one. It
+    /// needs one sample per texel. With multisampling, transparent objects are sorted.
     Weighted,
 }
 
 impl SceneSettings {
-    /// Light as half floats, one sample a texel, cleared to black, with the sky and
-    /// shadows, after a prepass where there is one.
+    /// Returns the default settings: [Format::Rgba16Float] color cleared to black, one sample per
+    /// texel, sky, shadows, and a depth prepass where supported.
     pub fn new() -> SceneSettings {
         SceneSettings { format: Format::Rgba16Float, samples: 1, clear: Vec4::new(0.0, 0.0, 0.0, 1.0), sky: true, shadows: true, prepass: true, jitter: false, occlusion: Occlusion::off(), reflections: Reflections::off(), bounce: Bounce::off(), mist: true, transparency: Transparency::Sorted, soft_edges: 0.0, gpu_culling: false, occlusion_culling: false, multi_draw: false }
     }
 
-    /// With what is lit in the picture lighting what is beside it, as [Bounce::new] finds
-    /// it.
+    /// Returns the settings with screen-space global illumination, as configured by [Bounce::new].
     pub fn bouncing(self) -> SceneSettings {
         SceneSettings { bounce: Bounce::new(), ..self }
     }
 
-    /// With smooth surfaces mirroring what else is in the picture, as [Reflections::new]
-    /// finds it.
+    /// Returns the settings with screen-space reflections, as configured by [Reflections::new].
     pub fn mirroring(self) -> SceneSettings {
         SceneSettings { reflections: Reflections::new(), ..self }
     }
 
-    /// With the light from all around kept out of corners and creases, as
-    /// [Occlusion::new] finds them.
+    /// Returns the settings with screen-space ambient occlusion, as configured by [Occlusion::new].
     pub fn occluded(self) -> SceneSettings {
         SceneSettings { occlusion: Occlusion::new(), ..self }
     }
 
-    /// Moved by a part of a pixel each frame, for [ebegine::post::Taa] to join the frames.
+    /// Returns the settings with the image shifted by a fraction of a pixel each frame, for
+    /// temporal anti-aliasing ([ebegine::post::Taa]).
     pub fn jittered(self) -> SceneSettings {
         SceneSettings { jitter: true, ..self }
     }
 
-    /// With `samples` samples a texel.
+    /// Returns the settings with `samples` samples per texel.
     pub fn multisampled(self, samples: u32) -> SceneSettings {
         SceneSettings { samples, ..self }
     }
 
-    /// Drawn in `format`.
+    /// Returns the settings with `format` as the color format.
     pub fn with_format(self, format: Format) -> SceneSettings {
         SceneSettings { format, ..self }
     }
 }
 
-/// What [Renderer::render_view] drew a view into. The textures are the frame graph's: they
-/// are the same ones next frame while the view keeps its size.
+/// The textures that [Renderer::render_view] drew a view into. They belong to the frame graph,
+/// which reuses them in the next frame while the view keeps its size.
 pub struct SceneTargets {
-    /// The scene's colour, resolved where there were several samples a texel.
+    /// The color of the scene, resolved to one sample per texel.
     pub color: Texture,
-    /// The scene's depth. Of [SceneSettings::samples] samples.
+    /// The depth of the scene, with [SceneSettings::samples] samples per texel.
     pub depth: Texture,
-    /// The normal of what each texel shows, in the world, and its roughness in alpha.
-    /// `None` where the view was drawn without a prepass.
+    /// The world-space normal of the surface at each texel, with its roughness in alpha. `None` if
+    /// the view was drawn without a prepass.
     pub normal: Option<Texture>,
-    /// How far what each texel shows moved since the frame before, in parts of the
-    /// target. `None` where the view was drawn without a prepass.
+    /// The motion of the surface at each texel since the previous frame, as a fraction of the
+    /// target's size. `None` if the view was drawn without a prepass.
     pub motion: Option<Texture>,
-    /// How far the picture was moved this frame for the frames to be joined, in pixels:
-    /// to the right and down. Nothing unless [SceneSettings::jitter] asked.
+    /// The shift of the image in this frame for temporal anti-aliasing, in pixels to the right and
+    /// down. Zero unless [SceneSettings::jitter] is set.
     pub jitter: Vec2,
-    /// From where a point is in this frame's clip space to where it was in the one
-    /// before's, if it did not move in the world; neither with its frame's jitter. The
-    /// identity for a view that has no frame before.
+    /// The matrix from this frame's clip space to that of the previous frame, for points that did
+    /// not move in the world. It excludes the jitter of both frames. It is the identity for a view
+    /// without a previous frame.
     pub clip_before_from_clip: Mat4,
-    /// Whether nearer is greater in `depth`: 1 at the near plane and 0 at the far one.
+    /// Whether `depth` is reversed: 1 at the near plane and 0 at the far plane.
     pub reversed: bool,
-    /// What `depth` holds of the solid things, as floats that the scene's own shaders
-    /// read while they draw into `depth`. `None` unless something asked to look through
-    /// what the view saw ([Shadows::contact], [SceneSettings::occlusion],
-    /// [SceneSettings::reflections], [SceneSettings::bounce]) and it was drawn after a
-    /// prepass. For all but the first it has every smaller level, a texel of each the
-    /// nearest of those it covers.
+    /// A copy of the opaque objects' depth as floats, which shaders can read while the scene draws
+    /// into `depth`.
+    ///
+    /// `None` unless the view has a prepass and one of these settings needs it: [Shadows::contact],
+    /// [SceneSettings::occlusion], [SceneSettings::reflections], [SceneSettings::bounce], or
+    /// [SceneSettings::soft_edges]. Transparent materials that read the depth need it too. For
+    /// ambient occlusion, reflections and global illumination it has all mip levels, in which each
+    /// texel holds the nearest depth of the texels it covers.
     pub seen: Option<Texture>,
-    /// How much of the light from all around reaches what each texel shows, in alpha, and
-    /// the way the middle of it comes from, in the world, as a colour (half of each part,
-    /// and a half). `None` unless [SceneSettings::occlusion] asked and the view was drawn
-    /// after a prepass.
+    /// The ambient occlusion: in alpha the share of the ambient light that reaches the surface at
+    /// each texel, and in the color the average direction it comes from. The direction is in world
+    /// space, with each component mapped from -1..1 to 0..1. `None` unless
+    /// [SceneSettings::occlusion] is on and the view has a prepass.
     pub occlusion: Option<Texture>,
-    /// The light each texel mirrors of the picture itself, times how sure of it the
-    /// answer is, and how sure in alpha: nothing where a ray left the picture. `None`
-    /// unless [SceneSettings::reflections] asked and the view was drawn after a prepass.
+    /// The screen-space reflections: the light that each texel reflects, multiplied by the
+    /// confidence of the result, with the confidence in alpha. It is zero where the ray left the
+    /// image. `None` unless [SceneSettings::reflections] is on and the view has a prepass.
     pub reflections: Option<Texture>,
-    /// The light that what else is in the picture throws onto what each texel shows,
-    /// times how much of all the ways the texel faces something in the picture stands in,
-    /// and that part in alpha. `None` unless [SceneSettings::bounce] asked and the view
-    /// was drawn after a prepass.
+    /// The screen-space global illumination: the light that other surfaces in the image cast on
+    /// each texel. It is multiplied by the share of the texel's hemisphere that these surfaces
+    /// cover, and that share is in alpha. `None` unless [SceneSettings::bounce] is on and the view
+    /// has a prepass.
     pub bounced: Option<Texture>,
-    /// What the mist between the camera and each cell of what it sees adds to what is
-    /// seen through it, and in alpha how much of that it lets through: a block of cells,
-    /// a cell for every eight pixels and 64 deep. `None` unless the light has mist
-    /// ([Lighting::mist]) and the tier draws it.
+    /// The volumetric fog between the camera and each cell of the view: the light it adds, with the
+    /// share of light it lets through in alpha. It is a 3D texture with one cell for every eight
+    /// pixels across and down, and 64 depth slices. `None` unless the light has fog
+    /// ([Lighting::mist]) and the tier supports it.
     pub mist: Option<Texture>,
 }
 
@@ -224,9 +224,9 @@ fn halton(index: u32, base: u32) -> f32 {
     sum
 }
 
-/// How far the picture of the frame number `frame` is moved for the frames to be joined,
-/// in pixels, each way between -0.5 and 0.5: eight places spread over the pixel, then the
-/// same eight again.
+/// Returns the shift of the image in the frame with the number `frame` for temporal anti-aliasing.
+/// It is in pixels, between -0.5 and 0.5 on each axis. Eight positions spread over the pixel repeat
+/// in turn.
 pub fn jitter_of(frame: u64) -> Vec2 {
     let index = (frame % 8) as u32 + 1;
     Vec2::new(halton(index, 2) - 0.5, halton(index, 3) - 0.5)
@@ -258,15 +258,17 @@ fn scene_name(id: ViewId, what: str) -> String {
 }
 
 impl Renderer {
-    /// Draws all of `list` that `view` sees, lit by `lighting`, into targets of the
-    /// view's own, of the size of its viewport: the lights' shadow maps first, then the
-    /// solid things, the sky and the see-through things. Each pass is begun through
-    /// `graph`, which also keeps the targets, so they are named and timed with the rest of
-    /// the frame. Between [Renderer::begin] and the passes that show the result.
+    /// Draws everything of `list` that is in `view`, lit by `lighting`, into targets of the size of
+    /// its viewport.
     ///
-    /// What comes back is where the picture is: [SceneTargets::color] is what
-    /// post-processing takes, and a game that draws more into the scene (gizmos, a
-    /// selection's outline) begins a pass of its own that keeps `color` and `depth`.
+    /// It draws the shadow maps first, then the opaque objects, the sky and the transparent
+    /// objects. `graph` begins the passes and stores the targets, so they are named and timed with
+    /// the rest of the frame. Call it after [Renderer::begin] and before the passes that show the
+    /// result.
+    ///
+    /// The returned [SceneTargets::color] is the input of the post-processing. To draw more into
+    /// the scene, such as gizmos or the outline of a selection, begin another pass that loads
+    /// `color` and `depth`.
     ///
     /// ```ebe no_run
     /// # use core::math3d::Vec3;
@@ -288,39 +290,42 @@ impl Renderer {
     /// // .. post-processing makes the picture of scene.color: Post::apply in ebegine::post ..
     /// ```
     ///
-    /// It sets the light itself ([Renderer::set_lighting]), so a frame of several views
-    /// calls it once for each, with a [ViewId] of its own.
+    /// The call sets the light itself ([Renderer::set_lighting]). In a frame with several views,
+    /// call it once per view, each with a different [ViewId].
     ///
-    /// Work of the game's own that what is drawn reads, such as a compute pass that finds
-    /// where blades of grass stand and how many ([Crowd::indirect]) or a field of where
-    /// characters pushed them, is begun on `encoder` before the call: the GPU does it
-    /// before any pass of the view, its shadow maps too.
+    /// GPU work whose results the scene reads must be recorded on `encoder` before this call.
+    /// Examples are a compute pass that places blades of grass ([Crowd::indirect]), or a texture of
+    /// where characters bent them. The GPU then runs it before all passes of the view, including
+    /// its shadow maps.
     ///
-    /// On [Tier::High], with one sample a texel and unless [SceneSettings::prepass] is
-    /// off, the solid things are drawn twice: first their depth alone, with their normals
-    /// and how far they moved since the frame before ([SceneTargets::normal],
-    /// [SceneTargets::motion]), in a pass named `scene prepass`; then their colours, of
-    /// what is exactly as deep as that left it, so that a texel is lit once however many
-    /// things lie behind each other in it. The depth is then a float that runs from 1 at
-    /// the near plane to 0 at the far one ([SceneTargets::reversed]), and shaders can
-    /// read it. A material that does not test or write depth is drawn with the colours
-    /// alone. What moves is known to have moved where its draws have keys
-    /// ([DrawList::key]). With [SceneSettings::jitter] the whole picture is moved by a
-    /// part of a pixel that changes each frame; [SceneTargets::motion] leaves that out.
+    /// With one sample per texel on [Tier::High], the opaque objects are drawn twice, unless
+    /// [SceneSettings::prepass] is off. The pass `scene prepass` draws their depth, normals and
+    /// motion ([SceneTargets::normal], [SceneTargets::motion]). The color pass then shades only the
+    /// surfaces at exactly that depth, so each texel is lit once however many objects overlap
+    /// there.
     ///
-    /// What the prepass leaves is also where more of the picture is found before the
-    /// colours are drawn: the small shadows of [Shadows::contact], in a copy of its depth
-    /// as floats (`scene seen`), with [SceneSettings::occlusion] how much of the
-    /// light from all around reaches each texel (`scene ao`, `scene ao settle`), with
-    /// [SceneSettings::reflections] what each texel mirrors of the frame before
-    /// (`scene ssr`, `scene ssr settle`), and with [SceneSettings::bounce] the light that
-    /// what was lit in the frame before throws onto it (`scene gi`, `scene gi settle`).
-    /// For those last two the view's colour is one of two textures that take turns, so
-    /// [SceneTargets::color] is another texture each frame.
+    /// The depth is then a float from 1 at the near plane to 0 at the far plane
+    /// ([SceneTargets::reversed]), and shaders can read it. Materials that do not test or write
+    /// depth are drawn only in the color pass. The motion of moving objects is known only if their
+    /// draws have keys ([DrawList::key]). [SceneTargets::motion] does not include the shift of
+    /// [SceneSettings::jitter].
     ///
-    /// Where the light has mist ([Lighting::mist], [Lighting::mist_boxes]) it is found
-    /// after the shadow maps are drawn, with or without a prepass, in two compute passes
-    /// (`scene mist`, `scene mist gather`), unless [SceneSettings::mist] is off.
+    /// Several screen-space effects use the prepass and run before the color pass:
+    ///
+    /// - [Shadows::contact] adds small contact shadows. They read a copy of the depth as floats
+    ///   (`scene seen`).
+    /// - [SceneSettings::occlusion] computes ambient occlusion (`scene ao`, `scene ao settle`).
+    /// - [SceneSettings::reflections] finds reflections in the previous frame (`scene ssr`,
+    ///   `scene ssr settle`).
+    /// - [SceneSettings::bounce] computes indirect light from the previous frame (`scene gi`,
+    ///   `scene gi settle`).
+    ///
+    /// For reflections and indirect light, the color of the view alternates between two textures,
+    /// so [SceneTargets::color] is a different texture each frame.
+    ///
+    /// Volumetric fog ([Lighting::mist], [Lighting::mist_boxes]) is computed after the shadow maps,
+    /// with or without a prepass, in two compute passes (`scene mist`, `scene mist gather`).
+    /// [SceneSettings::mist] turns it off.
     pub fn render_view(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, view: &View, lighting: &Lighting, list: &DrawList, settings: &SceneSettings) -> SceneTargets {
         let (width, height) = (view.viewport.width.max(1) as u32, view.viewport.height.max(1) as u32);
         // the targets are the view's own: it is drawn over the whole of them
@@ -674,7 +679,7 @@ impl Renderer {
     }
 
     // whether the see-through things of `list` are put over the view all at once: where the
-    // settings ask for it, with one sample a texel, there is something to sum, and every
+    // settings ask for it, with one sample per texel, there is something to sum, and every
     // shader that sums is compiled
     fn weighing_of(&mut self, list: &DrawList, settings: &SceneSettings, samples: u32) -> bool {
         let asked = match settings.transparency {

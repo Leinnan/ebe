@@ -12,11 +12,13 @@ pub enum Error {
     Io(io::Error),
     /// A URL that cannot be asked for.
     BadUrl(String),
-    /// The other side does not speak HTTP as it should: what is wrong.
+    /// A message that does not follow the HTTP protocol, with a description of the problem.
+    /// The other side sent it, or the program tried to send it, for example with a line
+    /// break in a header.
     Malformed(String),
     /// A message is larger than a limit allows: which limit.
     TooLarge(String),
-    /// Redirects went on longer than the client follows them: how many there were.
+    /// The server redirected more times than the client follows. Holds the client's limit.
     TooManyRedirects(usize),
     /// Something the client cannot do: `https` without a connector for TLS, for one.
     Unsupported(String),
@@ -58,7 +60,7 @@ fn malformed(what: str) -> Error {
     Error::Malformed(String::from(what))
 }
 
-/// What a request asks the server to do.
+/// The method of a request: the action it asks of the server.
 pub enum Method {
     /// `GET`: send the resource.
     Get,
@@ -70,9 +72,9 @@ pub enum Method {
     Put,
     /// `DELETE`: remove the resource.
     Delete,
-    /// `PATCH`: change part of the resource as the body says.
+    /// `PATCH`: change part of the resource as the body describes.
     Patch,
-    /// `OPTIONS`: say what can be done with the resource.
+    /// `OPTIONS`: list what can be done with the resource.
     Options,
     /// `CONNECT`: open a tunnel to another host, through a proxy.
     Connect,
@@ -152,7 +154,7 @@ impl Fmt for Method {
 pub struct Header {
     /// The name, in the case it was written in.
     pub name: String,
-    /// The value; one read from a message has no spaces around it.
+    /// The value. A value read from a message has no spaces around it.
     pub value: String,
 }
 
@@ -193,18 +195,21 @@ impl Headers {
         self.get(name).is_some()
     }
 
-    /// Add a header, after any of the same name.
+    /// Adds a header, after any of the same name. `Headers` stores a name that is not a
+    /// token, or a value with a line break or a NUL byte, but such a header is never sent.
+    /// The client's `send` fails with `Error::Malformed`, and a server answers 500 instead
+    /// of sending the response. So text from outside the program cannot add headers.
     pub fn add(&mut self, name: str, value: str) {
         self.entries.push(Header { name: String::from(name), value: String::from(value) });
     }
 
-    /// Set a header, in place of any of the same name.
+    /// Sets a header, in place of any of the same name.
     pub fn set(&mut self, name: str, value: str) {
         self.remove(name);
         self.add(name, value);
     }
 
-    /// Remove every header named `name`.
+    /// Removes every header named `name`.
     pub fn remove(&mut self, name: str) {
         self.entries.retain(|entry| !entry.name.eq_ignore_ascii_case(name));
     }
@@ -237,7 +242,24 @@ impl Headers {
         false
     }
 
-    /// Write the headers as they go on the wire, each ending in CRLF.
+    /// The reason the headers cannot be sent, if there is one: a name that is not a token,
+    /// or a value with a line break or a NUL byte. A line break would end the header and
+    /// start whatever follows. The message does not quote the value, because an attacker
+    /// may have sent it.
+    fn fault(&self) -> Option<String> {
+        for entry in self.entries.iter() {
+            if !is_token(entry.name.as_str()) {
+                return Some(format("{:?} is not a header name", entry.name.as_str()));
+            }
+            if breaks_line(entry.value.as_str()) {
+                return Some(format("the value of the header `{}` has a line break or a NUL byte in it", entry.name));
+            }
+        }
+        None
+    }
+
+    /// Writes the headers as they go on the wire, each ending in CRLF. The caller has
+    /// looked for a `fault` first.
     fn write_to(&self, out: &mut Vec<u8>) {
         for entry in self.entries.iter() {
             out.extend_from_slice(entry.name.as_str().bytes());
@@ -259,6 +281,39 @@ impl Fmt for Headers {
     }
 }
 
+/// Whether `text` has a byte that ends a line of a head, or that some servers take for one:
+/// CR, LF or NUL.
+fn breaks_line(text: str) -> bool {
+    for b in text.bytes() {
+        if b == b'\r' || b == b'\n' || b == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` can stand as one word of a request line, or as a `Host`: it is not empty
+/// and has no space, control character or NUL byte.
+fn is_one_word(text: str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    for b in text.bytes() {
+        if b <= b' ' || b == 127 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The reason `response` cannot be sent, if there is one: see [Headers::add].
+fn response_fault(response: &Response) -> Option<String> {
+    if breaks_line(response.reason.as_str()) {
+        return Some(String::from("the reason of the response has a line break or a NUL byte in it"));
+    }
+    response.headers.fault()
+}
+
 /// A request: what a client asks for, and what a server's handler receives.
 ///
 /// ```
@@ -271,10 +326,10 @@ impl Fmt for Headers {
 /// request.headers.get("content-type")   // => Some("text/plain")
 /// ```
 pub struct Request {
-    /// What it asks the server to do.
+    /// The method: the action asked of the server.
     pub method: Method,
-    /// What it asks for. A server's handler gets the path the client named, on `http://`
-    /// and the host of its `Host` header.
+    /// The URL of the resource. A server's handler gets the path the client named, on
+    /// `http://` and the host of its `Host` header.
     pub url: Url,
     /// Its headers. A client sends `Host`, `User-Agent`, `Accept` and `Content-Length`
     /// itself when they are missing.
@@ -322,7 +377,8 @@ impl Request {
         Request::to(Method::Delete, text)
     }
 
-    /// The request, with a header set.
+    /// Returns the request with a header set. Sending the request fails when the header
+    /// cannot be sent (see [Headers::add]).
     pub fn header(self, name: str, value: str) -> Request {
         let mut request = self;
         request.headers.set(name, value);
@@ -382,7 +438,8 @@ impl Request {
 pub struct Response {
     /// The status code: 200, 404, ...
     pub status: u16,
-    /// The words after the status, such as `Not Found`; they mean nothing to a program.
+    /// The reason phrase after the status, such as `Not Found`. Programs should not
+    /// interpret it.
     pub reason: String,
     /// Its headers. A server sends `Date` and `Content-Length` itself when they are
     /// missing.
@@ -420,12 +477,14 @@ impl Response {
         response
     }
 
-    /// A response that sends the client to `location`.
+    /// Returns a response that redirects the client to `location`. A location that contains
+    /// a line break is not sent (see [Headers::add]).
     pub fn redirect(status: u16, location: str) -> Response {
         Response::new(status).header("Location", location)
     }
 
-    /// The response, with a header set.
+    /// Returns the response with a header set. The server answers 500 instead when the
+    /// header cannot be sent (see [Headers::add]).
     pub fn header(self, name: str, value: str) -> Response {
         let mut response = self;
         response.headers.set(name, value);

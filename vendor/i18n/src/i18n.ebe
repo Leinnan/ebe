@@ -1,10 +1,38 @@
-//! Translations from CSV tables, as bevy_mev_i18n reads them.
+//! Looks up translated texts for a program's labels in tables of translations stored as CSV.
 //!
-//! The first column holds the keys. Every later column whose header is a language code
-//! (`en`, `pl`, `pt-BR`, `pt_BR`) holds that language's texts; other columns, such as a
-//! `Context` column for translators, are ignored, as are rows without a key. Cells are trimmed
-//! of the spaces around them, and an empty cell means "no translation here" rather than an
-//! empty text. A key twice in one table is an error.
+//! Start with these:
+//!
+//! - [Catalog] holds one or more tables, merged in order ([Catalog::from_csv],
+//!   [Catalog::merge_csv]).
+//! - [Translator] looks texts up in one language: [Translator::t] for a plain text,
+//!   [Translator::t_args] to fill `{name}` slots, [Translator::t_n] for a count.
+//! - [Locale] is a language code such as `en` or `pt-BR`. [Translator::for_system] picks the
+//!   system's language when the catalog has it.
+//! - [plural_category] returns the CLDR plural category of a number in a language.
+//!
+//! ```
+//! use i18n::{Catalog, Locale, Translator};
+//!
+//! let catalog = Catalog::from_csv("key,Context,en,pl
+//! play,menu button,Play,Graj
+//! quit,,Quit,
+//! wolves_one,,{n} wolf,{n} wilk
+//! wolves_few,,,{n} wilki
+//! wolves_other,,{n} wolves,
+//! ")?;
+//! let mut polish = Translator::new(catalog, Locale::parse("pl").unwrap());
+//! polish.t("play")                                  // => "Graj"
+//! polish.t("quit")                                  // => "Quit"
+//! polish.t("nope")                                  // => "nope"
+//! polish.t_n("wolves", 3, [].as_slice())            // => "3 wilki"
+//! polish.missing()                                  // => ["nope"]
+//! ```
+//!
+//! ## Table format
+//!
+//! The first column holds the keys. Each later column whose header is a language code (`en`,
+//! `pl`, `pt-BR`, `pt_BR`) holds the texts in that language. Other columns, such as a
+//! `Context` column for translators, are ignored, and so are rows without a key.
 //!
 //! ```csv
 //! key,Context,en,pl
@@ -13,20 +41,19 @@
 //! enemies_few,,,{n} wrogów
 //! ```
 //!
-//! A [Catalog] holds one or more tables merged in order; a [Translator] is a catalog seen in
-//! one language. Lookups never come back empty: a key missing in the language falls back to
-//! the catalog's first language, and a key missing everywhere comes back as itself (and is
-//! remembered in [Translator::missing]), so a label is never blank.
+//! The spaces around each cell are trimmed. An empty cell means that the text has no
+//! translation in that language, not that the text is empty. A key that appears twice in one
+//! table is an error ([Error::DuplicateKey]).
 //!
-//! ```
-//! use i18n::{Catalog, Locale, Translator};
+//! ## Fallbacks
 //!
-//! let catalog = Catalog::from_csv("key,Context,en,pl\nplay,menu,Play,Graj\nquit,,Quit,\n").unwrap();
-//! let mut polish = Translator::new(catalog, Locale::parse("pl").unwrap());
-//! assert(polish.t("play").as_str() == "Graj");
-//! assert(polish.t("quit").as_str() == "Quit");
-//! assert(polish.t("nope").as_str() == "nope");
-//! ```
+//! A lookup never returns an empty text. A key that the language lacks falls back to the
+//! catalog's first language. A key that no language has returns the key itself, and
+//! [Translator::missing] lists it, so a label is never blank.
+//!
+//! Plural forms are stored under `key_one`, `key_few`, `key_many` and `key_other`. Polish,
+//! Russian and Ukrainian use the `one`, `few` and `many` forms. Every other language uses
+//! `one` and `other`, as English does.
 
 use core::csv;
 use core::env;
@@ -161,9 +188,9 @@ impl Catalog {
         Ok(catalog)
     }
 
-    /// Lay a table over what is there: its keys and languages are added, and its texts
-    /// replace those there; its empty cells change nothing. A later table can so override
-    /// some texts of a base one, as a mod or a platform's wording would.
+    /// Merges a CSV table into the catalog. Keys and languages that are new are added, and the
+    /// table's texts replace existing ones. Empty cells change nothing. A later table can therefore
+    /// override some texts of a base table, for example for a mod or a platform's wording.
     pub fn merge_csv(&mut self, text: str) -> Result<(), Error> {
         let options = csv::Options::new().flexible().trim(csv::Trim::All);
         let mut reader = csv::Reader::with_options(text, options);
@@ -217,7 +244,7 @@ impl Catalog {
         Ok(())
     }
 
-    /// Set the text of `key` in `locale`, adding either if it is new; `None` takes the text
+    /// Sets the text of `key` in `locale`, adding either if it is new; `None` takes the text
     /// away.
     pub fn set(&mut self, key: str, locale: &Locale, text: Option<str>) {
         let column = self.ensure_locale(locale);
@@ -265,7 +292,8 @@ impl Catalog {
         self.keys.as_slice()
     }
 
-    /// The languages, in the order first seen; the first is the one to fall back to.
+    /// Returns the languages in the order they were first added. The first one is the fallback
+    /// language.
     pub fn locales(&self) -> [Locale] {
         self.locales.as_slice()
     }
@@ -337,8 +365,8 @@ impl Catalog {
     }
 }
 
-/// `template` with every `{name}` that `args` has a value for replaced by it; other braces
-/// stay as they are.
+/// Returns `template` with each `{name}` replaced by its value in `args`. Names without a value in
+/// `args` and other braces are left unchanged.
 ///
 /// ```
 /// use i18n::fill;
@@ -384,9 +412,9 @@ pub fn fill(template: str, args: [(str, str)]) -> String {
     out
 }
 
-/// The CLDR plural category of the whole number `n` in language `lang`: `one`, `few`,
-/// `many` or `other`. Polish, Russian and Ukrainian have their three forms; every other
-/// language counts as English does (`one` and `other`).
+/// Returns the CLDR plural category of the whole number `n` in language `lang`: `one`, `few`,
+/// `many` or `other`. Polish, Russian and Ukrainian use `one`, `few` and `many`. Every other
+/// language uses the English rule, with `one` and `other`.
 pub fn plural_category(lang: str, n: u64) -> str {
     let rem10 = n % 10;
     let rem100 = n % 100;
@@ -434,7 +462,7 @@ impl Translator {
         &self.locale
     }
 
-    /// Look texts up in another language from now on.
+    /// Looks texts up in another language from now on.
     pub fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
     }
@@ -482,7 +510,7 @@ impl Translator {
     }
 
     /// The form of `key` for the count `n`, kept under `key_one`, `key_few`, `key_many` or
-    /// `key_other` as [plural_category] says (a missing form falls back to `_other`, then
+    /// `key_other` as [plural_category] returns it (a missing form falls back to `_other`, then
     /// `_many`), with `{n}` and `args` filled in. With no form at all it is `key n`.
     pub fn t_n(&mut self, key: str, n: u64, args: [(str, str)]) -> String {
         let lang = self.rule_lang();

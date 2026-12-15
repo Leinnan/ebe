@@ -46,6 +46,7 @@
   "match"
   "pub"
   "return"
+  "static"
   "struct"
   "trait"
   "type"

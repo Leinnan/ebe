@@ -123,7 +123,9 @@ pub fn c_shaped(env: &Env, params: &[Ty], ret: &Ty) -> bool {
 pub(super) fn reflect_blocker(ty: &Ty, is_reflect: &dyn Fn(DefId) -> Option<bool>) -> Option<DefId> {
     match ty {
         Ty::Adt(id, args) => {
-            if is_reflect(*id) == Some(false) {
+            // a `Box<dyn Trait>`: what it holds is only known when the program runs, so
+            // the box itself is named, although it is marked
+            if is_reflect(*id) == Some(false) || args.iter().any(|a| matches!(a, Ty::Dyn(_))) {
                 return Some(*id);
             }
             args.iter().find_map(|a| reflect_blocker(a, is_reflect))
@@ -136,6 +138,9 @@ pub(super) fn reflect_blocker(ty: &Ty, is_reflect: &dyn Fn(DefId) -> Option<bool
 /// Why `Env::reflect_blocker` named `blocker`.
 pub fn reflect_blocker_reason(env: &Env, blocker: DefId) -> String {
     let name = env.adt(blocker).map_or("?", |a| a.name.as_str());
+    if env.adt(blocker).is_some_and(|a| a.reflect) {
+        return format!("a `{name}` of a `dyn` value holds a type that is only known when the program runs");
+    }
     format!("`{name}` is not marked `#[reflect]`")
 }
 
@@ -176,6 +181,127 @@ pub(super) fn stores_inline(
         Ty::Array(t, _) => stores_inline(t, target, adts, env, seen, depth),
         _ => false,
     }
+}
+
+/// The fields through which a generic type holds itself with a larger type argument each
+/// time, as `Box<L<Vec<T>>>` does in `enum L<T>`: `L<i32>` holds an `L<Vec<i32>>`, which holds
+/// an `L<Vec<Vec<i32>>>`, and so on without end, so nothing that goes through the fields of
+/// such a type (its layout, its drop, whether it is `Send`) ever finishes. Each is given as
+/// the type, the variant (for an enum) and the field, by index.
+///
+/// A type parameter that is passed on unchanged (`Box<List<T>>` in `List<T>`) is how every
+/// recursive type is written and is fine. The parameters of the package's types are the
+/// nodes of a graph: `T` of `A` leads to the `n`th parameter of `B` when a field of `A`
+/// names `B` with `T` in its `n`th argument. A type has no end when a step that wraps the
+/// parameter in something (`Vec<T>`, `(T, T)`, `Option<T>`) is part of a cycle. Types of
+/// other packages cannot name this package's types, so no cycle leaves `adts`.
+pub(super) fn expanding_fields(adts: &BTreeMap<DefId, AdtDef>) -> Vec<(DefId, Option<usize>, usize)> {
+    type Node = (DefId, u32);
+    struct Edge {
+        from: Node,
+        to: Node,
+        grows: bool,
+        field: (DefId, Option<usize>, usize),
+    }
+    fn mentions(ty: &Ty, out: &mut BTreeSet<u32>) {
+        match ty {
+            Ty::Param(i) => {
+                out.insert(*i);
+            }
+            Ty::Adt(_, args) => args.iter().for_each(|t| mentions(t, out)),
+            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t, _) => mentions(t, out),
+            Ty::FnPtr(params, ret) => {
+                params.iter().for_each(|t| mentions(t, out));
+                mentions(ret, out);
+            }
+            Ty::Proj(p) => {
+                mentions(&p.self_ty, out);
+                p.trait_ref.args.iter().for_each(|t| mentions(t, out));
+            }
+            Ty::Dyn(d) => d.trait_ref.args.iter().chain(&d.assoc).for_each(|t| mentions(t, out)),
+            _ => {}
+        }
+    }
+    fn uses(
+        ty: &Ty,
+        adts: &BTreeMap<DefId, AdtDef>,
+        field: (DefId, Option<usize>, usize),
+        edges: &mut Vec<Edge>,
+    ) {
+        match ty {
+            Ty::Adt(id, args) => {
+                for (n, arg) in args.iter().enumerate() {
+                    if adts.contains_key(id) {
+                        let mut params = BTreeSet::new();
+                        mentions(arg, &mut params);
+                        for param in params {
+                            edges.push(Edge {
+                                from: (field.0, param),
+                                to: (*id, n as u32),
+                                grows: *arg != Ty::Param(param),
+                                field,
+                            });
+                        }
+                    }
+                    uses(arg, adts, field, edges);
+                }
+            }
+            Ty::Ref(inner, _) | Ty::Ptr(inner) | Ty::Array(inner, _) | Ty::Slice(inner, _) => {
+                uses(inner, adts, field, edges)
+            }
+            Ty::Proj(proj) => {
+                uses(&proj.self_ty, adts, field, edges);
+                proj.trait_ref.args.iter().for_each(|arg| uses(arg, adts, field, edges));
+            }
+            // what a function takes and what is behind a `dyn` are not parts of the value
+            _ => {}
+        }
+    }
+    let mut edges = Vec::new();
+    for adt in adts.values() {
+        match &adt.kind {
+            AdtKind::Struct(fields) => {
+                for (i, f) in fields.iter().enumerate() {
+                    uses(&f.ty, adts, (adt.id, None, i), &mut edges);
+                }
+            }
+            AdtKind::Enum(variants) => {
+                for (v, variant) in variants.iter().enumerate() {
+                    for (i, f) in variant.fields.iter().enumerate() {
+                        uses(&f.ty, adts, (adt.id, Some(v), i), &mut edges);
+                    }
+                }
+            }
+        }
+    }
+    if !edges.iter().any(|e| e.grows) {
+        return Vec::new();
+    }
+    let mut next: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
+    for e in &edges {
+        next.entry(e.from).or_default().push(e.to);
+    }
+    // a growing step is on a cycle when its start can be reached again from its end
+    let reaches = |from: Node, target: Node| -> bool {
+        let mut seen = BTreeSet::from([from]);
+        let mut todo = vec![from];
+        while let Some(node) = todo.pop() {
+            if node == target {
+                return true;
+            }
+            for n in next.get(&node).into_iter().flatten() {
+                if seen.insert(*n) {
+                    todo.push(*n);
+                }
+            }
+        }
+        false
+    };
+    let mut out: Vec<(DefId, Option<usize>, usize)> =
+        edges.iter().filter(|e| e.grows && reaches(e.to, e.from)).map(|e| e.field).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Give every variant the number it casts to, checking the ones written with `= value`.

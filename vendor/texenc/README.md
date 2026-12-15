@@ -58,5 +58,5 @@ with astcenc's invariance on, so the blocks do not depend on the machine.
 
 ```toml
 [dependencies]
-texenc = { path = "../../vendor/texenc" }
+texenc = { vendor = true }
 ```

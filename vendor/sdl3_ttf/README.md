@@ -6,8 +6,8 @@ in `native/` with the package, on top of [`vendor/sdl3`](../sdl3).
 
 ```toml
 [dependencies]
-sdl3 = { path = "../../vendor/sdl3" }
-sdl3_ttf = { path = "../../vendor/sdl3_ttf" }
+sdl3 = { vendor = true }
+sdl3_ttf = { vendor = true }
 ```
 
 ```rust
@@ -48,7 +48,7 @@ SDL_ttf is built without [HarfBuzz](https://harfbuzz.github.io): text is laid ou
 alone, which suits Latin, Greek, Cyrillic and CJK scripts, kerns with a font's `kern` table
 (not with OpenType's `GPOS` kerning, which many newer fonts use instead) and does not shape
 Arabic or Indic scripts; `TTF_SetFontDirection` and `TTF_SetFontScript` have no effect. It is
-also built without plutosvg, so the colour emoji of SVG fonts are not drawn. FreeType's
+also built without plutosvg, so the color emoji of SVG fonts are not drawn. FreeType's
 modules are those its own build compiles, with its ANSI file access and its bundled zlib.
 
 The declarations in `src/sys/ffi.ebe` and `src/enums.ebe` are generated from
@@ -57,7 +57,7 @@ The declarations in `src/sys/ffi.ebe` and `src/enums.ebe` are generated from
 ## The vendored libraries
 
 * `native/SDL_ttf`: SDL_ttf 3.2.2 (libsdl-org/SDL_ttf, tag `release-3.2.2`), `include/` and
-  `src/`, under the zlib licence (`LICENSE.txt`).
+  `src/`, under the zlib license (`LICENSE.txt`).
 * `native/freetype`: FreeType 2.13.2 as SDL_ttf 3.2.2 pins it (libsdl-org/freetype, commit
   `9973564cfa63763a3e4ac67c09147899539b1e07`), `include/` and `src/`, under the FreeType
   License (`FTL.TXT`; FreeType may also be used under the GPL, see `LICENSE.TXT`). Programs

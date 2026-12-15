@@ -1,10 +1,12 @@
 //! Methods of the built-in types `str` and `char`.
 //!
-//! A `str` is a view: the methods that return a `str` return a view of the same bytes, and
-//! those that build new text return a `String`. Offsets and lengths count bytes. Searching
-//! and splitting take any [Pattern][core::Pattern]. Case and character classes (`to_upper`,
-//! `is_alphabetic`) are ASCII only, and numbers are read in the C locale whatever the
-//! program's locale is.
+//! A `str` is a slice of UTF-8 bytes. The methods that return a `str` return a slice of the same
+//! bytes, and those that build new text return a `String`. Offsets and lengths count bytes.
+//! Searching and splitting take any [Pattern][core::Pattern].
+//!
+//! Case conversion and character classes (`to_upper`, `is_alphabetic`) cover ASCII only. Numbers
+//! are parsed in the C locale, so the decimal point is always `.`, whatever the program's locale
+//! is.
 
 #[cfg(family = "unix")]
 extern "C" {
@@ -39,12 +41,12 @@ fn is_space(b: u8) -> bool {
     b == 32 || (b >= 9 && b <= 13)
 }
 
-/// The C locale, made once for the run: numbers are read with `.` for the point whatever
+/// The C locale, created once per run. Numbers are parsed with `.` as the decimal point whatever
 /// the locale of the program is.
 static C_NUMERIC: usize = unchecked { newlocale(NUMERIC_LOCALE, c"C", null()) as usize };
 
-/// The number the NUL-terminated text at `text` starts with, read in the C locale; 0 when
-/// the system has no C locale to read it in.
+/// Parses the number at the start of the NUL-terminated `text` in the C locale. Returns 0 when the
+/// system has no C locale.
 unchecked fn strtod_c(text: *u8) -> f64 {
     let locale = C_NUMERIC as *u8;
     if locale.is_null() {
@@ -53,7 +55,8 @@ unchecked fn strtod_c(text: *u8) -> f64 {
     strtod_l(text, null(), locale)
 }
 
-/// `kind` when the bytes from `at` on are all digits, else an invalid digit.
+/// Returns an error of `kind` when the bytes from `at` on are all digits, and of `InvalidDigit`
+/// otherwise.
 fn digits_then(bytes: [u8], at: usize, kind: IntErrorKind) -> ParseIntError {
     let mut i = at;
     while i < bytes.len() {
@@ -65,7 +68,8 @@ fn digits_then(bytes: [u8], at: usize, kind: IntErrorKind) -> ParseIntError {
     int_error(kind)
 }
 
-/// The character with the given code, or U+FFFD when the code is not a Unicode scalar value.
+/// Returns the character with the given code, or U+FFFD when the code is not a Unicode scalar
+/// value.
 pub fn char_from(code: u32) -> char {
     let mut c = code;
     if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
@@ -75,8 +79,8 @@ pub fn char_from(code: u32) -> char {
 }
 
 impl str {
-    /// Borrow bytes as text after checking that they are UTF-8.
-    /// The bytes must stay alive and unchanged for as long as the view is used.
+    /// Borrows bytes as text after checking that they are UTF-8.
+    /// The bytes must stay alive and unchanged for as long as the `str` is used.
     pub fn from_utf8(bytes: [u8]) -> Result<str, Utf8Error> {
         let mut offset = 0;
         while offset < bytes.len() {
@@ -99,12 +103,13 @@ impl str {
         self.len() == 0
     }
 
-    /// Whether this byte offset is between characters, including either end.
+    /// Whether `offset` is a byte offset between two characters, or at either end of the text.
     pub fn is_char_boundary(self, offset: usize) -> bool {
         offset == self.len() || (offset < self.len() && (self.bytes()[offset] & 0xC0) != 0x80)
     }
 
-    /// The specified byte range when both endpoints are character boundaries.
+    /// Returns the text between two byte offsets, or `None` when the range is invalid or an offset
+    /// is not at a character boundary.
     pub fn get_slice(self, start: usize, end: usize) -> Option<str> {
         if start > end || !self.is_char_boundary(start) || !self.is_char_boundary(end) {
             return None;
@@ -112,7 +117,8 @@ impl str {
         Some(unchecked { str_from_raw(self.ptr().add(start), end - start) })
     }
 
-    /// The text between two byte offsets. Panics for an invalid range or boundary.
+    /// Returns the text between two byte offsets. Panics when the range is invalid or an offset is
+    /// not at a character boundary.
     pub fn slice(self, start: usize, end: usize) -> str {
         self.get_slice(start, end).expect("invalid UTF-8 slice range")
     }
@@ -127,13 +133,13 @@ impl str {
         pattern.suffix_of(self).is_some()
     }
 
-    /// The text after `pattern`, when it begins with it.
+    /// Returns the text after `pattern`, or `None` when the text does not start with it.
     pub fn strip_prefix<P: Pattern>(self, pattern: P) -> Option<str> {
         let n = pattern.prefix_of(self)?;
         Some(self.slice(n, self.len()))
     }
 
-    /// The text before `pattern`, when it ends with it.
+    /// Returns the text before `pattern`, or `None` when the text does not end with it.
     pub fn strip_suffix<P: Pattern>(self, pattern: P) -> Option<str> {
         let n = pattern.suffix_of(self)?;
         Some(self.slice(0, self.len() - n))
@@ -146,26 +152,28 @@ impl str {
             || unchecked { memcmp(self.ptr().add(offset), needle.ptr(), needle.len()) == 0 }
     }
 
-    /// The offset of the first match of `pattern`, a `str` or a `char`.
+    /// Returns the byte offset of the first match of `pattern`, a `str` or a `char`, or `None` when
+    /// there is none.
     pub fn find<P: Pattern>(self, pattern: P) -> Option<usize> {
         let (start, _) = pattern.next_in(self, 0)?;
         Some(start)
     }
 
-    /// The offset of the last match of `pattern`.
+    /// Returns the byte offset of the last match of `pattern`, or `None` when there is none.
     pub fn rfind<P: Pattern>(self, pattern: P) -> Option<usize> {
         let (start, _) = pattern.prev_in(self, self.len())?;
         Some(start)
     }
 
-    /// The text before and after the first match of `separator`. An empty separator
-    /// matches at zero.
+    /// Returns the text before and after the first match of `separator`, or `None` when there is
+    /// none. An empty separator matches at offset 0.
     pub fn split_once<P: Pattern>(self, separator: P) -> Option<(str, str)> {
         let (start, end) = separator.next_in(self, 0)?;
         Some((self.slice(0, start), self.slice(end, self.len())))
     }
 
-    /// The text before and after the last match of `separator`.
+    /// Returns the text before and after the last match of `separator`, or `None` when there is
+    /// none.
     pub fn rsplit_once<P: Pattern>(self, separator: P) -> Option<(str, str)> {
         let (start, end) = separator.prev_in(self, self.len())?;
         Some((self.slice(0, start), self.slice(end, self.len())))
@@ -176,7 +184,7 @@ impl str {
         pattern.next_in(self, 0).is_some()
     }
 
-    /// Without leading whitespace.
+    /// Returns the text without leading whitespace.
     pub fn trim_start(self) -> str {
         let bytes = self.bytes();
         let mut start = 0;
@@ -186,7 +194,7 @@ impl str {
         self.slice(start, self.len())
     }
 
-    /// Without trailing whitespace.
+    /// Returns the text without trailing whitespace.
     pub fn trim_end(self) -> str {
         let bytes = self.bytes();
         let mut end = bytes.len();
@@ -196,12 +204,13 @@ impl str {
         self.slice(0, end)
     }
 
-    /// Without leading and trailing whitespace.
+    /// Returns the text without leading and trailing whitespace.
     pub fn trim(self) -> str {
         self.trim_start().trim_end()
     }
 
-    /// Without the matches of `pattern` at its start: `"--x".trim_start_matches('-')` is `"x"`.
+    /// Returns the text without the matches of `pattern` at its start:
+    /// `"--x".trim_start_matches('-')` is `"x"`.
     pub fn trim_start_matches<P: Pattern>(self, pattern: P) -> str {
         let mut rest = self;
         loop {
@@ -216,7 +225,7 @@ impl str {
         }
     }
 
-    /// Without the matches of `pattern` at its end.
+    /// Returns the text without the matches of `pattern` at its end.
     pub fn trim_end_matches<P: Pattern>(self, pattern: P) -> str {
         let mut rest = self;
         loop {
@@ -231,7 +240,7 @@ impl str {
         }
     }
 
-    /// Without the matches of `pattern` at either end.
+    /// Returns the text without the matches of `pattern` at either end.
     pub fn trim_matches<P: Pattern>(self, pattern: P) -> str {
         let mut rest = self;
         loop {
@@ -256,35 +265,37 @@ impl str {
         }
     }
 
-    /// The pieces between the matches of `separator`, a `str` or a `char`, one at a time.
-    /// There is always at least one piece; an empty separator leaves the text in one piece.
-    /// `"a,b".split(',').collect::<Vec<_>>()` keeps them.
+    /// Returns an iterator over the pieces between the matches of `separator`, a `str` or a `char`.
+    /// There is always at least one piece, and an empty separator leaves the text in one piece.
+    /// `"a,b".split(',').collect::<Vec<_>>()` gathers the pieces into a `Vec`.
     pub fn split<P: Pattern>(self, separator: P) -> Split<P> {
         Split { rest: self, sep: separator, done: false }
     }
 
-    /// At most `n` pieces between the matches of `separator`; the last is the rest of the
-    /// text: `"k=v=w".splitn(2, '=')` gives `k` and `v=w`.
+    /// Returns an iterator over at most `n` pieces between the matches of `separator`. The last
+    /// piece is the rest of the text: `"k=v=w".splitn(2, '=')` yields `k` and `v=w`.
     pub fn splitn<P: Pattern>(self, n: usize, separator: P) -> SplitN<P> {
         SplitN { rest: self, sep: separator, left: n }
     }
 
-    /// The pieces between the matches of `separator`, from the last to the first.
+    /// Returns an iterator over the pieces between the matches of `separator`, from the last to the
+    /// first.
     pub fn rsplit<P: Pattern>(self, separator: P) -> RSplit<P> {
         RSplit { rest: self, sep: separator, done: false }
     }
 
-    /// The lines of the text, without their line endings (`\n` or `\r\n`), one at a time.
+    /// Returns an iterator over the lines of the text, without their line endings (`\n` or `\r\n`).
     pub fn lines(self) -> Lines {
         Lines { rest: self }
     }
 
-    /// The words of the text, its pieces separated by any amount of whitespace, one at a time.
+    /// Returns an iterator over the words of the text, which are separated by any amount of
+    /// whitespace.
     pub fn split_whitespace(self) -> SplitWhitespace {
         SplitWhitespace { rest: self }
     }
 
-    /// Join `parts` with this text between them.
+    /// Joins `parts` with this text between them.
     pub fn join(self, parts: [str]) -> String {
         let mut out = String::new();
         let mut first = true;
@@ -298,27 +309,29 @@ impl str {
         out
     }
 
-    /// The characters of the text, one at a time. Bytes that are not UTF-8 decode to U+FFFD.
+    /// Returns an iterator over the characters of the text. Bytes that are not UTF-8 decode to
+    /// U+FFFD.
     pub fn chars(self) -> Chars {
         Chars { text: self, at: 0, end: self.len() }
     }
 
-    /// The characters of the text with the byte offset each starts at.
+    /// Returns an iterator over the characters of the text, each with the byte offset at which it
+    /// starts.
     pub fn char_indices(self) -> CharIndices {
         CharIndices { text: self, at: 0 }
     }
 
-    /// A copy of the text, owned.
+    /// Returns an owned copy of the text.
     pub fn to_string(self) -> String {
         String::from(self)
     }
 
-    /// With ASCII letters in upper case.
+    /// Returns a copy of the text with ASCII letters in upper case.
     pub fn to_upper(self) -> String {
         self.ascii_case(b'a', b'z', b'A')
     }
 
-    /// With ASCII letters in lower case.
+    /// Returns a copy of the text with ASCII letters in lower case.
     pub fn to_lower(self) -> String {
         self.ascii_case(b'A', b'Z', b'a')
     }
@@ -338,7 +351,7 @@ impl str {
         out
     }
 
-    /// With every occurrence of `from` replaced by `to`.
+    /// Returns a copy of the text with every match of `from` replaced by `to`.
     pub fn replace<P: Pattern>(self, from: P, to: str) -> String {
         let mut out = String::with_capacity(self.len());
         let mut first = true;
@@ -352,7 +365,7 @@ impl str {
         out
     }
 
-    /// The text `count` times over; empty when `count` is 0.
+    /// Returns the text repeated `count` times. The result is empty when `count` is 0.
     pub fn repeat(self, count: usize) -> String {
         let mut out = String::with_capacity(self.len() * count);
         let mut i = 0;
@@ -363,8 +376,9 @@ impl str {
         out
     }
 
-    /// The decimal integer the text spells, with an optional sign. A `ParseIntError` says
-    /// why when the text is anything else or the number does not fit.
+    /// Parses the entire text as a decimal integer with an optional sign. Fails with a
+    /// `ParseIntError`, which contains the reason, when the text is not an integer or the number
+    /// does not fit in an `i64`.
     pub fn parse_int(self) -> Result<i64, ParseIntError> {
         let bytes = self.bytes();
         let mut i = 0;
@@ -374,7 +388,8 @@ impl str {
             i = 1;
         }
         if i == bytes.len() {
-            return Err(int_error(IntErrorKind::Empty));
+            // a sign alone is not empty text: it has no digit
+            return Err(int_error(if i == 0 { IntErrorKind::Empty } else { IntErrorKind::InvalidDigit }));
         }
         // accumulated below zero, where there is room for one more value than above
         let min: i64 = -9223372036854775808;
@@ -401,8 +416,9 @@ impl str {
         Ok(0 - n)
     }
 
-    /// The unsigned integer the entire text spells in base `radix` (2 to 36), with the
-    /// letters for digits above 9 in either case: `"ff".parse_uint_radix(16)` is 255.
+    /// Parses the entire text as an unsigned integer in base `radix` (2 to 36). Letters stand for
+    /// the digits above 9, in upper or lower case: `"ff".parse_uint_radix(16)` is 255. The text
+    /// must contain only digits, without a sign. Panics when `radix` is not between 2 and 36.
     #[track_caller]
     pub fn parse_uint_radix(self, radix: u32) -> Result<u64, ParseIntError> {
         if radix < 2 || radix > 36 {
@@ -436,7 +452,7 @@ impl str {
         if overflowed { Err(int_error(IntErrorKind::PosOverflow)) } else { Ok(n) }
     }
 
-    /// Whether the two texts are equal when ASCII letters are taken without their case.
+    /// Returns whether two texts are equal when the case of ASCII letters is ignored.
     pub fn eq_ignore_ascii_case(self, other: str) -> bool {
         let a = self.bytes();
         let b = other.bytes();
@@ -453,18 +469,28 @@ impl str {
         true
     }
 
-    /// The unsigned decimal integer the entire text spells, if it fits in a `u64`.
+    /// Parses the entire text as an unsigned decimal integer that fits in a `u64`. It accepts a
+    /// leading `+`, as [str::parse_int] does. `parse_uint_radix(10)` accepts digits only.
     pub fn parse_uint(self) -> Result<u64, ParseIntError> {
+        if self.len() > 0 && self.bytes()[0] == b'+' {
+            if self.len() == 1 {
+                return Err(int_error(IntErrorKind::InvalidDigit));
+            }
+            return self.slice(1, self.len()).parse_uint_radix(10);
+        }
         self.parse_uint_radix(10)
     }
 
-    /// The number the text spells, in the notation the C locale accepts (`1.5`, `-2e3`).
+    /// Parses the entire text as a decimal number: an optional sign, digits with an optional `.`
+    /// among them, and an optional exponent (`1.5`, `-2e3`, `.5`, `1.`). It also accepts `inf`,
+    /// `infinity` and `nan`, in upper or lower case. The result is the same on every platform. The
+    /// hexadecimal floats and `nan(..)` that C accepts are errors.
     pub fn parse_float(self) -> Result<f64, ParseFloatError> {
         if self.len() == 0 {
             return Err(ParseFloatError { empty: true });
         }
         let invalid = ParseFloatError { empty: false };
-        if is_space(self.bytes()[0]) {
+        if !is_decimal_float(self.bytes()) {
             return Err(invalid);
         }
         let mut text = String::from(self);
@@ -484,48 +510,106 @@ impl str {
     }
 }
 
+/// Whether the text is a number as [str::parse_float] reads one.
+fn is_decimal_float(bytes: [u8]) -> bool {
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        i += 1;
+    }
+    let rest = bytes[i..bytes.len()];
+    if is_word(rest, "inf") || is_word(rest, "infinity") || is_word(rest, "nan") {
+        return true;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+            i += 1;
+        }
+        let from = i;
+        while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+            i += 1;
+        }
+        if i == from {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Whether `bytes` are the word `word`, in upper or lower case. `word` is ASCII text in lower case.
+fn is_word(bytes: [u8], word: str) -> bool {
+    let wanted = word.bytes();
+    if bytes.len() != wanted.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if ascii_lower(bytes[i]) != wanted[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl char {
-    /// An ASCII decimal digit, `0` to `9`.
+    /// Returns whether this is an ASCII decimal digit, `0` to `9`.
     pub fn is_digit(self) -> bool {
         self >= '0' && self <= '9'
     }
 
-    /// An ASCII letter.
+    /// Returns whether this is an ASCII letter.
     pub fn is_alphabetic(self) -> bool {
         self.is_lowercase() || self.is_uppercase()
     }
 
-    /// An ASCII letter or decimal digit.
+    /// Returns whether this is an ASCII letter or decimal digit.
     pub fn is_alphanumeric(self) -> bool {
         self.is_alphabetic() || self.is_digit()
     }
 
-    /// An ASCII space, tab, line feed, vertical tab, form feed or carriage return.
+    /// Returns whether this is an ASCII space, tab, line feed, vertical tab, form feed or carriage
+    /// return.
     pub fn is_whitespace(self) -> bool {
         self == ' ' || (self >= '\t' && self <= '\r')
     }
 
-    /// An ASCII upper-case letter.
+    /// Returns whether this is an ASCII upper-case letter.
     pub fn is_uppercase(self) -> bool {
         self >= 'A' && self <= 'Z'
     }
 
-    /// An ASCII lower-case letter.
+    /// Returns whether this is an ASCII lower-case letter.
     pub fn is_lowercase(self) -> bool {
         self >= 'a' && self <= 'z'
     }
 
-    /// ASCII letters in upper case; other characters unchanged.
+    /// Returns an ASCII letter in upper case, and any other character unchanged.
     pub fn to_upper(self) -> char {
         if self.is_lowercase() { char_from(self as u32 - 32) } else { self }
     }
 
-    /// ASCII letters in lower case; other characters unchanged.
+    /// Returns an ASCII letter in lower case, and any other character unchanged.
     pub fn to_lower(self) -> char {
         if self.is_uppercase() { char_from(self as u32 + 32) } else { self }
     }
 
-    /// The value of a decimal digit.
+    /// Returns the value of an ASCII decimal digit, or `None` for any other character.
     pub fn to_digit(self) -> Option<u32> {
         if self.is_digit() { Some(self as u32 - 48) } else { None }
     }

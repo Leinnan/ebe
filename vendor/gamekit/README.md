@@ -15,20 +15,20 @@ What a small game on [raylib](../raylib) needs and raylib leaves to it, in Ebe:
 | `shapes` | `Shapes`: antialiased shapes from a signed-distance shader, for HUD chrome: rectangles with rounded corners (each its own), slanted panels, circles, rings and arcs with round ends, each with a `Style` of `Fill` (solid, linear or radial gradient, or none), a stroke inside the edge and a soft edge for glows. |
 | `audio` | `Mixer`: sounds on buses (`Bus::Sfx`, `Music`, `Announcer`, `Voice`) under a master volume, each with a pool of voices on sound aliases that steals the oldest when full; `play_with` a `Play` of volume, pitch with a random spread, pan or a place in the world, and looping; a playing's `VoiceId` changes its volume, pitch and place while it plays, as an engine's drone. Sounds in the world fade with distance (`Falloff`) and pan around a `Listener`; music crossfades at equal power (`play_music`, `fade_out_music`). `wav_bytes` makes a WAV file of samples made in code. |
 | `banner` | `Banner`: a large line with a smaller one under it on a band across the screen, which sweeps in, holds and sweeps out, one at a time from a queue, as for "Area 2". |
-| `transition` | `Transition`: the screen fades to a colour or an iris closes on a point; `update` is true in the frame it is fully covered, for swapping screens, and it opens again. |
-| `particles` | `Particles`: a fixed pool of billboard particles (speed, gravity, drag, sway, size and colour over life, fading with distance as into fog) filled by `burst`s and single particles, with random numbers of its own. |
-| `post` | `PostFx`: the 3D scene drawn into a texture at the window's size or a fraction of it for big pixels, then over the window through a shader that grades its colours (shadows lifted towards one, highlights towards another), darkens the corners, and on demand drains the colour, parts the channels, adds grain, darkens or flashes. |
+| `transition` | `Transition`: the screen fades to a color or an iris closes on a point; `update` is true in the frame it is fully covered, for swapping screens, and it opens again. |
+| `particles` | `Particles`: a fixed pool of billboard particles (speed, gravity, drag, sway, size and color over life, fading with distance as into fog) filled by `burst`s and single particles, with random numbers of its own. |
+| `post` | `PostFx`: the 3D scene drawn into a texture at the window's size or a fraction of it for big pixels, then over the window through a shader that grades its colors (shadows lifted towards one, highlights towards another), darkens the corners, and on demand drains the color, parts the channels, adds grain, darkens or flashes. |
 | `shake` | `Shake`: screen shake by trauma; hits `add` trauma, which wears off, and `apply` moves and rolls a `Camera3D` by its square. |
 | `meter` | `Meter`: a bar for health and the like whose loss lingers as a pale ghost that drains away, drawn with `Ui::meter` in a `MeterStyle` (segments, a pulse when low). |
 | `popups` | `Popups`: floating text such as damage numbers over a point of the world or the screen, which pops in, rises and fades; `project` is `world_to_screen` that leaves out points behind the camera. |
 | `light` | `Lighting`: up to 16 point lights, the 4 nearest the camera with cube-map shadows, linear distance fog and AgX tone mapping, in one shader for meshes (`material`) and billboards (between `begin` and `end`; `MODE_SPRITE` lights a flat sprite from every side, `MODE_UNLIT` leaves a flame as it is). |
-| | On request: `Mist` that lies low, pools in hollows in a deep colour, drifts in banks and parts around `mist_clears`; `fog_scatter`, light on surfaces glowing in the fog in front of them; `texel_snap`, light and fog in the pixel art's own squares; and `with_surface`, GLSL of the game's own that shades surfaces before the light (colour, gloss, glow, mist), with `time`, a noise texture (`set_noise`) and textures of its own (`set_texture`). `draw_without_depth_write` draws particles and halos without hiding what follows. |
+| | On request: `Mist` that lies low, pools in hollows in a deep color, drifts in banks and parts around `mist_clears`; `fog_scatter`, light on surfaces glowing in the fog in front of them; `texel_snap`, light and fog in the pixel art's own squares; and `with_surface`, GLSL of the game's own that shades surfaces before the light (color, gloss, glow, mist), with `time`, a noise texture (`set_noise`) and textures of its own (`set_texture`). `draw_without_depth_write` draws particles and halos without hiding what follows. |
 | `noise` | `noise_texture`: a small square of smooth noise that tiles, four different noises in its channels, for drifting fog and shimmering surfaces; `noise_pixels` gives its bytes. |
 
 ```toml
 [dependencies]
-raylib = { path = "../../vendor/raylib" }
-gamekit = { path = "../../vendor/gamekit" }
+raylib = { vendor = true }
+gamekit = { vendor = true }
 ```
 
 A frame with lighting:

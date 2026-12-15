@@ -1,4 +1,5 @@
 use super::*;
+use crate::ty::IntTy;
 
 /// Evaluates the constants of a package, in whatever order they refer to each other.
 pub(super) struct ConstCx<'a> {
@@ -10,7 +11,10 @@ pub(super) struct ConstCx<'a> {
     pub(super) own_arity: &'a HashMap<DefId, usize>,
     pub(super) own_traits: &'a BTreeMap<DefId, usize>,
     pub(super) assoc_consts: &'a BTreeMap<DefId, BTreeMap<String, DefId>>,
-    pub(super) aliases: &'a BTreeMap<DefId, AliasSig>,
+    /// The aliases as they are without the constants; one that the type of a constant
+    /// names is worked out again here once the constants of its array lengths are known.
+    pub(super) aliases: BTreeMap<DefId, AliasSig>,
+    pub(super) own_unsized: &'a HashMap<DefId, Vec<u32>>,
     pub(super) done: BTreeMap<DefId, ConstSig>,
     pub(super) visiting: Vec<DefId>,
     pub(super) diags: Vec<(FileId, Diagnostic)>,
@@ -20,6 +24,74 @@ pub(super) struct ConstCx<'a> {
 }
 
 impl ConstCx<'_> {
+    fn resolver(&self, file: FileId) -> Resolver<'_> {
+        Resolver {
+            env: self.env,
+            pkg: &self.input.path,
+            file: None,
+            types: self.types,
+            values: self.values,
+            imports: self.imports.get(&file),
+            own_arity: Some(self.own_arity),
+            own_consts: None,
+            own_traits: Some(self.own_traits),
+            own_trait_defs: None,
+            own_unsized: None,
+            own_assoc_consts: Some(self.assoc_consts),
+            own_aliases: Some(&self.aliases),
+        }
+    }
+
+    /// Evaluate the constants that the array lengths in `ty` name, so that the type can be
+    /// resolved, and work out again the aliases in it whose lengths name constants.
+    /// `seen` holds the aliases being looked through.
+    fn lengths_of(&mut self, file: FileId, ty: &TypeRef, seen: &mut Vec<DefId>) -> Result<(), String> {
+        let mut lengths = Vec::new();
+        let mut named = Vec::new();
+        array_lengths(ty, &mut lengths);
+        type_paths(ty, &mut named);
+        for path in lengths {
+            let Ok(other) = self.resolver(file).const_id(&path) else { continue };
+            if !self.input.files.iter().any(|(f, _)| *f == other.file) {
+                continue;
+            }
+            if self.visiting.contains(&other) {
+                return Err(format!("constant `{}` depends on itself", path.join("::")));
+            }
+            self.define(other);
+        }
+        for segments in named {
+            let Ok(alias) = self.resolver(file).resolve_type_path(&segments) else { continue };
+            if seen.contains(&alias) {
+                continue;
+            }
+            let Some(tree) = self.input.files.iter().find(|(f, _)| *f == alias.file).map(|f| f.1) else { continue };
+            let Some(def) = tree.def(alias.index) else { continue };
+            let DefKind::TypeAlias(target) = &def.kind else { continue };
+            let mut lengths = Vec::new();
+            array_lengths(target, &mut lengths);
+            seen.push(alias);
+            let inner = self.lengths_of(alias.file, target, seen);
+            seen.pop();
+            inner?;
+            // only an alias that the constants change: the others are right as they are
+            if lengths.is_empty() && self.aliases.get(&alias).is_some_and(|a| a.ty != Ty::Error) {
+                continue;
+            }
+            let ty = {
+                let mut resolver = self.resolver(alias.file);
+                resolver.own_consts = Some(&self.done);
+                resolver.own_unsized = Some(self.own_unsized);
+                // what is wrong with the alias is reported when the aliases are worked out
+                resolver.resolve_type(target, &TyCx::new(&def.generics, None), &mut Vec::new())
+            };
+            if let Some(sig) = self.aliases.get_mut(&alias) {
+                sig.ty = ty;
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluate one constant and record it. Problems are reported on the constant.
     pub(super) fn define(&mut self, id: DefId) -> Option<Lit> {
         if let Some(sig) = self.done.get(&id) {
@@ -32,31 +104,53 @@ impl ConstCx<'_> {
             return None;
         }
         self.visiting.push(id);
-        let resolver = Resolver {
-            env: self.env,
-            pkg: &self.input.path,
-            file: None,
-            types: self.types,
-            values: self.values,
-            imports: self.imports.get(&id.file),
-            own_arity: Some(self.own_arity),
-            own_consts: None,
-            own_traits: Some(self.own_traits),
-            own_trait_defs: None,
-            own_unsized: None,
-            own_assoc_consts: Some(self.assoc_consts),
-            own_aliases: Some(self.aliases),
-        };
+        if !def.generics.is_empty() {
+            // Generic impl constant: resolved and given an `eval_in_mir` `FnSig` in step 4
+            // once the enclosing impl's `self_ty` is known.
+            self.visiting.pop();
+            self.done.insert(
+                id,
+                ConstSig {
+                    id,
+                    name: def.name.clone(),
+                    ty: Ty::Error,
+                    value: Lit::Int(0),
+                    is_pub: def.is_pub,
+                    aggregate: None,
+                    eval_in_mir: true,
+                    init: None,
+                    generics: def.generics.clone(),
+                },
+            );
+            return None;
+        }
+        // the constants that array lengths in the type name come first: `[i32; LEN]`
+        if let Err(message) = self.lengths_of(id.file, &decl.ty, &mut Vec::new()) {
+            self.visiting.pop();
+            self.diags.push((id.file, Diagnostic::error(def.name_span, message)));
+            self.done.insert(
+                id,
+                ConstSig { id, name: def.name.clone(), ty: Ty::Error, value: Lit::Int(0), is_pub: def.is_pub, aggregate: None, eval_in_mir: false, init: None, generics: Vec::new() },
+            );
+            return None;
+        }
         let mut local = Vec::new();
-        let cx = TyCx::new(&[], None);
-        let ty = resolver.resolve_type(&decl.ty, &cx, &mut local);
-        if matches!(ty, Ty::Adt(..) | Ty::Array(..)) {
-            // a value made of parts: worked out once the types are known
+        let ty = {
+            let mut resolver = self.resolver(id.file);
+            resolver.own_consts = Some(&self.done);
+            resolver.resolve_type(&decl.ty, &TyCx::new(&[], None), &mut local)
+        };
+        if matches!(ty, Ty::Adt(..) | Ty::Array(..) | Ty::Slice(_, false))
+            || decl.value.is_none()
+            || decl.value.as_ref().is_some_and(consteval::needs_agg_phase)
+        {
+            // a value made of parts, or one that reads aggregate fields/indices, type layouts,
+            // or needs MIR CTFE (`const fn` / block): worked out once the types are known
             self.visiting.pop();
             self.diags.extend(local.into_iter().map(|d| (id.file, d)));
             self.done.insert(
                 id,
-                ConstSig { id, name: def.name.clone(), ty, value: Lit::Int(0), is_pub: def.is_pub, aggregate: None },
+                ConstSig { id, name: def.name.clone(), ty, value: Lit::Int(0), is_pub: def.is_pub, aggregate: None, eval_in_mir: false, init: None, generics: Vec::new() },
             );
             self.pending.push(id);
             return None;
@@ -64,22 +158,48 @@ impl ConstCx<'_> {
         if !matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Error) {
             local.push(Diagnostic::error(
                 def.name_span,
-                "constants must have a number, `bool`, `char` or `str` type, or a struct, enum, tuple or array type made of them",
+                "constants must have a number, `bool`, `char` or `str` type, or a struct, enum, tuple, array or slice type made of them",
             ));
         }
         let own_files: Vec<FileId> = self.input.files.iter().map(|f| f.0).collect();
+        let expected_int = match &ty {
+            Ty::Int(int) => Some(*int),
+            _ => None,
+        };
+        let mut deferred = false;
         let evaluated = match &decl.value {
             // not a constant expression: the item tree said so already
             None => None,
             Some(expr) => {
-                let result = consteval::eval(expr, &mut |path| {
-                    let other = resolver.const_id(path)?;
+                // found before the evaluation, which may work out other constants
+                let mut named = Vec::new();
+                const_paths(expr, &mut named);
+                let ids: Vec<(Vec<String>, Result<DefId, String>)> = {
+                    let resolver = self.resolver(id.file);
+                    named.into_iter().map(|path| { let id = resolver.const_id(&path); (path, id) }).collect()
+                };
+                let result = consteval::eval_typed(expr, expected_int, &mut |path| {
+                    let other = match ids.iter().find(|(p, _)| p == path) {
+                        Some((_, found)) => found.clone()?,
+                        None => self.resolver(id.file).const_id(path)?,
+                    };
                     let shown = path.join("::");
                     if own_files.contains(&other.file) {
                         if self.visiting.contains(&other) {
                             return Err(format!("constant `{shown}` depends on itself"));
                         }
-                        self.define(other).ok_or_else(|| format!("`{shown}` is not a usable constant"))
+                        if self.pending.contains(&other) {
+                            deferred = true;
+                            return Err(String::new());
+                        }
+                        match self.define(other) {
+                            Some(v) => Ok(v),
+                            None if self.pending.contains(&other) => {
+                                deferred = true;
+                                Err(String::new())
+                            }
+                            None => Err(format!("`{shown}` is not a usable constant")),
+                        }
                     } else {
                         self.env
                             .const_sig(other)
@@ -87,8 +207,37 @@ impl ConstCx<'_> {
                             .ok_or_else(|| format!("`{shown}` is not a constant"))
                     }
                 });
+                if deferred {
+                    self.visiting.pop();
+                    self.diags.extend(local.into_iter().map(|d| (id.file, d)));
+                    self.done.insert(
+                        id,
+                        ConstSig { id, name: def.name.clone(), ty, value: Lit::Int(0), is_pub: def.is_pub, aggregate: None, eval_in_mir: false, init: None, generics: Vec::new() },
+                    );
+                    self.pending.push(id);
+                    return None;
+                }
                 match result {
                     Ok(value) => Some(value),
+                    Err(_message) if expr_has_non_include_call(expr) => {
+                        self.visiting.pop();
+                        self.diags.extend(local.into_iter().map(|d| (id.file, d)));
+                        self.done.insert(
+                            id,
+                            ConstSig {
+                                id,
+                                name: def.name.clone(),
+                                ty,
+                                value: Lit::Int(0),
+                                is_pub: def.is_pub,
+                                aggregate: None,
+                                eval_in_mir: true,
+                                init: None,
+                                generics: Vec::new(),
+                            },
+                        );
+                        return None;
+                    }
                     Err(message) => {
                         local.push(Diagnostic::error(def.name_span, message));
                         None
@@ -127,10 +276,16 @@ impl ConstCx<'_> {
             (Ty::Float(_), Lit::Int(v)) => Lit::Float((v as f64).to_bits()),
             (_, v) => v,
         };
+        if let (Ty::Float(crate::ty::FloatTy::F32), Lit::Float(bits)) = (&ty, &value) {
+            let v = f64::from_bits(*bits);
+            if v.is_finite() && (v as f32).is_infinite() {
+                local.push(Diagnostic::error(def.name_span, "constant out of range for `f32`"));
+            }
+        }
         self.diags.extend(local.into_iter().map(|d| (id.file, d)));
         self.done.insert(
             id,
-            ConstSig { id, name: def.name.clone(), ty, value: value.clone(), is_pub: def.is_pub, aggregate: None },
+            ConstSig { id, name: def.name.clone(), ty, value: value.clone(), is_pub: def.is_pub, aggregate: None, eval_in_mir: false, init: None, generics: Vec::new() },
         );
         usable.then_some(value)
     }
@@ -190,16 +345,33 @@ impl AggCx<'_> {
             self.diags.push((id.file, Diagnostic::error(def.name_span, why)));
             return None;
         }
-        let expr = decl.value.clone()?;
+        let Some(expr) = decl.value.clone() else {
+            if let Some(sig) = self.consts.get_mut(&id) {
+                sig.eval_in_mir = true;
+            }
+            return None;
+        };
         self.visiting.push(id);
         let result = self.value(id.file, &expr, &ty);
         self.visiting.pop();
         match result {
             Ok(value) => {
                 if let Some(sig) = self.consts.get_mut(&id) {
-                    sig.aggregate = Some(value.clone());
+                    if matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str) {
+                        if let ConstVal::Lit(lit) = &value {
+                            sig.value = lit.clone();
+                        }
+                    } else {
+                        sig.aggregate = Some(value.clone());
+                    }
                 }
                 Some(value)
+            }
+            Err(_) if expr_has_non_include_call(&expr) => {
+                if let Some(sig) = self.consts.get_mut(&id) {
+                    sig.eval_in_mir = true;
+                }
+                None
             }
             Err(why) => {
                 self.diags.push((id.file, Diagnostic::error(def.name_span, why)));
@@ -213,7 +385,7 @@ impl AggCx<'_> {
     fn allowed(&self, ty: &Ty, seen: &mut Vec<Ty>) -> Result<(), String> {
         match ty {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit | Ty::Error => Ok(()),
-            Ty::Array(elem, _) => self.allowed(elem, seen),
+            Ty::Array(elem, _) | Ty::Slice(elem, false) => self.allowed(elem, seen),
             Ty::Adt(id, args) => {
                 if seen.contains(ty) {
                     return Ok(());
@@ -231,7 +403,7 @@ impl AggCx<'_> {
                 fields.iter().try_for_each(|f| self.allowed(f, seen))
             }
             other => Err(format!(
-                "a constant cannot hold a `{}`: only numbers, `bool`, `char`, `str`, and structs, enums, tuples and arrays of them; make it a `static`",
+                "a constant cannot hold a `{}`: only numbers, `bool`, `char`, `str`, and structs, enums, tuples, arrays and slices of them; make it a `static`",
                 self.show(other)
             )),
         }
@@ -284,15 +456,201 @@ impl AggCx<'_> {
         value.ok_or_else(|| format!("`{shown}` is not a usable constant"))
     }
 
-    /// The value of `expr` as a value of type `ty`.
-    fn value(&mut self, file: FileId, expr: &ConstExpr, ty: &Ty) -> Result<ConstVal, String> {
-        let shown = self.show(ty);
-        match ty {
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str => {
+    /// Evaluate `size_of::<T>()` or `align_of::<T>()` for a `TypeRef`.
+    fn layout_of(&self, file: FileId, ty_ref: &TypeRef, size: bool) -> Result<u64, String> {
+        let mut local = Vec::new();
+        let ty = {
+            let mut resolver = self.resolver(file);
+            resolver.own_consts = Some(self.consts);
+            resolver.resolve_type(ty_ref, &TyCx::new(&[], None), &mut local)
+        };
+        if !local.is_empty() || matches!(ty, Ty::Error) {
+            return Err("cannot determine the type for `size_of`/`align_of` in a constant".into());
+        }
+        let mut layouts = crate::layout::Layouts::with_own_adts(self.env, self.adts);
+        let l = layouts.of(&ty);
+        Ok(if size { l.size } else { l.align })
+    }
+
+    /// Evaluate an expression whose type comes from the expression itself (used as the receiver
+    /// of `.field` or `[index]`).
+    fn eval_any(&mut self, file: FileId, expr: &ConstExpr) -> Result<(ConstVal, Ty), String> {
+        match expr {
+            ConstExpr::Path(path) => {
+                let shown = path.join("::");
+                let id = self.resolver(file).const_id(path)?;
+                let sig_ty = match self.consts.get(&id) {
+                    Some(sig) => sig.ty.clone(),
+                    None => self.env.const_sig(id).ok_or_else(|| format!("`{shown}` is not a constant"))?.ty.clone(),
+                };
+                if self.visiting.contains(&id) {
+                    return Err(format!("constant `{shown}` depends on itself"));
+                }
+                let val = if matches!(sig_ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str) {
+                    if self.consts.contains_key(&id) {
+                        // Ensure a deferred scalar constant is evaluated before reading.
+                        let needs_eval = self
+                            .input
+                            .files
+                            .iter()
+                            .find(|(f, _)| *f == id.file)
+                            .and_then(|(_, t)| t.def(id.index))
+                            .and_then(|d| match &d.kind {
+                                DefKind::Const(c) => c.value.as_ref(),
+                                _ => None,
+                            })
+                            .is_some_and(consteval::needs_agg_phase);
+                        if needs_eval {
+                            self.define(id).ok_or_else(|| format!("`{shown}` is not a usable constant"))?
+                        } else {
+                            ConstVal::Lit(self.consts[&id].value.clone())
+                        }
+                    } else {
+                        ConstVal::Lit(
+                            self.env
+                                .const_sig(id)
+                                .ok_or_else(|| format!("`{shown}` is not a constant"))?
+                                .value
+                                .clone(),
+                        )
+                    }
+                } else {
+                    let agg = if self.consts.contains_key(&id) {
+                        match self.consts.get(&id).and_then(|c| c.aggregate.clone()) {
+                            Some(v) => Some(v),
+                            None => self.define(id),
+                        }
+                    } else {
+                        self.env.const_sig(id).and_then(|c| c.aggregate.clone())
+                    };
+                    agg.ok_or_else(|| format!("`{shown}` is not a usable constant"))?
+                };
+                Ok((val, sig_ty))
+            }
+            ConstExpr::Field(base, name) => {
+                let (val, base_ty) = self.eval_any(file, base)?;
+                let Ty::Adt(id, args) = &base_ty else {
+                    return Err(format!("cannot access field `{name}` of `{}` in a constant", self.show(&base_ty)));
+                };
+                let def = self.adt(*id).ok_or("an unknown type")?;
+                let AdtKind::Struct(fields) = &def.kind else {
+                    return Err(format!("cannot access field `{name}` of enum `{}` in a constant", self.show(&base_ty)));
+                };
+                let ConstVal::Fields { variant: None, fields: vals } = val else {
+                    return Err(format!("cannot access field `{name}` in a constant"));
+                };
+                let idx = fields
+                    .iter()
+                    .position(|f| f.name == *name)
+                    .or_else(|| name.parse::<usize>().ok().filter(|&i| i < fields.len()))
+                    .ok_or_else(|| format!("`{}` has no field `{name}`", self.show(&base_ty)))?;
+                let field_ty = fields[idx].ty.subst(args);
+                Ok((vals[idx].clone(), field_ty))
+            }
+            ConstExpr::Index(base, idx_expr) => {
+                let (val, base_ty) = self.eval_any(file, base)?;
+                let elem_ty = match &base_ty {
+                    Ty::Array(e, _) | Ty::Slice(e, _) => (**e).clone(),
+                    _ => return Err(format!("cannot index `{}` in a constant", self.show(&base_ty))),
+                };
+                let ConstVal::Elems(elems) = val else {
+                    return Err(format!("cannot index `{}` in a constant", self.show(&base_ty)));
+                };
+                let idx = match self.value(file, idx_expr, &Ty::USIZE)? {
+                    ConstVal::Lit(Lit::Int(i)) if i >= 0 => i as usize,
+                    _ => return Err("an index in a constant must be a non-negative integer".into()),
+                };
+                let item = elems
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| format!("index {idx} out of bounds for constant of length {}", elems.len()))?;
+                Ok((item, elem_ty))
+            }
+            ConstExpr::If { cond, then_br, else_br } => match self.value(file, cond, &Ty::Bool)? {
+                ConstVal::Lit(Lit::Bool(true)) => self.eval_any(file, then_br),
+                ConstVal::Lit(Lit::Bool(false)) => self.eval_any(file, else_br),
+                _ => Err("`if` condition in a constant must be a `bool`".into()),
+            },
+            _ => Err("cannot determine the type of this constant expression".into()),
+        }
+    }
+
+    /// Evaluate a scalar constant expression in `AggCx` (supporting `Field`, `Index`, `SizeOf`,
+    /// `AlignOf`, `If`, and deferred scalar constants).
+    fn eval_scalar(&mut self, file: FileId, expr: &ConstExpr, expected_int: Option<IntTy>) -> Result<Lit, String> {
+        match expr {
+            ConstExpr::If { cond, then_br, else_br } => match self.value(file, cond, &Ty::Bool)? {
+                ConstVal::Lit(Lit::Bool(true)) => self.eval_scalar(file, then_br, expected_int),
+                ConstVal::Lit(Lit::Bool(false)) => self.eval_scalar(file, else_br, expected_int),
+                _ => Err("`if` condition in a constant must be a `bool`".into()),
+            },
+            ConstExpr::Field(..) | ConstExpr::Index(..) => {
+                let (val, _) = self.eval_any(file, expr)?;
+                match val {
+                    ConstVal::Lit(lit) => Ok(lit),
+                    _ => Err("expected a scalar value in a constant".into()),
+                }
+            }
+            ConstExpr::SizeOf(ty) => Ok(Lit::Int(self.layout_of(file, ty, true)? as i128)),
+            ConstExpr::AlignOf(ty) => Ok(Lit::Int(self.layout_of(file, ty, false)? as i128)),
+            ConstExpr::Neg(inner) => {
+                let v = self.eval_scalar(file, inner, expected_int)?;
+                consteval::eval_typed(&ConstExpr::Neg(Box::new(ConstExpr::Lit(v))), expected_int, &mut |_| unreachable!())
+            }
+            ConstExpr::Not(inner) => {
+                let v = self.eval_scalar(file, inner, expected_int)?;
+                consteval::eval_typed(&ConstExpr::Not(Box::new(ConstExpr::Lit(v))), expected_int, &mut |_| unreachable!())
+            }
+            ConstExpr::Binary(op, lhs, rhs) => {
+                let a = self.eval_scalar(file, lhs, expected_int)?;
+                let b = self.eval_scalar(file, rhs, expected_int)?;
+                consteval::eval_typed(
+                    &ConstExpr::Binary(*op, Box::new(ConstExpr::Lit(a)), Box::new(ConstExpr::Lit(b))),
+                    expected_int,
+                    &mut |_| unreachable!(),
+                )
+            }
+            ConstExpr::Logic { and, lhs, rhs } => match self.eval_scalar(file, lhs, None)? {
+                Lit::Bool(false) if *and => Ok(Lit::Bool(false)),
+                Lit::Bool(true) if !*and => Ok(Lit::Bool(true)),
+                Lit::Bool(_) => match self.eval_scalar(file, rhs, None)? {
+                    Lit::Bool(b) => Ok(Lit::Bool(b)),
+                    _ => Err("`&&` and `||` need `bool` operands".into()),
+                },
+                _ => Err("`&&` and `||` need `bool` operands".into()),
+            },
+            ConstExpr::Cast(inner, to) => {
+                let cast_int = match to.as_ref() {
+                    TypeRef::Path { segments, args, .. } if segments.len() == 1 && args.is_empty() => {
+                        match crate::ty::primitive_type(&segments[0]) {
+                            Some(Ty::Int(int)) => Some(int),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let v = self.eval_scalar(file, inner, cast_int.or(expected_int))?;
+                consteval::eval_typed(&ConstExpr::Cast(Box::new(ConstExpr::Lit(v)), to.clone()), expected_int, &mut |_| unreachable!())
+            }
+            ConstExpr::Path(path) => {
+                if let [ty, name] = path.as_slice()
+                    && crate::ty::primitive_type(ty).is_some()
+                {
+                    return consteval::primitive_const(ty, name)
+                        .map(|c| c.0)
+                        .ok_or_else(|| format!("`{ty}` has no constant named `{name}`"));
+                }
+                let (val, _) = self.eval_any(file, expr)?;
+                match val {
+                    ConstVal::Lit(lit) => Ok(lit),
+                    _ => Err(format!("`{}` is not a constant of a number, `bool`, `char` or `str`", path.join("::"))),
+                }
+            }
+            other => {
                 let consts = &*self.consts;
                 let env = self.env;
                 let resolver = self.resolver(file);
-                let lit = consteval::eval(expr, &mut |path| {
+                consteval::eval_typed(other, expected_int, &mut |path| {
                     let id = resolver.const_id(path)?;
                     consts
                         .get(&id)
@@ -300,7 +658,37 @@ impl AggCx<'_> {
                         .filter(|c| c.aggregate.is_none())
                         .map(|c| c.value.clone())
                         .ok_or_else(|| format!("`{}` is not a constant of a number, `bool`, `char` or `str`", path.join("::")))
-                })?;
+                })
+            }
+        }
+    }
+
+    /// The value of `expr` as a value of type `ty`.
+    fn value(&mut self, file: FileId, expr: &ConstExpr, ty: &Ty) -> Result<ConstVal, String> {
+        let shown = self.show(ty);
+        if let ConstExpr::If { cond, then_br, else_br } = expr {
+            return match self.value(file, cond, &Ty::Bool)? {
+                ConstVal::Lit(Lit::Bool(true)) => self.value(file, then_br, ty),
+                ConstVal::Lit(Lit::Bool(false)) => self.value(file, else_br, ty),
+                _ => Err("`if` condition in a constant must be a `bool`".into()),
+            };
+        }
+        if matches!(expr, ConstExpr::Field(..) | ConstExpr::Index(..))
+            && !matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str)
+        {
+            let (val, got_ty) = self.eval_any(file, expr)?;
+            if &got_ty != ty {
+                return Err(format!("expected `{shown}`, found `{}`", self.show(&got_ty)));
+            }
+            return Ok(val);
+        }
+        match ty {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str => {
+                let expected_int = match ty {
+                    Ty::Int(int) => Some(*int),
+                    _ => None,
+                };
+                let lit = self.eval_scalar(file, expr, expected_int)?;
                 let lit = match (ty, lit) {
                     (Ty::Int(int), Lit::Int(v)) => {
                         let (min, max) = int.range();
@@ -316,6 +704,22 @@ impl AggCx<'_> {
                 Ok(ConstVal::Lit(lit))
             }
             Ty::Unit => Ok(ConstVal::Fields { variant: None, fields: Vec::new() }),
+            Ty::Slice(elem, false) => match expr {
+                ConstExpr::Array(items) => {
+                    let elems: Result<Vec<ConstVal>, String> = items.iter().map(|item| self.value(file, item, elem)).collect();
+                    Ok(ConstVal::Elems(elems?))
+                }
+                ConstExpr::Repeat(item, len) => {
+                    let len = match self.value(file, len, &Ty::USIZE)? {
+                        ConstVal::Lit(Lit::Int(len)) => len as u64,
+                        _ => return Err("the length of `[value; length]` must be a number".into()),
+                    };
+                    let one = self.value(file, item, elem)?;
+                    Ok(ConstVal::Elems(vec![one; len as usize]))
+                }
+                ConstExpr::Path(path) => self.named(file, path, ty),
+                _ => Err(format!("this is not a `{shown}`")),
+            },
             Ty::Array(elem, n) => match expr {
                 ConstExpr::Array(items) => {
                     if items.len() as u64 != *n {
@@ -356,17 +760,34 @@ impl AggCx<'_> {
                     matches!(def.kind, AdtKind::Struct(_)) && this.resolver(file).resolve_adt_path(path) == Some(*id)
                 };
                 match expr {
-                    ConstExpr::Struct { path, fields } => {
+                    ConstExpr::Struct { path, fields, base } => {
                         let variant = if is_this_struct(self, path) {
                             None
                         } else {
                             Some(variant_of(self, path).ok_or_else(|| format!("this is not a `{shown}`"))?)
                         };
+                        let base_fields = match base {
+                            Some(base_expr) => {
+                                if variant.is_some() {
+                                    return Err("`..base` is only supported on structs".into());
+                                }
+                                match self.value(file, base_expr, ty)? {
+                                    ConstVal::Fields { variant: None, fields } => Some(fields),
+                                    _ => return Err(format!("`..base` is not a `{shown}`")),
+                                }
+                            }
+                            None => None,
+                        };
                         let wanted = field_tys(variant);
                         let mut out = Vec::with_capacity(wanted.len());
-                        for (name, field_ty) in &wanted {
-                            let given = fields.iter().find(|(n, _)| n == name).ok_or_else(|| format!("field `{name}` is missing"))?;
-                            out.push(self.value(file, &given.1, field_ty)?);
+                        for (idx, (name, field_ty)) in wanted.iter().enumerate() {
+                            if let Some(given) = fields.iter().find(|(n, _)| n == name) {
+                                out.push(self.value(file, &given.1, field_ty)?);
+                            } else if let Some(base_vals) = &base_fields {
+                                out.push(base_vals[idx].clone());
+                            } else {
+                                return Err(format!("field `{name}` is missing"));
+                            }
                         }
                         if let Some((extra, _)) = fields.iter().find(|(n, _)| !wanted.iter().any(|(w, _)| w == n)) {
                             return Err(format!("`{shown}` has no field `{extra}`"));
@@ -496,6 +917,86 @@ impl AliasCx<'_> {
         };
         self.diags.extend(local.into_iter().map(|d| (id.file, d)));
         self.done.insert(id, AliasSig { id, name: def.name.clone(), generics: def.generics.clone(), ty, is_pub: def.is_pub });
+    }
+}
+
+/// The paths of the constants that the array lengths in `ty` name, at any depth.
+fn array_lengths(ty: &TypeRef, out: &mut Vec<Vec<String>>) {
+    match ty {
+        TypeRef::Path { args, .. } => args.iter().for_each(|a| array_lengths(a, out)),
+        TypeRef::Array(elem, len, _) => {
+            if let Some(len) = len {
+                const_paths(len, out);
+            }
+            array_lengths(elem, out);
+        }
+        TypeRef::Ref(t, _) | TypeRef::Ptr(t) | TypeRef::SliceMut(t) | TypeRef::Slice(t) => array_lengths(t, out),
+        TypeRef::FnPtr(params, ret) | TypeRef::Closure(_, params, ret) => {
+            params.iter().for_each(|p| array_lengths(p, out));
+            array_lengths(ret, out);
+        }
+        TypeRef::Tuple(items, _) => items.iter().for_each(|t| array_lengths(t, out)),
+        TypeRef::Dyn(bound) => bound.args.iter().chain(bound.assoc.iter().map(|(_, t)| t)).for_each(|t| array_lengths(t, out)),
+        TypeRef::Unit | TypeRef::Never | TypeRef::Infer(_) | TypeRef::Error => {}
+    }
+}
+
+/// The paths a constant expression names.
+fn const_paths(expr: &ConstExpr, out: &mut Vec<Vec<String>>) {
+    match expr {
+        ConstExpr::Lit(_) | ConstExpr::SizeOf(_) | ConstExpr::AlignOf(_) => {}
+        ConstExpr::Path(path) => out.push(path.clone()),
+        ConstExpr::Neg(e) | ConstExpr::Not(e) | ConstExpr::Cast(e, _) | ConstExpr::Field(e, _) => {
+            const_paths(e, out)
+        }
+        ConstExpr::Binary(_, a, b)
+        | ConstExpr::Logic { lhs: a, rhs: b, .. }
+        | ConstExpr::Repeat(a, b)
+        | ConstExpr::Index(a, b) => {
+            const_paths(a, out);
+            const_paths(b, out);
+        }
+        ConstExpr::If { cond, then_br, else_br } => {
+            const_paths(cond, out);
+            const_paths(then_br, out);
+            const_paths(else_br, out);
+        }
+        ConstExpr::Struct { fields, base, .. } => {
+            fields.iter().for_each(|(_, e)| const_paths(e, out));
+            if let Some(b) = base {
+                const_paths(b, out);
+            }
+        }
+        ConstExpr::Call { args: items, .. } | ConstExpr::Tuple(items) | ConstExpr::Array(items) => {
+            items.iter().for_each(|e| const_paths(e, out))
+        }
+    }
+}
+
+/// Whether `expr` contains a function call other than `include_str`/`include_bytes`
+/// (which may be a `const fn` call evaluated in MIR).
+fn expr_has_non_include_call(expr: &ConstExpr) -> bool {
+    match expr {
+        ConstExpr::Lit(_) | ConstExpr::Path(_) | ConstExpr::SizeOf(_) | ConstExpr::AlignOf(_) => false,
+        ConstExpr::Call { path, args } => {
+            let is_include = matches!(path.as_slice(), [name] if name == "include_str" || name == "include_bytes");
+            !is_include || args.iter().any(expr_has_non_include_call)
+        }
+        ConstExpr::Neg(e) | ConstExpr::Not(e) | ConstExpr::Cast(e, _) | ConstExpr::Field(e, _) => {
+            expr_has_non_include_call(e)
+        }
+        ConstExpr::Binary(_, a, b)
+        | ConstExpr::Logic { lhs: a, rhs: b, .. }
+        | ConstExpr::Repeat(a, b)
+        | ConstExpr::Index(a, b) => expr_has_non_include_call(a) || expr_has_non_include_call(b),
+        ConstExpr::If { cond, then_br, else_br } => {
+            expr_has_non_include_call(cond) || expr_has_non_include_call(then_br) || expr_has_non_include_call(else_br)
+        }
+        ConstExpr::Struct { fields, base, .. } => {
+            fields.iter().any(|(_, e)| expr_has_non_include_call(e))
+                || base.as_deref().is_some_and(expr_has_non_include_call)
+        }
+        ConstExpr::Tuple(items) | ConstExpr::Array(items) => items.iter().any(expr_has_non_include_call),
     }
 }
 

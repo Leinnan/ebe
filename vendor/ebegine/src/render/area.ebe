@@ -1,35 +1,35 @@
-//! Lights that are not points, and spots that shine through a picture: what
-//! [Tier::High] has beside its lamps.
+//! Rectangular area lights ([AreaLight]) and light cookies for spot lights ([Cookie]), available on
+//! [Tier::High].
 //!
-//! A light at a point has no size, so what it mirrors in is a dot and what it lights has
-//! no soft edge. An [AreaLight] is a rectangle that glows: a window, a screen, a strip in
-//! a ceiling. Its light on a surface is worked out as a whole, by the "linearly
-//! transformed cosines" of Heitz, Dupuy, Hill and Neubelt ("Real-Time Polygonal-Light
-//! Shading with Linearly Transformed Cosines", 2016): the lobe a surface mirrors by is,
-//! near enough, a cosine lobe bent by a matrix, so the rectangle is bent the other way
-//! and summed against a plain cosine, which has a closed form. The matrices are in two
-//! tables that `assets/ltc_fit.c` fitted to the lobe this engine's lamps are mirrored
-//! by; they are part of the program (`assets/ltc.bin`) and reach the GPU when a scene
-//! first has an [AreaLight]. An area light casts no shadows.
+//! A point light has no size, so its specular highlight is a dot and its light has no soft edge. An
+//! [AreaLight] is a glowing rectangle: a window, a screen, or a strip light in a ceiling. Area
+//! lights cast no shadows.
 //!
-//! A [Cookie] is a picture a [SpotLight] shines through: the bars of a window, the
-//! leaves of a tree, the lens of a torch. [Renderer::add_cookie] keeps one, and
-//! [SpotLight::with_cookie] puts it in front of a spot. Mist ([Mist]) is lit through it
-//! too.
+//! The shading uses linearly transformed cosines (LTC), from Heitz, Dupuy, Hill and Neubelt,
+//! "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines" (2016). LTC approximates
+//! the specular lobe of a surface by a cosine lobe transformed by a matrix. The shader applies the
+//! inverse transform to the rectangle and integrates it against the plain cosine, which has a
+//! closed-form solution. The matrices come from two lookup tables that `assets/ltc_fit.c` fitted to
+//! the specular lobe the engine uses for its other lights. The tables are embedded in the program
+//! (`assets/ltc.bin`) and uploaded to the GPU when a scene first has an [AreaLight].
 //!
-//! The tables and the cookies are the layers of one texture, which also has the table
-//! the environment is mirrored by: a fragment may read sixteen textures, and the High
-//! tier reads them all.
+//! A [Cookie] is an image that masks and colors the light of a [SpotLight]: the bars of a window,
+//! the leaves of a tree, or the lens of a flashlight. [Renderer::add_cookie] stores one, and
+//! [SpotLight::with_cookie] assigns it to a spot light. Cookies also affect the light that
+//! volumetric fog ([Mist]) scatters.
+//!
+//! The LTC tables and the cookies are layers of one array texture, which also holds the BRDF lookup
+//! table for environment reflections. They share a texture because a fragment shader may read
+//! sixteen textures, and the High tier uses all of them.
 
 use core::math3d::Vec3;
 use ebegine::gpu::{Format, Gpu, Texture, TextureDesc, TextureKind};
 use gfx_core::{Color, Image};
 
-/// How many pictures [Renderer::add_cookie] keeps.
+/// The maximum number of cookies that [Renderer::add_cookie] stores.
 pub const MAX_COOKIES: usize = 13;
 
-/// Texels on a side of a cookie as it is kept: a picture of another size is made this
-/// size.
+/// The width and height of a stored cookie, in texels. An image of another size is resized to it.
 pub const COOKIE_SIZE: u32 = 256;
 
 // the layers of the texture of tables: the environment's table, the two of area lights,
@@ -41,41 +41,40 @@ const FIRST_COOKIE_LAYER: u32 = 3;
 static AREA_TABLES: [u8] = include_bytes("../../assets/ltc.bin");
 const AREA_TABLE_SIZE: usize = 64;
 
-/// A rectangle that glows, lighting what is in front of it: only on [Tier::High], and
-/// without shadows. Below it, a light at a point in its middle, as bright as all of it
-/// from afar.
+/// A rectangular area light that casts no shadows. It needs [Tier::High]. On lower tiers a point
+/// light at its center replaces it, with the same brightness when seen from far away.
 ///
-/// What it lights does not show the rectangle itself: draw one there with a material
-/// that glows as much (`emissive`), and it is seen and mirrored as what lights.
+/// The light does not draw the rectangle itself. To make it visible, also in reflections, draw a
+/// rectangle there with a material whose `emissive` is as bright as the light.
 #[copy]
 pub struct AreaLight {
-    /// Its middle.
+    /// The center of the rectangle.
     pub center: Vec3,
-    /// From its middle to the middle of its right edge.
+    /// The vector from the center to the middle of the right edge.
     pub right: Vec3,
-    /// From its middle to the middle of its top edge. It shines to the side from which
-    /// `right` turns to `up` against the clock.
+    /// The vector from the center to the middle of the top edge. The light shines from the side on
+    /// which the turn from `right` to `up` is counterclockwise.
     pub up: Vec3,
-    /// Its colour.
+    /// The color of the light.
     pub color: Color,
-    /// How bright its face is: a surface right against a face of 1 is lit with its
-    /// colour.
+    /// The brightness of the face. A surface directly against a face of intensity 1 is lit with the
+    /// light's color.
     pub intensity: f32,
-    /// How far from its middle it reaches.
+    /// The distance from the center that the light reaches, in world units.
     pub range: f32,
-    /// Whether its back shines as well.
+    /// Whether the back of the rectangle shines as well.
     pub two_sided: bool,
 }
 
 impl AreaLight {
-    /// A rectangle with its middle at `center` and the middles of two of its edges
-    /// `right` and `up` from there, shining to one side.
+    /// Returns a one-sided light centered on `center`. `right` and `up` are the vectors from there
+    /// to the middles of its right and top edges.
     pub fn new(center: Vec3, right: Vec3, up: Vec3, color: Color, intensity: f32, range: f32) -> AreaLight {
         AreaLight { center, right, up, color, intensity, range, two_sided: false }
     }
 
-    /// A rectangle `width` across and `height` high with its middle at `center`, shining
-    /// along `toward`: upright, or with its top to +Z where it shines straight up or down.
+    /// Returns a one-sided light of `width` by `height` centered on `center` and shining along
+    /// `toward`. It is upright, or has its top toward +Z when it shines straight up or down.
     pub fn facing(center: Vec3, toward: Vec3, width: f32, height: f32, color: Color, intensity: f32, range: f32) -> AreaLight {
         let forward = toward.normalize_or(Vec3::NEG_Y);
         let above = if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
@@ -84,23 +83,23 @@ impl AreaLight {
         AreaLight::new(center, right * (width * 0.5), up * (height * 0.5), color, intensity, range)
     }
 
-    /// The rectangle shining to both sides.
+    /// Returns the light shining from both sides.
     pub fn both_sides(self) -> AreaLight {
         AreaLight { two_sided: true, ..self }
     }
 
-    /// The way it shines: straight out of its face.
+    /// Returns the direction the light shines in: the normal of its face.
     pub fn toward(self) -> Vec3 {
         self.right.cross(self.up).normalize_or(Vec3::NEG_Y)
     }
 
-    /// How big its face is.
+    /// Returns the area of the rectangle.
     pub fn area(self) -> f32 {
         4.0 * self.right.cross(self.up).length()
     }
 
-    /// The light at a point that lights what is far from the rectangle as the rectangle
-    /// does what it faces: what stands for it where lights are not sorted into clusters.
+    /// Returns a point light that approximates this light for surfaces far from the rectangle and
+    /// in front of it. The renderer uses it where lights are not sorted into clusters.
     pub fn as_point(self) -> PointLight {
         let area = self.area();
         // a little in front of a face that shines one way, so that the wall it is on is
@@ -110,14 +109,14 @@ impl AreaLight {
     }
 }
 
-/// The numbers of the shader's `Light` for a rectangle that glows.
+/// Returns the parameters of `light` packed for the shader struct `Light`.
 pub fn area_light_numbers(light: &AreaLight) -> [f32; 16] {
     let color = light.color.linear() * light.intensity;
     let (c, r, u) = (light.center, light.right, light.up);
     [c.x, c.y, c.z, light.range.max(0.0001), color.x, color.y, color.z, -1.0, r.x, r.y, r.z, 2.0, u.x, u.y, u.z, if light.two_sided { 1.0 } else { 0.0 }]
 }
 
-/// A picture a spot shines through, kept by [Renderer::add_cookie].
+/// An image that masks and colors the light of a spot light, stored by [Renderer::add_cookie].
 #[copy]
 pub struct Cookie {
     // which of the renderer's cookies, from 1; 0 is none
@@ -125,12 +124,12 @@ pub struct Cookie {
 }
 
 impl Cookie {
-    /// No picture: all of a spot's light.
+    /// Returns the empty cookie, which lets all of the spot light's light through.
     pub fn none() -> Cookie {
         Cookie { number: 0 }
     }
 
-    /// Whether this is no picture.
+    /// Returns whether this is [Cookie::none].
     pub fn is_none(self) -> bool {
         self.number == 0
     }
@@ -163,13 +162,19 @@ fn table_layer(numbers: [f32], side: usize) -> Vec<u8> {
     out
 }
 
-/// The two tables an [AreaLight] is worked out with, each [AREA_TABLE_NUMBERS] numbers:
-/// 64 by 64 texels of four, for the roughness across and the square root of one less the
-/// cosine of the angle to the eye down. The first has the matrix that bends the
-/// rectangle (four of its numbers, the others 0 and 1); the second how much the lobe
-/// mirrors in all, how much of that where Schlick's term counts, nothing, and, read
-/// another way (where the middle of a ball stands across, how much it lights down), how
-/// much of a ball's light the horizon leaves.
+/// Returns the two lookup tables that shade an [AreaLight], each with [AREA_TABLE_NUMBERS] values.
+///
+/// Both tables are 64 by 64 texels of four values. The column is the roughness. The row is the
+/// square root of one minus the cosine of the angle between the normal and the view direction.
+///
+/// The first table holds the four entries of the matrix that transforms the rectangle. The other
+/// entries of that matrix are 0 or 1. The second table holds these values:
+///
+/// - The magnitude of the specular lobe.
+/// - The part of that magnitude that Schlick's Fresnel term scales.
+/// - An unused value.
+/// - The share of a sphere's light that remains after clipping at the horizon. This value is looked
+///   up by the elevation of the sphere's center (column) and its form factor (row).
 pub fn area_table_numbers() -> (Vec<f32>, Vec<f32>) {
     let texels = AREA_TABLE_SIZE * AREA_TABLE_SIZE;
     let mut first: Vec<f32> = Vec::with_capacity(texels * 4);
@@ -183,7 +188,7 @@ pub fn area_table_numbers() -> (Vec<f32>, Vec<f32>) {
     (first, second)
 }
 
-/// How many numbers each table of [area_table_numbers] has.
+/// The number of values in each table of [area_table_numbers].
 pub const AREA_TABLE_NUMBERS: usize = 16384;
 
 // the table an environment is mirrored by, as a layer
@@ -246,14 +251,15 @@ fn tables_texture(gpu: &Gpu) -> Texture {
 }
 
 impl Renderer {
-    /// Keeps `image` as a picture for spots to shine through ([SpotLight::with_cookie]):
-    /// its middle on the spot's axis, its top to +Y (to +Z for a spot that shines straight
-    /// up or down), as seen from the spot, and its edges where the spot's cone ends
-    /// above, below and beside the axis. White lets all the light through and black none;
-    /// a colour colours it. The picture is kept [COOKIE_SIZE] texels a side.
+    /// Stores `image` as a cookie that a spot light can shine through ([SpotLight::with_cookie]).
     ///
-    /// [Cookie::none] where lights are not sorted into clusters (below [Tier::High]), and
-    /// after [MAX_COOKIES] pictures.
+    /// The center of the image is on the axis of the spot light, and its edges touch the light's
+    /// cone. Seen from the light, the top of the image points to +Y, or to +Z for a light that
+    /// shines straight up or down. White lets all the light through, black blocks it, and other
+    /// colors tint it. The image is stored with [COOKIE_SIZE] texels per side.
+    ///
+    /// Returns [Cookie::none] where lights are not sorted into clusters (below [Tier::High]), for
+    /// an empty image, and once [MAX_COOKIES] cookies are stored.
     pub fn add_cookie(&mut self, gpu: &Gpu, image: &Image) -> Cookie {
         if self.cookies as usize >= MAX_COOKIES || image.width <= 0 || image.height <= 0 {
             return Cookie::none();

@@ -1,0 +1,138 @@
+//! `#[cfg(..)]` inside a body: on a statement, on a match arm and on a field of a struct
+//! literal, the code that has to name a field or a variant that is itself conditional.
+//! What is left out is not checked.
+
+struct Game {
+    score: i32,
+    #[cfg(any(family = "unix", family = "windows"))]
+    peer: String,
+    #[cfg(all(family = "unix", family = "windows"))]
+    nowhere: DoesNotExist,
+}
+
+enum Msg {
+    Tick,
+    #[cfg(any(family = "unix", family = "windows"))]
+    Packet(String),
+    #[cfg(all(family = "unix", family = "windows"))]
+    Nowhere(DoesNotExist),
+}
+
+fn new_game() -> Game {
+    Game {
+        #[cfg(any(family = "unix", family = "windows"))]
+        peer: String::from("p"),
+        #[cfg(all(family = "unix", family = "windows"))]
+        nowhere: does_not_exist(),
+        score: 3,
+    }
+}
+
+fn show(m: &Msg) -> String {
+    match m {
+        #[cfg(all(family = "unix", family = "windows"))]
+        Msg::Nowhere(inner) => inner.does_not_exist(),
+        Msg::Tick => String::from("tick"),
+        #[cfg(any(family = "unix", family = "windows"))]
+        Msg::Packet(text) if text.len() > 3 => format("long {}", text),
+        #[cfg(family = "unix")]
+        #[cfg(family = "windows")]
+        Msg::Packet(_) => no_target_is_both(),
+        #[cfg(any(family = "unix", family = "windows"))]
+        Msg::Packet(text) => {
+            format("packet {}", text)
+        }
+    }
+}
+
+#[test]
+fn match_arms_and_fields_of_literals_can_depend_on_the_target() {
+    let game = new_game();
+    assert_eq(game.score, 3);
+    assert_eq(game.peer, "p");
+    assert_eq(show(&Msg::Tick), "tick");
+    assert_eq(show(&Msg::Packet(String::from("abc"))), "packet abc");
+    assert_eq(show(&Msg::Packet(String::from("abcd"))), "long abcd");
+    // the base gives what a field left out would have
+    let other = Game {
+        #[cfg(all(family = "unix", family = "windows"))]
+        peer: does_not_exist(),
+        score: 9,
+        ..new_game()
+    };
+    assert_eq(other.peer, "p");
+    assert_eq(other.score, 9);
+}
+
+struct Loud {
+    log: &mut String,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        self.log.push_str(" dropped");
+    }
+}
+
+#[test]
+fn statements_can_depend_on_the_target() {
+    let mut log = String::new();
+    #[cfg(any(family = "unix", family = "windows"))]
+    let word = "kept";
+    #[cfg(all(family = "unix", family = "windows"))]
+    let word: DoesNotExist = does_not_exist();
+    #[cfg(any(family = "unix", family = "windows"))]
+    log.push_str(word);
+    #[cfg(not(any(family = "unix", family = "windows")))]
+    log.push_str(does_not_exist());
+    #[cfg(family = "unix")]
+    #[cfg(family = "windows")]
+    return does_not_exist();
+    #[cfg(any(family = "unix", family = "windows"))]
+    if log.len() == 4 {
+        log.push_str(" if");
+    }
+    #[cfg(not(any(family = "unix", family = "windows")))]
+    if does_not_exist() {
+        log.push_str(" never");
+    }
+    #[cfg(all(family = "unix", family = "windows"))]
+    {
+        does_not_exist();
+    }
+    #[cfg(any(family = "unix", family = "windows"))]
+    for i in 0..2 {
+        format_into(&mut log, " {}", i);
+    }
+    {
+        #[cfg(any(family = "unix", family = "windows"))]
+        defer log.push_str(" deferred");
+        #[cfg(all(family = "unix", family = "windows"))]
+        defer does_not_exist();
+        log.push_str(" body");
+    }
+    {
+        // a value made by a statement that is kept is dropped as any other
+        #[cfg(any(family = "unix", family = "windows"))]
+        let _loud = Loud { log: &mut log };
+        #[cfg(all(family = "unix", family = "windows"))]
+        let _lost = Loud { log: does_not_exist() };
+    }
+    // the last statement of a block, and a statement before the value of one
+    let n = {
+        #[cfg(any(family = "unix", family = "windows"))]
+        log.push_str(" last");
+        #[cfg(all(family = "unix", family = "windows"))]
+        does_not_exist();
+        7
+    };
+    #[cfg(any(family = "unix", family = "windows"))]
+    assert_eq(log, "kept if 0 1 body deferred dropped last");
+    assert_eq(n, 7);
+    let double = |x: i32| -> i32 {
+        #[cfg(all(family = "unix", family = "windows"))]
+        return does_not_exist(x);
+        x * 2
+    };
+    assert_eq(double(4), 8);
+}

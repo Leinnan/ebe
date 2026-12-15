@@ -1,19 +1,41 @@
-//! What the rest of `core` needs from the operating system below files and sockets: the
-//! code of the last failed call ([errno]), owned descriptors ([Fd]), the error codes
-//! (`ENOENT`, `EAGAIN`, ...) and C strings ([cstring], [c_bytes]).
+//! Low-level access to the operating system, below files and sockets, for the rest of
+//! `core` and for code that calls the system through `extern "C"`.
 //!
-//! Most programs use [core::io], [core::fs] and [core::net] instead, which are built on
-//! this package and turn its codes into a [core::io::Error]; this is for code that calls
-//! the system itself through `extern "C"`. Failures here are the bare `i32` code.
+//! Start with these:
 //!
-//! Error codes keep the names and numbers of Unix on every system: on Windows they are
-//! numbered as on Linux, and the system's own errors are translated to them, so code
-//! shared between systems can compare them. An `Fd` on Windows holds a handle or a socket
-//! in the same 32 bits, and has a few extra methods, such as `handle` and `is_socket`.
+//! * [errno] returns the error code of the last failed system call on this thread.
+//! * [Fd] owns a descriptor (a file, a socket or a pipe) and closes it when dropped.
+//! * The error codes, such as [ENOENT] and [EAGAIN].
+//! * [cstring] and [c_bytes] convert between Ebe text and C strings.
+//! * [usage] and [machine] report the resources this process used and the machine it runs on.
 //!
-//! [usage] says what the process has used (memory held now and at most, processor time)
-//! and [machine] what it runs on (the system, the processor, its cores, the memory), as a
-//! benchmark reports them.
+//! ```
+//! use core::os;
+//!
+//! os::cstring("abc").unwrap().len()     // => 4
+//! os::cstring("a\0b")                   // => None
+//! os::machine().logical_cores > 0       // => true
+//! ```
+//!
+//! Most programs use [core::io], [core::fs] and [core::net] instead. They are built on this
+//! package and turn its codes into a [core::io::Error]. Failures here are the bare `i32`
+//! error code.
+//!
+//! ## Error codes on each system
+//!
+//! The error codes have their Unix names on every system. On Windows they have the numbers
+//! that Linux uses, and the system's own errors are translated to them, so code shared
+//! between systems can compare them. In the browser they have the numbers of WASI, the
+//! WebAssembly System Interface.
+//!
+//! On Windows an `Fd` holds a handle or a socket in the same 32 bits. It has a few extra
+//! methods there, such as `handle` and `is_socket`.
+//!
+//! ## Process and machine statistics
+//!
+//! [usage] returns the memory this process holds now and at most, and the processor time it
+//! used. [machine] returns the system, the processor, its cores and the memory. A benchmark
+//! reports both.
 
 extern "C" {
     fn strlen(s: *u8) -> usize;
@@ -45,13 +67,42 @@ extern "C" {
     fn errno_location() -> *i32;
 }
 
+#[cfg(family = "unix")]
+extern "C" {
+    fn strerror(code: i32) -> *u8;
+}
+
+/// Returns the system's message for an error code, without a capital at the start:
+/// `too many open files` for `EMFILE`. Empty for a code without a message.
+#[cfg(family = "unix")]
+pub fn error_text(code: i32) -> String {
+    let words = unchecked { strerror(code) };
+    if words.is_null() {
+        return String::new();
+    }
+    let bytes = unchecked { c_bytes(words) };
+    let mut text = String::from_utf8_lossy(bytes);
+    if text.as_str().starts_with("Unknown error") {
+        return String::new();
+    }
+    // `Too many open files`, but not `RPC struct is bad`
+    let first = bytes[0];
+    if bytes.len() > 1 && first >= b'A' && first <= b'Z' && bytes[1] >= b'a' {
+        let rest = String::from(text.as_str().slice(1, text.len()));
+        text = String::new();
+        text.push_byte(first + 32);
+        text.push_str(rest.as_str());
+    }
+    text
+}
+
 /// The error code of the last call into the system that failed, on this thread.
 #[cfg(family = "unix")]
 pub fn errno() -> i32 {
     unchecked { errno_location().read() }
 }
 
-/// Set the error code, for calls that only report a failure through it.
+/// Sets the error code, for calls that only report a failure through it.
 #[cfg(family = "unix")]
 pub fn set_errno(code: i32) {
     unchecked {
@@ -382,7 +433,7 @@ const F_DUPFD_CLOEXEC: i32 = 67;
 #[cfg(linux_like)]
 const F_DUPFD_CLOEXEC: i32 = 1030;
 
-/// Turn a flag of a descriptor's status (`F_GETFL`) or of the descriptor (`F_GETFD`) on or
+/// Turns a flag of a descriptor's status (`F_GETFL`) or of the descriptor (`F_GETFD`) on or
 /// off.
 #[cfg(family = "unix")]
 fn set_flag(fd: i32, get: i32, set: i32, flag: i32, on: bool) -> Result<(), i32> {
@@ -423,7 +474,7 @@ pub struct Fd {
 
 #[cfg(family = "unix")]
 impl Fd {
-    /// Own a descriptor that the system handed out. Nothing else may close it.
+    /// Owns a descriptor that the system returned. Nothing else may close it.
     pub fn from_raw(raw: i32) -> Fd {
         Fd { raw }
     }
@@ -433,7 +484,7 @@ impl Fd {
         self.raw
     }
 
-    /// Give up ownership: the descriptor stays open and is the caller's to close.
+    /// Gives up ownership: the descriptor stays open and is the caller's to close.
     pub fn into_raw(self) -> i32 {
         let mut fd = self;
         let raw = fd.raw;
@@ -469,8 +520,8 @@ impl Fd {
         set_flag(self.raw, F_GETFD, F_SETFD, FD_CLOEXEC, on)
     }
 
-    /// Read into `buffer`, trying again when a signal interrupts the call. Zero is the
-    /// end; an error is the system's code.
+    /// Reads into `buffer` and returns the number of bytes read, which is zero at the end of the
+    /// input. Retries when a signal interrupts the call. The error is the system's error code.
     pub fn read(&self, buffer: [mut u8]) -> Result<usize, i32> {
         if buffer.len() == 0 {
             return Ok(0);
@@ -487,7 +538,7 @@ impl Fd {
         }
     }
 
-    /// Write some of `bytes`, trying again when a signal interrupts the call. The result
+    /// Writes some of `bytes`, trying again when a signal interrupts the call. The result
     /// is how many were written.
     pub fn write(&self, bytes: [u8]) -> Result<usize, i32> {
         if bytes.len() == 0 {
@@ -505,7 +556,7 @@ impl Fd {
         }
     }
 
-    /// Write all of `bytes`.
+    /// Writes all of `bytes`.
     pub fn write_all(&self, bytes: [u8]) -> Result<(), i32> {
         let mut done = 0;
         while done < bytes.len() {
@@ -518,7 +569,7 @@ impl Fd {
         Ok(())
     }
 
-    /// Close the descriptor now and say whether the system reported an error, which for a
+    /// Closes the descriptor now and returns whether the system reported an error, which for a
     /// file can be a write that failed late.
     pub fn close(self) -> Result<(), i32> {
         let raw = self.into_raw();

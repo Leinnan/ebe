@@ -39,7 +39,7 @@ if (theater && mount) {
     btn.addEventListener('click', () => {
       const id = btn.dataset.launchDemo ?? '';
       const src = btn.dataset.demoSrc ?? '';
-      const title = btn.dataset.demoTitle ?? 'Live Demo';
+      const title = btn.dataset.demoTitle ?? 'Demo';
       const controls = btn.dataset.demoControls ?? '';
       if (!src) return;
 
@@ -54,7 +54,7 @@ if (theater && mount) {
 
       const iframe = document.createElement('iframe');
       iframe.src = src;
-      iframe.title = `${title} — Ebe WebAssembly demo`;
+      iframe.title = `${title}, an Ebe WebAssembly demo`;
       iframe.allow = 'fullscreen';
       mount.innerHTML = '';
       mount.appendChild(iframe);

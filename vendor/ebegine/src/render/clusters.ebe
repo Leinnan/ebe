@@ -1,48 +1,48 @@
-//! Lights sorted into the parts of a view they reach, and the atlas their shadows are
-//! drawn into: what [Tier::High] lights a scene by.
+//! Clustered forward lighting and the shadow atlas, used by [Tier::High].
 //!
-//! A loop over every light at every texel is what the Baseline tier does, and why it has
-//! sixteen lights. With many lights most reach little of what a view sees, so the view is
-//! cut into clusters ([CLUSTERS_X] across, [CLUSTERS_Y] down, [CLUSTERS_Z] deep, the deep
-//! ones longer the further off they are) and each cluster has a list of the lights that
-//! reach it; a texel reads the list of the cluster it is in.
+//! The Baseline tier loops over every light for every texel, so it is limited to sixteen lights.
+//! With many lights, most of them reach only a small part of the view. The High tier therefore
+//! divides the view frustum into clusters: [CLUSTERS_X] across, [CLUSTERS_Y] down and [CLUSTERS_Z]
+//! in depth, with depth slices that grow with distance. Each cluster has a list of the lights that
+//! reach it, and the shader reads only the list of the texel's cluster.
 
 use core::math3d::{Mat4, Vec3, Vec4};
 
-/// How many clusters a view is cut into across.
+/// The number of clusters across a view.
 pub const CLUSTERS_X: u32 = 16;
-/// How many clusters a view is cut into from top to bottom.
+/// The number of clusters from the top to the bottom of a view.
 pub const CLUSTERS_Y: u32 = 9;
-/// How many clusters a view is cut into by distance.
+/// The number of depth slices in a view.
 pub const CLUSTERS_Z: u32 = 24;
 
-/// How many lights at points and spots light a scene at once on [Tier::High].
+/// The maximum number of point, spot and area lights in a scene on [Tier::High].
 pub const MAX_CLUSTERED_LIGHTS: usize = 256;
 
-/// How many shadow maps the atlas holds at most: six a point light, one a spot.
+/// The maximum number of shadow maps in the atlas. A point light uses six, a spot light one.
 pub const MAX_ATLAS_FACES: usize = 64;
 
-/// How many places the lists of all a view's clusters have together: room for some
-/// thirty-seven lights in every cluster at once, or for many more in a few.
+/// The maximum total length of the light lists of all clusters of a view. This is room for about 37
+/// lights in every cluster, or for many more in a few clusters.
 pub const MAX_CLUSTER_ITEMS: usize = 131072;
 
-/// All a light reaches, as a ball.
+/// The bounding sphere of the space a light reaches.
 #[copy]
 pub struct Reach {
-    /// The middle of the ball.
+    /// The center of the sphere.
     pub center: Vec3,
-    /// How far from it the light gets.
+    /// The radius of the sphere.
     pub radius: f32,
 }
 
 impl Reach {
-    /// What a light at `position` reaches that shines `range` far every way.
+    /// Returns the bounding sphere of a point light at `position` with the given `range`.
     pub fn of_point(position: Vec3, range: f32) -> Reach {
         Reach { center: position, radius: range.max(0.0) }
     }
 
-    /// What a spot at `position` reaches that shines `range` far along `direction`, in a
-    /// cone `outer` radians from its axis: the smallest ball around the cone.
+    /// Returns the bounding sphere of a spot light at `position` that shines along `direction`: the
+    /// smallest sphere around its cone. `range` is the length of the cone, and `outer` is the angle
+    /// between its axis and its edge, in radians.
     pub fn of_spot(position: Vec3, direction: Vec3, range: f32, outer: f32) -> Reach {
         let range = range.max(0.0);
         let along = direction.normalize_or(Vec3::NEG_Y);
@@ -58,32 +58,36 @@ impl Reach {
     }
 }
 
-/// The clusters of a view and the lights that reach each.
+/// The clusters of a view and the lights that reach each of them.
 pub struct Clusters {
-    /// What shaders read: two words a cluster (where its list begins among the words, and
-    /// how many lights it has), row by row and slice by slice from the nearest, then the
-    /// lists, each a light's place among the lights given.
+    /// The cluster data that shaders read.
+    ///
+    /// It starts with two words per cluster: the index in `words` where its light list begins, and
+    /// the number of lights in the list. Clusters are ordered row by row within a slice, starting
+    /// with the nearest slice. The light lists follow. Each entry is the index of a light.
     pub words: Vec<u32>,
-    /// How many times a light was left out of a cluster's list because the lists were
-    /// full: the fullest lists are cut short first, the later of their lights left out.
+    /// The number of list entries left out because the lists were full. The longest lists are
+    /// shortened first, and each loses the lights with the highest indices.
     pub dropped: u32,
-    /// The distance the first slice ends before: nearer than this is the first slice too.
+    /// The distance at which the first depth slice starts. Anything closer is also in the first
+    /// slice.
     pub near: f32,
-    /// The distance the last slice ends at: further is the last slice too.
+    /// The distance at which the last depth slice ends. Anything farther is also in the last slice.
     pub far: f32,
 }
 
-/// The distances a view's clusters are cut between: its near and far planes, but never
-/// nearer than a twentieth of a unit, so that a camera without perspective, whose near
-/// plane may be behind it, still has slices that grow.
+/// Returns the near and far distances between which a view is divided into depth slices.
+///
+/// These are the distances of its near and far planes, but the near distance is at least 0.05
+/// units. The limit matters for orthographic cameras, whose near plane may be behind the camera.
 pub fn cluster_depths(view: &View) -> (f32, f32) {
     let near = view.near.max(0.05);
     (near, view.far.max(near * 2.0))
 }
 
-/// Which slice something `distance` in front of the camera is in, for clusters cut
-/// between `near` and `far`: each slice is as much longer than the one before as the
-/// last, so near ones are short.
+/// Returns the index of the depth slice that contains a point `distance` in front of the camera,
+/// for slices between `near` and `far`. The slices are spaced logarithmically: each is longer than
+/// the previous one by a constant factor.
 pub fn cluster_slice(distance: f32, near: f32, far: f32) -> u32 {
     if distance <= near {
         return 0;
@@ -92,8 +96,8 @@ pub fn cluster_slice(distance: f32, near: f32, far: f32) -> u32 {
     if slice >= (CLUSTERS_Z - 1) as f32 { CLUSTERS_Z - 1 } else { slice as u32 }
 }
 
-/// Which cluster of `view` the point `p` of the world is in: what a shader works out for
-/// each texel.
+/// Returns the index of the cluster of `view` that contains the world-space point `p`. Shaders do
+/// the same calculation for each texel.
 pub fn cluster_of(view: &View, p: Vec3) -> u32 {
     let (near, far) = cluster_depths(view);
     let clip = view.clip_from_world * Vec4::new(p.x, p.y, p.z, 1.0);
@@ -153,9 +157,12 @@ fn span_of(view: &View, reach: &Reach, near: f32, far: f32) -> Option<Span> {
     Some(Span { x: (across(left, CLUSTERS_X), across(right, CLUSTERS_X) + 1), y: (across(-top, CLUSTERS_Y), across(-bottom, CLUSTERS_Y) + 1), z })
 }
 
-/// Sorts lights into the clusters of `view`: `reaches` is what each lights, and a
-/// cluster's list has the places of those whose ball touches the box around it. A list
-/// may name a light that does not quite reach the cluster, never miss one that does.
+/// Assigns lights to the clusters of `view`.
+///
+/// `reaches` holds the bounding sphere of each light. A cluster's list holds the index of every
+/// light whose sphere's bounding box overlaps the cluster. The test is conservative: a list may
+/// contain a light that does not quite reach the cluster, but it misses no light that does, unless
+/// the lists are full ([Clusters::dropped]).
 pub fn build_clusters(view: &View, reaches: [Reach]) -> Clusters {
     let (near, far) = cluster_depths(view);
     let count = (CLUSTERS_X * CLUSTERS_Y * CLUSTERS_Z) as usize;
@@ -242,7 +249,7 @@ pub fn build_clusters(view: &View, reaches: [Reach]) -> Clusters {
 }
 
 impl Clusters {
-    /// The lights of the cluster number `cluster`, as places among the lights given.
+    /// Returns the indices of the lights that reach the cluster with index `cluster`.
     pub fn lights_of(&self, cluster: u32) -> [u32] {
         let at = cluster as usize * 2;
         let (first, count) = (self.words[at] as usize, self.words[at + 1] as usize);
@@ -250,20 +257,22 @@ impl Clusters {
     }
 }
 
-/// A square of the shadow atlas, in texels from its top left corner.
+/// A square region of the shadow atlas, in texels from its top left corner.
 #[copy]
 pub struct Tile {
-    /// Its left edge.
+    /// The left edge.
     pub x: u32,
-    /// Its top edge.
+    /// The top edge.
     pub y: u32,
-    /// Its side.
+    /// The side length.
     pub size: u32,
 }
 
-/// Lays square tiles of `sizes` texels out in an atlas of `side` by `side`, in the order
-/// given, in rows each as high as its first tile: a place for each that fits, `None` for
-/// one that does not. The same sizes always get the same places.
+/// Packs square tiles with the side lengths `sizes` into an atlas of `side` by `side` texels.
+///
+/// Tiles are placed in the given order, in rows that are each as high as their first tile. The
+/// result has one entry per size: the tile, or `None` if it does not fit. The same sizes always get
+/// the same positions.
 pub fn pack_tiles(side: u32, sizes: [u32]) -> Vec<Option<Tile>> {
     let mut tiles: Vec<Option<Tile>> = Vec::with_capacity(sizes.len());
     let mut shelves = Shelves::new(side);
@@ -311,9 +320,9 @@ impl Shelves {
 // that a lookup spread over a few texels beside an edge still finds this side's depths
 const TILE_GUARD: f32 = 3.0;
 
-/// The view a shadow map of the atlas is drawn from, in the tile `tile`: from `position`
-/// along `forward`, as wide as `half` radians to each side and a few texels more, from
-/// `near` to `far`.
+/// Returns the view from which the shadow map in the atlas tile `tile` is drawn. It looks from
+/// `position` along `forward`, from `near` to `far`. `half` is half its field of view in radians,
+/// to which a border of a few texels is added.
 pub fn atlas_view(position: Vec3, forward: Vec3, half: f32, near: f32, far: f32, tile: Tile) -> View {
     let forward = forward.normalize_or(Vec3::NEG_Y);
     let up = if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
@@ -324,7 +333,8 @@ pub fn atlas_view(position: Vec3, forward: Vec3, half: f32, near: f32, far: f32,
     View { viewport: Viewport { x: tile.x as i32, y: tile.y as i32, width: tile.size as i32, height: tile.size as i32 }, ..view }
 }
 
-/// The way side `face` of a point light's six shadow maps looks: +X, -X, +Y, -Y, +Z, -Z.
+/// Returns the direction in which shadow map `face` of a point light looks: +X, -X, +Y, -Y, +Z, -Z
+/// for 0 to 5.
 pub fn atlas_face(face: u32) -> Vec3 {
     match face {
         0 => Vec3::X,
@@ -336,19 +346,20 @@ pub fn atlas_face(face: u32) -> Vec3 {
     }
 }
 
-/// A scene's lights at points, spots and rectangles that glow as [Tier::High] gives them
-/// to shaders.
+/// The point, spot and area lights of a scene and their shadow maps, in the layout that the
+/// [Tier::High] shaders read.
 pub struct Lamps {
-    /// The shader's `Light` of each: sixteen numbers, the lights at points first, then
-    /// the spots, then the rectangles.
+    /// The shader struct `Light` of each light, 16 values each: point lights first, then spot
+    /// lights, then area lights.
     pub lights: Vec<f32>,
-    /// What each reaches.
+    /// The bounding sphere of each light.
     pub reaches: Vec<Reach>,
-    /// The shader's `ShadowFace` of each shadow map in the atlas: twenty numbers.
+    /// The shader struct `ShadowFace` of each shadow map in the atlas, 20 values each.
     pub faces: Vec<f32>,
-    /// The view each of those maps is drawn from, its viewport its square of the atlas.
+    /// The view from which each of those shadow maps is drawn. Its viewport is the map's atlas
+    /// tile.
     pub views: Vec<View>,
-    /// How many lights asked for shadows and have none: the atlas was full.
+    /// The number of lights that request shadows but have none, because the atlas is full.
     pub unshadowed: u32,
 }
 
@@ -363,10 +374,12 @@ fn face_numbers(out: &mut Vec<f32>, view: &View, tile: Tile, half: f32, side: u3
     out.extend_from_slice([tile.x as f32 / side, tile.y as f32 / side, tile.size as f32 / side, 2.0 * tile_reach(half, tile.size) / tile.size as f32].as_slice());
 }
 
-/// The lamps of `lighting`: its lights at points, then its spots, then its rectangles that
-/// glow, [MAX_CLUSTERED_LIGHTS] at most, and the shadow maps of those that ask for shadows, laid out in the atlas in
-/// the order the lights come in while it has room and no more than [MAX_ATLAS_FACES]. A
-/// light whose maps do not fit takes no room from those after it.
+/// Collects the point, spot and area lights of `lighting`, in this order, up to
+/// [MAX_CLUSTERED_LIGHTS] in total.
+///
+/// Lights that request shadows get space in the shadow atlas in the same order, up to
+/// [MAX_ATLAS_FACES] shadow maps. A light whose maps do not fit has no shadows
+/// ([Lamps::unshadowed]) and leaves the space free for the lights after it.
 pub fn lamps_of(lighting: &Lighting) -> Lamps {
     let shadows = lighting.shadows;
     let side = shadows.atlas_size.max(64);
@@ -434,9 +447,11 @@ pub fn lamps_of(lighting: &Lighting) -> Lamps {
     lamps
 }
 
-/// The numbers a shader's `Scene` has after its first 280 where lights are sorted into
-/// clusters: the view the clusters of `clusters` were cut in, how they are cut, how the
-/// atlas of `shadows` is read, and how soft shadows are. Thirty-six.
+/// Returns the part of the shader struct `Scene` that clustered lighting adds, after its first 280
+/// values.
+///
+/// These 36 values hold the matrix of `view`, the depth range of `clusters`, the size of the shadow
+/// atlas, and the bias and softness settings of `shadows`.
 pub fn cluster_numbers(view: &View, clusters: &Clusters, shadows: &Shadows) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::with_capacity(36);
     out.extend_from_slice(view.clip_from_world.to_cols_array().as_slice());

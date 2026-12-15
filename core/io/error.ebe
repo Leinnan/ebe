@@ -1,9 +1,9 @@
-//! What goes wrong with files, streams and sockets: an [Error] carries an [ErrorKind] to
-//! match on, the system's error code, and the path or address it was about.
+//! Errors of operations on files, streams and sockets. An [Error] holds an [ErrorKind] to match on,
+//! the system's error code, and the path or address of the operation.
 
 use core::os;
 
-/// What kind of failure an `Error` is, for code that handles some of them:
+/// The kind of failure an `Error` represents. Compare it to handle specific failures:
 /// `if error.kind == ErrorKind::NotFound { ... }`.
 #[copy]
 pub enum ErrorKind {
@@ -11,21 +11,20 @@ pub enum ErrorKind {
     NotFound,
     /// The program may not do this (`EACCES`, `EPERM`).
     PermissionDenied,
-    /// The file or directory is there already (`EEXIST`).
+    /// The file or directory already exists (`EEXIST`).
     AlreadyExists,
-    /// An argument that cannot be right: a path with a NUL byte in it, an address that is
-    /// not one.
+    /// An argument is invalid, such as a path that contains a NUL byte or a malformed address.
     InvalidInput,
-    /// What was read is not what it should be: text that is not UTF-8, a message that
-    /// breaks its protocol.
+    /// The data read is not valid, such as text that is not UTF-8 or a message that breaks its
+    /// protocol.
     InvalidData,
-    /// The end came before everything that was asked for.
+    /// The input ended before all the requested bytes were read.
     UnexpectedEof,
-    /// A write that took nothing.
+    /// A write accepted no bytes.
     WriteZero,
     /// A time limit ran out.
     TimedOut,
-    /// A descriptor that does not wait has nothing to give, or no room, right now.
+    /// A non-blocking descriptor has no data to read, or no room to write, right now.
     WouldBlock,
     /// Nothing listens at the address (`ECONNREFUSED`).
     ConnectionRefused,
@@ -37,7 +36,7 @@ pub enum ErrorKind {
     BrokenPipe,
     /// The socket is not connected (`ENOTCONN`).
     NotConnected,
-    /// Another socket has the address already (`EADDRINUSE`).
+    /// Another socket already uses the address (`EADDRINUSE`).
     AddressInUse,
     /// The address is not one of this machine's (`EADDRNOTAVAIL`).
     AddressNotAvailable,
@@ -47,20 +46,20 @@ pub enum ErrorKind {
     HostUnreachable,
     /// No address was found for a host name.
     NotResolved,
-    /// A file was wanted and the path is a directory (`EISDIR`).
+    /// The operation needs a file, but the path is a directory (`EISDIR`).
     IsADirectory,
-    /// A directory was wanted, or a part of the path is not one (`ENOTDIR`).
+    /// The operation needs a directory, but the path or a part of it is not one (`ENOTDIR`).
     NotADirectory,
     /// A directory to remove still has entries (`ENOTEMPTY`).
     DirectoryNotEmpty,
-    /// Something this system cannot do.
+    /// The system does not support the operation.
     Unsupported,
-    /// Any other failure; the error's `code` says which, when the system gave one.
+    /// Any other failure. The error's `code` identifies it, when the system returned one.
     Other,
 }
 
 impl ErrorKind {
-    /// The kind of failure an error code of the system stands for.
+    /// The kind of failure an error code of the system represents.
     pub fn from_code(code: i32) -> ErrorKind {
         if code == os::ENOENT {
             return ErrorKind::NotFound;
@@ -122,7 +121,7 @@ impl ErrorKind {
         ErrorKind::Other
     }
 
-    /// The kind in a few words, as an error message says it.
+    /// The kind in a few words, as used in an error message.
     pub fn describe(&self) -> str {
         match self {
             ErrorKind::NotFound => "not found",
@@ -153,16 +152,17 @@ impl ErrorKind {
     }
 }
 
-/// Why an operation on a file, a stream or a socket failed: its `kind`, the error code of
-/// the system when there was one (zero otherwise), and what it was about, a path or an
-/// address. `{}` prints it as `notes.txt: not found`.
+/// The reason an operation on a file, a stream or a socket failed. It holds the `kind`, the
+/// system's error code (zero when there is none), and the path or address the operation was
+/// for. `{}` prints it as `notes.txt: not found`. A code without an [ErrorKind] prints as
+/// the system's message with the code: `out.log: no space left on device (error 28)`.
 pub struct Error {
-    /// What kind of failure it is.
+    /// The kind of failure.
     pub kind: ErrorKind,
     /// The error code of the system, as in [core::os], or zero when no call of the
     /// system failed.
     pub code: i32,
-    /// What the operation was about: a path, an address, `<stdin>`; empty when nothing.
+    /// The path, address or stream (such as `<stdin>`) of the operation. Empty when there is none.
     pub detail: String,
 }
 
@@ -172,7 +172,7 @@ impl Error {
         Error { kind, code: 0, detail: String::from(detail) }
     }
 
-    /// The error a code of the system stands for.
+    /// The error a code of the system represents.
     pub fn from_code(code: i32, detail: str) -> Error {
         Error { kind: ErrorKind::from_code(code), code, detail: String::from(detail) }
     }
@@ -194,7 +194,9 @@ impl Fmt for Error {
             out.push_str(self.detail.as_str());
             out.push_str(": ");
         }
-        out.push_str(self.kind.describe());
+        // a code without a kind is said in the system's words, when it has any
+        let words = if self.kind == ErrorKind::Other && self.code != 0 { os::error_text(self.code) } else { String::new() };
+        out.push_str(if words.is_empty() { self.kind.describe() } else { words.as_str() });
         if self.kind == ErrorKind::Other && self.code != 0 {
             out.push_str(" (error ");
             fmt_into(&self.code, out);

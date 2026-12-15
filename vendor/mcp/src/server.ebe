@@ -14,19 +14,19 @@ use core::time::{Duration, Instant};
 pub const PROTOCOL_VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// How long a call waits for [Mcp::drain] by default, in seconds: a tool that waits for
-/// frames or for a picture to be taken needs a while.
+/// frames or for a screenshot to be taken needs a while.
 pub const DEFAULT_CALL_TIMEOUT: f64 = 60.0;
 
 /// The path the server answers on.
 pub const ENDPOINT: str = "/mcp";
 
-/// One piece of what a tool gives back.
+/// One piece of a tool's result.
 pub enum Content {
     /// Text.
     Text(String),
     /// A value, given to the client as indented JSON text.
     Json(Json),
-    /// A PNG picture's bytes.
+    /// A PNG image's bytes.
     Image(Vec<u8>),
 }
 
@@ -36,7 +36,7 @@ impl Content {
         Content::Text(String::from(text))
     }
 
-    /// The JSON of a `#[reflect]` value; text saying why when it cannot be written.
+    /// The JSON of a `#[reflect]` value, or the reason as text when it cannot be written.
     pub fn value<T>(value: &T) -> Content {
         match Json::from_value(value) {
             Ok(json) => Content::Json(json),
@@ -57,7 +57,7 @@ impl Content {
 pub struct Tool {
     /// The name agents call it by.
     pub name: String,
-    /// What it does, for the agent.
+    /// The description of the tool, which the agent reads to decide when to call it.
     pub description: String,
     /// The JSON Schema of its arguments.
     pub schema: Json,
@@ -170,7 +170,7 @@ impl Call {
 }
 
 /// Where the result of a call answered later goes ([Handler::Later]): a program keeps it
-/// until the result is ready (frames have passed, a picture is saved) and sends it then.
+/// until the result is ready (frames have passed, a screenshot is saved) and sends it then.
 pub struct Reply {
     sender: Sender<Answer>,
 }
@@ -187,7 +187,7 @@ pub enum Handler<C> {
     /// Answers at once. It is handed the call, with the tool's name, so one function can
     /// serve several tools.
     Now(fn(&mut C, &Call) -> Result<Vec<Content>, String>),
-    /// Answers later through the [Reply]; gives back a note for the agent log, or an error
+    /// Answers later through the [Reply]. Returns a note for the agent log, or an error
     /// (the reply is then answered with it).
     Later(fn(&mut C, &Call, Reply) -> Result<String, String>),
 }
@@ -198,7 +198,7 @@ pub struct Resource {
     pub uri: String,
     /// A short name for it.
     pub name: String,
-    /// What it holds.
+    /// A description of the resource's contents.
     pub description: String,
     /// The MIME type of its text: `text/plain`, `text/markdown`.
     pub mime_type: String,
@@ -240,7 +240,7 @@ pub struct LogEntry {
     pub millis: u64,
 }
 
-/// What the server thread asks the program's thread.
+/// A request from the server thread to the program's thread.
 enum Ask {
     Call(Call),
     List,
@@ -258,7 +258,7 @@ struct Pending {
     reply: Sender<Answer>,
 }
 
-/// What the server thread knows without asking the program's thread.
+/// The data that the server thread can use without a request to the program's thread.
 struct Catalog {
     name: String,
     version: String,
@@ -271,7 +271,7 @@ struct Catalog {
     rng: Rng,
 }
 
-/// What the server thread holds.
+/// The state of the server thread.
 struct Shared {
     catalog: Arc<Mutex<Catalog>>,
     sender: Arc<Mutex<Sender<Pending>>>,
@@ -290,9 +290,9 @@ struct Serving {
     url: String,
 }
 
-/// What a program offers over MCP, and the server that offers it: tools and resources run
-/// on the program's state `C` when it calls [Mcp::drain], once a frame, so an agent sees and
-/// changes what the program shows.
+/// An MCP server inside a program, with the tools and resources that the program offers. They run
+/// on the program's state `C` when the program calls [Mcp::drain], once per frame. An agent can
+/// therefore read and change the state of the running program.
 ///
 /// ```ebe no_run
 /// # struct Arena { units: u32 }
@@ -350,7 +350,7 @@ impl<C> Mcp<C> {
         Mcp { catalog: Arc::new(Mutex::new(catalog)), handlers: Vec::new(), resources: Vec::new(), sender, receiver, log: Vec::new(), log_tool: false, started: Instant::now(), serving: None }
     }
 
-    /// Sets the version the server says it is.
+    /// Sets the version the server reports.
     pub fn set_version(&mut self, version: str) {
         self.catalog.lock().version = String::from(version);
     }
@@ -410,9 +410,11 @@ impl<C> Mcp<C> {
         self.catalog.lock().timeout = seconds.max(0.01);
     }
 
-    /// Serves MCP at `http://host:port/mcp` from a thread of its own, and gives that URL;
-    /// port 0 takes a free port. Only a loopback address is served: the tools change the
-    /// program and nothing checks who calls them ([Mcp::serve_anywhere] for others).
+    /// Starts an MCP server at `http://host:port/mcp` on a separate thread and returns the URL.
+    /// Port 0 selects a free port.
+    ///
+    /// Fails when `host` is not a loopback address. The tools can change the program, and nothing
+    /// authenticates the callers. Use [Mcp::serve_anywhere] for other addresses.
     pub fn serve(&mut self, host: str, port: u16) -> Result<String, String> {
         if host != "127.0.0.1" && host != "localhost" && host != "::1" {
             return Err(format("refusing to serve MCP on {} (only loopback addresses)", host));
@@ -611,7 +613,7 @@ impl<C> Mcp<C> {
     }
 }
 
-/// Accepts connections until stopped, each answered on a thread of its own.
+/// Accepts connections until the server is stopped and answers each one on a separate thread.
 fn accept_loop(listener: TcpListener, shared: Shared, stop: Arc<Atomic<bool>>) {
     loop {
         let stream = match listener.accept() {

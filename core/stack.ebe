@@ -4,25 +4,25 @@
 // every allocation of a debug build. Names for the addresses come later, and only for the
 // stacks that are shown.
 
-/// The return addresses of the calls that led to the caller of `capture_stack`, innermost
-/// first: the first is in the function that called `capture_stack`. `skip` leaves out that
-/// many of the innermost ones, as a helper that captures for its own caller does. Writes at
-/// most `out.len()` and says how many it wrote.
+/// Writes the return addresses on the calling thread's stack to `out`, innermost first, and returns
+/// how many it wrote, at most `out.len()`. The first address is in the function that called
+/// `capture_stack`. `skip` is the number of innermost addresses to leave out, for a helper function
+/// that captures the stack on behalf of its caller.
 ///
-/// The walk stops at the first frame that does not look like one: below the one before it,
-/// outside the thread's stack, or not aligned. Code compiled without frame pointers ends it
-/// early. Nothing is captured on Windows or in the browser yet.
+/// The walk follows the frame pointers. It stops at the first invalid frame: one that is below the
+/// previous frame, outside the thread's stack, or not aligned. Code compiled without frame pointers
+/// therefore ends it early. On Windows and in the browser nothing is captured yet.
 ///
-/// An optimised build inlines functions into their callers and turns some calls into jumps,
-/// so their frames are missing from what it captures.
+/// An optimized build inlines functions into their callers and turns some calls into jumps, so
+/// their frames are missing from the result.
 #[cfg(family = "unix", not(arch = "wasm32"))]
 #[inline(never)]
 pub fn capture_stack(out: [mut usize], skip: usize) -> usize {
     capture_stack_from(frame_address() as usize, out, skip)
 }
 
-/// The return addresses of the calls that led to the frame at `frame`, as [capture_stack]
-/// gives them for its caller's: for a frame the system saved, as a signal handler gets it.
+/// Writes the return addresses of the calls that led to the frame at `frame`, like [capture_stack].
+/// A signal handler uses it with the frame that the system saved.
 #[cfg(family = "unix", not(arch = "wasm32"))]
 fn capture_stack_from(frame: usize, out: [mut usize], skip: usize) -> usize {
     let mut frame = frame;
@@ -59,21 +59,21 @@ fn capture_stack_from(frame: usize, out: [mut usize], skip: usize) -> usize {
     count
 }
 
-/// The return addresses of the calls that led to the caller of `capture_stack`, innermost
-/// first. Nothing is captured on Windows or in the browser yet: this writes none and says 0.
+/// Writes nothing and returns 0, because stacks are not captured on Windows or in the browser yet.
+/// On other systems it writes the return addresses on the calling thread's stack to `out`.
 #[cfg(any(os = "windows", arch = "wasm32"))]
 pub fn capture_stack(out: [mut usize], skip: usize) -> usize {
     0
 }
 
-/// Not known on Windows and in the browser yet.
+/// Returns 0, because the top of the stack is not known on Windows and in the browser yet.
 #[cfg(any(os = "windows", arch = "wasm32"))]
 fn stack_top() -> usize {
     0
 }
 
-/// The part of the calling thread's stack a frame at `frame` can be in: from the frame to
-/// the top of the stack. Empty where the top is not known.
+/// Returns the part of the calling thread's stack that a frame at `frame` can be in: from the frame
+/// to the top of the stack. The part is empty when the top is not known.
 #[cfg(family = "unix", not(arch = "wasm32"))]
 fn stack_bounds(frame: usize) -> (usize, usize) {
     let top = stack_top();
@@ -83,9 +83,9 @@ fn stack_bounds(frame: usize) -> (usize, usize) {
     (frame, top)
 }
 
-/// The key under which each thread keeps the top of its stack once it has looked it up. A
-/// key rather than a `#[thread_local]` static, which would allocate, and the allocator
-/// captures stacks: the address is kept as the key's value itself.
+/// The key under which each thread stores the top of its stack after looking it up. The value of
+/// the key is the address itself. A `#[thread_local]` static would allocate, and the allocator
+/// captures stacks.
 #[cfg(family = "unix", not(arch = "wasm32"))]
 static STACK_TOP_KEY: usize = new_stack_top_key();
 
@@ -98,7 +98,7 @@ fn new_stack_top_key() -> usize {
     key
 }
 
-/// Nothing to give back when a thread ends: the value is an address, not memory.
+/// Nothing to free when a thread ends: the value is an address, not memory.
 #[cfg(family = "unix", not(arch = "wasm32"))]
 fn forget_stack_top(top: *u8) {}
 

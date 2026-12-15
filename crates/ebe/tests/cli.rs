@@ -131,6 +131,117 @@ fn new_run_check_fmt_and_daemon_lifecycle() {
     assert_eq!(stdout(&p.ebe(&["run"])), "1\n");
 }
 
+/// `ebe fmt` reaches in one run what a second run leaves alone, in a project and for files
+/// outside one: blocks on one line inside each other used to open one level a run, so that
+/// `ebe fmt --check` failed right after `ebe fmt`.
+#[test]
+fn fmt_is_done_after_one_run() {
+    let p = Project::new("fmt-once");
+    let nested = "fn main() {\n    for i in 0..3 { if i == 1 { continue; } }\n}\n";
+    let opened = "fn main() {\n    for i in 0..3 {\n        if i == 1 {\n            continue;\n        }\n    }\n}\n";
+    p.write("src/main.ebe", nested);
+    assert!(stdout(&p.ebe(&["fmt"])).replace('\\', "/").contains("formatted src/main.ebe"));
+    assert_eq!(std::fs::read_to_string(p.root.join("src/main.ebe")).unwrap(), opened);
+    let out = p.ebe(&["fmt", "--check"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+
+    // a file of no project, which is formatted without the daemon
+    let alone = std::env::temp_dir().join(format!("ebe-cli-{}-fmt-alone", std::process::id()));
+    let _ = std::fs::remove_dir_all(&alone);
+    std::fs::create_dir_all(&alone).unwrap();
+    std::fs::write(alone.join("loose.ebe"), nested).unwrap();
+    let fmt = |args: &[&str]| Command::new(EBE).arg("fmt").args(args).current_dir(&alone).output().unwrap();
+    assert_eq!(stdout(&fmt(&["loose.ebe"])), "formatted loose.ebe\n");
+    assert_eq!(std::fs::read_to_string(alone.join("loose.ebe")).unwrap(), opened);
+    assert!(fmt(&["--check", "loose.ebe"]).status.success());
+    let _ = std::fs::remove_dir_all(&alone);
+}
+
+/// `--lto` and `--target-cpu` do nothing in a Cranelift build, and say so: the build used
+/// to succeed as if they had been taken.
+#[test]
+fn flags_of_the_llvm_backend_are_refused_without_it() {
+    let p = Project::new("llvm-flags");
+    for (args, flag) in [
+        (&["build", "--lto"][..], "--lto"),
+        (&["build", "--release", "--target-cpu", "generic"][..], "--target-cpu"),
+        (&["run", "--target-cpu", "native"][..], "--target-cpu"),
+        (&["test", "--lto"][..], "--lto"),
+    ] {
+        let out = p.ebe(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        let expected = format!("error: `{flag}` is for the LLVM backend, and this build is made with Cranelift: add `--backend llvm`");
+        assert!(stderr(&out).contains(&expected), "{args:?}: {}", stderr(&out));
+    }
+    assert!(!p.root.join(".ebe/build").exists(), "nothing was built");
+    // a profile's `cpu` and `lto` are for its LLVM builds, and a Cranelift build of it is made
+    p.write("ebe.toml", "[package]\nname = \"llvm-flags\"\n\n[profile.release]\ncpu = \"native\"\nlto = true\n");
+    let out = p.ebe(&["build", "--release"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// `ebe fmt` with `args`, given `input` on standard input.
+fn fmt_stdin(p: &Project, args: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(EBE)
+        .arg("fmt")
+        .args(args)
+        .current_dir(&p.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// `--check` holds for standard input as for a file: text that is not formatted fails and
+/// is not written out. It used to be printed formatted, with success.
+#[test]
+fn fmt_checks_standard_input() {
+    let p = Project::new("fmt-stdin");
+    let out = fmt_stdin(&p, &["--stdin"], b"fn  main( ){}\n");
+    assert_eq!((stdout(&out).as_str(), out.status.code()), ("fn main() {}\n", Some(0)));
+    let out = fmt_stdin(&p, &["--stdin", "--check"], b"fn  main( ){}\n");
+    assert_eq!((stdout(&out).as_str(), out.status.code()), ("would reformat <stdin>\n", Some(1)), "{}", stderr(&out));
+    let out = fmt_stdin(&p, &["--check", "-"], b"fn  main( ){}\n");
+    assert_eq!(out.status.code(), Some(1));
+    let out = fmt_stdin(&p, &["--stdin", "--check"], b"fn main() {}\n");
+    assert_eq!((stdout(&out).as_str(), out.status.code()), ("", Some(0)), "{}", stderr(&out));
+    // what does not parse fails either way, with the line
+    let out = fmt_stdin(&p, &["--stdin", "--check"], b"fn main( {\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).starts_with("<stdin>:1: error:"), "{}", stderr(&out));
+}
+
+/// A file that starts with a byte order mark, as some editors on Windows write it, is read
+/// as if the mark were not there. The build used to fail with "expected an item" at a first
+/// line that looked right, the mark being invisible.
+#[test]
+fn a_byte_order_mark_is_no_part_of_the_source() {
+    let p = Project::new("bom");
+    let bom = "\u{feff}fn main() {\r\n    println(\"bom\");\r\n}\r\n";
+    p.write("src/main.ebe", bom);
+    let out = p.ebe(&["run"]);
+    assert_eq!(stdout(&out), "bom\n", "{}", stderr(&out));
+    let out = p.ebe(&["check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // an error on the first line is where an editor shows it, the mark not counted
+    p.write("src/main.ebe", "\u{feff}fn main() { let x: i32 = true; }\n");
+    let err = stderr(&p.ebe(&["check"]));
+    assert!(err.replace('\\', "/").contains("--> src/main.ebe:1:26"), "{err}");
+
+    // the formatter takes such a file, and writes it without the mark
+    p.write("src/main.ebe", bom);
+    let out = p.ebe(&["fmt", "--check"]);
+    assert_eq!(out.status.code(), Some(1), "{}{}", stdout(&out), stderr(&out));
+    assert!(p.ebe(&["fmt"]).status.success());
+    assert_eq!(std::fs::read_to_string(p.root.join("src/main.ebe")).unwrap(), bom.trim_start_matches('\u{feff}'));
+    assert!(p.ebe(&["fmt", "--check"]).status.success());
+    let out = fmt_stdin(&p, &["--stdin"], "\u{feff}fn main(){}\n".as_bytes());
+    assert_eq!((stdout(&out).as_str(), out.status.code()), ("fn main() {}\n", Some(0)), "{}", stderr(&out));
+}
+
 #[test]
 fn selects_backend_and_profile_per_daemon_request() {
     let p = Project::new("backends");
@@ -193,11 +304,28 @@ fn test_coverage_reports_the_lines_the_tests_ran() {
     let text = stdout(&out);
     // `-1` and `main` never run; the test file is not counted
     assert!(text.contains("src/main.ebe"), "{text}");
-    assert!(text.contains("3, 9-10"), "{text}");
+    assert!(text.contains("  3, 10\n"), "{text}");
     assert!(!text.contains("main_test.ebe"), "{text}");
     assert!(text.contains("wrote .ebe/coverage/lcov.info"), "{text}");
     let lcov = std::fs::read_to_string(p.root.join(".ebe/coverage/lcov.info")).unwrap();
     assert!(lcov.contains("DA:3,0\n") && lcov.contains("DA:5,1\n") && lcov.contains("FNDA:1,sign\n"), "{lcov}");
+
+    // the lines are those with code of their own: every statement and tail expression,
+    // and no line that only closes a block or starts a function
+    p.write(
+        "src/main.ebe",
+        "pub fn add(a: i32, b: i32) -> i32 {\n    if a > 1000 {\n        return a - b;\n    }\n    a + b\n}\n\n\
+         pub fn never_called(x: i32) -> i32 {\n    let y = x * 2;\n    y + 1\n}\n\n\
+         pub fn branchy(x: i32) -> str {\n    if x > 0 {\n        \"pos\"\n    } else if x < 0 {\n        \"neg\"\n    } else {\n        \"zero\"\n    }\n}\n\n\
+         fn main() {}\n",
+    );
+    p.write("src/main_test.ebe", "#[test]\nfn runs() {\n    assert_eq(add(1, 2), 3);\n    assert_eq(branchy(1), \"pos\");\n}\n");
+    let out = p.ebe(&["test", "--coverage"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let lcov = std::fs::read_to_string(p.root.join(".ebe/coverage/lcov.info")).unwrap();
+    let lines: Vec<&str> = lcov.lines().filter_map(|line| line.strip_prefix("DA:")).collect();
+    // (`main` is all on line 23, body included)
+    assert_eq!(lines, ["2,1", "3,0", "5,1", "9,0", "10,0", "14,1", "15,1", "16,0", "17,0", "19,0", "23,0"], "{lcov}");
 
     // a run without it builds apart and writes no table
     let plain = p.ebe(&["test"]);
@@ -319,7 +447,7 @@ fn dependencies_and_native_code() {
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(err.contains("error: dependency `fast`: directory `deps/slow` does not exist"), "{err}");
-    assert!(err.contains("--> ebe.toml:1:1"), "{err}");
+    assert!(err.contains("--> ebe.toml:5:1"), "{err}");
     p.write("ebe.toml", manifest);
     assert!(p.ebe(&["check"]).status.success());
 
@@ -686,9 +814,9 @@ fn language_server_session() {
     let hover = lsp.request("textDocument/hover", at(8, 19));
     assert_eq!(hover["contents"]["value"], "```ebe\nfn dist(p: &Point) -> i32\n```");
     let hover = lsp.request("textDocument/hover", at(8, 25));
-    assert_eq!(hover["contents"]["value"], "```ebe\nlet p: Point\n```");
+    assert_eq!(hover["contents"]["value"], "```ebe\nlet p: Point  // size 8, align 4\n```");
     let hover = lsp.request("textDocument/hover", at(3, 6));
-    assert_eq!(hover["contents"]["value"], "```ebe\nx: i32\n```");
+    assert_eq!(hover["contents"]["value"], "```ebe\nx: i32  // offset 0, size 4, align 4\n```");
 
     let def = lsp.request("textDocument/definition", at(8, 19));
     assert_eq!(def["uri"], uri);
@@ -737,6 +865,37 @@ fn language_server_session() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success());
+}
+
+/// What only shows when a generic function meets its types is found by `ebe check`, with
+/// the call that asks for it, and by a build, which says the same.
+#[test]
+fn check_finds_what_cannot_be_instantiated() {
+    let p = Project::new("instances");
+    p.write(
+        "src/main.ebe",
+        "struct Handle { fd: i32 }\nimpl Drop for Handle { fn drop(&mut self) {} }\n\n\
+         fn dup<T>(t: &T) -> T { t.clone() }\nfn dup_twice<T>(t: &T) -> (T, T) { (dup(t), dup(t)) }\n\n\
+         fn main() {\n    let h = Handle { fd: 3 };\n    let pair = dup_twice(&h);\n    println(\"{}\", pair.0.fd);\n}\n",
+    );
+    for command in ["check", "build"] {
+        let out = p.ebe(&[command]);
+        assert_eq!(out.status.code(), Some(1), "{command}");
+        let err = stderr(&out).replace('\\', "/");
+        assert!(err.contains("error: cannot clone a value of type `Handle`: `Handle` has a destructor and no `impl Clone`\n"), "{err}");
+        assert!(err.contains("  `dup_twice<Handle>` needs `dup<Handle>` at src/main.ebe:5\n"), "{err}");
+        assert!(err.contains("--> src/main.ebe:9:16"), "{err}");
+        assert!(err.contains("error: build failed with 1 error"), "{err}");
+    }
+    let out = p.ebe(&["check", "--format", "json"]);
+    let lines: Vec<Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0]["file"], "src/main.ebe");
+    assert_eq!(lines[0]["span"]["line"].as_u64(), Some(9));
+    assert_eq!(lines[1]["errors"], 1);
+    p.write("src/main.ebe", "fn dup<T>(t: &T) -> T { t.clone() }\n\nfn main() {\n    println(\"{}\", dup(&1));\n}\n");
+    assert!(p.ebe(&["check"]).status.success());
+    assert_eq!(stdout(&p.ebe(&["run"])), "1\n");
+    let _ = p.ebe(&["daemon", "stop"]);
 }
 
 #[test]

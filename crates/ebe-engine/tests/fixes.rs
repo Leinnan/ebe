@@ -132,3 +132,98 @@ fn main() {
     assert!(fixes.iter().all(|f| !f.title.contains("Local")), "{fixes:#?}");
 }
 
+
+#[test]
+fn the_fields_of_a_struct_are_reordered() {
+    let source = "/// One of many.
+struct Particle {
+    /// Whether it still moves.
+    alive: bool,
+    pos: [f64; 3], // in metres
+    id: u32,
+    kind: u8,
+    mass: f64,
+}
+
+fn main() {
+    let p = Particle { alive: true, pos: [0.0, 0.0, 0.0], id: 1, kind: 2, mass: 1.5 };
+    println(\"{} {}\", p.mass, p.alive);
+}
+";
+    let ws = Workspace::single(source);
+    {
+        let engine = ws.engine();
+        let fixes = fixes_for(&engine, &ws.path("src/main.ebe"), "struct `Particle` takes 48 bytes");
+        assert_eq!(fixes.len(), 1, "{fixes:#?}");
+        // a struct prints and compares its fields in their order: never taken without asking
+        assert!(!fixes[0].preferred && !fixes[0].refactor && fixes[0].diagnostic.is_some(), "{fixes:#?}");
+    }
+    let after = fixed(&ws, "src/main.ebe", "struct `Particle` takes 48 bytes", "Reorder fields to save 8 bytes (48 → 40)");
+    assert_eq!(
+        after,
+        "/// One of many.
+struct Particle {
+    pos: [f64; 3], // in metres
+    mass: f64,
+    id: u32,
+    /// Whether it still moves.
+    alive: bool,
+    kind: u8,
+}
+
+fn main() {
+    let p = Particle { alive: true, pos: [0.0, 0.0, 0.0], id: 1, kind: 2, mass: 1.5 };
+    println(\"{} {}\", p.mass, p.alive);
+}
+"
+    );
+    assert!(gone(&ws, "Particle"));
+    let out = common::run_workspace(&ws);
+    assert_eq!((out.stdout.as_str(), out.code), ("1.5 true\n", 0), "{}", out.stderr);
+    // nothing more to save: nothing is offered
+    let engine = ws.engine();
+    let name = after.find("Particle").unwrap() as u32;
+    assert_eq!(engine.code_actions(&ws.path("src/main.ebe"), (name, name)), []);
+}
+
+#[test]
+fn reordering_is_offered_without_a_warning_and_only_where_the_order_is_free() {
+    let source = "// 8 of 88 bytes: no warning
+struct Mild { a: u32, b: [u64; 9], c: u32 }
+
+#[keep_order]
+struct Header { version: u8, length: u64, kind: u8 }
+
+#[reflect]
+struct Options { verbose: bool, count: u64, quiet: bool }
+
+struct Pair<A, B> { first: A, second: B, third: A }
+
+struct Packed { a: u64, b: u8 }
+
+enum Event { Key(u8, u64, u8), Quit }
+
+fn main() {}
+";
+    let ws = Workspace::single(source);
+    let engine = ws.engine();
+    let path = ws.path("src/main.ebe");
+    assert!(engine.diagnostics(View::Editor).get(&path).is_none_or(|d| d.is_empty()));
+    let at = |name: &str| {
+        let offset = source.find(name).unwrap() as u32 + 1;
+        engine.code_actions(&path, (offset, offset))
+    };
+    let fixes = at("Mild");
+    assert_eq!(fixes.len(), 1, "{fixes:#?}");
+    assert_eq!(fixes[0].title, "Reorder fields to save 8 bytes (88 → 80)");
+    assert!(fixes[0].refactor && fixes[0].diagnostic.is_none() && !fixes[0].preferred);
+    assert_eq!(
+        apply(source, &fixes[0], &path).lines().nth(1),
+        Some("struct Mild { b: [u64; 9], a: u32, c: u32 }")
+    );
+    // on a field, and not on the name of the struct
+    assert_eq!(at("a: u32"), []);
+    for fixed in ["Header", "Options", "Pair", "Packed", "Event", "Key"] {
+        assert_eq!(at(fixed), [], "{fixed}");
+    }
+}

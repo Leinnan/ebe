@@ -1,6 +1,21 @@
 //! The engine's GPU layer: textures, buffers, shaders, bind groups, pipelines and passes,
-//! shaped like WebGPU and drawn with it (the `wgpu` package: wgpu on the desktop, the
-//! browser's WebGPU in a page).
+//! with an API shaped like WebGPU.
+//!
+//! It draws through the `wgpu` library: wgpu 29 (through wgpu-native) on the desktop and on
+//! phones, and the browser's own WebGPU in a web page. This is the only package of the
+//! engine that uses `wgpu` directly. Every other package draws through this one.
+//!
+//! Start with these items:
+//!
+//! - [Gpu]: the device and its queue. [ebegine::app::App::gpu] returns the window's device,
+//!   and [Gpu::headless] creates one without a window.
+//! - [Gpu::texture] and [TextureDesc]: textures and render targets. [Gpu::buffer] creates
+//!   vertex, index, uniform and storage buffers.
+//! - [Gpu::shader] and [Gpu::pipeline]: compile WGSL and build a render pipeline from a
+//!   [PipelineDesc].
+//! - [Encoder]: records render passes ([Encoder::render_pass]) and compute passes, and
+//!   [Gpu::submit] sends them to the GPU.
+//! - [Caps]: the features and the [Tier] of the device.
 //!
 //! ```ebe no_run
 //! # use core::math3d::Vec4;
@@ -21,42 +36,44 @@
 //!
 //! # The portable profile
 //!
-//! This is the one package of the engine that names `wgpu`, and everything above it draws
-//! through what is here. The API keeps to what OpenGL ES 3.0 (WebGL 2) can also do, so that
-//! a second backend can stand behind it later without the engine or a game changing:
+//! The API keeps to what OpenGL ES 3.0 (WebGL 2) can also do, so that a second backend can
+//! implement it later without changes to the engine or to games. The profile has these
+//! limits:
 //!
-//! - a pipeline has at most 4 bind groups and 4 colour targets;
-//! - a stage reads at most 16 textures and 12 uniform buffers, and a uniform buffer is at
-//!   most 16 KB;
-//! - a texture is always bound together with its sampler ([LayoutEntry::Texture]);
-//! - indexed draws have no base vertex;
-//! - formats are those of [Format].
+//! - A pipeline has at most four bind groups and four color targets.
+//! - A shader stage reads at most 16 textures and 12 uniform buffers. A uniform buffer is
+//!   at most 16 KiB.
+//! - A texture is always bound together with its sampler ([LayoutEntry::Texture]).
+//! - Indexed draws have no base vertex.
+//! - Texture formats are those of [Format].
 //!
-//! What WebGPU has beyond that is said by [Caps], and nothing the engine needs depends on
-//! it. [Gpu::raw_device] and the other `raw` functions give the wgpu objects themselves:
-//! code that uses them runs on WebGPU only.
+//! [Caps] reports what the device supports beyond the profile, and nothing that the engine
+//! requires depends on it. [Gpu::raw_device] and the other `raw` functions return the wgpu
+//! objects. Code that uses them runs on WebGPU only.
 //!
 //! # Tiers
 //!
-//! What is beyond the profile comes in steps, and [Caps::tier] says which this device is on:
+//! Features beyond the profile come in tiers, and [Caps::tier] returns the device's tier:
 //!
 //! - [Tier::Baseline] is the portable profile alone.
 //! - [Tier::High] is all of WebGPU: compute shaders ([Gpu::compute_pipeline],
-//!   [Encoder::compute_pass]), storage buffers and textures, textures a shader reads without
-//!   a sampler, draws whose numbers the GPU reads from a buffer ([RenderPass::draw_indirect])
-//!   and indexed draws with a base vertex. Every desktop GPU and every browser with WebGPU
-//!   is on it.
-//! - [Tier::Ultra] adds what only the desktop's wgpu has.
+//!   [Encoder::compute_pass]), storage buffers and storage textures, textures that a shader
+//!   reads without a sampler, indirect draws whose parameters the GPU reads from a buffer
+//!   ([RenderPass::draw_indirect]), and indexed draws with a base vertex. Every desktop GPU
+//!   and every browser with WebGPU is on this tier.
+//! - [Tier::Ultra] adds features that only wgpu on the desktop has.
 //!
-//! An engine path made for a tier has another way below it, and a game can hold a device
-//! down to try that way: [GpuDesc::max_tier], or the environment variable `EBEGINE_TIER`
-//! (`baseline`, `high` or `ultra`), which narrows whatever the program asked for.
+//! Each engine feature made for a tier has a fallback on the tier below. A game can limit a
+//! device to a lower tier to test the fallbacks, with [GpuDesc::max_tier] or the
+//! environment variable `EBEGINE_TIER` (`baseline`, `high` or `ultra`). The variable lowers
+//! whatever tier the program asked for.
 //!
-//! # Colour
+//! # Color
 //!
-//! Colours given to this package are linear light with alpha ([linear] makes one from an
-//! sRGB [gfx_core::Color]). Colour images are [Format::Rgba8Srgb] textures, which sampling
-//! decodes; a window made with `srgb` encodes what a pass writes to it.
+//! Colors passed to this package are in linear color space, with alpha. [linear] converts
+//! an sRGB [gfx_core::Color]. Color images are [Format::Rgba8Srgb] textures, which the GPU
+//! decodes when it samples them. A window created with `srgb` encodes the colors that a
+//! render pass writes to it.
 
 use core::Cell;
 use core::env;
@@ -67,20 +84,21 @@ use sdl3::Window;
 use wgpu;
 use wgpu_sdl3;
 
-/// What the GPU could not do.
+/// An error from the GPU layer.
 pub enum Error {
-    /// There is no graphics adapter or it gave no device. In a browser: no WebGPU.
+    /// There is no graphics adapter, or the adapter could not create a device. In a browser:
+    /// WebGPU is not available.
     Unavailable(String),
-    /// A shader's WGSL does not compile. The message is the compiler's.
+    /// A shader's WGSL does not compile. The text is the compiler's message.
     Shader(String),
-    /// A pipeline does not fit its shader, its layouts or its targets.
+    /// A pipeline does not match its shader, its layouts or its targets.
     Pipeline(String),
     /// A texture could not be read back.
     Read(String),
 }
 
 impl Error {
-    /// What went wrong, in the words of the GPU library.
+    /// Returns the error's message from the GPU library.
     pub fn message(&self) -> str {
         match self {
             Error::Unavailable(text) => text.as_str(),
@@ -91,14 +109,15 @@ impl Error {
     }
 }
 
-/// How much of what is beyond the portable profile a device has: see the package's notes.
+/// The feature level of a device beyond the portable profile. The package overview describes the
+/// tiers.
 #[copy]
 pub enum Tier {
-    /// The portable profile alone.
+    /// Only the portable profile.
     Baseline,
-    /// All of WebGPU: compute, storage buffers and textures, indirect draws.
+    /// All of WebGPU: compute shaders, storage buffers and textures, and indirect draws.
     High,
-    /// What only the desktop's wgpu has, on top of [Tier::High].
+    /// The features of [Tier::High] and those that only wgpu on the desktop has.
     Ultra,
 }
 
@@ -111,17 +130,17 @@ impl Tier {
         }
     }
 
-    /// Whether it has all that `other` has.
+    /// Returns whether this tier is equal to or higher than `other`.
     pub fn at_least(self, other: Tier) -> bool {
         self.rank() >= other.rank()
     }
 
-    /// The lower of the two.
+    /// Returns the lower of the two tiers.
     pub fn at_most(self, other: Tier) -> Tier {
         if self.rank() <= other.rank() { self } else { other }
     }
 
-    /// `baseline`, `high` or `ultra`.
+    /// Returns the tier's name: `baseline`, `high` or `ultra`.
     pub fn name(self) -> str {
         match self {
             Tier::Baseline => "baseline",
@@ -130,7 +149,7 @@ impl Tier {
         }
     }
 
-    /// The tier of a name, as [Tier::name] gives it.
+    /// Returns the tier with the name `name`, in the form that [Tier::name] returns, or `None`.
     pub fn named(name: str) -> Option<Tier> {
         if name == "baseline" {
             Some(Tier::Baseline)
@@ -157,28 +176,28 @@ pub enum GpuBackend {
     Metal,
     /// Direct3D 12 backend (Windows).
     Direct3D12,
-    /// OpenGL / OpenGL ES 3 compatibility backend (desktop & Android fallback).
+    /// OpenGL or OpenGL ES 3 compatibility backend (a fallback on the desktop and on Android).
     OpenGL,
 }
 
-/// What [Gpu::headless_with] and [Gpu::for_window_with] make.
+/// The options for creating a device with [Gpu::headless_with] or [Gpu::for_window_with].
 #[copy]
 pub struct GpuDesc {
-    /// The highest tier the device is used at, whatever the GPU has: [Tier::Baseline] makes
-    /// a device that says it has no compute and no storage, which is how the paths for
-    /// plainer GPUs are run on this one.
+    /// The highest tier that the device uses, even if the GPU supports a higher one.
+    /// [Tier::Baseline] creates a device that reports no compute shaders and no storage buffers.
+    /// Use it to test the fallbacks for less capable GPUs.
     pub max_tier: Tier,
     /// Preferred GPU backend ([GpuBackend::Auto] by default).
     pub backend: GpuBackend,
 }
 
 impl GpuDesc {
-    /// The best the GPU has.
+    /// Creates options that use the highest tier the GPU supports.
     pub fn new() -> GpuDesc {
         GpuDesc { max_tier: Tier::Ultra, backend: GpuBackend::Auto }
     }
 
-    /// At most this tier.
+    /// Creates options that limit the device to the tier `tier`.
     pub fn at_most(tier: Tier) -> GpuDesc {
         GpuDesc { max_tier: tier, backend: GpuBackend::Auto }
     }
@@ -189,73 +208,77 @@ impl GpuDesc {
     }
 }
 
-/// What this GPU has beyond the portable profile. A game or an engine path that uses one of
-/// these has another way for when it is false.
+/// The features and limits of a GPU beyond the portable profile. Code that uses one of these
+/// features needs a fallback for GPUs where it is `false`.
 #[copy]
 pub struct Caps {
-    /// The step it is on: what `compute` to `cube_arrays` below say, in a word.
+    /// The device's tier, which summarizes the fields from `compute` to `cube_arrays`.
     pub tier: Tier,
-    /// Compute shaders.
+    /// Whether compute shaders are supported.
     pub compute: bool,
-    /// Storage buffers in shaders.
+    /// Whether shaders can use storage buffers.
     pub storage_buffers: bool,
-    /// Textures that compute shaders write texel by texel.
+    /// Whether compute shaders can write single texels of textures.
     pub storage_textures: bool,
-    /// Draws whose numbers are read from a buffer, and indexed draws with a base vertex.
+    /// Whether draws can read their arguments from a buffer, and indexed draws can have a base
+    /// vertex.
     pub indirect: bool,
-    /// Indirect draws that start at an instance other than the first (`first_instance` read
-    /// from the buffer, not taken as 0).
+    /// Whether indirect draws can start at an instance other than the first. Otherwise
+    /// `first_instance` in the buffer is treated as 0.
     pub indirect_first_instance: bool,
-    /// Arrays of cubes ([TextureKind::CubeArray]).
+    /// Whether arrays of cube textures are supported ([TextureKind::CubeArray]).
     pub cube_arrays: bool,
-    /// Timestamp queries, for timing passes on the GPU.
+    /// Whether timestamp queries are supported, which measure the time of passes on the GPU.
     pub timestamps: bool,
-    /// Linear filtering of 32-bit float textures.
+    /// Whether 32-bit float textures support linear filtering.
     pub float32_filterable: bool,
-    /// Drawing to [Format::Rg11b10Float].
+    /// Whether render passes can draw to [Format::Rg11b10Float].
     pub rg11b10_renderable: bool,
-    /// The BC formats of compressed textures.
+    /// Whether the BC compressed texture formats are supported.
     pub bc: bool,
-    /// The ETC2 formats of compressed textures.
+    /// Whether the ETC2 compressed texture formats are supported.
     pub etc2: bool,
-    /// The ASTC formats of compressed textures.
+    /// Whether the ASTC compressed texture formats are supported.
     pub astc: bool,
-    /// Binding arrays of textures that shaders index by a number each draw gives
-    /// (`binding_array<texture_2d<f32>>`, [LayoutEntry::TextureArray]): bindless materials.
-    /// The desktop only; with it the tier is [Tier::Ultra].
+    /// Whether shaders can index arrays of textures with a value that differs per draw
+    /// (`binding_array<texture_2d<f32>>`, [LayoutEntry::TextureArray]), as bindless materials do.
+    /// Only desktop GPUs support it, and a device that has it is on [Tier::Ultra].
     pub binding_arrays: bool,
-    /// How many textures the binding arrays a shader stage reads may hold together.
+    /// The maximum total number of textures in the binding arrays of one shader stage.
     pub max_binding_array: u32,
-    /// How many samplers the binding arrays of samplers a shader stage reads may hold
-    /// together ([LayoutEntry::SamplerArray]).
+    /// The maximum total number of samplers in the binding arrays of one shader stage
+    /// ([LayoutEntry::SamplerArray]).
     pub max_sampler_array: u32,
-    /// Many indexed indirect draws in one call ([RenderPass::multi_draw_indexed_indirect]).
-    /// The desktop on [Tier::High]; Metal makes them one by one.
+    /// Whether one call can issue many indexed indirect draws
+    /// ([RenderPass::multi_draw_indexed_indirect]). It is supported on the desktop on
+    /// [Tier::High]. Metal runs the draws one by one.
     pub multi_draw: bool,
-    /// Many indexed indirect draws, as many as a number in a buffer says
-    /// ([RenderPass::multi_draw_indexed_indirect_count]): Vulkan and Direct3D 12, never
-    /// Metal; with [Tier::Ultra] only.
+    /// Whether one call can issue many indexed indirect draws whose number is read from a buffer
+    /// ([RenderPass::multi_draw_indexed_indirect_count]). It requires [Tier::Ultra] with Vulkan or
+    /// Direct3D 12. Metal does not support it.
     pub multi_draw_count: bool,
-    /// The largest width and height of a texture.
+    /// The maximum width and height of a texture.
     pub max_texture_size: u32,
-    /// The most layers of a texture array.
+    /// The maximum number of layers of an array texture.
     pub max_texture_layers: u32,
-    /// [Format::Depth32Stencil8] textures and passes.
+    /// Whether [Format::Depth32Stencil8] textures and passes are supported.
     pub depth32_stencil8: bool,
-    /// [FillMode::Wireframe] rasterisation (desktop only).
+    /// Whether [FillMode::Wireframe] is supported (desktop only).
     pub wireframe: bool,
 }
 
-/// The mip pipeline of one format ([Gpu::generate_mips]).
+/// The pipeline that generates mipmaps for one format ([Gpu::generate_mips]).
 struct MipBlit {
     format: Format,
     pipeline: Pipeline,
     layout: BindLayout,
 }
 
-/// The graphics device: what makes textures, buffers, shaders and pipelines, and runs the
-/// passes recorded in an [Encoder]. One a program, made by `ebegine::app` with the window
-/// or by [Gpu::headless] without one.
+/// The graphics device. It creates textures, buffers, shaders and pipelines, and runs the passes
+/// recorded in an [Encoder].
+///
+/// A program usually has one device. `ebegine::app` creates it with the window, and
+/// [Gpu::headless] creates one without a window.
 pub struct Gpu {
     id: u64,
     instance: wgpu::Instance,
@@ -271,7 +294,7 @@ pub struct Gpu {
 // the number of the next device made, for [Gpu::id]
 static NEXT_GPU_ID: Atomic<u64> = Atomic::new(1);
 
-/// The adapter's name and the API under it, as text.
+/// Returns the adapter's name and the name of its graphics API.
 fn describe(adapter: &wgpu::Adapter) -> (String, String) {
     let info = adapter.info();
     let backend = match info.backend {
@@ -288,7 +311,8 @@ fn describe(adapter: &wgpu::Adapter) -> (String, String) {
     (name, String::from(backend))
 }
 
-/// The tier `EBEGINE_TIER` names, when it is set to one.
+/// Returns the tier named by the environment variable `EBEGINE_TIER`, or `None` when it is not set
+/// to a tier.
 fn tier_of_environment() -> Option<Tier> {
     match env::var("EBEGINE_TIER") {
         Some(name) => Tier::named(name.as_str()),
@@ -296,20 +320,29 @@ fn tier_of_environment() -> Option<Tier> {
     }
 }
 
-/// What of wgpu's own features a device is made with: binding arrays of textures indexed
-/// freely, and how many they may hold; many indirect draws in a call, and as many as a
-/// buffer says.
+/// Storage buffers per shader stage the High-tier layouts need: the draw group uses six in
+/// the vertex stage and the clustered scene group uses five in the fragment stage. WebGPU's
+/// default is eight; devices that can only offer four (some mobile Metal adapters) use the
+/// Baseline tier instead of creating invalid bind group layouts.
+const HIGH_STORAGE_BUFFERS: u32 = 8;
+/// Storage textures per shader stage the High tier needs.
+const HIGH_STORAGE_TEXTURES: u32 = 4;
+
+/// The native wgpu features, outside of WebGPU, to request for a device: binding arrays of
+/// textures and their maximum sizes, multi-draw calls, multi-draw calls with a count from a
+/// buffer, and wireframe.
 #[copy]
 struct NativeWanted {
-    bindless: bool,
     max_binding_array: u32,
     max_sampler_array: u32,
+    bindless: bool,
     multi_draw: bool,
     multi_draw_count: bool,
     wireframe: bool,
 }
 
-/// What the desktop's wgpu offers of those, asked for only where the tier may be Ultra.
+/// Returns the native wgpu features that the adapter supports. Binding arrays and draw counts from
+/// a buffer are included only when `ultra` is true.
 #[cfg(not(arch = "wasm32"))]
 fn native_wanted(adapter: &wgpu::Adapter, ultra: bool) -> NativeWanted {
     let bindless = ultra && adapter.has_native_feature(wgpu::NativeFeature::TextureBindingArray) && adapter.has_native_feature(wgpu::NativeFeature::SampledTextureAndStorageBufferArrayNonUniformIndexing) && adapter.has_native_feature(wgpu::NativeFeature::PartiallyBoundBindingArray);
@@ -331,9 +364,10 @@ fn native_wanted(_adapter: &wgpu::Adapter, _ultra: bool) -> NativeWanted {
     NativeWanted { bindless: false, max_binding_array: 0, max_sampler_array: 0, multi_draw: false, multi_draw_count: false, wireframe: false }
 }
 
-/// A device of `adapter` with `features` and what `native` says of wgpu's own.
+/// Creates a device from `adapter` with the WebGPU features `features` and the native wgpu
+/// features in `native`.
 #[cfg(not(arch = "wasm32"))]
-fn request(adapter: &wgpu::Adapter, features: [wgpu::FeatureName], native: &NativeWanted) -> Result<wgpu::Device, wgpu::Error> {
+fn request(adapter: &wgpu::Adapter, features: [wgpu::FeatureName], native: &NativeWanted, limits: Option<wgpu::Limits>) -> Result<wgpu::Device, wgpu::Error> {
     let mut natives: Vec<wgpu::NativeFeature> = Vec::new();
     if native.bindless {
         natives.push(wgpu::NativeFeature::TextureBindingArray);
@@ -350,20 +384,45 @@ fn request(adapter: &wgpu::Adapter, features: [wgpu::FeatureName], native: &Nati
     if adapter.has_native_feature(wgpu::NativeFeature::PipelineCache) {
         natives.push(wgpu::NativeFeature::PipelineCache);
     }
-    let limits = if native.bindless { Some(wgpu::NativeLimits { max_binding_array_elements_per_shader_stage: native.max_binding_array, max_binding_array_sampler_elements_per_shader_stage: native.max_sampler_array, ..wgpu::NativeLimits::unset() }) } else { None };
-    adapter.request_device(&wgpu::DeviceDescriptor { label: "ebegine", required_features: features, required_native_features: natives.as_slice(), required_native_limits: limits, ..wgpu::DeviceDescriptor::new() })
+    let native_limits = if native.bindless { Some(wgpu::NativeLimits { max_binding_array_elements_per_shader_stage: native.max_binding_array, max_binding_array_sampler_elements_per_shader_stage: native.max_sampler_array, ..wgpu::NativeLimits::unset() }) } else { None };
+    adapter.request_device(&wgpu::DeviceDescriptor { label: "ebegine", required_features: features, required_native_features: natives.as_slice(), required_limits: limits, required_native_limits: native_limits, ..wgpu::DeviceDescriptor::new() })
+}
+
+fn request_limits_for_high(adapter: &wgpu::Adapter) -> Option<wgpu::Limits> {
+    let supported = adapter.limits();
+    if supported.max_storage_buffers_per_shader_stage < HIGH_STORAGE_BUFFERS || supported.max_storage_textures_per_shader_stage < HIGH_STORAGE_TEXTURES {
+        return None;
+    }
+    let mut limits = wgpu::Limits::unset();
+    limits.max_storage_buffers_per_shader_stage = HIGH_STORAGE_BUFFERS;
+    limits.max_storage_textures_per_shader_stage = HIGH_STORAGE_TEXTURES;
+    Some(limits)
 }
 
 #[cfg(arch = "wasm32")]
-fn request(adapter: &wgpu::Adapter, features: [wgpu::FeatureName], _native: &NativeWanted) -> Result<wgpu::Device, wgpu::Error> {
-    adapter.request_device(&wgpu::DeviceDescriptor { label: "ebegine", required_features: features, ..wgpu::DeviceDescriptor::new() })
+fn request(adapter: &wgpu::Adapter, features: [wgpu::FeatureName], _native: &NativeWanted, limits: Option<wgpu::Limits>) -> Result<wgpu::Device, wgpu::Error> {
+    adapter.request_device(&wgpu::DeviceDescriptor { label: "ebegine", required_features: features, required_limits: limits, ..wgpu::DeviceDescriptor::new() })
 }
 
-/// The wgpu instance to find an adapter in at the given attempt, from 0, until none. On
-/// Android Vulkan's alone comes first: an instance of every backend also starts OpenGL ES,
-/// loading EGL and each of GL's functions (tens of milliseconds of a phone's start) though
-/// Vulkan is taken whenever the phone has it, so OpenGL ES is started only on a phone
-/// without. Elsewhere, or with `EBE_WGPU_BACKEND` set, the one [wgpu::Instance::new] gives.
+#[cfg(arch = "wasm32")]
+fn request_limits_for_high(adapter: &wgpu::Adapter) -> Option<wgpu::Limits> {
+    let supported = adapter.limits();
+    if supported.max_storage_buffers_per_shader_stage < HIGH_STORAGE_BUFFERS || supported.max_storage_textures_per_shader_stage < HIGH_STORAGE_TEXTURES {
+        return None;
+    }
+    let mut limits = wgpu::Limits::unset();
+    limits.max_storage_buffers_per_shader_stage = HIGH_STORAGE_BUFFERS;
+    limits.max_storage_textures_per_shader_stage = HIGH_STORAGE_TEXTURES;
+    Some(limits)
+}
+
+/// Returns the wgpu instance to search for an adapter in the given attempt, starting at 0, or
+/// `None` when there are no more.
+///
+/// On Android the first attempt uses only Vulkan, and the second uses every backend. An instance
+/// of every backend also starts OpenGL ES and loads EGL, which adds tens of milliseconds to a
+/// phone's startup. This way only phones without Vulkan pay for it. On other systems, or when
+/// `EBE_WGPU_BACKEND` is set, there is one attempt with [wgpu::Instance::new].
 #[cfg(not(arch = "wasm32"))]
 fn instance(attempt: u32) -> Option<wgpu::Instance> {
     let first = if vulkan_first() { 1u32 } else { 0u32 };
@@ -403,7 +462,8 @@ fn instance_for(_backend: GpuBackend, attempt: u32) -> Option<wgpu::Instance> {
     if attempt == 0 { Some(wgpu::Instance::new()) } else { None }
 }
 
-/// The device of an adapter, with the optional features it has that [Caps] reports.
+/// Opens a device on an adapter, with the optional features that the adapter supports and [Caps]
+/// reports.
 fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<Gpu, Error> {
     // each is asked for where the adapter has it, and said by a cap of the same name
     let wanted = [
@@ -425,8 +485,16 @@ fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<
             features.push(*feature);
         }
     }
+    // High-tier layouts use storage buffers beyond the reduced defaults and cube-array
+    // probes. Ask for the core feature set and those limits where the adapter has them;
+    // otherwise keep the portable limits and pick Baseline after opening the device.
+    let core_features = adapter.has_feature(wgpu::FeatureName::CoreFeaturesAndLimits);
+    if core_features {
+        features.push(wgpu::FeatureName::CoreFeaturesAndLimits);
+    }
+    let wanted_limits = request_limits_for_high(&adapter);
     let native = native_wanted(&adapter, desc.max_tier.at_least(Tier::Ultra));
-    let device = match request(&adapter, features.as_slice(), &native) {
+    let device = match request(&adapter, features.as_slice(), &native, wanted_limits) {
         Ok(device) => device,
         Err(error) => return Err(Error::Unavailable(String::from(error.message()))),
     };
@@ -434,7 +502,8 @@ fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<
     let (name, backend) = describe(&adapter);
     // wgpu's OpenGL backend is the one without compute at its lowest level
     let full = backend.as_str() != "OpenGL" && backend.as_str() != "OpenGL ES";
-    let mut tier = if full && native.bindless { Tier::Ultra } else if full { Tier::High } else { Tier::Baseline };
+    let high_limits = limits.max_storage_buffers_per_shader_stage >= HIGH_STORAGE_BUFFERS && limits.max_storage_textures_per_shader_stage >= HIGH_STORAGE_TEXTURES && core_features;
+    let mut tier = if full && high_limits && native.bindless { Tier::Ultra } else if full && high_limits { Tier::High } else { Tier::Baseline };
     tier = tier.at_most(desc.max_tier);
     match tier_of_environment() {
         Some(most) => tier = tier.at_most(most),
@@ -471,19 +540,21 @@ fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<
 }
 
 impl Gpu {
-    /// A number no other device made in this process has had: what was made on this one
-    /// (a texture kept in a cache) is told from what was made on one before it, after
-    /// [ebegine::app::App::recover_device] or in tests that make several.
+    /// Returns a number that identifies this device. No other device created in this process has
+    /// the same number.
+    ///
+    /// A cache can store it with its textures to detect textures of an earlier device, for example
+    /// after [ebegine::app::App::recover_device].
     pub fn id(&self) -> u64 {
         self.id
     }
 
-    /// A device with no window, for tools and tests that draw into textures.
+    /// Creates a device without a window, for tools and tests that draw into textures.
     pub fn headless() -> Result<Gpu, Error> {
         Gpu::headless_with(&GpuDesc::new())
     }
 
-    /// A device with no window, as `desc` says.
+    /// Creates a device without a window, with the options `desc`.
     pub fn headless_with(desc: &GpuDesc) -> Result<Gpu, Error> {
         let mut failure = String::new();
         let mut attempt = 0u32;
@@ -497,14 +568,16 @@ impl Gpu {
         Err(Error::Unavailable(failure))
     }
 
-    /// The device that can draw to a window, and the window's [Screen]. The window must be
-    /// made with the flags of `wgpu_sdl3::window_flags()` and outlive the screen. With
-    /// `srgb` the screen encodes what passes write to it, so they write linear colours.
+    /// Creates a device that can draw to a window, and the window's [Screen]. Create the window
+    /// with the flags of `wgpu_sdl3::window_flags()`, and destroy it only after the screen. With
+    /// `srgb`, the screen has an sRGB format, so passes write linear colors and the GPU encodes
+    /// them.
     pub fn for_window(window: Window, srgb: bool) -> Result<(Gpu, Screen), Error> {
         Gpu::for_window_with(window, srgb, &GpuDesc::new())
     }
 
-    /// The device that can draw to a window, as `desc` says, and the window's [Screen].
+    /// Creates a device that can draw to a window, with the options `desc`, and the window's
+    /// [Screen].
     pub fn for_window_with(window: Window, srgb: bool, desc: &GpuDesc) -> Result<(Gpu, Screen), Error> {
         let mut failure = String::new();
         let mut attempt = 0u32;
@@ -547,12 +620,14 @@ impl Gpu {
         self.device.lost().is_some()
     }
 
-    /// Gives the device a pipeline cache made from `data`, what [Gpu::pipeline_cache_data]
-    /// gave in an earlier run (empty for a new one). Pipelines made afterwards read and fill
-    /// it, so the driver does not compile the same shaders again in the next run: on a phone
-    /// that is most of the start-up. Call it before the first pipeline is made. Data of
-    /// another GPU or driver is ignored. False where the GPU keeps no cache (Vulkan does;
-    /// Metal, OpenGL and the browser keep their own or none).
+    /// Creates a pipeline cache for the device from `data`, which [Gpu::pipeline_cache_data]
+    /// returned in an earlier run, or an empty one when `data` is empty. Returns `false` when the
+    /// GPU has no such cache. Vulkan has one. Metal, OpenGL and the browser manage their own or
+    /// have none.
+    ///
+    /// Pipelines created afterwards use the cache, so the driver does not compile the same shaders
+    /// again in the next run. On a phone, that compilation takes most of the startup time. Call
+    /// this before creating the first pipeline. Data from another GPU or driver is ignored.
     /// [ebegine::app::AppDesc::pipeline_cache] does all this for an app.
     #[cfg(not(arch = "wasm32"))]
     pub fn set_pipeline_cache(&self, data: [u8]) -> bool {
@@ -564,8 +639,8 @@ impl Gpu {
         false
     }
 
-    /// What the device's pipeline cache holds now, to give [Gpu::set_pipeline_cache] in the
-    /// next run: empty without a cache.
+    /// Returns the current content of the device's pipeline cache. Save it and pass it to
+    /// [Gpu::set_pipeline_cache] in the next run. Returns an empty vector without a cache.
     #[cfg(not(arch = "wasm32"))]
     pub fn pipeline_cache_data(&self) -> Vec<u8> {
         self.device.pipeline_cache_data()
@@ -576,19 +651,20 @@ impl Gpu {
         Vec::new()
     }
 
-    /// What this GPU has beyond the portable profile.
+    /// Returns the features and limits of this GPU beyond the portable profile.
     pub fn caps(&self) -> Caps {
         self.caps
     }
 
-    /// The step this device is on ([Caps::tier]).
+    /// Returns the device's tier ([Caps::tier]).
     pub fn tier(&self) -> Tier {
         self.caps.tier
     }
 
-    /// Whether a texture of `format` can be made for `what` on this GPU. A portable format
-    /// is sampled and filtered everywhere, and all but [Format::Rgb9e5] are drawn to; the
-    /// others depend on the GPU.
+    /// Returns whether a texture of `format` supports the use `what` on this GPU. The compressed
+    /// formats and [Format::Depth32Stencil8] depend on the GPU for every use. All other formats
+    /// can be sampled on every GPU, but filtering, drawing and storage access depend on the
+    /// format.
     pub fn supports(&self, format: Format, what: Use) -> bool {
         let caps = self.caps;
         let there = match format {
@@ -643,25 +719,39 @@ impl Gpu {
         }
     }
 
-    /// The adapter's name, such as `Apple M2`.
+    /// Returns the adapter's name, such as `Apple M2`.
     pub fn adapter_name(&self) -> str {
         self.adapter.as_str()
     }
 
-    /// The graphics API under the device: `Metal`, `Vulkan`, `Direct3D 12`, `OpenGL`,
-    /// `WebGPU` (in a browser).
+    /// Returns the name of the graphics API in use: `Metal`, `Vulkan`, `Direct3D 12`, `OpenGL`, or
+    /// `WebGPU` in a browser.
     pub fn backend(&self) -> str {
         self.backend.as_str()
     }
 
-    /// How many mistakes in calls (validation errors) the device has reported since it was
-    /// made. Each is printed to the standard error as it comes; a frame loop or a test
-    /// checks that this stays 0.
+    /// Returns whether this GPU is classified as a fill-rate-bound low-end mobile GPU.
+    ///
+    /// Set the environment variable `EBEGINE_GPU` to `platform:Adapter Name` (for example
+    /// `android:Adreno (TM) 610`) to simulate another device on desktop.
+    pub fn is_low_end_mobile(&self) -> bool {
+        match core::env::var("EBEGINE_GPU") {
+            Some(text) => match text.as_str().split_once(":") {
+                Some((plat, name)) => is_low_end_mobile_gpu(plat.trim(), name.trim()),
+                None => is_low_end_mobile_gpu(gpu_platform_name(), self.adapter.as_str()),
+            },
+            None => is_low_end_mobile_gpu(gpu_platform_name(), self.adapter.as_str()),
+        }
+    }
+
+    /// Returns the number of validation errors (invalid calls) reported since the device was
+    /// created. Each error is also printed to standard error. A frame loop or a test can check
+    /// that the number stays 0.
     pub fn error_count(&self) -> u64 {
         self.device.error_count()
     }
 
-    /// The messages of the mistakes reported since this was last called.
+    /// Returns the messages of the errors reported since the last call.
     pub fn take_errors(&self) -> Vec<String> {
         let mut messages = Vec::new();
         for error in self.device.take_errors().iter() {
@@ -670,40 +760,43 @@ impl Gpu {
         messages
     }
 
-    /// Why the device is gone, when it is: the adapter was unplugged, the driver restarted,
-    /// or the browser took it away. Nothing draws after that.
+    /// Returns the reason the device was lost, or `None` while it works. A device is lost when the
+    /// adapter is unplugged, the driver restarts or the browser takes it away. Nothing is drawn
+    /// after that.
     pub fn lost(&self) -> Option<String> {
         self.device.lost()
     }
 
-    /// Waits until the GPU has done everything submitted so far.
+    /// Waits until the GPU has finished all submitted work.
     pub fn wait_idle(&self) {
         let _ = self.queue.wait_idle(&self.device);
     }
 
-    /// The wgpu device itself. Not portable: see the package's notes.
+    /// Returns the underlying wgpu device. Code that uses it is not portable, as the package
+    /// overview explains.
     pub fn raw_device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    /// The wgpu queue itself. Not portable.
+    /// Returns the underlying wgpu queue. Code that uses it is not portable.
     pub fn raw_queue(&self) -> &wgpu::Queue {
         &self.queue
     }
 }
 
-/// The flags an SDL window needs for [Gpu::for_window], to add to those it is made with.
+/// Returns the flags that an SDL window needs for [Gpu::for_window]. Add them to the window's
+/// other flags.
 pub fn window_flags() -> u64 {
     wgpu_sdl3::window_flags()
 }
 
-/// A colour as the GPU layer takes it: linear light, with the alpha as it is.
+/// Converts an sRGB color to linear color space for the GPU layer. The alpha does not change.
 pub fn linear(color: Color) -> Vec4 {
     let light = color.linear();
     Vec4::new(light.x, light.y, light.z, color.alpha())
 }
 
-/// A window to draw to: gives a frame's texture and shows it.
+/// The surface of a window. It returns a texture to draw each frame to and presents the frame.
 pub struct Screen {
     surface: wgpu_sdl3::WindowSurface,
 }
@@ -715,35 +808,37 @@ pub struct ScreenFrame {
 }
 
 impl ScreenFrame {
-    /// What a pass attaches to draw to the window.
+    /// Returns the texture view that a pass attaches as its target to draw to the window.
     pub fn view(&self) -> &TextureView {
         &self.view
     }
 }
 
 impl Screen {
-    /// The format pipelines that draw to the window name as their target.
+    /// Returns the window's texture format, which pipelines that draw to the window must have as
+    /// their target format.
     pub fn format(&self) -> Format {
         Format::of_surface(self.surface.format())
     }
 
-    /// The window's size in pixels.
+    /// Returns the window's size in pixels.
     pub fn size(&self) -> (u32, u32) {
         self.surface.size()
     }
 
-    /// Whether frames wait for the display.
+    /// Returns whether frames wait for the display's refresh (vsync).
     pub fn vsync(&self) -> bool {
         self.surface.vsync()
     }
 
-    /// Makes frames wait for the display, or not, from the next [Screen::acquire] on.
+    /// Turns vsync on or off from the next [Screen::acquire] on.
     pub fn set_vsync(&mut self, vsync: bool) {
         self.surface.set_vsync(vsync);
     }
 
-    /// The frame to draw now, or `None` when there is nothing to draw to: the window is
-    /// minimised, hidden or covered, or the system was late.
+    /// Returns the frame to draw now, or `None` when the window provides no texture. This happens
+    /// when the window is minimized, hidden or covered, or when the system did not provide the
+    /// texture in time.
     pub fn acquire(&mut self) -> Option<ScreenFrame> {
         let format = self.format();
         let frame = self.surface.acquire()?;
@@ -752,7 +847,7 @@ impl Screen {
         Some(ScreenFrame { texture, view: TextureView::over(view, format, width, height, 1) })
     }
 
-    /// Shows the frame. On the desktop this waits for the display when vsync is on; in a
+    /// Presents the frame. On the desktop this waits for the display when vsync is on. In a
     /// browser it waits for the page's next frame.
     pub fn present(&mut self, frame: ScreenFrame) {
         let ScreenFrame { texture, view } = frame;
@@ -760,9 +855,47 @@ impl Screen {
         self.surface.present(wgpu_sdl3::Frame { texture, view: raw });
     }
 
-    /// Lets the page draw and take input without a frame having been shown (what
-    /// [Screen::present] also does). Nothing on the desktop.
+    /// Returns control to the page without presenting a frame, so that it can draw and handle
+    /// input. [Screen::present] does this too. Does nothing on the desktop.
     pub fn skip(&mut self) {
         wgpu_sdl3::next_frame();
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn gpu_platform_name() -> str { "web" }
+#[cfg(os = "ios")]
+fn gpu_platform_name() -> str { "ios" }
+#[cfg(os = "android")]
+fn gpu_platform_name() -> str { "android" }
+#[cfg(not(any(arch = "wasm32", os = "ios", os = "android")))]
+fn gpu_platform_name() -> str { "desktop" }
+
+fn parse_adreno_model(adapter_name: str) -> Option<u32> {
+    let lower = adapter_name.to_lower();
+    let idx = lower.as_str().find("adreno")?;
+    let rest = &lower.as_str()[idx + 6..];
+    let mut started = false;
+    let mut value: u32 = 0;
+    for b in rest.bytes() {
+        if b >= b'0' && b <= b'9' {
+            started = true;
+            value = value * 10 + (b - b'0') as u32;
+        } else if started {
+            break;
+        }
+    }
+    if started { Some(value) } else { None }
+}
+
+/// Returns whether a GPU adapter on `platform_name` (`desktop`, `web`, `ios`, `android`) is
+/// classified as a fill-rate-bound low-end mobile GPU.
+pub fn is_low_end_mobile_gpu(platform_name: str, adapter_name: str) -> bool {
+    if platform_name != "android" {
+        return false;
+    }
+    match parse_adreno_model(adapter_name) {
+        Some(model) => model < 700,
+        None => true,
     }
 }

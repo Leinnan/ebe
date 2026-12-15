@@ -204,8 +204,289 @@ fn cli_subcommands_exports_trace_and_mcp() {
         .collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "ebe-inspect");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 11);
     assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("make_entry"));
+}
+
+const SHAPES: &str = r#"trait Shape {
+    fn area(&self) -> i64;
+}
+
+struct Circle {
+    r: i64,
+}
+
+struct Square {
+    side: i64,
+}
+
+impl Shape for Circle {
+    fn area(&self) -> i64 {
+        circle_area(self.r)
+    }
+}
+
+impl Shape for Square {
+    fn area(&self) -> i64 {
+        square_area(self.side)
+    }
+}
+
+fn circle_area(r: i64) -> i64 {
+    3 * r * r
+}
+
+fn square_area(s: i64) -> i64 {
+    s * s
+}
+
+fn static_area<T: Shape>(s: &T) -> i64 {
+    s.area()
+}
+
+fn dyn_area(s: &dyn Shape) -> i64 {
+    s.area()
+}
+
+fn apply(f: |i64| -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn main() {
+    let c = Circle { r: 1 };
+    let s = Square { side: 2 };
+    let a = static_area(&c) + static_area(&s) + dyn_area(&s);
+    println("{}", apply(|x| x + 1, a));
+}
+"#;
+
+#[test]
+fn queries_follow_trait_dispatch_and_say_what_they_could_not_follow() {
+    let project = Project::new("dispatch");
+    project.write("src/main.ebe", SHAPES);
+    let text = |out: &Output| format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+
+    // a path through a call for a type parameter or a `dyn` value
+    let path = project.ebe(&["inspect", "path", "main", "square_area"]);
+    let out = text(&path);
+    assert_eq!(path.status.code(), Some(0), "{out}");
+    assert!(
+        out.contains("root::static_area -> root::Shape::area -> root::Square::Shape::area -> root::square_area")
+            || out.contains("root::dyn_area -> root::Shape::area -> root::Square::Shape::area -> root::square_area"),
+        "{out}"
+    );
+    assert!(out.contains("through trait dispatch: `root::Square::Shape::area` is one of the impls of `root::Shape::area`"), "{out}");
+
+    // no path, and none can exist
+    let none = project.ebe(&["inspect", "path", "circle_area", "square_area"]);
+    assert_eq!(none.status.code(), Some(1), "{}", text(&none));
+    assert_eq!(String::from_utf8_lossy(&none.stdout), "no call path found from `circle_area` to `square_area`\n");
+    // no path found, but `apply` calls a closure
+    let unknown = project.ebe(&["inspect", "path", "apply", "square_area"]);
+    let out = text(&unknown);
+    assert_eq!(unknown.status.code(), Some(2), "{out}");
+    assert!(out.contains("1 indirect call site(s)") && out.contains("a path may exist"), "{out}");
+
+    let callers = project.ebe(&["inspect", "callers", "square_area", "--depth", "9"]);
+    let out = text(&callers);
+    assert!(callers.status.success(), "{out}");
+    let line = |name: &str| out.lines().find(|l| l.split_whitespace().nth(2) == Some(name)).unwrap_or_else(|| panic!("no `{name}` in:\n{out}")).to_string();
+    assert!(line("Square::Shape::area").contains("hop 1") && line("Square::Shape::area").ends_with("(Direct)"), "{out}");
+    assert!(line("static_area").contains("hop 2") && line("static_area").ends_with("(TraitDispatch)"), "{out}");
+    assert!(line("dyn_area").contains("hop 2") && line("dyn_area").ends_with("(DynDispatch)"), "{out}");
+    assert!(line("main").contains("hop 3") && line("main").ends_with("(Direct, through trait dispatch)"), "{out}");
+    assert!(out.contains("may be incomplete: 1 indirect call site"), "{out}");
+
+    let json = project.ebe(&["inspect", "callers", "square_area", "--depth", "9", "--format", "json"]);
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!((&json["complete"], &json["indirect_sites"]), (&json!(false), &json!(1)), "{json}");
+    let main = json["callers"].as_array().unwrap().iter().find(|c| c["symbol_id"] == "root::main").unwrap();
+    assert_eq!((&main["depth"], &main["via_dispatch"]), (&json!(3), &json!(true)), "{json}");
+
+    let callees = project.ebe(&["inspect", "callees", "static_area", "--depth", "2", "--format", "json"]);
+    let json: Value = serde_json::from_slice(&callees.stdout).unwrap();
+    let ids: Vec<&str> = json["callees"].as_array().unwrap().iter().map(|c| c["symbol_id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        ["root::Circle::Shape::area", "root::Shape::area", "root::Square::Shape::area", "root::circle_area", "root::square_area"]
+    );
+    assert_eq!(json["complete"], true, "{json}");
+
+    // the methods of the two impls and the trait's own share a name
+    let ambiguous = project.ebe(&["inspect", "callers", "area"]);
+    let out = text(&ambiguous);
+    assert!(!ambiguous.status.success(), "{out}");
+    assert!(
+        out.contains("ambiguous symbol `area`; candidates: root::Circle::Shape::area, root::Shape::area, root::Square::Shape::area"),
+        "{out}"
+    );
+    let exact = project.ebe(&["inspect", "callers", "Square::Shape::area"]);
+    assert!(exact.status.success(), "{}", text(&exact));
+
+    let dot = project.ebe(&["inspect", "graph", "--format", "dot", "--level", "calls"]);
+    let out = text(&dot);
+    assert!(out.contains("\"root::Shape::area\" -> \"root::Square::Shape::area\""), "{out}");
+    assert!(out.contains("\"root::dyn_area\" -> \"root::Shape::area\""), "{out}");
+
+    // the MCP server gives the same answers
+    let mut mcp = project
+        .command(&["inspect", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp.stdin.take().unwrap();
+        let call = |id: u32, name: &str, arguments: Value| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+        };
+        writeln!(stdin, "{}", call(1, "inspect_path", json!({"from":"main","to":"square_area"}))).unwrap();
+        writeln!(stdin, "{}", call(2, "inspect_path", json!({"from":"apply","to":"square_area"}))).unwrap();
+        writeln!(stdin, "{}", call(3, "inspect_path", json!({"from":"circle_area","to":"square_area"}))).unwrap();
+        writeln!(stdin, "{}", call(4, "inspect_callers", json!({"symbol":"square_area","depth":9}))).unwrap();
+    }
+    let mcp_out = mcp.wait_with_output().unwrap();
+    assert!(mcp_out.status.success(), "{}", String::from_utf8_lossy(&mcp_out.stderr));
+    let answers: Vec<Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .map(|reply| serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 4);
+    assert_eq!((&answers[0]["status"], &answers[0]["via_dispatch"]), (&json!("found"), &json!(true)), "{}", answers[0]);
+    assert_eq!(answers[0]["path"].as_array().unwrap().len(), 5, "{}", answers[0]);
+    assert_eq!((&answers[1]["status"], &answers[1]["path"], &answers[1]["indirect_sites"]), (&json!("unknown"), &Value::Null, &json!(1)));
+    assert_eq!((&answers[2]["status"], &answers[2]["path"]), (&json!("none"), &Value::Null));
+    assert_eq!(answers[3]["complete"], false, "{}", answers[3]);
+    assert!(answers[3]["callers"].as_array().unwrap().iter().any(|c| c["symbol_id"] == "root::static_area"));
+}
+
+#[test]
+fn diff_after_a_new_impl_lists_only_what_was_added() {
+    let project = Project::new("impl-diff");
+    project.write("src/main.ebe", SHAPES);
+    let git = |args: &[&str]| {
+        let output = Command::new("git").current_dir(&project.root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "src", "ebe.toml"]);
+    git(&["-c", "user.name=Example", "-c", "user.email=user@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-q", "-m", "base"]);
+
+    // a new impl in front of the two that are there
+    let tri = "struct Tri {\n    b: i64,\n}\n\nimpl Shape for Tri {\n    fn area(&self) -> i64 {\n        self.b\n    }\n}\n\n";
+    project.write("src/main.ebe", &SHAPES.replacen("struct Circle {", &format!("{tri}struct Circle {{"), 1));
+    let diff = project.ebe(&["inspect", "diff", "HEAD", "--format", "json"]);
+    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    let diff: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    let changes: Vec<(&str, &str)> = diff["symbol_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["change"] != "cosmetic_only")
+        .map(|c| (c["id"].as_str().unwrap(), c["change"].as_str().unwrap()))
+        .collect();
+    assert_eq!(changes, [("root::Tri", "added"), ("root::Tri::Shape::area", "added")], "{diff}");
+    // the callers of the trait's method may now run the new impl
+    let radius: Vec<&str> = diff["blast_radius"].as_array().unwrap().iter().map(|b| b["symbol_id"].as_str().unwrap()).collect();
+    assert_eq!(radius, ["root::dyn_area", "root::static_area", "root::main"], "{diff}");
+}
+
+#[test]
+fn layout_command_and_mcp_tool() {
+    let project = Project::new("layout");
+    project.write(
+        "src/main.ebe",
+        r#"struct Sample { flag: bool, next: *u8, small: u8 }
+
+enum Event { Quit, Key(u8), At(f64) }
+
+struct Pair<A, B> { first: A, second: B }
+
+fn main() {
+    let pair = Pair { first: 1u8, second: Event::Quit };
+    println("{}", pair.first);
+}
+"#,
+    );
+    let run = |args: &[&str]| {
+        let out = project.ebe(args);
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    // one type, as text and as JSON
+    let (ok, text, err) = run(&["inspect", "layout", "Sample"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        text,
+        "struct Sample  root::Sample  (src/main.ebe:1)
+  offset    size  align  field
+       0       1      1  flag: bool
+       1       7         (padding)
+       8       8      8  next: *u8
+      16       1      1  small: u8
+      17       7         (padding)
+size 24, align 8, padding 14 (58%)
+reorder to 16 bytes: next, flag, small
+with 4-byte pointers: size 12, align 4
+"
+    );
+    let (ok, text, err) = run(&["inspect", "layout", "Sample", "--format", "json"]);
+    assert!(ok, "{err}");
+    let sample: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(sample[0]["size"], 24);
+    assert_eq!(sample[0]["fields"][1], json!({"name": "next", "ty": "*u8", "offset": 8, "size": 8, "align": 8}));
+    assert_eq!(sample[0]["padding"]["avoidable"], 8);
+    assert_eq!(sample[0]["best_order"], json!({"fields": ["next", "flag", "small"], "size": 16}));
+    assert_eq!(sample[0]["other_pointer"], json!({"pointer_bytes": 4, "size": 12, "align": 4}));
+    // a written type, and the type of what is at a place
+    let (_, text, err) = run(&["inspect", "layout", "Pair<u8, Event>"]);
+    assert!(text.starts_with("struct Pair<u8, Event>  root::Pair  (src/main.ebe:5)\n"), "{text}{err}");
+    assert!(text.contains("       8      16      8  second: Event\n"), "{text}");
+    let (_, text, err) = run(&["inspect", "layout", "--file", "src/main.ebe", "--line", "8", "--column", "9"]);
+    assert!(text.starts_with("struct Pair<u8, Event>"), "{text}{err}");
+    // every type of the project
+    let (_, text, err) = run(&["inspect", "layout", "--all", "--sort", "avoidable"]);
+    assert_eq!(
+        text,
+        "    size  align  padding  avoidable  type
+      24      8       14          8  root::Sample
+      16      8        4          0  root::Event
+       ?      ?        ?          ?  root::Pair  (layout depends on A, B)
+",
+        "{err}"
+    );
+    let (ok, _, err) = run(&["inspect", "layout"]);
+    assert!(!ok && err.contains("give a type"), "{err}");
+    let (ok, _, err) = run(&["inspect", "layout", "Sampel"]);
+    assert!(!ok && err.contains("cannot find type `Sampel`"), "{err}");
+
+    // the same through `ebe inspect mcp`
+    let mut mcp = project.command(&["inspect", "mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    {
+        let mut stdin = mcp.stdin.take().unwrap();
+        let call = |id: u32, arguments: Value| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"inspect_layout","arguments":arguments}})
+        };
+        writeln!(stdin, "{}", call(1, json!({"type": "Sample"}))).unwrap();
+        writeln!(stdin, "{}", call(2, json!({"sort": "avoidable", "limit": 1}))).unwrap();
+        writeln!(stdin, "{}", call(3, json!({"file": "src/main.ebe", "line": 8, "column": 9}))).unwrap();
+    }
+    let out = mcp.wait_with_output().unwrap();
+    let replies: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let payload = |reply: &Value| -> Value {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(payload(&replies[0]), sample);
+    assert_eq!(
+        payload(&replies[1]),
+        json!({"sorted_by": "avoidable", "types": [{
+            "type": "root::Sample", "kind": "struct", "summary": "size 24, align 8, padding 14 (58%)",
+            "size": 24, "align": 8, "padding": 14, "avoidable": 8, "file": "src/main.ebe", "line": 1,
+        }]})
+    );
+    assert_eq!(payload(&replies[2])[0]["name"], "Pair<u8, Event>");
 }
 
 struct InspectServer {
@@ -400,6 +681,96 @@ fn inspect_serve_http_ui_and_api_endpoints() {
 }
 
 #[test]
+fn inspect_serve_semantic_diff_runs_in_the_background_and_reuses_the_base() {
+    let project = Project::new("serve-diff");
+    populate_sample(&project);
+    let git = |args: &[&str]| {
+        let output = Command::new("git").current_dir(&project.root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "src", "ebe.toml"]);
+    git(&["-c", "user.name=Example", "-c", "user.email=user@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-q", "-m", "base"]);
+
+    let server = InspectServer::start(&project);
+    let post = |base: &str, headers: &str| {
+        server.request("POST", &format!("/api/diff?base={base}&scope=project"), headers)
+    };
+    assert_eq!(post("HEAD", "").0, 403);
+    assert_eq!(server.get("/api/diff/status").0, 404);
+
+    let start = |base: &str| -> u64 {
+        let (status, body) = post(base, "X-Ebe-Inspect: 1\r\n");
+        assert_eq!(status, 202, "{body}");
+        let job: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(job["base_ref"], base);
+        assert_eq!(job["scope"], "project");
+        job["generation"].as_u64().unwrap()
+    };
+    let ready = |generation: u64| -> (u16, String) {
+        let endpoint = format!("/api/diff/status?generation={generation}");
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let result = server.get(&endpoint);
+            if result.0 != 202 {
+                return result;
+            }
+            let status: Value = serde_json::from_str(&result.1).unwrap();
+            assert_eq!(status["loading"], true, "{status}");
+            assert!(status["stage"].as_str().is_some_and(|stage| !stage.is_empty()), "{status}");
+            assert!(std::time::Instant::now() < until, "diff stayed in loading state");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let (status, body) = ready(start("HEAD"));
+    assert_eq!(status, 200, "{body}");
+    let diff: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(diff["base_ref"], "HEAD");
+    let commit = diff["base_commit"].as_str().unwrap().to_string();
+    assert!(matches!(commit.len(), 40 | 64));
+
+    let (status, body) = ready(start("no-such-ref"));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("cannot resolve the base ref `no-such-ref`"), "{body}");
+
+    let older = start("HEAD");
+    let newer = start("HEAD");
+    assert_eq!(server.get(&format!("/api/diff/status?generation={older}")).0, 409);
+    let (status, body) = ready(newer);
+    assert_eq!(status, 200, "{body}");
+
+    // The synchronous endpoint still answers direct callers with the same result.
+    let (status, body) = server.get("/api/diff?base=HEAD&scope=project");
+    assert_eq!(status, 200, "{body}");
+    let direct: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(direct["base_ref"], "HEAD");
+    let (status, body) = server.get("/api/diff?base=no-such-ref&scope=project");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("cannot resolve"), "{body}");
+
+    project.write("src/main.ebe", "fn main() { missing_function(); }\n");
+    let (status, body) = ready(start("HEAD"));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("incomplete"), "{body}");
+
+    // Once the base graph is cached, a later working-tree revision no longer reads the
+    // extracted snapshot. Corruption there proves the cache served the new diff.
+    let snapshot = project.root.join(".ebe/inspect-base-v2").join(&commit);
+    assert!(snapshot.is_dir(), "the first diff extracted the base snapshot");
+    project.write("src/main.ebe", "fn main() { println(\"ok\"); }\n// edited in the working tree\n");
+    project.write(
+        &format!(".ebe/inspect-base-v2/{commit}/src/main.ebe"),
+        "fn main() { missing_function(); }\n",
+    );
+    let (status, body) = ready(start("HEAD"));
+    assert_eq!(status, 200, "{body}");
+    let cached: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cached["base_commit"], commit);
+}
+
+#[test]
 fn lsp_call_hierarchy_type_hierarchy_and_ebe_slice() {
     let project = Project::new("lsp");
     populate_sample(&project);
@@ -573,6 +944,12 @@ fn audit_verdict_and_committed_sibling_dependency() {
     assert_eq!(changes.len(), 2, "{changes:?}");
     assert!(changes.iter().any(|change| change["qualified"] == "Record" && change["change"] == "signature_changed"));
     assert!(changes.iter().any(|change| change["qualified"] == "LIMIT" && change["change"] == "behavior_changed"));
+    // each side of a change says which lines of which file hold the symbol, for a viewer
+    // that puts the base's text beside the working tree's
+    let record = changes.iter().find(|change| change["qualified"] == "Record").unwrap();
+    let range = json!({ "file": "src/main.ebe", "start_line": 2, "end_line": 2 });
+    assert_eq!(record["base"], range);
+    assert_eq!(record["head"], range);
 
     {
         let viewer = InspectServer::start(&project);
@@ -705,4 +1082,382 @@ fn second() {
     let lcov = load_coverage(".ebe/coverage/lcov.info");
     assert!(lcov["covered_lines"].as_u64().unwrap() > 0);
     assert_eq!(lcov, load_coverage(".ebe/coverage/counted"));
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+const ONE_ERROR: &str = r#"fn leaf() -> i64 {
+    1
+}
+
+fn a() -> i64 {
+    leaf()
+}
+
+fn b() -> i64 {
+    let x: i64 = "not a number";
+    leaf() + x
+}
+
+fn main() {
+    println("{}", a() + b());
+}
+"#;
+
+/// A function with a compile error has no calls in the graph. Every answer made from such
+/// a graph says so and where the error is, and the command ends with 2.
+#[test]
+fn answers_made_from_code_with_errors_say_so_and_exit_with_2() {
+    let project = Project::new("with-errors");
+    project.write("src/main.ebe", ONE_ERROR);
+    let warning = "warning: analysis incomplete: 1 error at src/main.ebe:10: mismatched types";
+
+    for (args, status, shown) in [
+        (&["callers", "leaf"][..], 2, "hop 1  a "),
+        (&["callees", "b"], 2, "(none)"),
+        // a path that was found is there whatever else is missing
+        (&["path", "main", "leaf"], 0, "root::main -> root::a -> root::leaf"),
+        (&["path", "b", "leaf"], 2, "the code has errors"),
+        (&["hotspots"], 2, "Hotspots in demo"),
+        (&["graph"], 2, "flowchart"),
+        (&["graph", "--format", "json"], 2, "\"call_edges\""),
+        (&["errors"], 2, "No Result/Option error flows"),
+    ] {
+        let out = project.ebe(&[&["inspect"], args].concat());
+        let (stdout, stderr) = (text_of(&out.stdout), text_of(&out.stderr));
+        assert_eq!(out.status.code(), Some(status), "{args:?}: {stdout}{stderr}");
+        assert!(stderr.contains(warning), "{args:?}: {stderr}");
+        assert!(stdout.contains(shown), "{args:?}: {stdout}");
+        assert!(!stdout.contains("analysis incomplete"), "the warning is not part of the answer: {stdout}");
+    }
+
+    let out = project.ebe(&["inspect", "callers", "leaf", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&json["complete"], &json["analysis"]["complete"]), (&json!(false), &json!(false)), "{json}");
+    assert_eq!(json["analysis"]["diagnostics"][0], json!({"file": "src/main.ebe", "line": 10, "message": "mismatched types: expected `i64`, found `str`"}));
+    let out = project.ebe(&["inspect", "hotspots", "--format", "json"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((out.status.code(), &json["analysis"]["complete"]), (Some(2), &json!(false)), "{json}");
+
+    // the MCP tools carry the same
+    let replies = mcp_replies(&project, &[
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_callees","arguments":{"symbol":"b"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_path","arguments":{"from":"b","to":"leaf"}}}).to_string(),
+    ]);
+    let callees: Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&callees["complete"], &callees["analysis"]["errors"]), (&json!(false), &json!(1)), "{callees}");
+    let path: Value = serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&path["status"], &path["analysis"]["complete"]), (&json!("unknown"), &json!(false)), "{path}");
+
+    // with the error gone the same commands end with 0 and warn of nothing
+    project.write("src/main.ebe", &ONE_ERROR.replace("\"not a number\"", "2"));
+    let out = project.ebe(&["inspect", "callees", "b"]);
+    assert_eq!((out.status.code(), text_of(&out.stderr).as_str()), (Some(0), ""), "{}", text_of(&out.stdout));
+    assert!(text_of(&out.stdout).contains("hop 1  leaf"), "{}", text_of(&out.stdout));
+}
+
+/// What `ebe inspect mcp` answers to the lines given, one reply a line.
+fn mcp_replies(project: &Project, lines: &[String]) -> Vec<Value> {
+    let mut mcp = project.command(&["inspect", "mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    {
+        let mut stdin = mcp.stdin.take().unwrap();
+        for line in lines {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text_of(&out.stderr));
+    text_of(&out.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+const DROPS: &str = r#"struct Guard {
+    id: i64,
+}
+
+fn drop_hook(id: i64) {
+    println("dropped {}", id);
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        drop_hook(self.id);
+    }
+}
+
+fn uses_guard() {
+    let g = Guard { id: 1 };
+    println("holding {}", g.id);
+}
+
+fn init_limit() -> i64 {
+    10
+}
+
+static LIMIT: i64 = init_limit();
+
+fn double(x: i64) -> i64 {
+    x * 2
+}
+
+fn apply_ptr(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn guards(n: i64) -> i64 {
+    if n == 1 { return 10; }
+    if n == 2 { return 20; }
+    if n == 3 { return 30; }
+    0
+}
+
+fn slice_me(a: i64, b: i64, c: i64) -> i64 {
+    let x = a + 1;
+    let y = b * 2;
+    let z = c - 3;
+    let mut w = x;
+    if y > 10 {
+        w = w + z;
+    }
+    let unrelated = b + c;
+    println("{}", unrelated);
+    w
+}
+
+fn main() {
+    uses_guard();
+    println("{}", apply_ptr(double, 2) + LIMIT + guards(2) + slice_me(1, 2, 3));
+}
+"#;
+
+#[test]
+fn destructors_function_values_and_statics_are_reached_from_main() {
+    let project = Project::new("reached");
+    project.write("src/main.ebe", DROPS);
+    let inspect = |args: &[&str]| {
+        let out = project.ebe(&[&["inspect"], args].concat());
+        (out.status.code(), text_of(&out.stdout), text_of(&out.stderr))
+    };
+
+    // the three ways a function runs without a call of it being written
+    for target in ["drop_hook", "double", "init_limit"] {
+        let (status, stdout, stderr) = inspect(&["path", "main", target]);
+        assert_eq!(status, Some(0), "main -> {target}: {stdout}{stderr}");
+        assert!(stdout.starts_with("root::main -> "), "{stdout}");
+    }
+    let (_, stdout, _) = inspect(&["path", "main", "drop_hook"]);
+    assert!(stdout.starts_with("root::main -> root::uses_guard -> root::Guard::Drop::drop -> root::drop_hook\n"), "{stdout}");
+    let (_, stdout, _) = inspect(&["path", "main", "init_limit"]);
+    assert!(stdout.starts_with("root::main -> root::LIMIT -> root::init_limit\n"), "{stdout}");
+
+    let (status, stdout, _) = inspect(&["callers", "drop_hook", "--depth", "9"]);
+    assert_eq!(status, Some(0));
+    assert!(stdout.contains("uses_guard") && stdout.contains("(ImplicitDrop: its destructor runs when a value is dropped there)"), "{stdout}");
+    assert!(stdout.contains("hop 3  main"), "{stdout}");
+    let (_, stdout, _) = inspect(&["callers", "double"]);
+    assert!(stdout.contains("hop 1  main") && stdout.contains("(FnValue: used as a value there, not called)"), "{stdout}");
+    let (_, stdout, _) = inspect(&["callers", "init_limit"]);
+    assert!(stdout.contains("hop 1  LIMIT") && stdout.contains("hop 2  main") && stdout.contains("(StaticUse"), "{stdout}");
+    let out = project.ebe(&["inspect", "callees", "uses_guard", "--format", "json"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let drop = json["callees"].as_array().unwrap().iter().find(|c| c["symbol_id"] == "root::Guard::Drop::drop").expect("the destructor");
+    assert_eq!((&drop["kind"], &drop["depth"]), (&json!("implicit_drop"), &json!(1)), "{json}");
+
+    // no function that runs has a fan-in of 0, and three early returns count as three decisions
+    let out = project.ebe(&["inspect", "hotspots", "--format", "json", "--limit", "100"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = |name: &str| json["hotspots"].as_array().unwrap().iter().find(|h| h["qualified"] == name).unwrap_or_else(|| panic!("no {name}: {json}")).clone();
+    for name in ["drop_hook", "double", "init_limit", "Guard::Drop::drop"] {
+        assert!(row(name)["fan_in"].as_u64().unwrap() >= 1, "{name}: {json}");
+    }
+    assert_eq!((&row("guards")["cyclomatic"], &row("main")["fan_in"]), (&json!(4), &json!(0)));
+
+    // both diagrams of the calls have the same functions and the same arrows
+    let (_, mermaid, _) = inspect(&["graph", "--level", "calls"]);
+    let (_, dot, _) = inspect(&["graph", "--level", "calls", "--format", "dot"]);
+    let mermaid_nodes = mermaid.lines().filter(|l| l.contains("[\"")).count();
+    let mermaid_edges = mermaid.lines().filter(|l| l.contains("-->") || l.contains("-.->")).count();
+    let dot_nodes = dot.lines().filter(|l| l.contains("[label=") && !l.contains(" -> ")).count();
+    let dot_edges = dot.lines().filter(|l| l.contains(" -> ")).count();
+    assert_eq!((mermaid_nodes, mermaid_edges), (dot_nodes, dot_edges), "{mermaid}\n{dot}");
+    assert!(mermaid_nodes >= 9 && mermaid_edges >= 8, "{mermaid}");
+    // the function that calls a function pointer is marked in both, and a use that is not a call is dashed
+    assert!(mermaid.contains("apply_ptr (1 indirect)") && dot.contains("apply_ptr\\ncc=1\\n1 indirect"), "{mermaid}\n{dot}");
+    assert!(mermaid.contains("nroot__main -.-> nroot__double") && dot.contains("\"root::main\" -> \"root::double\" [style=dashed]"), "{mermaid}\n{dot}");
+
+    // `slice` takes the place an editor shows
+    let line = DROPS[..DROPS.find("\n    w\n").unwrap()].lines().count() + 1;
+    let (status, stdout, stderr) = inspect(&["slice", &format!("src/main.ebe:{line}:5"), "--direction", "backward"]);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stdout.starts_with("Backward slice of `w` in root::slice_me (src/main.ebe):\n"), "{stdout}");
+    assert!(stdout.contains("|     let mut w = x;") && stdout.contains("|     if y > 10 {"), "{stdout}");
+    assert!(stdout.contains(&format!(">{line:>5} |     w")), "{stdout}");
+    assert!(!stdout.contains("unrelated"), "{stdout}");
+    let out = project.ebe(&["inspect", "slice", &format!("src/main.ebe:{line}:5"), "--format", "json"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&json["target_name"], &json["direction"]), (&json!("w"), &json!("both")), "{json}");
+    let (status, _, stderr) = inspect(&["slice", "src/main.ebe"]);
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("write it as `src/main.ebe:49:5`"), "{stderr}");
+    let (status, _, stderr) = inspect(&["slice", "src/main.ebe:1:1"]);
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("line 1, column 1"), "{stderr}");
+    // the tool of the MCP server takes the same line and column
+    let replies = mcp_replies(&project, &[
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_slice","arguments":{"file":"src/main.ebe","line":line,"column":5,"direction":"backward"}}}).to_string(),
+    ]);
+    let slice: Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(slice["target_name"], "w", "{slice}");
+}
+
+#[test]
+fn commands_agree_on_names_bound_their_output_and_refuse_what_they_would_ignore() {
+    let project = Project::new("names");
+    let many: String = (0..60).map(|at| format!("fn f{at:02}(x: i64) -> i64 {{\n    x + {at}\n}}\n\n")).collect();
+    let calls: Vec<String> = (0..60).map(|at| format!("f{at:02}(1)")).collect();
+    let source = format!("{SHAPES}\n{many}fn sum() -> i64 {{\n    {}\n}}\n", calls.join(" + "));
+    project.write("src/main.ebe", &source);
+    let inspect = |args: &[&str]| {
+        let out = project.ebe(&[&["inspect"], args].concat());
+        (out.status.code(), text_of(&out.stdout), text_of(&out.stderr))
+    };
+
+    // a name two impls share: every command refuses it the same way
+    let ambiguous = "error: ambiguous symbol `area`; candidates: root::Circle::Shape::area, root::Shape::area, root::Square::Shape::area\n";
+    for command in ["callers", "callees", "flow"] {
+        assert_eq!(inspect(&[command, "area"]), (Some(1), String::new(), ambiguous.to_string()), "{command}");
+    }
+    assert_eq!(inspect(&["path", "main", "area"]), (Some(1), String::new(), ambiguous.to_string()));
+    let (status, _, stderr) = inspect(&["callers", "Circle"]);
+    assert_eq!((status, stderr.as_str()), (Some(1), "error: `root::Circle` is a struct, not a function: it has no callers or callees\n"));
+    // what `callers` knows, `flow` knows: the id, and nothing outside the scope
+    let (status, stdout, stderr) = inspect(&["flow", "root::Circle::Shape::area"]);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stdout.contains("Circle::Shape::area"), "{stdout}");
+    for command in ["callers", "flow"] {
+        let (status, _, stderr) = inspect(&[command, "push_str"]);
+        assert_eq!((status, stderr.as_str()), (Some(1), "error: no symbol matching `push_str`\n"), "{command}");
+        let (status, _, stderr) = inspect(&["--scope", "all", command, "core::String::push_str"]);
+        assert_eq!(status, Some(0), "{command}: {stderr}");
+    }
+
+    // every function can be listed, and a list that is cut says by how much
+    // the declaration of the trait's method is one of them
+    let functions = source.matches("\nfn ").count() + source.matches("\n    fn ").count();
+    let (status, stdout, _) = inspect(&["hotspots", "--limit", "500"]);
+    assert_eq!(status, Some(0));
+    assert_eq!(stdout.lines().filter(|l| l.contains("src/main.ebe:")).count(), functions, "{stdout}");
+    assert!(functions > 60 && !stdout.contains("left out"), "{stdout}");
+    let (_, stdout, _) = inspect(&["hotspots"]);
+    assert_eq!(stdout.lines().filter(|l| l.contains("src/main.ebe:")).count(), 15, "{stdout}");
+    assert!(stdout.contains(&format!("showing 15 of {functions} functions; {} left out", functions - 15)), "{stdout}");
+    let out = project.ebe(&["inspect", "hotspots", "--limit", "500", "--format", "json"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((json["hotspots"].as_array().unwrap().len(), &json["total"], &json["truncated"]), (functions, &json!(functions), &json!(false)));
+    let (_, help, _) = inspect(&["hotspots", "--help"]);
+    assert!(help.contains("score = cc * (in + 1) + lines / 4"), "{help}");
+
+    // flags of the web inspector do nothing with a subcommand, and `--level` nothing for JSON
+    for flags in [&["--port", "9999"][..], &["--serve"], &["--open"], &["--diff", "HEAD"], &["--trace", "x.ebetrace"], &["--coverage", "x.info"]] {
+        let (status, stdout, stderr) = inspect(&[flags, &["callers", "main"]].concat());
+        assert_eq!((status, stdout.as_str()), (Some(1), ""), "{flags:?}: {stderr}");
+        assert!(stderr.contains(&format!("`{}` is for the web inspector", flags[0])), "{stderr}");
+    }
+    let (status, _, stderr) = inspect(&["graph", "--format", "json", "--level", "calls"]);
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("`--level` chooses what a `--format mermaid` or `--format dot` diagram shows"), "{stderr}");
+
+    // the occurrences are JSON, under a name that says so; the old name still works
+    let (status, occurrences, _) = inspect(&["graph", "--format", "occurrences"]);
+    assert_eq!(status, Some(0));
+    let json: Value = serde_json::from_str(&occurrences).unwrap();
+    assert!(!json["documents"].as_array().unwrap().is_empty(), "{occurrences}");
+    assert_eq!(inspect(&["graph", "--format", "scip"]).1, occurrences);
+    let (_, help, _) = inspect(&["graph", "--help"]);
+    assert!(help.contains("not a SCIP index"), "{help}");
+
+    // a reader that stops reading ends the command quietly
+    let mut child = project
+        .command(&["inspect", "--scope", "all", "graph", "--format", "json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 1];
+    child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), text_of(&out.stderr).as_str()), (Some(0), ""), "a closed pipe is not a failure");
+
+    // `diff` says what is wrong with where it is run and with the ref it is given
+    let (status, _, stderr) = inspect(&["diff"]);
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("is not in a git repository"), "{stderr}");
+    let git = |args: &[&str]| {
+        let output = Command::new("git").current_dir(&project.root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", text_of(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    let (_, _, stderr) = inspect(&["diff"]);
+    assert!(stderr.contains("the repository has no commit yet"), "{stderr}");
+    git(&["add", "src", "ebe.toml"]);
+    git(&["-c", "user.name=Example", "-c", "user.email=user@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"]);
+    let (status, _, stderr) = inspect(&["diff"]);
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("the repository has one commit") && stderr.contains("`ebe inspect diff HEAD`"), "{stderr}");
+    assert!(!stderr.contains("fatal:"), "{stderr}");
+    let (status, _, stderr) = inspect(&["diff", "no-such-ref"]);
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("cannot resolve the base ref `no-such-ref`") && stderr.contains("pass a branch, a tag or a commit"), "{stderr}");
+    assert_eq!(inspect(&["diff", "HEAD"]).0, Some(0));
+
+    // the MCP server answers every line, and cuts what is long
+    let replies = mcp_replies(&project, &[
+        "this is not json".to_string(),
+        json!([{"jsonrpc":"2.0","id":7,"method":"ping"}]).to_string(),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_callees","arguments":{"symbol":"sum","limit":5}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_callees","arguments":{"symbol":"sum","max_bytes":300}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect_flow","arguments":{"symbol":"area"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect_hotspots","arguments":{"limit":2,"offset":1}}}).to_string(),
+    ]);
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert_eq!((&replies[0]["error"]["code"], &replies[0]["id"]), (&json!(-32700), &Value::Null));
+    assert_eq!(replies[1]["error"]["code"], -32600);
+    let text = |reply: &Value| -> Value { serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap() };
+    let callees = text(&replies[2]);
+    assert_eq!((callees["callees"].as_array().unwrap().len(), &callees["total"], &callees["truncated"], &callees["omitted"]), (5, &json!(60), &json!(true), &json!(55)), "{callees}");
+    let cut = text(&replies[3]);
+    assert_eq!((&cut["truncated"], &cut["max_bytes"]), (&json!(true), &json!(300)), "{cut}");
+    assert!(cut["bytes"].as_u64().unwrap() > 300);
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(format!("error: {}\n", replies[4]["result"]["content"][0]["text"].as_str().unwrap()), ambiguous);
+    let hot = text(&replies[5]);
+    assert_eq!((hot["hotspots"].as_array().unwrap().len(), &hot["total"], &hot["offset"]), (2, &json!(functions), &json!(1)), "{hot}");
+}
+
+#[test]
+fn check_reports_rules_that_can_never_be_violated() {
+    let project = Project::new("deny");
+    project.write("src/ui/ui.ebe", "pub fn show() -> i64 {\n    1\n}\n");
+    project.write("src/main.ebe", "use ui;\n\nfn main() {\n    println(\"{}\", ui::show());\n}\n");
+    let manifest = std::fs::read_to_string(project.root.join("ebe.toml")).unwrap();
+    let check = |rules: &str| {
+        project.write("ebe.toml", &format!("{manifest}\n{rules}"));
+        let out = project.ebe(&["inspect", "check"]);
+        (out.status.code(), text_of(&out.stdout))
+    };
+    let (status, stdout) = check("[[inspect.rules.deny]]\nfrom = \"root\"\nto = \"ui\"\n");
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains("[deny(root -> ui)] `root` must not depend on `ui`"), "{stdout}");
+    // `main` is no package: the rule would have passed for ever
+    let (status, stdout) = check("[[inspect.rules.deny]]\nfrom = \"main\"\nto = \"ui\"\n");
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains("`from = \"main\"` matches no package") && stdout.contains("the root package is written `root`"), "{stdout}");
+    assert!(stdout.contains("(ebe.toml)"), "{stdout}");
+    let (status, stdout) = check("[[inspect.rules.deny]]\nfrom = \"ui\"\nto = \"root\"\n");
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(!stdout.contains("cycle"), "a count that is always 0 is not shown: {stdout}");
+    let out = project.ebe(&["inspect", "check", "--help"]);
+    assert!(!text_of(&out.stdout).contains("cycle"), "{}", text_of(&out.stdout));
 }

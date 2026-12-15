@@ -1,9 +1,11 @@
-//! `Map<K, V>`: the hash map, with its iterators. Any type can be a key: keys are hashed
-//! and compared structurally unless the type has an `Eq` and `Hash` of its own. Iteration
-//! order is unspecified and changes from run to run, since every run hashes with a random
-//! seed ([hash_seed]); [SortedMap] keeps its keys in order.
+//! `Map<K, V>`: the hash map, with its iterators. Any type can be a key. Keys are hashed and
+//! compared field by field unless the type implements `Eq` and `Hash` itself.
+//!
+//! The iteration order is unspecified and changes from run to run, because every run hashes with a
+//! random seed ([hash_seed]). [SortedMap] keeps its keys in order.
 
-/// A hash map using open addressing. Keys are hashed and compared structurally.
+/// A hash map with open addressing. Keys are hashed and compared field by field unless their type
+/// implements `Eq` and `Hash` itself.
 #[reflect]
 pub struct Map<K, V> {
     keys: *K,
@@ -14,8 +16,9 @@ pub struct Map<K, V> {
     len: usize,
     /// Occupied plus deleted slots.
     used: usize,
-    /// What keys are hashed with: the seed of the run (`hash_seed`) mixed with the capacity,
-    /// so that copying one map into another of a different size does not pile its keys up.
+    /// The seed for hashing the keys: the seed of the run (`hash_seed`) mixed with the capacity.
+    /// Maps of different capacities hash differently, so copying one into another does not cluster
+    /// the keys.
     seed: u64,
 }
 
@@ -32,7 +35,7 @@ impl<K, V> Map<K, V> {
         map
     }
 
-    /// Make room for at least `additional` more entries, so that inserting them does not
+    /// Makes room for at least `additional` more entries, so that inserting them does not
     /// grow the map.
     pub fn reserve(&mut self, additional: usize) {
         let wanted = self.len + additional;
@@ -82,7 +85,7 @@ impl<K, V> Map<K, V> {
         }
     }
 
-    /// Insert a key known to be absent, without growing. Returns its slot.
+    /// Inserts a key known to be absent, without growing. Returns its slot.
     fn insert_fresh(&mut self, key: K, value: V) -> usize {
         let mask = self.cap - 1;
         let mut i = (hash_of(&key, self.seed) as usize) & mask;
@@ -149,7 +152,7 @@ impl<K, V> Map<K, V> {
         }
     }
 
-    /// Remove all entries and keep the allocated storage.
+    /// Removes all entries and keeps the allocated storage.
     pub fn clear(&mut self) {
         self.drop_entries();
         let mut i = 0;
@@ -163,7 +166,8 @@ impl<K, V> Map<K, V> {
         self.used = 0;
     }
 
-    /// Insert or replace; returns the previous value for the key.
+    /// Inserts `value` for `key`, replacing any value the key has. Returns the previous value, or
+    /// `None` when the key was absent.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let slot = self.find(&key);
         if slot < self.cap {
@@ -218,14 +222,15 @@ impl<K, V> Map<K, V> {
         unchecked { &mut *self.values.add(slot) }
     }
 
-    /// Insert every key and value pair of `items`.
+    /// Inserts every key and value pair of `items`.
     pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, mut items: I) {
         while let Some((key, value)) = items.next() {
             self.insert(key, value);
         }
     }
 
-    /// Keep only the entries `keep` says yes to; it may change the values it is shown.
+    /// Keeps only the entries for which `keep` returns `true`. `keep` receives each value by
+    /// mutable reference and may change it.
     pub fn retain(&mut self, keep: |&K, &mut V| -> bool) {
         let mut i = 0;
         while i < self.cap {
@@ -263,8 +268,8 @@ impl<K, V> Map<K, V> {
         self.find(key) < self.cap
     }
 
-    /// Take the entry for `key` out, giving back its value; `None` when the key is absent.
-    /// The key the map held is dropped.
+    /// Removes the entry for `key` and returns its value, or `None` when the key is absent. Drops
+    /// the key that the map held.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let slot = self.find(key);
         if slot >= self.cap {
@@ -288,7 +293,8 @@ impl<K, V> Map<K, V> {
         MapValues { inner: self.iter() }
     }
 
-    /// The map given up for its keys, in unspecified order; the values are dropped.
+    /// Consumes the map and returns an iterator over its keys, in unspecified order. Drops the
+    /// values.
     pub fn into_keys(self) -> VecIntoIter<K> {
         let mut map = self;
         let mut out = Vec::with_capacity(map.len);
@@ -302,7 +308,8 @@ impl<K, V> Map<K, V> {
         out.into_iter()
     }
 
-    /// The map given up for its values, in unspecified order; the keys are dropped.
+    /// Consumes the map and returns an iterator over its values, in unspecified order. Drops the
+    /// keys.
     pub fn into_values(self) -> VecIntoIter<V> {
         let mut map = self;
         let mut out = Vec::with_capacity(map.len);
@@ -316,7 +323,7 @@ impl<K, V> Map<K, V> {
         out.into_iter()
     }
 
-    /// The map given up for its keys and values, in unspecified order.
+    /// Consumes the map and returns an iterator over its keys and values, in unspecified order.
     pub fn into_iter(self) -> VecIntoIter<(K, V)> {
         let mut map = self;
         let mut out = Vec::with_capacity(map.len);
@@ -330,7 +337,7 @@ impl<K, V> Map<K, V> {
         out.into_iter()
     }
 
-    /// The entry in slot `i`, taken out, if the slot holds one.
+    /// Takes the entry out of slot `i` and returns it, or `None` when the slot is empty.
     fn take_slot(&mut self, i: usize) -> Option<(K, V)> {
         unchecked {
             if self.states.add(i).read() != 1 {
@@ -442,7 +449,7 @@ impl<K, V> Fmt for Map<K, V> {
 }
 
 impl<K, V> Map<K, V> {
-    /// How `{:?}` shows the value; the compiler calls it.
+    /// Appends the value to `w` as `{:?}` shows it. The compiler calls this method.
     fn fmt_debug(&self, w: &mut String) {
         w.push_byte(123);
         let mut first = true;
@@ -466,8 +473,8 @@ impl<K, V> Map<K, V> {
 }
 
 impl<K: Clone, V: Clone> Clone for Map<K, V> {
-    /// A copy with the same slots and seed: each entry is cloned into the place it has here,
-    /// so the copy takes three allocations, not the map's growth over again.
+    /// Returns a copy with the same slots and seed. Each entry is cloned into the slot it has in
+    /// this map, so the copy takes three allocations and never has to grow.
     fn clone(&self) -> Map<K, V> {
         if self.cap == 0 {
             return Map::new();
@@ -515,8 +522,8 @@ impl<K, V> Default for Map<K, V> {
 }
 
 impl<K, V> FromIterator<(K, V)> for Map<K, V> {
-    /// A map of the key and value pairs of `items`; a later pair replaces an earlier one with
-    /// the same key.
+    /// Creates a map from the key and value pairs of `items`. When a key occurs more than once, the
+    /// last pair wins.
     fn from_iter<I: Iterator<Item = (K, V)>>(items: I) -> Map<K, V> {
         let mut map = Map::new();
         map.extend(items);

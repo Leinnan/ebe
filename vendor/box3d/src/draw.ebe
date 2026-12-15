@@ -1,13 +1,13 @@
-//! Debug drawing: [World::draw] hands what is in the world to a [DebugDraw] as lines,
-//! triangles, spheres, capsules, boxes and text, in colors that say what state each part is
-//! in. Meshes and height fields are drawn as their triangles, only those inside
-//! [DrawOptions::bounds].
-//! `box3d_raylib` draws them with raylib.
+//! Debug drawing. [World::draw] passes the world's contents to a [DebugDraw] as lines, triangles,
+//! spheres, capsules, boxes and text, colored by the state of each part. Meshes and height fields
+//! are drawn as their triangles, and only the triangles inside [DrawOptions::bounds] are drawn. The
+//! package `box3d_raylib` implements [DebugDraw] with raylib.
 
 use box3d::sys;
 
-/// What draws the world for [World::draw]. Every method does nothing unless implemented;
-/// colors are `0xRRGGBB`.
+/// The drawing functions that [World::draw] calls. Implement the ones you need.
+/// [DebugDraw::triangle] and [DebugDraw::shape] have default implementations, and every other
+/// method does nothing by default. Colors are `0xRRGGBB`.
 pub trait DebugDraw {
     /// A line segment.
     fn segment(&mut self, _p1: Vec3, _p2: Vec3, _color: u32) {}
@@ -18,10 +18,10 @@ pub trait DebugDraw {
     /// A point of `size` pixels.
     fn point(&mut self, _p: Vec3, _size: f32, _color: u32) {}
 
-    /// A solid sphere, `alpha` opaque.
+    /// A solid sphere. `alpha` is its opacity.
     fn sphere(&mut self, _center: Vec3, _radius: f32, _color: u32, _alpha: f32) {}
 
-    /// A solid capsule, `alpha` opaque.
+    /// A solid capsule. `alpha` is its opacity.
     fn capsule(&mut self, _p1: Vec3, _p2: Vec3, _radius: f32, _color: u32, _alpha: f32) {}
 
     /// A box's outline.
@@ -33,8 +33,8 @@ pub trait DebugDraw {
     /// Text at a point.
     fn text(&mut self, _p: Vec3, _text: str, _color: u32) {}
 
-    /// A triangle, counterclockwise seen from its front. Mesh, height-field and compound
-    /// shapes are drawn as these; unless implemented, it draws the triangle's three edges with
+    /// Draws a triangle, counterclockwise seen from its front. Mesh, height-field and compound
+    /// shapes are drawn as triangles. The default implementation draws the three edges with
     /// [DebugDraw::segment].
     fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: u32) {
         self.segment(a, b, color);
@@ -42,19 +42,24 @@ pub trait DebugDraw {
         self.segment(c, a, color);
     }
 
-    /// A shape, its body at `transform`, where it is inside `bounds` (in the world).
-    /// Spheres and capsules are drawn with [DebugDraw::sphere] and [DebugDraw::capsule], hulls
-    /// as their edges, and meshes, height fields and the meshes of compounds as the triangles
-    /// that touch `bounds`, with [DebugDraw::triangle]; implement this to draw them otherwise.
+    /// Draws the part of a shape that is inside `bounds`, a box in world space. `transform` is the
+    /// transform of the shape's body.
+    ///
+    /// The default implementation calls [draw_shape]. It draws spheres with [DebugDraw::sphere],
+    /// capsules with [DebugDraw::capsule], and hulls as their edges. Meshes, height fields and the
+    /// meshes of compounds are drawn as the triangles that touch `bounds`, with
+    /// [DebugDraw::triangle]. Implement this method to draw shapes another way.
     fn shape(&mut self, shape: Shape, transform: Transform, color: u32, bounds: AABB) {
         draw_shape(self, shape, transform, color, bounds);
     }
 }
 
-/// [DebugDraw::shape]'s way of drawing a shape, its body at `transform`. Of a mesh, a height
-/// field or a compound's mesh only the triangles that touch `bounds` (in the world) are
-/// drawn, so a large terrain costs what is near the camera; [DrawOptions::around] gives
-/// such bounds.
+/// Draws a shape whose body is at `transform`. It is the default implementation of
+/// [DebugDraw::shape].
+///
+/// For a mesh, a height field or a compound's mesh, only the triangles that touch `bounds` (in
+/// world space) are drawn. The cost of a large terrain therefore depends on the triangles near the
+/// camera. [DrawOptions::around] returns suitable bounds.
 pub fn draw_shape<D: DebugDraw + ?Sized>(draw: &mut D, shape: Shape, transform: Transform, color: u32, bounds: AABB) {
     let kind = shape.shape_type();
     if kind == SPHERE_SHAPE {
@@ -138,7 +143,7 @@ fn collect_triangle(a: sys::b3Vec3, b: sys::b3Vec3, c: sys::b3Vec3, _index: i32,
     true
 }
 
-/// Hand the triangles in `corners` (in the frame `transform` places) to `draw`.
+/// Hands the triangles in `corners` (in the frame `transform` places) to `draw`.
 fn draw_triangles<D: DebugDraw + ?Sized>(draw: &mut D, corners: &Vec<Vec3>, transform: Transform, color: u32) {
     let mut i = 0;
     while i + 2 < corners.len() {
@@ -205,7 +210,7 @@ fn draw_compound<D: DebugDraw + ?Sized>(draw: &mut D, compound: *sys::b3Compound
     }
 }
 
-/// What [World::draw] draws.
+/// The options of [World::draw]: which parts of the world are drawn, and at which scale.
 pub struct DrawOptions {
     /// Only what is inside this box is drawn.
     pub bounds: AABB,
@@ -360,7 +365,7 @@ fn destroy_debug_shape(user_shape: *u8, _context: *u8) {
 }
 
 impl World {
-    /// Draw the world with `draw`, as `options` says.
+    /// Draws the world with `draw`, as `options` specifies.
     pub fn draw(self, draw: &mut dyn DebugDraw, options: &DrawOptions) {
         let mut target = Target { draw, bounds: options.bounds };
         let c = sys::b3DebugDraw {

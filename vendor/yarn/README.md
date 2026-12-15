@@ -7,7 +7,7 @@ Spinner 2 and later run unchanged.
 
 ```toml
 [dependencies]
-yarn = { path = "../../vendor/yarn" }
+yarn = { vendor = true }
 ```
 
 ```rust
@@ -81,7 +81,7 @@ calls:
 
 ## Where it differs from Yarn Spinner
 
-Text positions count characters, not grapheme clusters, and lines are not normalised to
+Text positions count characters, not grapheme clusters, and lines are not normalized to
 NFC. Plural rules are written out rather than taken from ICU. A plural marker with no text
 for the case falls back to its `other`, and `\%` in its text is a `%`. When `<<jump>>`
 moves to another node, `NodeComplete` names the node left, not the one jumped to. `random`

@@ -53,6 +53,9 @@ pub struct GlueLang {
     pub test_finish_result: Option<DefId>,
     /// `core::hot::start`: what a hot build's `main` calls first, to let patches in.
     pub hot_start: Option<DefId>,
+    /// `core::main_started`: what `main` calls first, which in a development build has a
+    /// stack overflow reported.
+    pub main_started: Option<DefId>,
     /// `core::main_returned`: what `main` calls with the exit code once the program's own
     /// `main` has returned, which reports leaked memory in a development build.
     pub main_returned: Option<DefId>,
@@ -118,6 +121,7 @@ impl GlueLang {
             test_finish: env.core_package_fn(TESTING, "finish"),
             test_finish_result: env.core_package_fn(TESTING, "finish_result"),
             hot_start: env.core_package_fn("core/hot", "start"),
+            main_started: env.core_fn("main_started"),
             main_returned: env.core_fn("main_returned"),
             panic_bounds: env.core_fn("panic_bounds"),
             panic_range: env.core_fn("panic_range"),
@@ -312,6 +316,9 @@ pub fn build_main(main: DefId, env: &Env, lang: &GlueLang) -> Body {
 pub fn build_main_with(main: DefId, env: &Env, lang: &GlueLang, hot: bool) -> Body {
     let (argc, argv) = (Ty::Int(IntTy::I32), Ty::ptr(Ty::ptr(Ty::U8)));
     let mut g = G::new(vec![argc, argv], Ty::Int(IntTy::I32));
+    if let Some(started) = lang.main_started {
+        g.call(Callee::Fn(started, Vec::new()), Vec::new(), Ty::Unit);
+    }
     if let (true, Some(init)) = (lang.trace, lang.trace_init) {
         g.call(Callee::Fn(init, Vec::new()), Vec::new(), Ty::Unit);
     }
@@ -370,6 +377,9 @@ pub fn build_main_with(main: DefId, env: &Env, lang: &GlueLang, hot: bool) -> Bo
 pub fn build_test_main(tests: &[(DefId, String)], env: &Env, lang: &GlueLang) -> Body {
     let int = Ty::Int(IntTy::I32);
     let mut g = G::new(vec![int.clone(), Ty::ptr(Ty::ptr(Ty::U8))], int.clone());
+    if let Some(started) = lang.main_started {
+        g.call(Callee::Fn(started, Vec::new()), Vec::new(), Ty::Unit);
+    }
     if let (true, Some(init)) = (lang.trace, lang.trace_init) {
         g.call(Callee::Fn(init, Vec::new()), Vec::new(), Ty::Unit);
     }

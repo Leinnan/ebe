@@ -1,6 +1,7 @@
 //! Settings and progress kept between runs: one JSON file for each key.
 
 use core::app;
+use core::env;
 use core::fs;
 use core::io;
 use core::json;
@@ -25,16 +26,15 @@ impl Fmt for StoreError {
     }
 }
 
-/// Values kept between runs of a game, as Bevy games keep resources with bevy_pkv: each
-/// `#[reflect]` value under a key, in a JSON file of its own named after the key. On the
-/// desktop the files are in the program's settings directory (`core::app::project_dirs`,
-/// named from `[metadata]`); in a browser in its storage ([web::save_dir]), which
-/// [Store::flush] hands to the browser.
+/// Values kept between runs of a game, such as settings and progress. Each `#[reflect]` value is
+/// stored under a key, in a separate JSON file named after the key. On the desktop the files are
+/// in the program's settings directory (`core::app::project_dirs`, named from `[metadata]`). In a
+/// browser they are in the browser's storage ([web::save_dir]), which [Store::flush] writes to.
 ///
-/// [Store::save] writes only when the value's JSON differs from what was written last, so a
-/// game can save its settings whenever it likes; [Store::flush] after a batch of saves, on
-/// quitting and when the app is sent to the background. Values read back with `core::json`'s
-/// rules, so `#[default]` fields let a newer game read what an older one wrote.
+/// [Store::save] writes only when the value's JSON differs from what was last written, so a game
+/// can call it as often as it likes. Call [Store::flush] after a batch of saves, on quitting and
+/// when the app goes to the background. Values are read with the rules of `core::json`, so
+/// `#[default]` fields let a newer version of the game read files from an older one.
 ///
 /// ```no_run
 /// use ebegine::kit::Store;
@@ -66,10 +66,14 @@ pub struct Store {
 }
 
 impl Store {
-    /// The store of this program: in the browser's storage on the web, in the program's
-    /// settings directory on the desktop, or `saves` in the working directory when the home
-    /// directory is not known.
+    /// The store of this program: under `EBE_TEST_TEMP/saves` during `ebe test`, in the
+    /// browser's storage on the web, in the program's settings directory on the desktop, or
+    /// `saves` in the working directory when the home directory is not known.
     pub fn open() -> Store {
+        match env::var("EBE_TEST_TEMP") {
+            Some(dir) => return Store::at(format("{}/saves", dir).as_str()),
+            None => {}
+        }
         match web::save_dir() {
             Some(dir) => return Store::at(dir),
             None => {}
@@ -104,13 +108,14 @@ impl Store {
         self.dir.join(name.as_str())
     }
 
-    /// Whether a value is kept under `key`.
+    /// Returns whether a value is kept under `key`.
     pub fn contains(&self, key: str) -> bool {
         fs::exists(self.path_of(key))
     }
 
-    /// The value kept under `key`, or `None` when there is none or it does not read as a `T`
-    /// (a file from a game too different, or damaged); the next save replaces it.
+    /// Returns the value stored under `key`. Returns `None` when there is none, or when the file
+    /// does not parse as a `T` because it is damaged or from a version of the game that is too
+    /// different. The next save replaces such a file.
     pub fn load<T>(&mut self, key: str) -> Option<T> {
         let text = match fs::read_to_string(self.path_of(key)) {
             Ok(text) => text,
@@ -133,8 +138,9 @@ impl Store {
         }
     }
 
-    /// Keep `value` under `key`. Writes the file (atomically: a crash leaves the old one) only
-    /// when its JSON differs from what was last read or written; says whether it wrote.
+    /// Stores `value` under `key` and returns whether it wrote the file. It writes only when the
+    /// JSON differs from what was last read or written. The write is atomic: a crash leaves the
+    /// old file.
     pub fn save<T>(&mut self, key: str, value: &T) -> Result<bool, StoreError> {
         let text = match json::to_string(value) {
             Ok(text) => text,
@@ -161,7 +167,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Forget the value kept under `key`, file and all.
+    /// Forgets the value kept under `key`, file and all.
     pub fn remove(&mut self, key: str) {
         let path = self.path_of(key);
         if fs::exists(path.as_str()) {
@@ -173,7 +179,7 @@ impl Store {
         self.written.remove(&String::from(key));
     }
 
-    /// Hand what was written since the last flush to the browser's storage, so it outlives
+    /// Hands what was written since the last flush to the browser's storage, so it outlives
     /// the page. On the desktop the files are already on disk and this does nothing more.
     pub fn flush(&mut self) {
         if self.unflushed {
@@ -182,8 +188,41 @@ impl Store {
         }
     }
 
-    /// Whether something was written that [Store::flush] has not handed on yet.
+    /// Returns whether there are changes that [Store::flush] has not written to disk yet.
     pub fn is_unflushed(&self) -> bool {
         self.unflushed
+    }
+
+    /// Returns the path of a cached binary file under `<dir>/<subdir>/<name>`, creating the
+    /// directory if needed. Returns `None` in a browser.
+    pub fn cache_path(&self, subdir: str, name: str) -> Option<PathBuf> {
+        if web::in_browser() {
+            return None;
+        }
+        let target_dir = if subdir.is_empty() { self.dir.clone() } else { self.dir.join(subdir) };
+        match fs::create_dir_all(target_dir.as_str()) {
+            Ok(_) => Some(target_dir.join(name)),
+            Err(_) => None,
+        }
+    }
+
+    /// Reads a cached binary blob from `<dir>/<subdir>/<name>`, or `None` if missing or unreadable.
+    pub fn read_blob(&self, subdir: str, name: str) -> Option<Vec<u8>> {
+        let path = self.cache_path(subdir, name)?;
+        match fs::read(path.as_str()) {
+            Ok(data) => Some(data),
+            Err(_) => None,
+        }
+    }
+
+    /// Writes a cached binary blob to `<dir>/<subdir>/<name>`. Does nothing in a browser.
+    pub fn write_blob(&self, subdir: str, name: str, data: [u8]) -> Result<(), StoreError> {
+        let Some(path) = self.cache_path(subdir, name) else {
+            return Ok(());
+        };
+        match fs::write(path.as_str(), data) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(StoreError::Io(e)),
+        }
     }
 }

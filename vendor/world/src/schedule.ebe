@@ -11,8 +11,8 @@ pub type System = |&mut World| -> ();
 /// A run condition: whether a system, or every system of a set, runs this time.
 pub type Condition = |&mut World| -> bool;
 
-/// One system of a schedule, from [Schedule::add], with what decides when it runs. Its
-/// methods say more about it and give it back, to chain:
+/// One system of a schedule, from [Schedule::add], with what decides when it runs. Its methods
+/// configure it and return it, so calls can be chained:
 /// `schedule.add("move", movement).in_set("simulation").after("input").run_if(running())`.
 pub struct SystemConfig {
     name: String,
@@ -27,32 +27,32 @@ pub struct SystemConfig {
 }
 
 impl SystemConfig {
-    /// Put the system in a set: it runs where the set does, and only when the set's
-    /// conditions say yes.
+    /// Puts the system in a set: it runs where the set does, and only when the set's
+    /// conditions return `true`.
     pub fn in_set(&mut self, set: str) -> &mut SystemConfig {
         self.set = String::from(set);
         self
     }
 
-    /// Run after the system or every system of the set named `other`.
+    /// Runs after the system or every system of the set named `other`.
     pub fn after(&mut self, other: str) -> &mut SystemConfig {
         self.after.push(String::from(other));
         self
     }
 
-    /// Run before the system or every system of the set named `other`.
+    /// Runs before the system or every system of the set named `other`.
     pub fn before(&mut self, other: str) -> &mut SystemConfig {
         self.before.push(String::from(other));
         self
     }
 
-    /// Run only when `condition` says yes; with several, when all do.
+    /// Adds a run condition. The system runs only when all of its conditions return `true`.
     pub fn run_if(&mut self, condition: Condition) -> &mut SystemConfig {
         self.conditions.push(condition);
         self
     }
 
-    /// Say that the system reads `T`s. Once a system says what it touches, reading or
+    /// Declares that the system reads `T`s. Once a system declares what it touches, reading or
     /// writing anything else panics while it runs (structural changes aside), and
     /// [Schedule::ambiguities] compares it with the others. A parallel system
     /// ([Schedule::add_par]) may then read `T` through its [ParWorld].
@@ -64,8 +64,8 @@ impl SystemConfig {
         self
     }
 
-    /// Say that the system writes (and reads) `T`s. A parallel system writes only the
-    /// components its query writes.
+    /// Declares that the system writes, and may read, components of type `T`. A parallel system can
+    /// write only the components its query writes.
     pub fn writes<T>(&mut self) -> &mut SystemConfig {
         if self.par.is_some() {
             panic("the parallel system `{}` writes only the components of its query", self.name);
@@ -74,14 +74,14 @@ impl SystemConfig {
         self
     }
 
-    /// Say that the system reads the resource `T`.
+    /// Declares that the system reads the resource `T`.
     pub fn reads_resource<T>(&mut self) -> &mut SystemConfig {
         self.access.read_resource(type_id::<T>(), type_name::<T>());
         self
     }
 
-    /// Say that the system writes (and reads) the resource `T`. A parallel system only
-    /// reads resources.
+    /// Declares that the system writes, and may read, the resource `T`. A parallel system can only
+    /// read resources.
     pub fn writes_resource<T>(&mut self) -> &mut SystemConfig {
         if self.par.is_some() {
             panic("the parallel system `{}` only reads resources", self.name);
@@ -90,8 +90,8 @@ impl SystemConfig {
         self
     }
 
-    /// Say that the system touches the world as a whole: it conflicts with every other
-    /// system, and nothing it touches is checked.
+    /// Declares that the system accesses the whole world. It then conflicts with every other
+    /// system, and its accesses are not checked.
     pub fn exclusive(&mut self) -> &mut SystemConfig {
         if self.par.is_some() {
             panic("the parallel system `{}` cannot be exclusive", self.name);
@@ -122,33 +122,34 @@ pub struct SetConfig {
 }
 
 impl SetConfig {
-    /// Run the set's systems after the system or every system of the set named `other`.
+    /// Runs the set's systems after the system or every system of the set named `other`.
     pub fn after(&mut self, other: str) -> &mut SetConfig {
         self.after.push(String::from(other));
         self
     }
 
-    /// Run the set's systems before the system or every system of the set named `other`.
+    /// Runs the set's systems before the system or every system of the set named `other`.
     pub fn before(&mut self, other: str) -> &mut SetConfig {
         self.before.push(String::from(other));
         self
     }
 
-    /// Run the set's systems only when `condition` says yes. It is asked once each time the
-    /// schedule runs, before the first of them.
+    /// Runs the set's systems only when `condition` returns `true`. The condition is evaluated once
+    /// each time the schedule runs, before the first system of the set.
     pub fn run_if(&mut self, condition: Condition) -> &mut SetConfig {
         self.conditions.push(condition);
         self
     }
 }
 
-/// Systems to run together, in an order: the order they were added in, changed by what
-/// [SystemConfig::after], [SystemConfig::before], [SetConfig::after], [SetConfig::before]
-/// and [Schedule::chain] ask for. A cycle among them is a panic that names it.
+/// A list of systems that run together in a defined order. The order is the one they were added in,
+/// adjusted to satisfy the constraints of [SystemConfig::after], [SystemConfig::before],
+/// [SetConfig::after], [SetConfig::before] and [Schedule::chain]. Panics when the constraints form
+/// a cycle, and the message names it.
 ///
-/// Running a schedule runs each system whose conditions say yes, and after each makes the
-/// changes it deferred ([World::apply_deferred]), so the next system sees them. Each system
-/// runs at a change tick of its own, which is what [World::is_changed] compares with.
+/// Running a schedule runs each system whose conditions return `true`. After each system it applies
+/// the changes that the system deferred ([World::apply_deferred]), so the next system sees them.
+/// Each system runs at a separate change tick, which [World::is_changed] compares with.
 ///
 /// ```
 /// use world::{Schedule, World};
@@ -180,7 +181,7 @@ impl Schedule {
         Schedule { systems: Vec::new(), sets: Vec::new(), order: Vec::new(), earlier: Vec::new(), sorted: true, pool: None, deferred_at_end: false }
     }
 
-    /// Add a system named `name`, which no other system of the schedule may be named.
+    /// Adds a system named `name`, which no other system of the schedule may be named.
     pub fn add(&mut self, name: str, system: System) -> &mut SystemConfig {
         self.push_system(name, system, None)
     }
@@ -212,10 +213,10 @@ impl Schedule {
         &mut self.systems[last]
     }
 
-    /// Add a system that visits the rows of `query` with `visit`, as [Query::for_each]
-    /// does. It says what it touches from the query's terms; other components and the
-    /// resources it reaches through the [QueryWorld] are declared with
-    /// [SystemConfig::reads] and the others.
+    /// Adds a system that visits the rows of `query` with `visit`, like [Query::for_each]. The
+    /// components in the query's terms are declared as accessed. Declare any other component or
+    /// resource that the system accesses through the [QueryWorld] with [SystemConfig::reads] and
+    /// the related methods.
     pub fn add_query<D: QueryData>(&mut self, name: str, query: Query<D>, visit: |&mut QueryWorld, Entity, D::Item| -> ()) -> &mut SystemConfig {
         let mut access = SystemAccess::new();
         let terms = query.terms();
@@ -232,12 +233,12 @@ impl Schedule {
         config
     }
 
-    /// Add a system that visits the rows of `query` in parallel, as
-    /// [Query::par_for_each] does. With a pool ([Schedule::set_pool]), parallel systems
-    /// next to each other in the order that touch nothing the others write run side by
-    /// side as well, and their queued changes are made after the last of them, in the
-    /// order the systems were put in. Without one, they run one after another on this
-    /// thread.
+    /// Adds a system that visits the rows of `query` in parallel, like [Query::par_for_each].
+    ///
+    /// With a pool ([Schedule::set_pool]), parallel systems that are next to each other in the
+    /// order also run in parallel with each other when none of them accesses a component that
+    /// another writes. Their queued changes are applied after the last of them, in the order the
+    /// systems were added. Without a pool, the systems run one after another on the calling thread.
     pub fn add_par<D: QueryData>(&mut self, name: str, query: Query<D>, visit: sync |&mut ParWorld, Entity, D::Item| -> ()) -> &mut SystemConfig {
         let par: Box<dyn ParSystem> = Box::new(QuerySystem { query, visit: erase(visit), reads: Vec::new(), run: ParRun::<D>::new() });
         let config = self.push_system(name, |_w: &mut World| {}, Some(par));
@@ -245,7 +246,7 @@ impl Schedule {
         config
     }
 
-    /// Take the system named `name` out of the schedule; `false` when there is none.
+    /// Takes the system named `name` out of the schedule; `false` when there is none.
     /// Constraints that named it no longer order anything.
     pub fn remove(&mut self, name: str) -> bool {
         let mut i = 0;
@@ -260,13 +261,13 @@ impl Schedule {
         false
     }
 
-    /// Run parallel systems ([Schedule::add_par]) on `pool` and this thread; `None` runs
+    /// Runs parallel systems ([Schedule::add_par]) on `pool` and this thread; `None` runs
     /// them on this thread only.
     pub fn set_pool(&mut self, pool: Option<Arc<Pool>>) {
         self.pool = pool;
     }
 
-    /// Make the changes systems defer once, after the last system, instead of after each:
+    /// Makes the changes systems defer once, after the last system, instead of after each:
     /// fewer pauses, but a system does not see what the systems before it deferred.
     pub fn set_deferred_at_end(&mut self, at_end: bool) {
         self.deferred_at_end = at_end;
@@ -274,7 +275,7 @@ impl Schedule {
 
     /// The pairs of systems that touch what the other writes but are in no order: what
     /// may differ from run to run once systems run side by side, or when systems are added
-    /// in another order. Only systems that say what they touch are compared.
+    /// in another order. Only systems that declare what they touch are compared.
     pub fn ambiguities(&mut self) -> Vec<Ambiguity> {
         self.sort();
         let mut found: Vec<Ambiguity> = Vec::new();
@@ -316,7 +317,7 @@ impl Schedule {
         &mut self.sets[self.sets.len() - 1]
     }
 
-    /// The system named `name`, to say more about it.
+    /// Returns the system named `name`, to configure it.
     pub fn system(&mut self, name: str) -> Option<&mut SystemConfig> {
         self.sorted = false;
         let mut i = 0;
@@ -329,7 +330,7 @@ impl Schedule {
         None
     }
 
-    /// Run the systems or sets named in `names` one after another, in that order.
+    /// Runs the systems or sets named in `names` one after another, in that order.
     pub fn chain(&mut self, names: [str]) {
         self.sorted = false;
         let mut i = 1;
@@ -361,7 +362,7 @@ impl Schedule {
         system.name.as_str() == name || (!system.set.is_empty() && system.set.as_str() == name)
     }
 
-    /// The systems `name` stands for: the system of that name, or those of the set.
+    /// The systems `name` refers to: the system of that name, or those of the set.
     fn members(&self, name: str) -> Vec<usize> {
         let mut found: Vec<usize> = Vec::new();
         let mut i = 0;
@@ -374,7 +375,7 @@ impl Schedule {
         found
     }
 
-    /// Put the systems in order: each after what it has to follow, otherwise in the order
+    /// Puts the systems in order: each after what it has to follow, otherwise in the order
     /// they were added.
     fn sort(&mut self) {
         if self.sorted {
@@ -491,7 +492,7 @@ impl Schedule {
         self.sorted = true;
     }
 
-    /// Run the systems once, in order.
+    /// Runs the systems once, in order.
     pub fn run(&mut self, world: &mut World) {
         world.check_structural();
         let enclosing_last_run = world.last_run;
@@ -542,7 +543,7 @@ impl Schedule {
         }
     }
 
-    /// Whether the conditions of system `i` and of its set say yes.
+    /// Whether the conditions of system `i` and of its set return `true`.
     fn allowed(&self, world: &mut World, i: usize, answers: &mut Vec<u8>) -> bool {
         if !self.systems[i].set.is_empty() {
             let mut s = 0;
@@ -572,8 +573,8 @@ impl Schedule {
         true
     }
 
-    /// Run the parallel system at position `k` of the order, with the parallel systems
-    /// after it that can run beside it; the position after the last one run.
+    /// Runs the parallel system at position `k` of the order, together with the parallel systems
+    /// after it that can run at the same time. Returns the position after the last system that ran.
     fn run_parallel(&mut self, world: &mut World, k: usize, answers: &mut Vec<u8>) -> usize {
         // the batch: following parallel systems in no order with, and touching nothing
         // written by, those before them in it
@@ -652,28 +653,31 @@ impl Schedule {
 
 // Run conditions.
 
-/// Yes when the world has a `T`.
+/// Returns a condition that is `true` when the world has a resource of type `T`.
 pub fn resource_exists<T>() -> Condition {
     |w: &mut World| w.has_resource::<T>()
 }
 
-/// Yes when the world's `T` was added or changed since the system last ran.
+/// Returns a condition that is `true` when the resource of type `T` was added or changed since the
+/// system last ran.
 pub fn resource_changed<T>() -> Condition {
     |w: &mut World| w.resource_changed::<T>()
 }
 
-/// Yes when the world's `T` was added since the system last ran.
+/// Returns a condition that is `true` when the resource of type `T` was added since the system last
+/// ran.
 pub fn resource_added<T>() -> Condition {
     |w: &mut World| w.resource_added::<T>()
 }
 
-/// Yes when a message of type `T` was sent since the system last looked.
+/// Returns a condition that is `true` when a message of type `T` was sent since the condition was
+/// last evaluated.
 pub fn on_message<T>() -> Condition {
     let mut cursor = Cursor::new();
     |w: &mut World| w.read::<T>(&mut cursor).count() > 0
 }
 
-/// Yes the first time it is asked, and never again.
+/// Returns a condition that is `true` the first time it is evaluated and `false` afterwards.
 pub fn run_once() -> Condition {
     let mut ran = false;
     |_world: &mut World| {
@@ -683,17 +687,18 @@ pub fn run_once() -> Condition {
     }
 }
 
-/// Yes when `condition` says no.
+/// Returns a condition that is `true` when `condition` is `false`.
 pub fn not(condition: Condition) -> Condition {
     |w: &mut World| !condition(w)
 }
 
-/// Yes when both say yes; `b` is not asked when `a` says no.
+/// Returns a condition that is `true` when both `a` and `b` are. `b` is not evaluated when `a` is
+/// `false`.
 pub fn and(a: Condition, b: Condition) -> Condition {
     |w: &mut World| a(w) && b(w)
 }
 
-/// Yes when either says yes; `b` is not asked when `a` says yes.
+/// Returns a condition that is `true` when `a` or `b` is. `b` is not evaluated when `a` is `true`.
 pub fn or(a: Condition, b: Condition) -> Condition {
     |w: &mut World| a(w) || b(w)
 }

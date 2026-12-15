@@ -65,6 +65,19 @@ fn sample_program_parses_without_errors() {
     assert_eq!(errors(SAMPLE), Vec::<String>::new());
 }
 
+/// A byte order mark at the start of a file is white space: the file parses as it does
+/// without it, and the mark stays in the tree. Anywhere else it is no white space.
+#[test]
+fn a_leading_byte_order_mark_is_white_space() {
+    let src = "\u{feff}fn main() {\r\n    println(\"bom\");\r\n}\r\n";
+    assert_eq!(errors(src), Vec::<String>::new());
+    let tokens = crate::lex(src);
+    assert_eq!((tokens[0].kind, tokens[0].len), (crate::SyntaxKind::WHITESPACE, 3));
+    assert_eq!(tokens[1].kind, crate::SyntaxKind::FN_KW);
+    assert_eq!(errors("\u{feff}"), Vec::<String>::new());
+    assert!(!errors("fn main() {}\n\u{feff}fn other() {}\n").is_empty());
+}
+
 #[test]
 fn green_tree_roundtrips_through_encoding() {
     let parsed = parse(SAMPLE);
@@ -661,4 +674,93 @@ fn type_alias_items() {
     assert_eq!(aliases[1].ty().unwrap().syntax().text().to_string(), "f32");
     assert!(errors("type A = ;").iter().any(|e| e.contains("expected a type")), "{:?}", errors("type A = ;"));
     assert!(!errors("type A i32;").is_empty());
+}
+
+#[test]
+fn schema_api_and_openapi_items() {
+    let src = r#"
+pub schema Email = String where { format: "email", max_len: 254 };
+
+#[strict]
+pub schema struct User {
+    pub email: Email,
+    pub name: String where { min_len: 1, max_len: 120 },
+}
+
+pub schema enum Payment by "kind" {
+    Card { last4: String },
+    Bank { iban: String },
+}
+
+pub schema enum Envelope by "type" content "data" {
+    Ping,
+}
+
+pub schema enum AnyId untagged {
+    Num(u64),
+    Text(String),
+}
+
+pub api PetStore {
+    info {
+        title: "Pet Store",
+        version: "1.0.0",
+    }
+    security BearerAuth: http(bearer, format: "JWT");
+    GET "/pets/{id}" as get_pet(
+        path id: String,
+        header "X-Request-Id" req_id: Option<String>,
+    ) -> {
+        200: User,
+        404: String,
+    };
+}
+
+pub openapi petstore from "../specs/petstore.yaml";
+
+fn contextual_ok(schema: i32, api: i32, openapi: i32, by: i32, body: i32) -> i32 {
+    schema + api + openapi + by + body
+}
+"#;
+    assert_eq!(errors(src), Vec::<String>::new());
+    let items: Vec<ast::Item> = parse(src).tree().items().collect();
+    assert_eq!(items.len(), 8);
+
+    let ast::Item::SchemaNewtype(email) = &items[0] else { panic!("expected SchemaNewtype") };
+    assert_eq!(email.name().unwrap().text(), "Email");
+    assert_eq!(email.schema_where().unwrap().constraints().count(), 2);
+
+    let ast::Item::Struct(user) = &items[1] else { panic!("expected schema struct") };
+    assert!(user.is_schema());
+    let fields: Vec<_> = user.fields().collect();
+    assert!(fields[1].schema_where().is_some());
+
+    let ast::Item::Enum(pay) = &items[2] else { panic!("expected schema enum") };
+    assert!(pay.is_schema());
+    assert_eq!(
+        pay.tag_clause().unwrap().kind(),
+        Some(ast::TagClauseKind::Internal { tag: "kind".to_string() })
+    );
+
+    let ast::Item::Enum(env) = &items[3] else { panic!("expected adjacent enum") };
+    assert_eq!(
+        env.tag_clause().unwrap().kind(),
+        Some(ast::TagClauseKind::Adjacent { tag: "type".to_string(), content: "data".to_string() })
+    );
+
+    let ast::Item::Enum(any_id) = &items[4] else { panic!("expected untagged enum") };
+    assert_eq!(any_id.tag_clause().unwrap().kind(), Some(ast::TagClauseKind::Untagged));
+
+    let ast::Item::ApiDecl(api) = &items[5] else { panic!("expected ApiDecl") };
+    assert_eq!(api.name().unwrap().text(), "PetStore");
+    assert_eq!(api.routes().count(), 1);
+    let route = api.routes().next().unwrap();
+    assert_eq!(route.method().unwrap().0, "GET");
+    assert_eq!(route.path().unwrap().0, "/pets/{id}");
+    assert_eq!(route.params().count(), 2);
+    assert_eq!(route.responses().count(), 2);
+
+    let ast::Item::OpenApiImport(imp) = &items[6] else { panic!("expected OpenApiImport") };
+    assert_eq!(imp.name().unwrap().text(), "petstore");
+    assert_eq!(imp.path().as_deref(), Some("../specs/petstore.yaml"));
 }

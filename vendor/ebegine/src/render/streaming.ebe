@@ -1,9 +1,11 @@
-//! Textures kept at the levels their drawings need, under a budget of memory, on every
-//! tier: a [StreamedTexture] starts with its small levels alone, and each frame
-//! [Renderer::begin] gives the ones drawn large the next level they lack, a level at a
-//! time, and takes from those no longer drawn large what they no longer need. The levels
-//! of a KTX2 file are transcoded on threads of their own; the materials that read a texture
-//! read it again once it changes ([Renderer::streamed_material]).
+//! Texture streaming: textures whose mip levels are loaded and released as needed, within a memory
+//! budget, on every tier.
+//!
+//! A [StreamedTexture] starts with its smallest mip levels only. Each frame, [Renderer::begin]
+//! loads the next larger level of textures that are drawn large enough to need it, one level at a
+//! time. It releases the levels that textures no longer need. The levels of a KTX2 file are
+//! transcoded on worker threads. Materials that use the texture are updated when its levels change
+//! ([Renderer::streamed_material]).
 
 use core::Ordering;
 use core::math3d::Vec4;
@@ -15,7 +17,7 @@ use ebegine::assets::{format_of_vk, ktx2_target};
 use ebegine::gpu::{BindGroup, Buffer, Encoder, Format, Gpu, Sampler, Texture, TextureDesc};
 use ebegine::gpu;
 
-/// A texture of a renderer's whose levels come and go as its drawings need them
+/// A texture of a renderer whose mip levels are loaded and released as needed
 /// ([Renderer::stream_texture]).
 #[copy]
 pub struct StreamedTexture {
@@ -23,72 +25,73 @@ pub struct StreamedTexture {
 }
 
 impl StreamedTexture {
-    /// A number no other streamed texture of the renderer has.
+    /// Returns the identifier of the texture, unique among the renderer's streamed textures.
     pub fn id(&self) -> u64 {
         self.id
     }
 }
 
-/// Where the levels of a [StreamedTexture] come from.
+/// The source of the mip levels of a [StreamedTexture].
 pub enum TextureSource {
-    /// The bytes of a KTX2 file of one picture and all its levels. Basis data is
-    /// transcoded to what the GPU reads a level at a time, when that level is wanted, on
-    /// threads of their own.
+    /// The bytes of a KTX2 file with one image and all its mip levels. Basis Universal data is
+    /// transcoded to a format of the GPU on worker threads, one level at a time, when the level is
+    /// needed.
     Ktx2 { bytes: Vec<u8>, srgb: bool },
-    /// Four bytes a texel, rows from the top: the smaller levels are made at once, on the
-    /// CPU, and kept, the GPU being given each when it is wanted.
+    /// Four bytes per texel, with rows from the top. The smaller mip levels are computed on the CPU
+    /// at once and kept in memory. Each is uploaded to the GPU when it is needed.
     Rgba { width: u32, height: u32, rgba: Vec<u8>, srgb: bool },
-    /// Every level already made, the full size first, of `format`.
+    /// All mip levels in the format `format`, with the full size first.
     Levels { width: u32, height: u32, format: Format, levels: Vec<Vec<u8>> },
 }
 
-/// How a renderer keeps its streamed textures ([Renderer::set_streaming]).
+/// The settings for a renderer's streamed textures ([Renderer::set_streaming]).
 #[copy]
 pub struct StreamSettings {
-    /// How many bytes the streamed textures may take on the GPU together. Their smallest
-    /// levels are always kept, so a budget smaller than those is gone past.
+    /// The GPU memory that all streamed textures may use together, in bytes. Their smallest levels
+    /// are always kept, so the textures exceed a budget that is too small for those.
     pub budget: u64,
-    /// The size each way of the largest level a texture always has: its levels of that
-    /// size and smaller are loaded when it is made and never let go.
+    /// The size in texels, per side, of the largest level that is always kept. Levels of this size
+    /// and smaller are loaded when the texture is created and never released.
     pub tail: u32,
-    /// How many levels are being made on threads at once.
+    /// The maximum number of levels that are prepared on worker threads at once.
     pub loads: u32,
-    /// How many frames a texture is kept at a level after it was last drawn so large.
+    /// The number of frames for which a texture keeps a level after it was last drawn large enough
+    /// to need it.
     pub forget: u64,
 }
 
 impl StreamSettings {
-    /// 256 MiB, levels of 64 texels and smaller always kept, two levels made at once, and
-    /// what is not seen for a second at sixty frames given back.
+    /// Returns the default settings: a budget of 256 MiB, levels of up to 64 texels always kept,
+    /// two levels prepared at once, and levels released after 60 frames without use.
     pub fn new() -> StreamSettings {
         StreamSettings { budget: 256 * 1024 * 1024, tail: 64, loads: 2, forget: 60 }
     }
 
-    /// The same, with a budget of `bytes`.
+    /// Returns the settings with a budget of `bytes`.
     pub fn with_budget(self, bytes: u64) -> StreamSettings {
         StreamSettings { budget: bytes, ..self }
     }
 
-    /// The same, always keeping the levels of `texels` each way and smaller.
+    /// Returns the settings with the levels of up to `texels` texels per side always kept.
     pub fn with_tail(self, texels: u32) -> StreamSettings {
         StreamSettings { tail: texels.max(1), ..self }
     }
 }
 
-/// What the streamed textures take and do ([Renderer::stream_stats]).
+/// Counters of the memory and activity of the streamed textures ([Renderer::stream_stats]).
 #[copy]
 pub struct StreamStats {
-    /// How many there are.
-    pub textures: u32,
-    /// How many bytes their levels on the GPU take.
+    /// The GPU memory that the loaded levels use, in bytes.
     pub resident: u64,
-    /// How many bytes they may take.
+    /// The GPU memory that the textures may use, in bytes.
     pub budget: u64,
-    /// How many levels are being made on threads.
+    /// The number of streamed textures.
+    pub textures: u32,
+    /// The number of levels that worker threads are preparing.
     pub loading: u32,
-    /// How many times a texture was given a level, since the renderer was made.
+    /// The number of times a texture gained a level since the renderer was created.
     pub grown: u32,
-    /// How many times a texture let levels go.
+    /// The number of times a texture released levels.
     pub shrunk: u32,
 }
 
@@ -243,11 +246,13 @@ fn streams_on_threads() -> bool {
 }
 
 impl Renderer {
-    /// Makes a texture whose levels come from `source` as the drawings that read it need
-    /// them: only those of [StreamSettings::tail] texels and smaller at first, and the rest
-    /// once a material that reads it ([Renderer::streamed_material]) is drawn large enough
-    /// to show them, while the budget allows. A KTX2 file is of one picture: neither an
-    /// array, nor a cube, nor slices.
+    /// Creates a texture whose mip levels are loaded from `source` as needed. `label` names it in
+    /// error messages and GPU debuggers.
+    ///
+    /// At first it has only the levels of up to [StreamSettings::tail] texels. The others are
+    /// loaded once a material that uses it ([Renderer::streamed_material]) is drawn large enough to
+    /// show them, if the budget allows. A KTX2 file must contain a single 2D image, not an array, a
+    /// cube map or a 3D texture.
     pub fn stream_texture(&mut self, gpu: &Gpu, label: str, source: TextureSource) -> Result<StreamedTexture, String> {
         let (width, height, mips, texel_format, levels) = match source {
             TextureSource::Ktx2 { bytes, srgb } => {
@@ -299,10 +304,9 @@ impl Renderer {
         Ok(StreamedTexture { id })
     }
 
-    /// Makes a material of `desc` that reads streamed textures: each of `streamed` is a
-    /// slot of the kind's, the texture read there, and its sampler. Whenever one of them
-    /// gains or loses levels the material reads it as it is then, the same [Material] and
-    /// its copies too.
+    /// Creates a material from `desc` that uses streamed textures. Each entry of `streamed` is a
+    /// texture slot of the kind, the texture for it and its sampler. The material and its copies
+    /// are updated whenever one of the textures gains or loses levels.
     pub fn streamed_material(&mut self, gpu: &Gpu, desc: &MaterialDesc, streamed: [(usize, StreamedTexture, Sampler)]) -> Material {
         let mut slots: Vec<(usize, u64, Sampler)> = Vec::new();
         for (slot, texture, sampler) in streamed.iter() {
@@ -326,14 +330,13 @@ impl Renderer {
         now
     }
 
-    /// Sets how streamed textures are kept: their budget of memory, the levels each always
-    /// has (for textures made from now on), how many levels are made at once, and how soon
-    /// what is not seen is given back.
+    /// Sets the settings of the streamed textures. A change of [StreamSettings::tail] only affects
+    /// textures created afterwards.
     pub fn set_streaming(&mut self, settings: StreamSettings) {
         self.streamer.settings = StreamSettings { loads: settings.loads.max(1), tail: settings.tail.max(1), ..settings };
     }
 
-    /// The largest level of `texture` the GPU has: 0 for the full size.
+    /// Returns the largest mip level of `texture` that is on the GPU. 0 is the full size.
     pub fn streamed_level(&self, texture: StreamedTexture) -> u32 {
         match self.streamer.places.get(&texture.id) {
             Some(place) => self.streamer.streams[*place].first,
@@ -341,7 +344,7 @@ impl Renderer {
         }
     }
 
-    /// What the streamed textures take and do.
+    /// Returns counters of the memory and activity of the streamed textures.
     pub fn stream_stats(&self) -> StreamStats {
         let mut loading = 0u32;
         for stream in self.streamer.streams.iter() {

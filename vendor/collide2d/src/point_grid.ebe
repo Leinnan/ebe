@@ -1,0 +1,546 @@
+//! Uniform 2D point spatial grid ([PointGrid2d]) rebuilt in O(n) by counting sort.
+//!
+//! Entries are stored in one contiguous `Vec` ordered by row-major cell index, so querying a
+//! horizontal run of cells reads a single contiguous slice of memory. When the bounding box of
+//! points would exceed [PointGrid2d::cell_budget], cell size automatically scales up so memory
+//! stays proportional to the number of points.
+
+use core::math3d::Vec2;
+
+const POINT_GRID_MIN_CELLS: usize = 256;
+const POINT_GRID_CELLS_PER_ENTRY: usize = 2;
+
+/// One point stored in a [PointGrid2d], with an identifier `key` and extra payload `data`.
+#[copy]
+pub struct PointEntry<K, T> {
+    /// 2D position at the last rebuild.
+    pub pos: Vec2,
+    /// Caller-chosen identifier (such as an entity handle or integer ID).
+    pub key: K,
+    /// Extra per-point payload (such as a radius or `()`).
+    pub data: T,
+}
+
+impl<K, T> PointEntry<K, T> {
+    /// Creates an entry with position, key, and payload.
+    pub fn new(pos: Vec2, key: K, data: T) -> PointEntry<K, T> {
+        PointEntry { pos, key, data }
+    }
+}
+
+/// A [PointEntry] returned by a nearest-neighbor query, together with its squared distance.
+#[copy]
+pub struct PointNeighbour<K, T> {
+    /// Squared distance from the query point.
+    pub dist_sq: f32,
+    /// The matched entry.
+    pub entry: PointEntry<K, T>,
+}
+
+/// Up to three index ranges into [PointGrid2d::entries], one per row of a 3x3 cell neighborhood.
+#[copy]
+pub struct GridRows {
+    /// Number of valid rows (`0..=3`).
+    pub count: usize,
+    /// Inclusive start index per row.
+    pub starts: [usize; 3],
+    /// Exclusive end index per row.
+    pub ends: [usize; 3],
+}
+
+#[copy]
+struct PointLayout {
+    origin: Vec2,
+    cell: f32,
+    inv_cell: f32,
+    width: u32,
+    height: u32,
+}
+
+fn point_layout_empty() -> PointLayout {
+    PointLayout { origin: Vec2::ZERO, cell: 1.0, inv_cell: 1.0, width: 0, height: 0 }
+}
+
+fn point_layout_count(extent: Vec2, cell: f32) -> f64 {
+    let x = (extent.x as f64 / cell as f64).floor() + 1.0;
+    let y = (extent.y as f64 / cell as f64).floor() + 1.0;
+    x * y
+}
+
+fn point_layout_new(min: Vec2, max: Vec2, cell_size: f32, budget: usize) -> PointLayout {
+    let extent = max - min;
+    let budget = budget as f64;
+    let mut cell = cell_size;
+    for _ in 0..8 {
+        let over = point_layout_count(extent, cell) / budget;
+        if over <= 1.0 {
+            break;
+        }
+        let scale = over.sqrt() as f32;
+        cell *= scale.max(1.01);
+    }
+    let cells = (extent / cell).floor() + Vec2::splat(1.0);
+    let width = cells.x.max(1.0).min(65535.0) as u32;
+    let height = cells.y.max(1.0).min(65535.0) as u32;
+    PointLayout { origin: min, cell, inv_cell: 1.0 / cell, width, height }
+}
+
+fn point_saturate_i32(v: f32) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v >= 2147483647.0 {
+        2147483647
+    } else if v <= -2147483648.0 {
+        -2147483648
+    } else {
+        v as i64
+    }
+}
+
+impl PointLayout {
+    fn len(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    fn cell_unclamped(&self, pos: Vec2) -> (i64, i64) {
+        let cell = ((pos - self.origin) * self.inv_cell).floor();
+        (point_saturate_i32(cell.x), point_saturate_i32(cell.y))
+    }
+
+    fn cell(&self, pos: Vec2) -> (u32, u32) {
+        let c = ((pos - self.origin) * self.inv_cell).floor();
+        let x = c.x.max(0.0).min((self.width - 1) as f32) as u32;
+        let y = c.y.max(0.0).min((self.height - 1) as f32) as u32;
+        (x, y)
+    }
+
+    fn index(&self, pos: Vec2) -> usize {
+        let (x, y) = self.cell(pos);
+        y as usize * self.width as usize + x as usize
+    }
+}
+
+struct PointSink<K, T> {
+    limit: f32,
+    k: usize,
+    found: Vec<PointNeighbour<K, T>>,
+}
+
+impl<K, T> PointSink<K, T> {
+    fn worst(&self) -> f32 {
+        if self.found.len() < self.k {
+            self.limit
+        } else {
+            self.found[self.found.len() - 1].dist_sq
+        }
+    }
+
+    fn offer(&mut self, dist_sq: f32, entry: PointEntry<K, T>) {
+        if dist_sq >= self.worst() {
+            return;
+        }
+        if self.found.len() < self.k {
+            self.found.push(PointNeighbour { dist_sq, entry: entry.clone() });
+        }
+        let mut i = self.found.len() - 1;
+        while i > 0 && self.found[i - 1].dist_sq > dist_sq {
+            self.found[i] = self.found[i - 1].clone();
+            i -= 1;
+        }
+        self.found[i] = PointNeighbour { dist_sq, entry };
+    }
+}
+
+/// Counting-sort uniform 2D spatial grid for fast radius, neighborhood, and k-NN point queries.
+pub struct PointGrid2d<K, T> {
+    cell_size: f32,
+    layout: PointLayout,
+    cell_start: Vec<u32>,
+    entries: Vec<PointEntry<K, T>>,
+    staging: Vec<PointEntry<K, T>>,
+}
+
+impl<K, T> Default for PointGrid2d<K, T> {
+    fn default() -> PointGrid2d<K, T> {
+        PointGrid2d::new(64.0)
+    }
+}
+
+impl<K, T> PointGrid2d<K, T> {
+    /// Creates an empty grid targeting `cell_size` world units per cell.
+    pub fn new(cell_size: f32) -> PointGrid2d<K, T> {
+        let mut starts: Vec<u32> = Vec::new();
+        starts.push(0);
+        PointGrid2d { cell_size: cell_size.max(f32::EPSILON), layout: point_layout_empty(), cell_start: starts, entries: Vec::new(), staging: Vec::new() }
+    }
+
+    /// Returns the requested cell width.
+    pub fn cell_size(&self) -> f32 {
+        self.cell_size
+    }
+
+    /// Updates the cell width used on the next [PointGrid2d::rebuild].
+    pub fn set_cell_size(&mut self, cell_size: f32) {
+        self.cell_size = cell_size.max(f32::EPSILON);
+    }
+
+    /// Returns the number of points in the grid.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the grid holds no points.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns all entries in row-major cell order.
+    pub fn entries(&self) -> [PointEntry<K, T>] {
+        self.entries.as_slice()
+    }
+
+    /// Returns the number of cells used by the last rebuild.
+    pub fn cell_count(&self) -> usize {
+        self.layout.len()
+    }
+
+    /// Clears all points while preserving internal buffer capacity.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cell_start.clear();
+        self.cell_start.push(0);
+        self.layout = point_layout_empty();
+    }
+
+    /// Returns the maximum number of cells allowed for `n` points.
+    pub fn cell_budget(n: usize) -> usize {
+        (n * POINT_GRID_CELLS_PER_ENTRY).max(POINT_GRID_MIN_CELLS)
+    }
+
+    fn row(&self, y: u32, x0: u32, x1: u32) -> (usize, usize) {
+        let row = y as usize * self.layout.width as usize;
+        (self.cell_start[row + x0 as usize] as usize, self.cell_start[row + x1 as usize + 1] as usize)
+    }
+
+    /// Rebuilds the grid in O(n) time from `items`, skipping non-finite positions.
+    pub fn rebuild(&mut self, items: [PointEntry<K, T>]) {
+        self.staging.clear();
+        let mut min = Vec2::splat(f32::INFINITY);
+        let mut max = Vec2::splat(-f32::INFINITY);
+        for e in items.iter() {
+            if !e.pos.is_finite() {
+                continue;
+            }
+            min = min.min(e.pos);
+            max = max.max(e.pos);
+            self.staging.push(e.clone());
+        }
+        let n = self.staging.len();
+        if n == 0 {
+            self.clear();
+            return;
+        }
+        let layout = point_layout_new(min, max, self.cell_size, PointGrid2d::<K, T>::cell_budget(n));
+        let cells = layout.len();
+        self.layout = layout;
+        self.cell_start.clear();
+        self.cell_start.resize(cells + 1, 0);
+        for e in self.staging.iter() {
+            self.cell_start[layout.index(e.pos) + 1] += 1;
+        }
+        let mut c = 1;
+        while c <= cells {
+            self.cell_start[c] += self.cell_start[c - 1];
+            c += 1;
+        }
+        self.entries.clear();
+        self.entries.extend_from_slice(self.staging.as_slice());
+        let mut i = 0;
+        while i < n {
+            let e = self.staging[i].clone();
+            let at = layout.index(e.pos);
+            let cursor = self.cell_start[at];
+            self.entries[cursor as usize] = e;
+            self.cell_start[at] = cursor + 1;
+            i += 1;
+        }
+        let mut c = cells;
+        while c > 0 {
+            self.cell_start[c] = self.cell_start[c - 1];
+            c -= 1;
+        }
+        self.cell_start[0] = 0;
+    }
+
+    /// Appends every entry strictly closer than `radius` to `pos` into `out`.
+    pub fn within_into(&self, pos: Vec2, radius: f32, out: &mut Vec<PointEntry<K, T>>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let r_sq = radius * radius;
+        let reach = Vec2::splat(radius);
+        let (x0, y0) = self.layout.cell(pos - reach);
+        let (x1, y1) = self.layout.cell(pos + reach);
+        let mut y = y0;
+        while y <= y1 {
+            let (a, b) = self.row(y, x0, x1);
+            let mut i = a;
+            while i < b {
+                if self.entries[i].pos.distance_squared(pos) < r_sq {
+                    out.push(self.entries[i].clone());
+                }
+                i += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// Returns every entry strictly closer than `radius` to `pos`.
+    pub fn within(&self, pos: Vec2, radius: f32) -> Vec<PointEntry<K, T>> {
+        let mut out: Vec<PointEntry<K, T>> = Vec::new();
+        self.within_into(pos, radius, &mut out);
+        out
+    }
+
+    /// Returns `true` if any entry is strictly closer than `radius` to `pos`.
+    pub fn any_within(&self, pos: Vec2, radius: f32) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let r_sq = radius * radius;
+        let reach = Vec2::splat(radius);
+        let (x0, y0) = self.layout.cell(pos - reach);
+        let (x1, y1) = self.layout.cell(pos + reach);
+        let mut y = y0;
+        while y <= y1 {
+            let (a, b) = self.row(y, x0, x1);
+            let mut i = a;
+            while i < b {
+                if self.entries[i].pos.distance_squared(pos) < r_sq {
+                    return true;
+                }
+                i += 1;
+            }
+            y += 1;
+        }
+        false
+    }
+
+    /// Returns contiguous index ranges into [PointGrid2d::entries] for the 3x3 cell block around `pos`.
+    pub fn neighbourhood_rows(&self, pos: Vec2) -> GridRows {
+        let mut rows = GridRows { count: 0, starts: [0usize, 0, 0], ends: [0usize, 0, 0] };
+        if self.entries.is_empty() {
+            return rows;
+        }
+        let (cx, cy) = self.layout.cell(pos);
+        let x0 = if cx > 0 { cx - 1 } else { 0 };
+        let x1 = (cx + 1).min(self.layout.width - 1);
+        let y0 = if cy > 0 { cy - 1 } else { 0 };
+        let y1 = (cy + 1).min(self.layout.height - 1);
+        let mut y = y0;
+        while y <= y1 {
+            let (a, b) = self.row(y, x0, x1);
+            rows.starts[rows.count] = a;
+            rows.ends[rows.count] = b;
+            rows.count += 1;
+            y += 1;
+        }
+        rows
+    }
+
+    /// Returns contiguous index ranges for the cells of the 3x3 block that intersect the square
+    /// of half-width `reach` around `pos`.
+    pub fn neighbourhood_rows_within(&self, pos: Vec2, reach: f32) -> GridRows {
+        let mut rows = GridRows { count: 0, starts: [0usize, 0, 0], ends: [0usize, 0, 0] };
+        if self.entries.is_empty() {
+            return rows;
+        }
+        let (cx, cy) = self.layout.cell(pos);
+        let (lx, ly) = self.layout.cell(pos - Vec2::splat(reach));
+        let (hx, hy) = self.layout.cell(pos + Vec2::splat(reach));
+        let x0 = (if cx > 0 { cx - 1 } else { 0 }).max(lx);
+        let x1 = (cx + 1).min(self.layout.width - 1).min(hx);
+        let y0 = (if cy > 0 { cy - 1 } else { 0 }).max(ly);
+        let y1 = (cy + 1).min(self.layout.height - 1).min(hy);
+        if x0 > x1 {
+            return rows;
+        }
+        let mut y = y0;
+        while y <= y1 {
+            let (a, b) = self.row(y, x0, x1);
+            rows.starts[rows.count] = a;
+            rows.ends[rows.count] = b;
+            rows.count += 1;
+            y += 1;
+        }
+        rows
+    }
+
+    fn nearest_row(&self, pos: Vec2, y: i64, x0: i64, x1: i64, best_sq: &mut f32, best_idx: &mut Option<usize>) {
+        let w = self.layout.width as i64;
+        let h = self.layout.height as i64;
+        if y < 0 || y >= h {
+            return;
+        }
+        let x0 = x0.max(0);
+        let x1 = x1.min(w - 1);
+        if x0 > x1 {
+            return;
+        }
+        let (a, b) = self.row(y as u32, x0 as u32, x1 as u32);
+        let mut i = a;
+        while i < b {
+            let d_sq = self.entries[i].pos.distance_squared(pos);
+            if d_sq < *best_sq {
+                *best_sq = d_sq;
+                *best_idx = Some(i);
+            }
+            i += 1;
+        }
+    }
+
+    /// Returns the closest entry strictly within `radius` of `pos` without heap allocations.
+    pub fn nearest_within(&self, pos: Vec2, radius: f32) -> Option<PointNeighbour<K, T>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mut best_sq = radius * radius;
+        let mut best_idx: Option<usize> = None;
+        let w = self.layout.width as i64;
+        let h = self.layout.height as i64;
+        let cell = self.layout.cell;
+        let (cx, cy) = self.layout.cell_unclamped(pos);
+        let first = 0i64.max(-cx).max(cx - (w - 1)).max(-cy).max(cy - (h - 1));
+        let last = cx.max(w - 1 - cx).max(cy).max(h - 1 - cy);
+        let mut k = first;
+        while k <= last {
+            let bound = (k - 1).max(0) as f32 * cell;
+            if bound * bound >= best_sq {
+                break;
+            }
+            if k == 0 {
+                self.nearest_row(pos, cy, cx, cx, &mut best_sq, &mut best_idx);
+            } else {
+                self.nearest_row(pos, cy - k, cx - k, cx + k, &mut best_sq, &mut best_idx);
+                self.nearest_row(pos, cy + k, cx - k, cx + k, &mut best_sq, &mut best_idx);
+                let mut y = (cy - k + 1).max(0);
+                let end = (cy + k - 1).min(h - 1);
+                while y <= end {
+                    self.nearest_row(pos, y, cx - k, cx - k, &mut best_sq, &mut best_idx);
+                    self.nearest_row(pos, y, cx + k, cx + k, &mut best_sq, &mut best_idx);
+                    y += 1;
+                }
+            }
+            k += 1;
+        }
+        match best_idx {
+            Some(i) => Some(PointNeighbour { entry: self.entries[i].clone(), dist_sq: best_sq }),
+            None => None,
+        }
+    }
+
+    fn offer_row(&self, pos: Vec2, sink: &mut PointSink<K, T>, y: i64, x0: i64, x1: i64) {
+        let w = self.layout.width as i64;
+        let h = self.layout.height as i64;
+        let x0 = x0.max(0);
+        let x1 = x1.min(w - 1);
+        if y < 0 || y >= h || x0 > x1 {
+            return;
+        }
+        let (a, b) = self.row(y as u32, x0 as u32, x1 as u32);
+        let mut i = a;
+        while i < b {
+            sink.offer(self.entries[i].pos.distance_squared(pos), self.entries[i].clone());
+            i += 1;
+        }
+    }
+
+    /// Replaces `out` with the `k` closest entries strictly within `radius` of `pos`, sorted by distance.
+    pub fn k_nearest_into(&self, pos: Vec2, radius: f32, k: usize, out: &mut Vec<PointNeighbour<K, T>>) {
+        out.clear();
+        if k == 0 || self.entries.is_empty() {
+            return;
+        }
+        let found = core::replace(out, Vec::new());
+        let mut sink = PointSink { limit: radius * radius, k, found };
+        let w = self.layout.width as i64;
+        let h = self.layout.height as i64;
+        let cell = self.layout.cell;
+        let (cx, cy) = self.layout.cell_unclamped(pos);
+        let first = 0i64.max(-cx).max(cx - (w - 1)).max(-cy).max(cy - (h - 1));
+        let last = cx.max(w - 1 - cx).max(cy).max(h - 1 - cy);
+        let mut ring = first;
+        while ring <= last {
+            let bound = (ring - 1).max(0) as f32 * cell;
+            if bound * bound >= sink.worst() {
+                break;
+            }
+            if ring == 0 {
+                self.offer_row(pos, &mut sink, cy, cx, cx);
+            } else {
+                self.offer_row(pos, &mut sink, cy - ring, cx - ring, cx + ring);
+                self.offer_row(pos, &mut sink, cy + ring, cx - ring, cx + ring);
+                let mut y = (cy - ring + 1).max(0);
+                let end = (cy + ring - 1).min(h - 1);
+                while y <= end {
+                    self.offer_row(pos, &mut sink, y, cx - ring, cx - ring);
+                    self.offer_row(pos, &mut sink, y, cx + ring, cx + ring);
+                    y += 1;
+                }
+            }
+            ring += 1;
+        }
+        let PointSink { limit: _, k: _, found } = sink;
+        *out = found;
+    }
+
+    /// Returns the `k` closest entries strictly within `radius` of `pos`, sorted by distance.
+    pub fn k_nearest(&self, pos: Vec2, radius: f32, k: usize) -> Vec<PointNeighbour<K, T>> {
+        let mut out: Vec<PointNeighbour<K, T>> = Vec::new();
+        self.k_nearest_into(pos, radius, k, &mut out);
+        out
+    }
+
+    /// Stack-only query for up to 5 closest entry positions strictly within `radius` of `pos`.
+    pub fn k_nearest_positions_5(&self, pos: Vec2, radius: f32) -> ([Vec2; 5], usize) {
+        let mut pts = [Vec2::ZERO; 5];
+        if self.entries.is_empty() || radius <= 0.0 {
+            return (pts, 0);
+        }
+        let mut dists = [f32::INFINITY; 5];
+        let mut count: usize = 0;
+        let mut limit = radius * radius;
+        let reach = Vec2::splat(radius);
+        let (x0, y0) = self.layout.cell(pos - reach);
+        let (x1, y1) = self.layout.cell(pos + reach);
+        let mut y = y0;
+        while y <= y1 {
+            let (mut i, end) = self.row(y, x0, x1);
+            while i < end {
+                let ep = self.entries[i].pos;
+                i += 1;
+                let d_sq = pos.distance_squared(ep);
+                if d_sq < limit {
+                    let mut slot = count;
+                    if count < 5 {
+                        count += 1;
+                    } else {
+                        slot = 4;
+                    }
+                    while slot > 0 && dists[slot - 1] > d_sq {
+                        dists[slot] = dists[slot - 1];
+                        pts[slot] = pts[slot - 1];
+                        slot -= 1;
+                    }
+                    dists[slot] = d_sq;
+                    pts[slot] = ep;
+                    if count == 5 {
+                        limit = dists[4];
+                    }
+                }
+            }
+            y += 1;
+        }
+        (pts, count)
+    }
+}

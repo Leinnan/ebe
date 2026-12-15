@@ -1,29 +1,39 @@
-//! Zstandard: fast compression with ratios near those of xz, from zstd 1.5.7 built with the
-//! package. [compress] and [decompress] work on whole buffers; a [Compressor] and a
-//! [Decompressor] keep their context for many buffers, and an [Encoder] compresses a stream
-//! given piece by piece.
+//! Compresses and decompresses data in the Zstandard format, on every target, the browser
+//! included.
 //!
-//! Text is compressed into *frames*. A frame written by this package says how much it holds,
-//! so reading it allocates once; frames from elsewhere may not say, and are then read in
-//! pieces. Several frames one after another read as what they hold, joined. Decompressing
-//! always takes a limit: a frame may claim to hold far more than any program wants to
-//! allocate.
+//! The package wraps zstd 1.5.7 (facebook/zstd), compiled from source with the package.
+//!
+//! Start with these:
+//!
+//! - [compress] and [decompress] work on whole buffers.
+//! - [Compressor] and [Decompressor] keep their context across many buffers.
+//! - [Encoder] compresses a stream that arrives piece by piece.
+//! - [content_size] returns how many bytes the frames of a buffer hold, when they record it.
 //!
 //! ```
-//! use zstd;
-//!
 //! let text = "to be or not to be, that is the question; to be or not to be".bytes();
-//! let packed = zstd::compress(text, zstd::DEFAULT_LEVEL).unwrap();
-//! let back = zstd::decompress(packed.as_slice(), 1 << 20).unwrap();
+//! let packed = zstd::compress(text, zstd::DEFAULT_LEVEL)?;
+//! zstd::content_size(packed.as_slice())?   // => Some(60)
+//! let back = zstd::decompress(packed.as_slice(), 1 << 20)?;
 //! assert(back.as_slice() == text);
 //! ```
+//!
+//! ## Frames
+//!
+//! Compressed data is a sequence of *frames*. A frame that this package writes records the
+//! size of its content, so decompressing it allocates once. Frames from other encoders may
+//! leave the size out, and those are decompressed in pieces. Several frames in a row
+//! decompress to their contents joined.
+//!
+//! Decompressing always takes a limit in bytes, because a frame can claim a larger size than
+//! any program should allocate.
 
 /// The level [compress] is usually given: 3, zstd's own default.
 pub const DEFAULT_LEVEL: i32 = 3;
 
 /// Why data could not be compressed or decompressed.
 pub struct Error {
-    /// What went wrong, in words: zstd's own name for it, or what this package checked.
+    /// The error message: zstd's own error name, or the check in this package that failed.
     pub message: String,
 }
 
@@ -69,28 +79,29 @@ pub fn compress_bound(size: usize) -> usize {
 }
 
 /// `data` compressed into one frame at `level` (see [min_level] and [max_level]; 0 is the
-/// default, 3). The frame says how much it holds.
+/// default, 3). The frame records its content size.
 pub fn compress(data: [u8], level: i32) -> Result<Vec<u8>, Error> {
     let mut compressor = Compressor::new(level)?;
     compressor.compress(data)
 }
 
-/// What the frames of `data` hold, joined, if that is at most `limit` bytes.
+/// Decompresses the frames of `data` and returns their contents, joined. Fails when the contents
+/// are larger than `limit` bytes.
 pub fn decompress(data: [u8], limit: usize) -> Result<Vec<u8>, Error> {
     let mut decompressor = Decompressor::new()?;
     decompressor.decompress(data, limit)
 }
 
-/// Decompress the frames of `data` into `out`, which must be large enough; how many bytes
-/// were written. For data whose size is known from elsewhere, as the levels of a KTX2
-/// texture are.
+/// Decompresses the frames of `data` into `out` and returns the number of bytes written. Fails when
+/// `out` is too small. Use it for data whose size is already known, such as the levels of a KTX2
+/// texture.
 pub fn decompress_into(data: [u8], out: [mut u8]) -> Result<usize, Error> {
     let mut decompressor = Decompressor::new()?;
     decompressor.decompress_into(data, out)
 }
 
-/// How much the frames of `data` hold together, when each says so: `Ok(None)` when one
-/// does not. An error when `data` is not zstd frames.
+/// The total content size of the frames of `data`, when each records it. `Ok(None)` when one does
+/// not. An error when `data` is not zstd frames.
 pub fn content_size(data: [u8]) -> Result<Option<u64>, Error> {
     let mut total: u64 = 0;
     let mut at = 0;
@@ -131,19 +142,19 @@ impl Compressor {
         Ok(compressor)
     }
 
-    /// Compress at `level` from now on.
+    /// Compresses at `level` from now on.
     pub fn set_level(&mut self, level: i32) -> Result<(), Error> {
         checked(unchecked { ZSTD_CCtx_setParameter(self.cctx, C_COMPRESSION_LEVEL, level) })?;
         Ok(())
     }
 
-    /// End each frame with a checksum of what it holds (4 bytes), which reading checks.
+    /// Ends each frame with a checksum of what it holds (4 bytes), which reading checks.
     pub fn set_checksum(&mut self, on: bool) -> Result<(), Error> {
         checked(unchecked { ZSTD_CCtx_setParameter(self.cctx, C_CHECKSUM_FLAG, if on { 1 } else { 0 }) })?;
         Ok(())
     }
 
-    /// Whether frames say how much they hold (they do unless told otherwise).
+    /// Whether frames record their content size (they do by default).
     pub fn set_content_size(&mut self, on: bool) -> Result<(), Error> {
         checked(unchecked { ZSTD_CCtx_setParameter(self.cctx, C_CONTENT_SIZE_FLAG, if on { 1 } else { 0 }) })?;
         Ok(())
@@ -180,7 +191,8 @@ impl Decompressor {
         Ok(Decompressor { dctx })
     }
 
-    /// What the frames of `data` hold, joined, if that is at most `limit` bytes.
+    /// Decompresses the frames of `data` and returns their contents, joined. Fails when the
+    /// contents are larger than `limit` bytes.
     pub fn decompress(&mut self, data: [u8], limit: usize) -> Result<Vec<u8>, Error> {
         if data.len() == 0 {
             return Ok(Vec::new());
@@ -204,12 +216,13 @@ impl Decompressor {
         }
     }
 
-    /// Decompress the frames of `data` into `out`; how many bytes were written.
+    /// Decompresses the frames of `data` into `out` and returns the number of bytes written. Fails
+    /// when `out` is too small.
     pub fn decompress_into(&mut self, data: [u8], out: [mut u8]) -> Result<usize, Error> {
         checked(unchecked { ZSTD_decompressDCtx(self.dctx, out.ptr(), out.len(), data.ptr(), data.len()) })
     }
 
-    /// Frames that do not say how much they hold, a piece at a time.
+    /// Frames that do not record their content size, a piece at a time.
     fn stream(&mut self, data: [u8], limit: usize) -> Result<Vec<u8>, Error> {
         checked(unchecked { ZSTD_DCtx_reset(self.dctx, RESET_SESSION_ONLY) })?;
         let piece = unchecked { ZSTD_DStreamOutSize() };
@@ -243,8 +256,8 @@ impl Drop for Decompressor {
 }
 
 /// Compresses a stream given piece by piece into one frame, for data that is not all in
-/// memory at once. The frame does not say how much it holds unless [Encoder::with_size]
-/// was told.
+/// memory at once. The frame does not record its content size unless the encoder was made with
+/// [Encoder::with_size].
 ///
 /// ```
 /// use zstd;
@@ -266,25 +279,26 @@ impl Encoder {
         Ok(Encoder { compressor: Compressor::new(level)?, out: Vec::new() })
     }
 
-    /// An encoder at `level` of exactly `size` bytes, which the frame says it holds.
+    /// An encoder at `level` of exactly `size` bytes, which the frame records as its content size.
     pub fn with_size(level: i32, size: u64) -> Result<Encoder, Error> {
         let encoder = Encoder::new(level)?;
         checked(unchecked { ZSTD_CCtx_setPledgedSrcSize(encoder.compressor.cctx, size) })?;
         Ok(encoder)
     }
 
-    /// Compress the next piece of the stream.
+    /// Compresses the next piece of the stream.
     pub fn write(&mut self, data: [u8]) -> Result<(), Error> {
         self.run(data, E_CONTINUE)?;
         Ok(())
     }
 
-    /// What has been compressed so far, taken out of the encoder; the frame goes on.
+    /// Removes the output compressed so far from the encoder and returns it. The frame stays open
+    /// for more input.
     pub fn take(&mut self) -> Vec<u8> {
         core::replace(&mut self.out, Vec::new())
     }
 
-    /// End the frame, and give what has not been taken.
+    /// Ends the frame and returns the output that [Encoder::take] has not returned yet.
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
         let empty: [u8] = "".bytes();
         self.run(empty, E_END)?;

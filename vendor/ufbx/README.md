@@ -5,9 +5,9 @@ what FBX keeps apart (Maya's pre- and post-rotations, pivots, rotation orders, s
 inheritance, geometric transforms) into plain node transforms.
 
 - `Scene::load(bytes, &options)`: `LoadOptions::new()` reads everything converted to Y up,
-  right-handed and metres (in the nodes, geometry and animation, with no extra root);
+  right-handed and meters (in the nodes, geometry and animation, with no extra root);
   `LoadOptions::rig()` leaves out the vertices; `.as_written()` keeps the file's own axes
-  and units. `Scene::settings` says what the file was written in (axes, metres a unit,
+  and units. `Scene::settings` says what the file was written in (axes, meters a unit,
   frame rate).
 - `Scene::nodes`: ufbx's root first, then every node with its name, parent, children, local
   transform at rest, mesh and whether it is a bone. `order()` puts parents first,
@@ -42,5 +42,5 @@ lays out ufbx's structs. Verified on macOS and Linux; Windows is not.
 
 ```toml
 [dependencies]
-ufbx = { path = "../../vendor/ufbx" }
+ufbx = { vendor = true }
 ```

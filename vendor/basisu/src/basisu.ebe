@@ -1,47 +1,63 @@
-//! KTX2 textures: the container is read here, and the Basis Universal data in it (ETC1S
-//! or UASTC, glTF's `KHR_texture_basisu`) is transcoded to whichever block format the GPU
-//! reads, from one file for every GPU.
+//! Reads KTX2 texture files and transcodes their Basis Universal data to the block format
+//! that the GPU reads, so one file serves every GPU.
+//!
+//! The package reads the KTX2 container in Ebe. It wraps the transcoder of Basis Universal
+//! 1.16 (BinomialLLC/basis_universal), compiled from source with the package, without the
+//! encoder. Basis data is ETC1S or UASTC, as glTF's `KHR_texture_basisu` stores it.
+//!
+//! Start with these:
+//!
+//! - [Ktx2::parse] reads a file and returns its sizes and format.
+//! - [Ktx2::transcode] converts one image of Basis data to a [Target]: BC7, BC1, BC3, BC4,
+//!   BC5, ASTC 4x4, ETC2 or RGBA.
+//! - [Ktx2::image] returns one image of other data as stored.
+//! - [Ktx2::is_basis] and [Ktx2::has_alpha] return whether the file holds Basis data and
+//!   whether it has alpha to keep.
 //!
 //! ```ebe
-//! # let bytes: Vec<u8> = include_bytes("../testdata/quarters_etc1s.ktx2").to_vec();
-//! let file = Ktx2::parse(bytes.as_slice())?;
+//! let bytes = include_bytes("../testdata/quarters_etc1s.ktx2");
+//! let file = Ktx2::parse(bytes)?;
+//! file.is_basis()                                   // => true
 //! let (width, height) = file.level_size(0);
-//! if file.is_basis() {
-//!     let blocks = file.transcode(0, 0, 0, Target::Bc7)?;   // or Astc4x4, Etc2Rgba, Rgba32
-//! } else {
-//!     let texels = file.image(0, 0, 0)?;                   // as stored, in `vk_format`
-//! }
+//! let blocks = file.transcode(0, 0, 0, Target::Bc7)?;
+//! blocks.len() == ((width + 3) / 4 * ((height + 3) / 4) * 16) as usize   // => true
 //! ```
 //!
-//! - **Basis data** (`vk_format` 0) is transcoded image by image: one level of one layer of
-//!   one face at a time, to a [Target]. Every target reads every file; colours that are sRGB
-//!   stay sRGB ([Ktx2::srgb]), and [Ktx2::has_alpha] says whether there is alpha to keep.
-//! - **Other data** is given as stored ([Ktx2::image]), Zstandard-supercompressed or not;
-//!   [Ktx2::vk_format] is its Vulkan format number (37 for RGBA8, 145 for BC7, and so on).
+//! ## Basis data and other data
 //!
-//! Not read: ZLIB supercompression, and key/value data. [basisu::sys] is the C API under it.
+//! Basis data has a `vk_format` of 0. It is transcoded image by image: one level of one
+//! layer of one face at a time. Every target reads every file. Colors that are sRGB stay
+//! sRGB ([Ktx2::srgb]).
+//!
+//! Other data is returned as stored by [Ktx2::image], with or without Zstandard
+//! supercompression. [Ktx2::vk_format] is its Vulkan format number (37 for RGBA8, 145 for
+//! BC7, and so on).
+//!
+//! ZLIB supercompression and key/value data are not read. [basisu::sys] is the C API that
+//! the package uses.
 
 use basisu::sys;
 use zstd;
 
-/// What Basis data is transcoded to: the block formats of the GPUs, and plain texels.
+/// A format that Basis data can be transcoded to: a GPU block-compression format, or uncompressed
+/// RGBA.
 #[copy]
 pub enum Target {
-    /// BC7 in blocks of 4 by 4 and 16 bytes, colour and alpha (desktops).
+    /// BC7 in blocks of 4 by 4 and 16 bytes, color and alpha (desktops).
     Bc7,
     /// BC3, alpha in a BC4 block before a BC1 one, 16 bytes.
     Bc3,
-    /// BC1, opaque, 8 bytes a block.
+    /// BC1, opaque, 8 bytes per block.
     Bc1,
-    /// BC4, red only, 8 bytes a block.
+    /// BC4, red only, 8 bytes per block.
     Bc4,
-    /// BC5, two channels, 16 bytes a block.
+    /// BC5, two channels, 16 bytes per block.
     Bc5,
     /// ASTC in blocks of 4 by 4, 16 bytes (phones, Apple GPUs).
     Astc4x4,
-    /// ETC2 with alpha, 16 bytes a block (phones, GLES).
+    /// ETC2 with alpha, 16 bytes per block (phones, GLES).
     Etc2Rgba,
-    /// Four bytes a texel, rows from the top.
+    /// Four bytes per texel, rows from the top.
     Rgba32,
 }
 
@@ -60,7 +76,8 @@ impl Target {
         }
     }
 
-    /// The bytes of one of its blocks; for [Target::Rgba32], of a texel.
+    /// Returns the size of one block in bytes. For [Target::Rgba32], which has no blocks, returns
+    /// the size of one texel.
     pub fn block_bytes(self) -> u32 {
         match self {
             Target::Bc1 => 8,
@@ -88,7 +105,7 @@ struct Level {
     uncompressed: u64,
 }
 
-/// The data format descriptor's colour models of Basis data.
+/// The data format descriptor's color models of Basis data.
 pub const MODEL_ETC1S: u32 = 163;
 /// UASTC.
 pub const MODEL_UASTC: u32 = 166;
@@ -112,16 +129,16 @@ pub struct Ktx2 {
     pub layers: u32,
     /// 6 for a cube, else 1.
     pub faces: u32,
-    /// How many levels the file has, the first the biggest; at least 1.
+    /// The number of mip levels in the file, at least 1. The first level is the largest.
     pub levels: u32,
     /// The Vulkan format of its texels; 0 for Basis data.
     pub vk_format: u32,
     /// How its levels are compressed: one of the `SUPERCOMPRESSION_*`.
     pub supercompression: u32,
-    /// The colour model of its data format descriptor: [MODEL_ETC1S], [MODEL_UASTC], or
+    /// The color model of its data format descriptor: [MODEL_ETC1S], [MODEL_UASTC], or
     /// another (1 for plain texels, 128 and up for block formats).
     pub model: u32,
-    /// Whether its colours are sRGB.
+    /// Whether its colors are sRGB.
     pub srgb: bool,
     bytes: Vec<u8>,
     index: Vec<Level>,
@@ -267,9 +284,15 @@ impl Ktx2 {
         Ok(out)
     }
 
-    /// Transcodes one image of Basis data: level `level` of layer `layer` and face `face`,
-    /// as `target`: rows of blocks of 4 by 4 from the top, the last ones whole where the
-    /// level ends inside them, or rows of texels for [Target::Rgba32].
+    /// Transcodes one image of Basis data to the format `target`: the image of mip level `level`,
+    /// array layer `layer` and cube face `face`.
+    ///
+    /// Block formats return rows of 4 by 4 blocks from the top. Where the level's size is not a
+    /// multiple of 4, the last block of a row or column is still a whole block. [Target::Rgba32]
+    /// returns rows of texels.
+    ///
+    /// Fails when the texture is not Basis data, when it has no such image, or when the transcoder
+    /// cannot produce the format.
     pub fn transcode(&self, level: u32, layer: u32, face: u32, target: Target) -> Result<Vec<u8>, String> {
         if self.transcoder.is_null() {
             return Err(String::from("KTX2: not Basis data"));

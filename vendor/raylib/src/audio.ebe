@@ -1,18 +1,18 @@
-//! Sound. Open the device with `init_audio_device` first. A `Sound` is loaded whole and
-//! suits short effects; a `Music` is streamed and suits long tracks, and needs
-//! `update_music_stream` every frame while it plays. Formats: WAV, OGG, MP3, QOA, XM, MOD.
-//! An `AudioStream` plays samples the program makes as it goes.
+//! Sound playback. Open the device with `init_audio_device` first. A `Sound` is loaded whole and
+//! suits short effects. A `Music` is streamed, suits long tracks, and needs a call to
+//! `update_music_stream` every frame while it plays. The formats are WAV, OGG, MP3, QOA, XM and
+//! MOD. An `AudioStream` plays samples that the program generates.
 
 use core::sync::Mutex;
 
-/// Open the audio device and start mixing. Call this before loading or playing any sound.
+/// Opens the audio device and starts mixing. Call this before loading or playing any sound.
 pub fn init_audio_device() {
     unchecked {
         InitAudioDevice();
     }
 }
 
-/// Close the audio device. Unload sounds and music first.
+/// Closes the audio device. Unload sounds and music first.
 pub fn close_audio_device() {
     unchecked {
         CloseAudioDevice();
@@ -31,28 +31,29 @@ pub fn set_master_volume(volume: f32) {
     }
 }
 
-/// The sound in a file, decoded whole into memory; an error when it cannot be read.
+/// Loads a sound file and decodes it whole into memory. Returns an error when the file cannot be
+/// read.
 pub fn load_sound(path: str) -> Result<Sound, String> {
     let p = c_string(path);
     let sound = unchecked { LoadSound(p.as_str().ptr()) };
     if unchecked { IsSoundValid(sound) } { Ok(sound) } else { Err(format("cannot load the sound `{}`", path)) }
 }
 
-/// Free a sound.
+/// Frees a sound.
 pub fn unload_sound(sound: Sound) {
     unchecked {
         UnloadSound(sound);
     }
 }
 
-/// Play a sound from its start, starting it over if it is playing already.
+/// Plays a sound from its start, starting it over if it is playing already.
 pub fn play_sound(sound: Sound) {
     unchecked {
         PlaySound(sound);
     }
 }
 
-/// Stop a sound.
+/// Stops a sound.
 pub fn stop_sound(sound: Sound) {
     unchecked {
         StopSound(sound);
@@ -64,7 +65,7 @@ pub fn is_sound_playing(sound: Sound) -> bool {
     unchecked { IsSoundPlaying(sound) }
 }
 
-/// A sound's volume, from 0.0 to 1.0; sounds load at 1.0.
+/// Sets a sound's volume, from 0.0 to 1.0. A newly loaded sound has volume 1.0.
 pub fn set_sound_volume(sound: Sound, volume: f32) {
     unchecked {
         SetSoundVolume(sound, volume);
@@ -92,7 +93,7 @@ pub fn load_sound_alias(source: Sound) -> Sound {
     unchecked { LoadSoundAlias(source) }
 }
 
-/// Free a sound alias; the samples stay with the sound it came from.
+/// Frees a sound alias. The samples stay with the original sound.
 pub fn unload_sound_alias(alias: Sound) {
     unchecked {
         UnloadSoundAlias(alias);
@@ -101,8 +102,8 @@ pub fn unload_sound_alias(alias: Sound) {
 
 // waves: samples in memory
 
-/// The samples in a sound file, decoded into memory, to make sounds of; an error when it cannot
-/// be read.
+/// Loads a sound file and decodes its samples into memory, to create sounds from. Returns an error
+/// when the file cannot be read.
 pub fn load_wave(path: str) -> Result<Wave, String> {
     let p = c_string(path);
     let wave = unchecked { LoadWave(p.as_str().ptr()) };
@@ -122,7 +123,7 @@ pub fn load_sound_from_wave(wave: Wave) -> Sound {
     unchecked { LoadSoundFromWave(wave) }
 }
 
-/// Free a wave's samples.
+/// Frees a wave's samples.
 pub fn unload_wave(wave: Wave) {
     unchecked {
         UnloadWave(wave);
@@ -132,10 +133,10 @@ pub fn unload_wave(wave: Wave) {
 // audio streams: samples the program makes as it plays
 
 /// A stream the program feeds with samples as it plays, for synthesised sound such as an
-/// engine note: `sample_rate` frames a second (as 44,100), `sample_size` 16 or 32 bits (`i16`
+/// engine note: `sample_rate` frames per second (as 44,100), `sample_size` 16 or 32 bits (`i16`
 /// or `f32` samples) and 1 or 2 `channels`. Start it with [play_audio_stream] and keep it fed
-/// with [update_audio_stream_f32] or [update_audio_stream_i16] whenever
-/// [is_audio_stream_processed] says it has room. An error when it cannot be made.
+/// with [update_audio_stream_f32] or [update_audio_stream_i16] whenever [is_audio_stream_processed]
+/// returns `true`. An error when it cannot be made.
 pub fn load_audio_stream(sample_rate: u32, sample_size: u32, channels: u32) -> Result<AudioStream, String> {
     if (sample_size != 16 && sample_size != 32) || channels < 1 || channels > 2 {
         return Err(format("an audio stream has 16 or 32 bits a sample and 1 or 2 channels, not {} and {}", sample_size, channels));
@@ -144,7 +145,7 @@ pub fn load_audio_stream(sample_rate: u32, sample_size: u32, channels: u32) -> R
     if unchecked { IsAudioStreamValid(stream) } { Ok(stream) } else { Err(String::from("cannot make an audio stream")) }
 }
 
-/// Free an audio stream.
+/// Frees an audio stream.
 pub fn unload_audio_stream(stream: AudioStream) {
     unchecked {
         UnloadAudioStream(stream);
@@ -168,11 +169,12 @@ pub fn is_audio_stream_processed(stream: AudioStream) -> bool {
     unchecked { IsAudioStreamProcessed(stream) }
 }
 
-/// Give a 32-bit stream its next samples, the channels of each frame side by side. Each call
-/// fills one half of the stream's buffer, so give it no more frames than a half holds (set with
-/// [set_audio_stream_buffer_size_default] before loading the stream); a shorter piece is padded
-/// with silence. It panics for a stream of another sample size or a piece that is not whole
-/// frames.
+/// Passes the next samples to a 32-bit stream, with the channels of each frame interleaved. Each
+/// call fills one half of the stream's buffer, so pass at most as many frames as a half holds.
+/// [set_audio_stream_buffer_size_default] sets that number before the stream is loaded. A shorter
+/// piece is padded with silence.
+///
+/// Panics if the stream has another sample size or `samples` does not hold whole frames.
 pub fn update_audio_stream_f32(stream: AudioStream, samples: [f32]) {
     if stream.sample_size != 32 || samples.len() % stream.channels as usize != 0 {
         panic("update_audio_stream_f32 takes whole frames for a 32-bit stream");
@@ -182,7 +184,7 @@ pub fn update_audio_stream_f32(stream: AudioStream, samples: [f32]) {
     }
 }
 
-/// Give a 16-bit stream its next samples, as [update_audio_stream_f32] does for 32 bits.
+/// Gives a 16-bit stream its next samples, as [update_audio_stream_f32] does for 32 bits.
 pub fn update_audio_stream_i16(stream: AudioStream, samples: [i16]) {
     if stream.sample_size != 16 || samples.len() % stream.channels as usize != 0 {
         panic("update_audio_stream_i16 takes whole frames for a 16-bit stream");
@@ -192,14 +194,14 @@ pub fn update_audio_stream_i16(stream: AudioStream, samples: [i16]) {
     }
 }
 
-/// Start playing an audio stream.
+/// Starts playing an audio stream.
 pub fn play_audio_stream(stream: AudioStream) {
     unchecked {
         PlayAudioStream(stream);
     }
 }
 
-/// Pause an audio stream where it is.
+/// Pauses an audio stream where it is.
 pub fn pause_audio_stream(stream: AudioStream) {
     unchecked {
         PauseAudioStream(stream);
@@ -213,7 +215,7 @@ pub fn resume_audio_stream(stream: AudioStream) {
     }
 }
 
-/// Stop an audio stream.
+/// Stops an audio stream.
 pub fn stop_audio_stream(stream: AudioStream) {
     unchecked {
         StopAudioStream(stream);
@@ -254,7 +256,7 @@ pub fn set_audio_stream_buffer_size_default(frames: i32) {
     }
 }
 
-/// Music from a file, opened to be decoded as it plays; an error when it cannot be read.
+/// Opens a music file, which is decoded as it plays. Returns an error when the file cannot be read.
 pub fn load_music_stream(path: str) -> Result<Music, String> {
     let p = c_string(path);
     let music = unchecked { LoadMusicStream(p.as_str().ptr()) };
@@ -287,7 +289,7 @@ pub fn load_music_stream_from_memory(kind: str, bytes: [u8]) -> Result<Music, St
 /// The files of music loaded from memory, by the address of the music's decoder.
 static MEMORY_MUSIC: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// Forget the file a music stream was loaded from, if it was loaded from memory; 0 if not.
+/// Forgets the file a music stream was loaded from, if it was loaded from memory; 0 if not.
 fn take_music_file(context: usize) -> usize {
     let mut files = MEMORY_MUSIC.lock();
     for i in 0..files.len() {
@@ -298,7 +300,7 @@ fn take_music_file(context: usize) -> usize {
     0
 }
 
-/// Close a music stream, and free the copy of the file it was loaded from, if from memory.
+/// Closes a music stream, and frees the copy of the file it was loaded from, if from memory.
 pub fn unload_music_stream(music: Music) {
     let file = take_music_file(music.ctx_data as usize);
     unchecked {
@@ -316,28 +318,28 @@ pub fn set_music_pan(music: Music, pan: f32) {
     }
 }
 
-/// Start playing music. It goes on only while [update_music_stream] is called every frame.
+/// Starts playing music. It goes on only while [update_music_stream] is called every frame.
 pub fn play_music_stream(music: Music) {
     unchecked {
         PlayMusicStream(music);
     }
 }
 
-/// Feed the stream; call it every frame while the music plays.
+/// Refills the stream's buffer with decoded music. Call it every frame while the music plays.
 pub fn update_music_stream(music: Music) {
     unchecked {
         UpdateMusicStream(music);
     }
 }
 
-/// Stop music and go back to its start.
+/// Stops music and goes back to its start.
 pub fn stop_music_stream(music: Music) {
     unchecked {
         StopMusicStream(music);
     }
 }
 
-/// Pause music where it is.
+/// Pauses music where it is.
 pub fn pause_music_stream(music: Music) {
     unchecked {
         PauseMusicStream(music);
@@ -356,7 +358,7 @@ pub fn is_music_stream_playing(music: Music) -> bool {
     unchecked { IsMusicStreamPlaying(music) }
 }
 
-/// A music stream's volume, from 0.0 to 1.0; music loads at 1.0.
+/// Sets a music stream's volume, from 0.0 to 1.0. Newly loaded music has volume 1.0.
 pub fn set_music_volume(music: Music, volume: f32) {
     unchecked {
         SetMusicVolume(music, volume);

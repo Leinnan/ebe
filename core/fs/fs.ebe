@@ -1,27 +1,46 @@
-//! The file system: files, directories, links, and what the system knows about each.
+//! File system access: reading and writing files, listing and creating directories, and
+//! reading the metadata of files.
 //!
-//! A [File] is an open file, read and written through [core::io::Read], [core::io::Write]
-//! and [core::io::Seek]; reads and writes go straight to the system, so wrap it in a
-//! [core::io::BufReader] or [core::io::BufWriter] for many small ones. [OpenOptions]
-//! chooses how a file is opened. Whole files are read and written at once with [read],
-//! [read_to_string], [write], [write_str], [append] and [write_atomic]. [metadata] says
-//! what a path is ([FileType]), how big it is, who may use it ([Permissions]) and when it
-//! changed, as a [Metadata].
+//! - [read_to_string], [read], [write_str], [write], [append] and [write_atomic] read or write
+//!   a whole file at once.
+//! - [File] is an open file, read and written through [core::io::Read], [core::io::Write] and
+//!   [core::io::Seek]. [OpenOptions] sets how a file is opened.
+//! - [metadata] returns a [Metadata] with the kind of entry ([FileType]), its size, its
+//!   [Permissions] and when it changed.
+//! - [read_dir] and [list_dir] list a directory, and [walk] walks a whole tree.
+//! - [TempDir] and [TempFile] are removed when they are dropped.
 //!
-//! Directories are listed with [read_dir] and [list_dir], and whole trees walked with
-//! [walk]. Files and directories are made and removed with [create_dir_all],
-//! [remove_file], [remove_dir_all], [rename], [copy] and the like, and [TempDir] and
-//! [TempFile] are removed again when they are dropped.
+//! ```
+//! use core::fs;
+//! use core::fs::TempDir;
 //!
-//! Every function that takes a path takes anything with [core::path::AsPath]: a `str`, a
-//! `String`, a [core::path::Path] or a [core::path::PathBuf]. Working out paths from text
-//! is [core::path], which never touches the disk; this package always does. Failures are a
+//! let dir = TempDir::new("notes")?;
+//! let path = dir.join("todo.txt");
+//! fs::write_str(path.as_path(), "first line\n")?;
+//! fs::append(path.as_path(), "second line\n".bytes())?;
+//! fs::read_to_string(path.as_path())?   // => "first line\nsecond line\n"
+//! fs::metadata(path.as_path())?.len()   // => 23
+//! fs::list_dir(dir.path())?             // => ["todo.txt"]
+//! ```
+//!
+//! Reads and writes on a [File] go straight to the system, so wrap it in a
+//! [core::io::BufReader] or [core::io::BufWriter] for many small ones. [create_dir_all],
+//! [remove_file], [remove_dir_all], [rename], [copy] and similar functions create, move and
+//! remove files and directories.
+//!
+//! ## Paths and errors
+//!
+//! Every function that takes a path accepts any type that implements [core::path::AsPath]: a
+//! `str`, a `String`, a [core::path::Path] or a [core::path::PathBuf]. [core::path] computes
+//! paths from text and never touches the disk, while this package always does. A failure is a
 //! [core::io::Error] whose detail is the path, with a kind such as `NotFound`,
 //! `PermissionDenied` or `AlreadyExists`.
 //!
-//! On Windows the system's wide functions are used, so names are Unicode, and files are
-//! opened so that others may read, write, rename and delete them while they are open, as on
-//! Unix. Permissions there are only whether a file is read-only, and owners are not kept.
+//! ## Windows
+//!
+//! On Windows the package uses the system's wide (UTF-16) functions, so names are Unicode.
+//! Files are opened so that other programs may read, write, rename and delete them while they
+//! are open, as on Unix. Permissions are only the read-only flag, and owners are not kept.
 
 use core::io;
 use core::io::{AsFd, Error, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -182,23 +201,23 @@ pub struct File {
 }
 
 impl File {
-    /// Open an existing file for reading.
+    /// Opens an existing file for reading.
     pub fn open<P: AsPath>(path: P) -> Result<File, Error> {
         OpenOptions::new().read(true).open(path.as_path())
     }
 
-    /// Create a file for writing, replacing what was there.
+    /// Creates a file for writing, replacing what was there.
     pub fn create<P: AsPath>(path: P) -> Result<File, Error> {
         OpenOptions::new().write(true).create(true).truncate(true).open(path.as_path())
     }
 
-    /// Create a file for writing that must not exist yet: `ErrorKind::AlreadyExists` when
+    /// Creates a file for writing that must not exist yet: `ErrorKind::AlreadyExists` when
     /// it does. Two programs that both try get one success between them.
     pub fn create_new<P: AsPath>(path: P) -> Result<File, Error> {
         OpenOptions::new().write(true).create_new(true).open(path.as_path())
     }
 
-    /// Open a file for writing at its end, creating it when it does not exist.
+    /// Opens a file for writing at its end, creating it when it does not exist.
     pub fn append<P: AsPath>(path: P) -> Result<File, Error> {
         OpenOptions::new().append(true).create(true).open(path.as_path())
     }
@@ -219,7 +238,7 @@ impl File {
         self.path.as_str()
     }
 
-    /// What the system knows about the file.
+    /// Returns the metadata of the file.
     #[cfg(family = "unix")]
     pub fn metadata(&self) -> Result<Metadata, Error> {
         let mut words: [u64; STAT_WORDS] = [0; STAT_WORDS];
@@ -229,7 +248,7 @@ impl File {
         Ok(metadata_from(stat_bytes(&words).as_slice()))
     }
 
-    /// Make the file `len` bytes long, cutting off the end or adding zeros.
+    /// Makes the file `len` bytes long, cutting off the end or adding zeros.
     #[cfg(family = "unix")]
     pub fn set_len(&self, len: u64) -> Result<(), Error> {
         if unchecked { ftruncate(self.fd.raw(), len as i64) } != 0 {
@@ -238,7 +257,7 @@ impl File {
         Ok(())
     }
 
-    /// Make sure what was written is on the disk, not only with the system.
+    /// Makes sure what was written is on the disk, not only with the system.
     #[cfg(family = "unix")]
     pub fn sync_all(&self) -> Result<(), Error> {
         if unchecked { fsync(self.fd.raw()) } != 0 {
@@ -247,7 +266,7 @@ impl File {
         Ok(())
     }
 
-    /// Give the file `permissions`, as `chmod` does. On Windows only `readonly` counts.
+    /// Gives the file `permissions`, as `chmod` does. On Windows only `readonly` counts.
     #[cfg(family = "unix")]
     pub fn set_permissions(&self, permissions: Permissions) -> Result<(), Error> {
         if unchecked { fchmod(self.fd.raw(), permissions.mode) } != 0 {
@@ -256,7 +275,7 @@ impl File {
         Ok(())
     }
 
-    /// Wait until no other program holds a lock on the file, and take one that keeps every
+    /// Waits until no other program holds a lock on the file, and takes one that keeps every
     /// other lock out. It goes when `unlock` is called or the file is closed.
     ///
     /// The lock is advisory: it keeps out programs that ask for a lock, not those that only
@@ -271,17 +290,17 @@ impl File {
         self.flock(LOCK_SH)
     }
 
-    /// Take the lock of `lock()` if no one holds one; `false` when someone does.
+    /// Takes the lock of `lock()` if no one holds one; `false` when someone does.
     pub fn try_lock(&self) -> Result<bool, Error> {
         self.try_flock(LOCK_EX)
     }
 
-    /// Take the lock of `lock_shared()` if that can be done right away.
+    /// Takes the lock of `lock_shared()` if that can be done right away.
     pub fn try_lock_shared(&self) -> Result<bool, Error> {
         self.try_flock(LOCK_SH)
     }
 
-    /// Give up the lock this file holds, shared or not.
+    /// Gives up the lock this file holds, shared or not.
     pub fn unlock(&self) -> Result<(), Error> {
         self.flock(LOCK_UN)
     }
@@ -312,8 +331,8 @@ impl File {
         }
     }
 
-    /// A second `File` for the same open file: they share the place reads and writes are
-    /// at, and its locks.
+    /// A second `File` for the same open file: they share the position of reads and writes, and its
+    /// locks.
     pub fn try_clone(&self) -> Result<File, Error> {
         match self.fd.try_clone() {
             Ok(fd) => Ok(File { fd, path: self.path.clone() }),
@@ -321,21 +340,21 @@ impl File {
         }
     }
 
-    /// Close the file and report an error that closing finds.
+    /// Closes the file and reports an error that closing finds.
     pub fn close(self) -> Result<(), Error> {
         let path = self.path.clone();
         let fd = Fd::from_raw(self.into_raw());
         fd.close().map_err(|code| Error::from_code(code, path.as_str()))
     }
 
-    /// Give up the descriptor, which the caller then closes.
+    /// Gives up the descriptor, which the caller then closes.
     pub fn into_raw(self) -> i32 {
         let mut file = self;
         let fd = core::replace(&mut file.fd, Fd::from_raw(-1));
         fd.into_raw()
     }
 
-    /// Give up the descriptor as an `Fd`, which closes it when it is dropped.
+    /// Gives up the descriptor as an `Fd`, which closes it when it is dropped.
     pub fn into_fd(self) -> Fd {
         Fd::from_raw(self.into_raw())
     }
@@ -423,21 +442,21 @@ impl OpenOptions {
         }
     }
 
-    /// Open the file for reading.
+    /// Opens the file for reading.
     pub fn read(self, on: bool) -> OpenOptions {
         let mut out = self;
         out.read = on;
         out
     }
 
-    /// Open the file for writing, from its start unless `append` says otherwise.
+    /// Opens the file for writing, from its start unless `append` is `true`.
     pub fn write(self, on: bool) -> OpenOptions {
         let mut out = self;
         out.write = on;
         out
     }
 
-    /// Write at the end of the file, wherever other writers have got to.
+    /// Writes at the end of the file, wherever other writers have got to.
     pub fn append(self, on: bool) -> OpenOptions {
         let mut out = self;
         out.append = on;
@@ -451,14 +470,14 @@ impl OpenOptions {
         out
     }
 
-    /// Create the file when it does not exist.
+    /// Creates the file when it does not exist.
     pub fn create(self, on: bool) -> OpenOptions {
         let mut out = self;
         out.create = on;
         out
     }
 
-    /// Create the file, and fail with `ErrorKind::AlreadyExists` when it exists.
+    /// Creates the file, and fail with `ErrorKind::AlreadyExists` when it exists.
     pub fn create_new(self, on: bool) -> OpenOptions {
         let mut out = self;
         out.create_new = on;
@@ -472,9 +491,10 @@ impl OpenOptions {
         out
     }
 
-    /// Open the file at `path` the ways chosen. Choosing none of `read`, `write` and
-    /// `append` is `ErrorKind::InvalidInput`; a file that is not there and is not to be
-    /// created is `ErrorKind::NotFound`.
+    /// Opens the file at `path` with the chosen options.
+    ///
+    /// Fails with `ErrorKind::InvalidInput` if none of `read`, `write` and `append` is set, and
+    /// with `ErrorKind::NotFound` if the file does not exist and the options do not create it.
     #[cfg(family = "unix")]
     pub fn open<P: AsPath>(&self, path: P) -> Result<File, Error> {
         let path = path.as_path().as_str();
@@ -514,10 +534,12 @@ impl OpenOptions {
 
 // Whole files at once.
 
-/// Everything in a file, as bytes. The file is asked how long it is and read into a buffer
-/// of that size, with as few reads as the system allows; reading goes on past that size, so
-/// a file that grows meanwhile, or one that does not know its size (a pipe, `/proc`), is
-/// read whole too.
+/// Reads a whole file and returns its bytes.
+///
+/// The buffer is allocated with the size that the system reports for the file, so that few reads
+/// are needed. Reading continues past that size until the end of the file. A file that grows
+/// meanwhile, or one that does not report its size (a pipe, `/proc`), is therefore read completely
+/// too.
 pub fn read<P: AsPath>(path: P) -> Result<Vec<u8>, Error> {
     let mut file = File::open(path.as_path())?;
     let size = match file.metadata() {
@@ -562,18 +584,26 @@ pub fn write_str<P: AsPath>(path: P, text: str) -> Result<(), Error> {
     write(path.as_path(), text.bytes())
 }
 
-/// Add `bytes` at the end of a file, creating it when it does not exist.
+/// Adds `bytes` at the end of a file, creating it when it does not exist.
 pub fn append<P: AsPath>(path: P, bytes: [u8]) -> Result<(), Error> {
     let mut file = File::append(path.as_path())?;
     file.write_all(bytes)?;
     file.close()
 }
 
-/// Replace a file so that a reader sees either the old contents or the new, never part of
-/// either: `bytes` go to a temporary file next to it, which is renamed over it. The new
-/// file has the permissions of a new file.
+/// Replaces a file so that a reader sees either the old contents or the new, never a mix.
+/// It writes `bytes` to a temporary file next to `path`, and renames that file over `path`
+/// once the bytes are on the disk.
+///
+/// An existing file keeps its permissions. A new file gets the default permissions (read
+/// and write for everyone, less the process's umask). When `path` is a symbolic link, the
+/// link stays and the file it points to is replaced, as with `write`.
+///
+/// Three things are not kept: the owner and group when the file belonged to another user,
+/// hard links (the other names keep the old contents), and extended attributes.
 pub fn write_atomic<P: AsPath>(path: P, bytes: [u8]) -> Result<(), Error> {
-    let target = path.as_path();
+    let resolved = behind_links(path.as_path())?;
+    let target = resolved.as_path();
     let directory = match target.parent() {
         Some(parent) => {
             if parent.is_empty() {
@@ -589,12 +619,66 @@ pub fn write_atomic<P: AsPath>(path: P, bytes: [u8]) -> Result<(), Error> {
     let prefix = if name.starts_with(".ebe-write-") { ".ebe-save-" } else { ".ebe-write-" };
     let mut temporary = TempFile::with_prefix(directory, prefix)?;
     temporary.write_all(bytes)?;
+    replacement_permissions(&mut temporary, target)?;
+    temporary.file().sync_all()?;
     temporary.persist(target)?.close()
+}
+
+/// How many links `behind_links` follows before it takes them for a circle, as the
+/// system does when it opens a path.
+const MAX_LINKS: i32 = 40;
+
+/// The file `path` names once every symbolic link at its end is followed: `path` itself
+/// when it is no link. The last one need not exist, so that a link to a file that is not
+/// there yet names where the file is to be made.
+fn behind_links(path: Path) -> Result<PathBuf, Error> {
+    let mut current = path.to_path_buf();
+    let mut followed = 0;
+    loop {
+        let is_link = match symlink_metadata(current.as_path()) {
+            Ok(found) => found.is_symlink(),
+            Err(_) => false,
+        };
+        if !is_link {
+            return Ok(current);
+        }
+        followed += 1;
+        if followed > MAX_LINKS {
+            return Err(Error::new(ErrorKind::InvalidInput, format("{}: too many levels of symbolic links", path).as_str()));
+        }
+        let pointed = read_link(current.as_path())?;
+        let next = match current.as_path().parent() {
+            Some(parent) => parent.join(pointed.as_path()),
+            None => pointed,
+        };
+        current = next;
+    }
+}
+
+/// Gives the temporary file of `write_atomic` the permissions the file at `target` has,
+/// or those a file made there now would get. A temporary file is made for its owner
+/// only, and the umask can only be read by changing it for every thread, so a file is
+/// made beside the temporary one to see what the system gives it.
+#[cfg(family = "unix")]
+fn replacement_permissions(temporary: &mut TempFile, target: Path) -> Result<(), Error> {
+    let mode = match metadata(target) {
+        Ok(found) => found.mode & 4095,
+        Err(_) => {
+            let mut beside = String::from(temporary.path().as_str());
+            beside.push_str(".mode");
+            let probe = OpenOptions::new().write(true).create_new(true).mode(NEW_FILE_MODE).open(beside.as_str())?;
+            let found = probe.metadata();
+            let _ = probe.close();
+            let _ = remove_file(beside.as_str());
+            found?.mode & 4095
+        }
+    };
+    temporary.file().set_permissions(Permissions::from_mode(mode))
 }
 
 // What the system knows about a file.
 
-/// What a path is.
+/// The type of a file system entry.
 #[copy]
 pub enum FileType {
     /// A regular file.
@@ -665,8 +749,7 @@ pub struct Permissions {
 }
 
 impl Permissions {
-    /// The permissions of the bits `mode`, such as `0o644`; bits above `0o7777` are left
-    /// out.
+    /// Creates permissions from the mode bits `mode`, such as `0o644`. Ignores bits above `0o7777`.
     pub fn from_mode(mode: u32) -> Permissions {
         Permissions { mode: mode & 4095 }
     }
@@ -676,7 +759,7 @@ impl Permissions {
         self.mode
     }
 
-    /// Replace the permission bits with `mode`; bits above `0o7777` are left out.
+    /// Replaces the permission bits with `mode`. Ignores bits above `0o7777`.
     pub fn set_mode(&mut self, mode: u32) {
         self.mode = mode & 4095;
     }
@@ -686,7 +769,7 @@ impl Permissions {
         self.mode & 146 == 0
     }
 
-    /// Take away every write permission, or give the owner one.
+    /// Takes away every write permission, or gives the owner one.
     pub fn set_readonly(&mut self, on: bool) {
         if on {
             self.mode = self.mode & !146;
@@ -714,8 +797,7 @@ impl Fmt for Permissions {
     }
 }
 
-/// What the system knows about a file: what it is, its size, who owns it, who may use it,
-/// and when it was used and changed.
+/// The metadata of a file: its type, size, owner, permissions and timestamps.
 pub struct Metadata {
     kind: FileType,
     len: u64,
@@ -733,7 +815,8 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    /// What the file is. From `metadata` never a link, since that follows links.
+    /// Returns the type of the file. It is never `Symlink` in the result of `metadata`, which
+    /// follows links.
     pub fn file_type(&self) -> FileType {
         self.kind
     }
@@ -1021,22 +1104,23 @@ fn stat_at(dirfd: i32, path: str, flags: i32) -> Result<Metadata, Error> {
     Ok(metadata_from(stat_bytes(&words).as_slice()))
 }
 
-/// What the system knows about the file at `path`, following links to what they point at.
+/// Returns the metadata of the file at `path`. Follows symbolic links, so for a link this describes
+/// its target.
 #[cfg(family = "unix")]
 pub fn metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
     stat_at(AT_FDCWD, path.as_path().as_str(), 0)
 }
 
-/// What the system knows about `path` itself: for a link, the link and not what it points
-/// at.
+/// Returns the metadata of `path` without following symbolic links. For a link, this describes the
+/// link itself, not its target.
 #[cfg(family = "unix")]
 pub fn symlink_metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
     stat_at(AT_FDCWD, path.as_path().as_str(), AT_SYMLINK_NOFOLLOW)
 }
 
 /// Whether something is at `path`, following links. A path that cannot be looked at, for
-/// lack of permission or because it is not valid, does not exist as far as this says; use
-/// `try_exists` to tell those apart.
+/// lack of permission or because it is not valid, counts as not existing. Use `try_exists` to
+/// distinguish those cases.
 #[cfg(family = "unix")]
 pub fn exists<P: AsPath>(path: P) -> bool {
     match c_path(path.as_path().as_str()) {
@@ -1045,8 +1129,8 @@ pub fn exists<P: AsPath>(path: P) -> bool {
     }
 }
 
-/// Whether something is at `path`: `Ok(false)` when nothing is, an error when the system
-/// cannot tell.
+/// Whether something is at `path`: `Ok(false)` when nothing is, an error when the system cannot
+/// determine it.
 pub fn try_exists<P: AsPath>(path: P) -> Result<bool, Error> {
     match metadata(path.as_path()) {
         Ok(_) => Ok(true),
@@ -1076,7 +1160,7 @@ pub fn is_dir<P: AsPath>(path: P) -> bool {
     }
 }
 
-/// Give the file at `path` `permissions`, as `chmod` does, following links. On Windows
+/// Gives the file at `path` `permissions`, as `chmod` does, following links. On Windows
 /// only `readonly` counts.
 #[cfg(family = "unix")]
 pub fn set_permissions<P: AsPath>(path: P, permissions: Permissions) -> Result<(), Error> {
@@ -1088,7 +1172,8 @@ pub fn set_permissions<P: AsPath>(path: P, permissions: Permissions) -> Result<(
     Ok(())
 }
 
-/// Set when the file was last read and last changed. `None` leaves that time as it is.
+/// Sets the last access time and the last modification time of the file at `path`. `None` leaves
+/// that time unchanged.
 #[cfg(family = "unix")]
 pub fn set_times<P: AsPath>(path: P, accessed: Option<SystemTime>, modified: Option<SystemTime>) -> Result<(), Error> {
     let path = path.as_path().as_str();
@@ -1115,7 +1200,7 @@ pub fn set_modified<P: AsPath>(path: P, time: SystemTime) -> Result<(), Error> {
 
 // Names of files.
 
-/// Remove the file at `path`, or the link itself when it is a link. A program that has the
+/// Removes the file at `path`, or the link itself when it is a link. A program that has the
 /// file open can go on using it until it closes it. A directory is an error: remove one
 /// with `remove_dir` or `remove_dir_all`.
 #[cfg(family = "unix")]
@@ -1128,7 +1213,7 @@ pub fn remove_file<P: AsPath>(path: P) -> Result<(), Error> {
     Ok(())
 }
 
-/// Give a file or directory another name. A file at `to` is replaced in one step, when both
+/// Gives a file or directory another name. A file at `to` is replaced in one step, when both
 /// are on the same file system.
 #[cfg(family = "unix")]
 pub fn rename<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<(), Error> {
@@ -1142,13 +1227,24 @@ pub fn rename<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<(), Error> {
     Ok(())
 }
 
-/// Copy the contents of the file `from` to `to`, replacing what is there, and give `to`
+/// Copies the contents of the file `from` to `to`, replacing what is there, and gives `to`
 /// the permissions of `from`. The result is the number of bytes copied.
+///
+/// When `to` is the same file as `from` (the same path, a hard link or a symbolic link to
+/// it), nothing is written and the result is an error of kind `InvalidInput`.
 pub fn copy<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<u64, Error> {
     let mut source = File::open(from.as_path())?;
     let found = source.metadata()?;
     if found.is_dir() {
         return Err(Error::new(ErrorKind::IsADirectory, source.path()));
+    }
+    // What is at `to` now, following links, as opening it would. Nothing there, or
+    // something that cannot be looked at, is left for the opening below to report.
+    if let Ok(there) = metadata(to.as_path()) {
+        if same_file(&found, &there) {
+            let detail = format("{} and {} are the same file", from.as_path(), to.as_path());
+            return Err(Error::new(ErrorKind::InvalidInput, detail.as_str()));
+        }
     }
     let mut destination = OpenOptions::new().write(true).create(true).truncate(true).mode(found.mode & 4095).open(to.as_path())?;
     let copied = io::copy(&mut source, &mut destination)?;
@@ -1157,7 +1253,14 @@ pub fn copy<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<u64, Error> {
     Ok(copied)
 }
 
-/// Give the file `existing` a second name, `new`: both are then the same file.
+/// Whether two files looked at are one: the same number on the same device (on Windows the
+/// file index on the same volume). A file Windows could not open to ask has neither, and
+/// is taken to be another file.
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    a.device == b.device && a.inode == b.inode && (a.inode != 0 || a.device != 0)
+}
+
+/// Gives the file `existing` a second name, `new`: both are then the same file.
 #[cfg(family = "unix")]
 pub fn hard_link<P: AsPath, Q: AsPath>(existing: P, new: Q) -> Result<(), Error> {
     let existing = existing.as_path().as_str();
@@ -1170,7 +1273,7 @@ pub fn hard_link<P: AsPath, Q: AsPath>(existing: P, new: Q) -> Result<(), Error>
     Ok(())
 }
 
-/// Make `link` a symbolic link to `target`. A relative `target` is taken from the
+/// Makes `link` a symbolic link to `target`. A relative `target` is taken from the
 /// directory the link is in, not from the current one.
 #[cfg(family = "unix")]
 pub fn symlink<P: AsPath, Q: AsPath>(target: P, link: Q) -> Result<(), Error> {

@@ -630,7 +630,7 @@ fn quick_fixes_come_as_code_actions() {
     let uri = file_uri(&p.root.join("src").join("main.ebe"));
     let mut lsp = Lsp::start(&p.root);
     let init = lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
-    assert_eq!(init["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"], json!(["quickfix", "source.organizeImports"]));
+    assert_eq!(init["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"], json!(["quickfix", "refactor.rewrite", "source.organizeImports"]));
     assert_eq!(init["result"]["capabilities"]["executeCommandProvider"]["commands"], json!(["ebe.fetch"]));
     lsp.notify("initialized", json!({}));
     let text = "fn main() {\n    let x = 1;\n    x = 2;\n    println(\"{}\", x);\n}\n";
@@ -743,6 +743,77 @@ fn inlay_hints_show_types_and_parameter_names() {
 }
 
 #[test]
+fn a_hover_on_a_type_shows_its_layout() {
+    let p = Project::new("layouts");
+    let uri = file_uri(&p.root.join("src").join("main.ebe"));
+    let mut lsp = Lsp::start(&p.root);
+    lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    lsp.notify("initialized", json!({}));
+    let text = "struct Sample { flag: bool, total: u64, small: u8 }\n\nfn main() {\n    let s = Sample { flag: true, total: 1, small: 2 };\n    println(\"{}\", s.total);\n}\n";
+    lsp.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": text}}));
+    // the diagnostics come once the document is checked: taken before any request, whose
+    // wait for its reply lets notifications go by
+    let published = loop {
+        let published = lsp.wait_for("textDocument/publishDiagnostics");
+        if published["params"]["diagnostics"] != json!([]) {
+            break published;
+        }
+    };
+    let mut hover = |line: u32, character: u32| {
+        let reply = lsp.request("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}}));
+        reply["result"]["contents"]["value"].as_str().unwrap_or_else(|| panic!("{reply}")).to_string()
+    };
+    assert_eq!(
+        hover(0, 9),
+        "```ebe\nstruct Sample {  // size 24, align 8\n    flag: bool,  // offset 0, size 1\n                 // 7 bytes padding\n    total: u64,  // offset 8, size 8\n    small: u8,   // offset 16, size 1\n                 // 7 bytes padding\n}\n```\n\nsize 24, align 8, padding 14 (58%)\n\nreorder to 16 bytes: total, flag, small"
+    );
+    assert_eq!(hover(3, 8), "```ebe\nlet s: Sample  // size 24, align 8\n```");
+    assert_eq!(hover(4, 21), "```ebe\ntotal: u64  // offset 8, size 8, align 8\n```");
+
+    // the padding is warned about, and the warning has a fix
+    let warning = &published["params"]["diagnostics"][0];
+    assert_eq!(warning["code"], "avoidable-padding", "{published}");
+    assert_eq!(warning["severity"], 2);
+    assert_eq!(warning["range"]["start"], json!({"line": 0, "character": 7}));
+    assert_eq!(warning["data"]["items"], json!(["total", "flag", "small"]));
+    let mut actions = |only: Value| {
+        let mut context = json!({"diagnostics": []});
+        if !only.is_null() {
+            context["only"] = only;
+        }
+        let range = json!({"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 9}});
+        lsp.request("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": range, "context": context}))
+    };
+    let listed = actions(Value::Null);
+    let action = &listed["result"][0];
+    assert_eq!(action["title"], "Reorder fields to save 8 bytes (24 → 16)", "{listed}");
+    assert_eq!(action["kind"], "quickfix");
+    assert_eq!(action["isPreferred"], Value::Null);
+    assert_eq!(action["diagnostics"][0]["message"], warning["message"]);
+    let edit = &action["edit"]["changes"][uri.as_str()][0];
+    assert_eq!(edit["newText"], "{ total: u64, flag: bool, small: u8 }");
+    assert_eq!(edit["range"], json!({"start": {"line": 0, "character": 14}, "end": {"line": 0, "character": 51}}));
+    // it is the fix of a warning here, and not a refactoring
+    assert_eq!(actions(json!(["refactor"]))["result"], json!([]));
+    assert_eq!(actions(json!(["quickfix"]))["result"], listed["result"]);
+
+    // the whole description, for an editor to draw: of a type's name, and of what has a type
+    let mut layout = |line: u32, character: u32| {
+        lsp.request("ebe/typeLayout", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}}))
+    };
+    let described = layout(0, 9);
+    let sample = &described["result"];
+    assert_eq!((&sample["name"], &sample["kind"], &sample["size"], &sample["align"]), (&json!("Sample"), &json!("struct"), &json!(24), &json!(8)), "{described}");
+    assert_eq!(sample["status"], json!({"state": "known"}));
+    assert_eq!(sample["fields"][1], json!({"name": "total", "ty": "u64", "offset": 8, "size": 8, "align": 8}));
+    assert_eq!(sample["padding"]["holes"][0], json!({"after": "flag", "offset": 1, "size": 7}));
+    assert_eq!(sample["best_order"], json!({"fields": ["total", "flag", "small"], "size": 16}));
+    assert_eq!(layout(3, 8)["result"]["name"], "Sample");
+    assert_eq!(layout(4, 21)["result"]["name"], "u64");
+    assert_eq!(layout(2, 1)["result"], Value::Null);
+}
+
+#[test]
 fn navigation_requests() {
     let p = Project::new("navigation");
     let uri = file_uri(&p.root.join("src").join("main.ebe"));
@@ -771,6 +842,298 @@ fn navigation_requests() {
     assert_eq!(ranges["result"][0]["parent"]["range"]["start"], json!({"line": 7, "character": 28}));
 }
 
+/// What a client that has the commands of the lenses and of the fetch quick fix says so
+/// with, as the VS Code extension does.
+fn client_options() -> Value {
+    json!({
+        "clientCommands": ["ebe.runTest", "ebe.debugTest", "ebe.runExample", "ebe.runDocTest", "ebe.fetchDependencies"],
+        "codicons": true,
+    })
+}
+
+const MISSING_DEPENDENCY: &str = "\n[dependencies]\nabsent = { git = \"https://example.invalid/absent.git\", tag = \"v1\" }\n";
+
+/// The fetch quick fix on the first line of the manifest's diagnostic, once it is there.
+fn fetch_fix(lsp: &mut Lsp, root: &Path) -> Value {
+    let uri = file_uri(&root.join("ebe.toml"));
+    let range = loop {
+        let message = lsp.wait_for("textDocument/publishDiagnostics");
+        if message["params"]["uri"] == uri && !message["params"]["diagnostics"].as_array().unwrap().is_empty() {
+            break message["params"]["diagnostics"][0]["range"].clone();
+        }
+    };
+    let actions = lsp.request("textDocument/codeAction", json!({
+        "textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []},
+    }));
+    actions["result"].as_array().unwrap().iter().find(|a| a["title"] == "Fetch the git dependencies")
+        .unwrap_or_else(|| panic!("no fetch fix in {actions}")).clone()
+}
+
+#[test]
+fn commands_of_the_client_are_used_only_when_it_says_it_has_them() {
+    let p = Project::new("client-commands");
+    let test_file = p.root.join("src").join("main_test.ebe");
+    let text = "#[test]\nfn adds() {\n    assert_eq(1 + 1, 2);\n}\n";
+    std::fs::write(&test_file, text).unwrap();
+    let manifest = std::fs::read_to_string(p.root.join("ebe.toml")).unwrap();
+    std::fs::write(p.root.join("ebe.toml"), format!("{manifest}{MISSING_DEPENDENCY}")).unwrap();
+    // the dependency is not fetched, and the server is not to try (`--offline`)
+    let uri = file_uri(&test_file);
+    let open = json!({"textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": text}});
+
+    // a client that says nothing: no lenses, whose commands only an extension has, and the
+    // one command the server runs itself, which the quick fix names
+    let mut lsp = Lsp::start_with(&p.root, &["--offline"]);
+    let init = lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    let caps = &init["result"]["capabilities"];
+    assert_eq!(caps["executeCommandProvider"]["commands"], json!(["ebe.fetch"]));
+    assert!(caps.get("codeLensProvider").is_none(), "{caps}");
+    // the type hierarchy is offered where clients look for it
+    assert_eq!(caps["typeHierarchyProvider"], true);
+    assert!(caps.get("experimental").is_none(), "{caps}");
+    lsp.notify("initialized", json!({}));
+    lsp.notify("textDocument/didOpen", open.clone());
+    let lenses = lsp.request("textDocument/codeLens", json!({"textDocument": {"uri": uri}}));
+    assert_eq!(lenses["result"].as_array().map(Vec::len).unwrap_or(0), 0, "{lenses}");
+    let fix = fetch_fix(&mut lsp, &p.root);
+    assert_eq!(fix["command"]["command"], "ebe.fetch");
+    assert!(fix["command"].get("arguments").is_none(), "{fix}");
+    lsp.request("shutdown", Value::Null);
+    lsp.notify("exit", Value::Null);
+    lsp.child.wait().unwrap();
+
+    // a client with the commands: the server registers none, so that a second server in
+    // the same editor does not register the same command again, and the fix says which
+    // project it is for
+    let mut lsp = Lsp::start_with(&p.root, &["--offline"]);
+    let init = lsp.request("initialize", json!({
+        "processId": null, "rootUri": file_uri(&p.root), "capabilities": {}, "initializationOptions": client_options(),
+    }));
+    let caps = &init["result"]["capabilities"];
+    assert!(caps.get("executeCommandProvider").is_none(), "{caps}");
+    assert_eq!(caps["codeLensProvider"]["resolveProvider"], false);
+    lsp.notify("initialized", json!({}));
+    lsp.notify("textDocument/didOpen", open.clone());
+    let lenses = lsp.request("textDocument/codeLens", json!({"textDocument": {"uri": uri}}));
+    assert_eq!(lenses["result"][0]["command"]["title"], "$(play) Run test");
+    let fix = fetch_fix(&mut lsp, &p.root);
+    assert_eq!(fix["command"]["command"], "ebe.fetchDependencies");
+    assert_eq!(fix["command"]["arguments"], json!([p.root.to_string_lossy()]));
+    lsp.request("shutdown", Value::Null);
+    lsp.notify("exit", Value::Null);
+    lsp.child.wait().unwrap();
+
+    // a client with some of the commands and no icon font
+    let mut lsp = Lsp::start_with(&p.root, &["--offline"]);
+    lsp.request("initialize", json!({
+        "processId": null, "rootUri": file_uri(&p.root), "capabilities": {},
+        "initializationOptions": {"clientCommands": ["ebe.runTest"]},
+    }));
+    lsp.notify("initialized", json!({}));
+    lsp.notify("textDocument/didOpen", open);
+    let lenses = lsp.request("textDocument/codeLens", json!({"textDocument": {"uri": uri}}));
+    let lenses = lenses["result"].as_array().unwrap();
+    assert_eq!(lenses.len(), 1, "{lenses:?}");
+    assert_eq!(lenses[0]["command"]["title"], "Run test");
+    assert_eq!(lenses[0]["command"]["command"], "ebe.runTest");
+}
+
+#[test]
+fn completions_come_sorted_by_how_near_the_name_is() {
+    let p = Project::new("completion-order");
+    let uri = file_uri(&p.root.join("src").join("main.ebe"));
+    let text = "struct Point { x: i32 }\n\nfn main() {\n    let origin = Point { x: 1 };\n    \n    println(\"{}\", origin.x);\n}\n";
+    let mut lsp = Lsp::start(&p.root);
+    lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    lsp.notify("initialized", json!({}));
+    lsp.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": text}}));
+    let items = lsp.request("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": {"line": 4, "character": 4}}));
+    let items = items["result"].as_array().unwrap();
+    let sort = |label: &str| {
+        let item = items.iter().find(|i| i["label"] == label).unwrap_or_else(|| panic!("no {label}"));
+        item["sortText"].as_str().unwrap().to_string()
+    };
+    // a variable, an item of the file, a name of the prelude, a keyword, a built-in function
+    let order = [sort("origin"), sort("Point"), sort("Vec"), sort("while"), sort("println")];
+    assert_eq!(order, ["0origin", "1Point", "2Vec", "3while", "4println"]);
+    assert!(!items.iter().any(|i| i["label"].as_str().unwrap().starts_with("atomic_")));
+}
+
+const DISPATCH: &str = "\
+trait Shape {
+    fn area(&self) -> f64;
+}
+
+struct Circle { r: f64 }
+
+struct Rect { w: f64, h: f64 }
+
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+}
+
+impl Shape for Rect {
+    fn area(&self) -> f64 { self.w * self.h }
+}
+
+struct Guard { id: i32 }
+
+impl Drop for Guard {
+    fn drop(&mut self) { println(\"dropped {}\", self.id); }
+}
+
+static LIMIT: i32 = limit();
+
+fn limit() -> i32 { 3 }
+
+fn twice(x: i32) -> i32 { x * 2 }
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
+
+fn total(items: &Vec<Box<dyn Shape>>) -> f64 {
+    let mut sum = 0.0;
+    for item in &items {
+        sum += item.area();
+    }
+    sum
+}
+
+fn main() {
+    let guard = Guard { id: 1 };
+    let mut items: Vec<Box<dyn Shape>> = Vec::new();
+    items.push(Box::new(Circle { r: 1.0 }));
+    items.push(Box::new(Rect { w: 1.0, h: 2.0 }));
+    println(\"{} {} {} {}\", total(&items), apply(twice, 2), LIMIT, guard.id);
+}
+";
+
+#[test]
+fn a_trait_method_stands_for_its_impls_in_references_rename_and_calls() {
+    let p = Project::new("dispatch");
+    let main = p.root.join("src").join("main.ebe");
+    std::fs::write(&main, DISPATCH).unwrap();
+    let uri = file_uri(&main);
+    let mut lsp = Lsp::start(&p.root);
+    lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    lsp.notify("initialized", json!({}));
+    lsp.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": DISPATCH}}));
+    let line_of = |needle: &str| DISPATCH.lines().position(|l| l.contains(needle)).unwrap() as u64;
+    let at = |needle: &str, nth: usize, into: usize| {
+        let (line, text) = DISPATCH.lines().enumerate().filter(|(_, l)| l.contains(needle)).nth(nth).unwrap();
+        json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": text.find(needle).unwrap() + into}})
+    };
+
+    // references of the trait's method: its declaration, both impls and the call
+    let mut params = at("fn area", 0, 4);
+    params["context"] = json!({"includeDeclaration": true});
+    let refs = lsp.request("textDocument/references", params);
+    let mut lines: Vec<u64> = refs["result"].as_array().unwrap().iter().map(|l| l["range"]["start"]["line"].as_u64().unwrap()).collect();
+    lines.sort();
+    assert_eq!(lines, [1, 9, 13, line_of("item.area()")]);
+
+    // renaming it from an impl renames all four, and is offered
+    let prepared = lsp.request("textDocument/prepareRename", at("fn area", 1, 4));
+    assert!(prepared["result"].is_object(), "{prepared}");
+    let mut params = at("fn area", 1, 4);
+    params["newName"] = json!("surface");
+    let edit = lsp.request("textDocument/rename", params);
+    let edits = edit["result"]["changes"][&uri].as_array().unwrap_or_else(|| panic!("{edit}"));
+    let mut lines: Vec<u64> = edits.iter().map(|e| e["range"]["start"]["line"].as_u64().unwrap()).collect();
+    lines.sort();
+    assert_eq!(lines, [1, 9, 13, line_of("item.area()")]);
+    assert!(edits.iter().all(|e| e["newText"] == "surface"));
+
+    // the calls: one through a `dyn` value is a call of the trait's method, which leads on
+    // to the methods of the impls, each named with its type
+    let mut calls = |needle: &str| -> (String, Vec<String>, Vec<String>) {
+        let items = lsp.request("textDocument/prepareCallHierarchy", at(needle, 0, 4));
+        let item = items["result"][0].clone();
+        let names = |reply: Value, end: &str| -> Vec<String> {
+            reply["result"].as_array().map(|calls| calls.iter().map(|c| c[end]["name"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+        };
+        let incoming = names(lsp.request("callHierarchy/incomingCalls", json!({"item": item})), "from");
+        let outgoing = names(lsp.request("callHierarchy/outgoingCalls", json!({"item": item})), "to");
+        (item["name"].as_str().unwrap().to_string(), incoming, outgoing)
+    };
+    assert_eq!(calls("fn total"), ("total".into(), vec!["main".into()], vec!["Shape::area".into()]));
+    assert_eq!(
+        calls("fn area"),
+        ("Shape::area".into(), vec!["total".into()], vec!["Circle::Shape::area".into(), "Rect::Shape::area".into()])
+    );
+    // what is no call is not shown as one: the destructor that runs when `guard` is
+    // dropped, the function that is passed as a value, the static that is read
+    assert_eq!(calls("fn main"), ("main".into(), vec![], vec!["apply".into(), "total".into()]));
+    assert_eq!(calls("fn drop").1, [""; 0]);
+    assert_eq!(calls("fn twice").1, [""; 0]);
+}
+
+#[test]
+fn a_manifest_that_cannot_be_read_is_reported_by_a_server_that_starts() {
+    let p = Project::new("broken-manifest");
+    let manifest = p.root.join("ebe.toml");
+    let good = std::fs::read_to_string(&manifest).unwrap();
+    let main = p.root.join("src").join("main.ebe");
+    let text = "fn main() {\n    let n: str = 1;\n}\n";
+    std::fs::write(&main, text).unwrap();
+    // no daemon serves the project yet, and none can be started for a build
+    let _ = Command::new(EBE).args(["daemon", "stop"]).current_dir(&p.root).output();
+    std::fs::write(&manifest, "[package\nname = \"demo\"\n").unwrap();
+    let check = Command::new(EBE).arg("check").current_dir(&p.root).output().unwrap();
+    assert!(!check.status.success());
+
+    let mut lsp = Lsp::start(&p.root);
+    let init = lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    assert_eq!(init["result"]["capabilities"]["hoverProvider"], true, "{init}");
+    lsp.notify("initialized", json!({}));
+    lsp.notify("textDocument/didOpen", json!({"textDocument": {"uri": file_uri(&main), "languageId": "ebe", "version": 1, "text": text}}));
+    let mut diagnostics = |of: &Path, empty: bool| loop {
+        let message = lsp.wait_for("textDocument/publishDiagnostics");
+        let found = message["params"]["diagnostics"].as_array().unwrap();
+        if message["params"]["uri"] == file_uri(of) && found.is_empty() == empty {
+            break found.clone();
+        }
+    };
+    // what is wrong, in one line, where it is: line 1, column 9
+    let found = diagnostics(&manifest, false);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["range"]["start"], json!({"line": 0, "character": 8}));
+    let message = found[0]["message"].as_str().unwrap();
+    assert!(message.ends_with("unclosed table, expected `]`") && !message.contains('\n'), "{message}");
+    // the sources are served meanwhile
+    let found = diagnostics(&main, false);
+    assert!(found[0]["message"].as_str().unwrap().contains("mismatched types"), "{found:?}");
+
+    // and the manifest put right is taken up without a restart
+    std::fs::write(&manifest, good).unwrap();
+    diagnostics(&manifest, true);
+    let hover = lsp.request("textDocument/hover", json!({"textDocument": {"uri": file_uri(&main)}, "position": {"line": 1, "character": 8}}));
+    assert!(hover["result"]["contents"]["value"].as_str().unwrap().contains("let n: str"), "{hover}");
+}
+
+#[test]
+fn outside_a_project_the_server_starts_and_says_so() {
+    let base = std::env::temp_dir().join(format!("ebe-lsp-{}-no-project", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("loose.ebe"), "fn main() {}\n").unwrap();
+    let mut lsp = Lsp::start(&base);
+    let init = lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&base), "capabilities": {}}));
+    assert_eq!(init["result"]["capabilities"], json!({}), "{init}");
+    lsp.notify("initialized", json!({}));
+    let shown = lsp.wait_for("window/showMessage");
+    assert!(shown["params"]["message"].as_str().unwrap().contains("no `ebe.toml` found"), "{shown}");
+    let hover = lsp.request("textDocument/hover", json!({
+        "textDocument": {"uri": file_uri(&base.join("loose.ebe"))}, "position": {"line": 0, "character": 4},
+    }));
+    assert_eq!(hover["error"]["code"], -32601, "{hover}");
+    assert_eq!(lsp.request("shutdown", Value::Null)["result"], Value::Null);
+    lsp.notify("exit", Value::Null);
+    assert!(lsp.child.wait().unwrap().success());
+    // nothing of a project was made
+    assert!(!base.join(".ebe").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn tests_get_lenses_to_run_and_debug_them() {
     let p = Project::new("lenses");
@@ -779,7 +1142,9 @@ fn tests_get_lenses_to_run_and_debug_them() {
     std::fs::write(&test_file, text).unwrap();
     let uri = file_uri(&test_file);
     let mut lsp = Lsp::start(&p.root);
-    let init = lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    let init = lsp.request("initialize", json!({
+        "processId": null, "rootUri": file_uri(&p.root), "capabilities": {}, "initializationOptions": client_options(),
+    }));
     assert_eq!(init["result"]["capabilities"]["codeLensProvider"]["resolveProvider"], false);
     lsp.notify("initialized", json!({}));
     lsp.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": text}}));
@@ -842,7 +1207,9 @@ fn examples_and_doc_examples_get_lenses_to_run_them() {
     let hello_text = "use demo::geo;\n\nfn main() {\n    println(\"{}\", geo::middle(1, 3));\n}\n";
     std::fs::write(&hello, hello_text).unwrap();
     let mut lsp = Lsp::start(&p.root);
-    lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    lsp.request("initialize", json!({
+        "processId": null, "rootUri": file_uri(&p.root), "capabilities": {}, "initializationOptions": client_options(),
+    }));
     lsp.notify("initialized", json!({}));
     let mut lenses = |path: &std::path::Path, text: &str| -> Vec<(String, String, String, u64)> {
         let uri = file_uri(path);

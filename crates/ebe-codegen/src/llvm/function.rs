@@ -453,8 +453,24 @@ impl<'cx> Lower<'_, 'cx, '_> {
                     let symbol = Instance::TypeInfo(ty.clone()).symbol(self.unit.env);
                     self.unit.static_addr(&symbol).into()
                 }
+                Const::SchemaInfo(ty) => {
+                    let symbol = Instance::SchemaInfo(ty.clone()).symbol(self.unit.env);
+                    self.unit.static_addr(&symbol).into()
+                }
+                Const::ApiInfo(api_id) => {
+                    let symbol = Instance::ApiInfo(*api_id).symbol(self.unit.env);
+                    self.unit.static_addr(&symbol).into()
+                }
                 Const::ConstData(def) => {
                     let symbol = Instance::ConstData(*def).symbol(self.unit.env);
+                    self.unit.static_addr(&symbol).into()
+                }
+                Const::ConstBlock(def, targs) => {
+                    let symbol = Instance::ConstBlock(*def, targs.clone()).symbol(self.unit.env);
+                    self.unit.static_addr(&symbol).into()
+                }
+                Const::StaticData(def) => {
+                    let symbol = Instance::StaticData(*def).symbol(self.unit.env);
                     self.unit.static_addr(&symbol).into()
                 }
                 Const::AppInfo(field) => {
@@ -1127,17 +1143,9 @@ impl<'cx> Lower<'_, 'cx, '_> {
                 BinOp::Sub => return Ok(b.build_float_sub(lhs, rhs, "sub")?.into()),
                 BinOp::Mul => return Ok(b.build_float_mul(lhs, rhs, "mul")?.into()),
                 BinOp::Div => return Ok(b.build_float_div(lhs, rhs, "div")?.into()),
-                BinOp::Rem => {
-                    // Match Cranelift's a - trunc(a / b) * b, including non-finite operands.
-                    let quotient = b.build_float_div(lhs, rhs, "quotient")?;
-                    let truncated = self
-                        .intrinsic("llvm.trunc", &[lhs.get_type().into()], &[quotient.into()])?
-                        .try_as_basic_value()
-                        .unwrap_basic()
-                        .into_float_value();
-                    let multiple = b.build_float_mul(truncated, rhs, "multiple")?;
-                    return Ok(b.build_float_sub(lhs, multiple, "rem")?.into());
-                }
+                // `frem` is C's `fmod`, as the Cranelift back end calls it: the exact
+                // remainder, with the sign of the left operand
+                BinOp::Rem => return Ok(b.build_float_rem(lhs, rhs, "rem")?.into()),
                 BinOp::Eq => FloatPredicate::OEQ,
                 BinOp::Ne => FloatPredicate::UNE,
                 BinOp::Lt => FloatPredicate::OLT,
@@ -1319,6 +1327,7 @@ impl<'cx> Lower<'_, 'cx, '_> {
             Callee::TraitFn(..) => {
                 return Err("internal error: a call of a trait method was left undecided".into());
             }
+            Callee::ConstAssert => return Ok(()),
             Callee::Ptr(operand) | Callee::Value(operand) => {
                 let Ty::FnPtr(params, ret) = self.operand_ty(operand) else {
                     return Err("indirect call requires a function pointer".into());

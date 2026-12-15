@@ -16,7 +16,7 @@ struct Inner {
     id: PublicKey,
     secret_key: SecretKey,
     alpns: Vec<String>,
-    /// Set by `close`: `accept` gives no more connections and `connect` fails.
+    /// Set by `close`. From then on, `accept` returns `None` and `connect` fails.
     closing: Atomic<bool>,
     /// How many threads wait in `accept`.
     accepting: Atomic<u64>,
@@ -61,13 +61,13 @@ impl Builder {
         self
     }
 
-    /// Accept connections for this ALPN too. An endpoint that accepts none can still dial.
+    /// Accepts connections for this ALPN too. An endpoint that accepts none can still dial.
     pub fn alpn(mut self, alpn: str) -> Builder {
         self.alpns.push(String::from(alpn));
         self
     }
 
-    /// Accept connections for these ALPNs, in place of those set before:
+    /// Accepts connections for these ALPNs, in place of those set before:
     /// `.alpns([ECHO, CHAT].as_slice())`.
     pub fn alpns(mut self, alpns: [str]) -> Builder {
         self.alpns.clear();
@@ -89,7 +89,7 @@ impl Builder {
         self
     }
 
-    /// Bind the UDP socket of this address's family (IPv4 or IPv6) to it. A port in use
+    /// Binds the UDP socket of this address's family (IPv4 or IPv6) to it. A port in use
     /// gives way to a random one.
     pub fn bind_addr(mut self, addr: SocketAddr) -> Builder {
         if addr.is_ipv4() {
@@ -100,7 +100,7 @@ impl Builder {
         self
     }
 
-    /// Make the endpoint: bind its sockets and start reaching its relay. Waits until the
+    /// Makes the endpoint: bind its sockets and start reaching its relay. Waits until the
     /// sockets are bound, not until the endpoint is online ([Endpoint::online]).
     pub fn bind(self) -> Result<Endpoint, Error> {
         let Builder { secret_key, alpns, relay_mode, discovery, bind_v4, bind_v6 } = self;
@@ -200,7 +200,7 @@ impl Endpoint {
     }
 
     /// A builder for an endpoint that uses these relays and no discovery: it dials with the
-    /// addresses it is given, and nobody finds it who is not told where it is.
+    /// addresses it is given, and nobody finds it without knowing its address.
     pub fn empty_builder(relay_mode: RelayMode) -> Builder {
         Builder { secret_key: None, alpns: Vec::new(), relay_mode, discovery: Discovery::Off, bind_v4: None, bind_v6: None }
     }
@@ -238,13 +238,14 @@ impl Endpoint {
         addr
     }
 
-    /// Wait until the endpoint is online: connected to its home relay and with a direct
-    /// address. Without relays that never happens; see [Endpoint::online_timeout].
+    /// Waits until the endpoint is online, which means that it is connected to its home relay and
+    /// has a direct address. Without relays, this never happens and the call does not return. Use
+    /// [Endpoint::online_timeout] to limit the wait.
     pub fn online(&self) -> Result<(), Error> {
         self.online_timeout(Duration::from_millis(FOREVER_MS))
     }
 
-    /// Wait at most `limit` until the endpoint is online.
+    /// Waits at most `limit` until the endpoint is online.
     pub fn online_timeout(&self, limit: Duration) -> Result<(), Error> {
         let code = unchecked { sys::endpoint_online(self.inner.handle(), millis(limit)) };
         if code != sys::ENDPOINT_RESULT_OK {
@@ -253,7 +254,7 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Open a connection to the endpoint at `addr`, to speak the protocol `alpn`, which the
+    /// Opens a connection to the endpoint at `addr`, to speak the protocol `alpn`, which the
     /// other side must accept. Waits for the handshake. Dialing by id alone (an
     /// [EndpointAddr] with no places in it) needs discovery.
     pub fn connect(&self, addr: EndpointAddr, alpn: str) -> Result<Connection, Error> {
@@ -274,9 +275,11 @@ impl Endpoint {
         Ok(Connection::new(raw, alpn.bytes().to_vec(), self.inner.share()))
     }
 
-    /// Wait for the next connection another endpoint opens, for any of the ALPNs this one
-    /// accepts. `None` once the endpoint is closed. The handshake has happened by the time it
-    /// returns: [Incoming::accept] gives the connection, or the error it failed with.
+    /// Waits for the next connection that another endpoint opens for one of this endpoint's ALPNs.
+    /// Returns `None` once the endpoint is closed.
+    ///
+    /// The handshake is complete when this method returns. [Incoming::accept] returns the
+    /// connection, or the error that the handshake failed with.
     pub fn accept(&self) -> Option<Incoming> {
         // counted before `closing` is read: `close` sets `closing` and then reads the count,
         // so it either sees this thread or this thread sees it closing
@@ -302,11 +305,12 @@ impl Endpoint {
         Some(Incoming { connection: Ok(Connection::new(raw, alpn, self.inner.share())) })
     }
 
-    /// Stop accepting and dialing, for every clone of the endpoint: [Endpoint::accept] gives
-    /// `None`, also to the threads waiting in it now, and [Endpoint::connect] fails. The
-    /// connections that are open stay open; the endpoint itself closes when the last of them
-    /// and of its clones is gone. Until then, a peer that dials it waits for a handshake that
-    /// does not come, until its dial times out.
+    /// Stops accepting and dialing, for every clone of the endpoint. [Endpoint::accept] returns
+    /// `None`, also in threads that are waiting in it, and [Endpoint::connect] fails.
+    ///
+    /// Open connections stay open. The endpoint itself closes when its last connection and its last
+    /// clone are dropped. Until then, a peer that dials it waits for a handshake that never
+    /// completes, until its dial times out.
     pub fn close(&self) {
         if self.inner.closing.swap(true) {
             return;
@@ -325,7 +329,7 @@ impl Endpoint {
         self.inner.closing.load()
     }
 
-    /// Tell the endpoint that the network may have changed (an interface came up or went
+    /// Tells the endpoint that the network may have changed (an interface came up or went
     /// down), so that it looks for its addresses again.
     pub fn network_change(&self) {
         unchecked {
@@ -353,8 +357,7 @@ impl Fmt for Endpoint {
     }
 }
 
-/// Dial the closing endpoint until no thread waits in its `accept`, from a short-lived
-/// endpoint of its own.
+/// Dials the closing endpoint from a temporary endpoint until no thread waits in its `accept`.
 fn wake_acceptors(inner: Arc<Inner>) {
     let Ok(waker) = Endpoint::empty_builder(RelayMode::Disabled).bind() else { return };
     let endpoint = Endpoint { inner };
@@ -392,7 +395,7 @@ fn loopback_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
     out
 }
 
-/// A connection another endpoint opened, as [Endpoint::accept] gives it.
+/// A connection that another endpoint opened, returned by [Endpoint::accept].
 pub struct Incoming {
     connection: Result<Connection, Error>,
 }

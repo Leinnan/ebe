@@ -3,12 +3,12 @@
 //! for servers that accept connections their own way.
 
 use core::io;
-use core::io::{BufReader, ErrorKind, Read, Write};
-use core::net::{SocketAddr, TcpListener, TcpStream};
-use core::sync::Arc;
+use core::io::{BufRead, BufReader, ErrorKind, Event, Interest, Poller, Read, Waker, Write};
+use core::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use core::sync::{Arc, Atomic, Mutex};
 use core::thread::Pool;
 use core::time;
-use core::time::Duration;
+use core::time::{Duration, Instant};
 use core::url::Url;
 
 /// An HTTP/1.1 server: it accepts connections, and a pool of threads reads their requests
@@ -25,21 +25,100 @@ use core::url::Url;
 ///     Response::text(404, "nothing here")
 /// })?;
 /// ```
+///
+/// A thread of the pool is busy with a connection only while it reads and answers a
+/// request. The thread that calls `serve` holds the waiting connections, and passes one to
+/// the pool when the whole head of a request has arrived. So connections that send nothing,
+/// or send slowly, do not keep a thread from the others. These limits apply:
+///
+/// * `idle_timeout` (60 s) closes a connection that waits this long between requests.
+/// * `head_timeout` (10 s) is the time from the first byte of a request's head to its last.
+///   A head that takes longer is answered with 408.
+/// * `timeout` (30 s) limits each read of the body and each write of the response.
+/// * `max_connections` (1024) limits the open connections. One more closes the connection
+///   that has waited longest between requests, or is answered with 503 when none is
+///   waiting.
+///
+/// A slow body, a slow handler and a client that reads slowly each keep a thread busy.
+/// `timeout` limits each single read and write, not the total time.
 pub struct Server {
     listener: TcpListener,
     limits: Limits,
     timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    head_timeout: Option<Duration>,
+    max_connections: usize,
+    stop: Arc<StopSignal>,
 }
 
+/// Whether a server was told to stop, and how to tell the thread that serves.
+struct StopSignal {
+    stopped: Atomic<bool>,
+    waker: Mutex<Option<Waker>>,
+}
+
+/// Stops a [Server] from another thread. [Server::handle] returns one.
+pub struct ServerHandle {
+    stop: Arc<StopSignal>,
+}
+
+impl ServerHandle {
+    /// Makes `serve` return `Ok(())`. The server accepts no more connections and closes
+    /// those that wait for a request. It finishes the requests it is answering, each with
+    /// `Connection: close`. A stopped server cannot serve again, and its port is free once
+    /// the `Server` is dropped.
+    pub fn stop(&self) {
+        self.stop.stopped.store(true);
+        let waker = self.stop.waker.lock();
+        if let Some(waker) = &*waker {
+            let _ = waker.wake();
+        }
+    }
+
+    /// Whether `stop` was called.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.stopped.load()
+    }
+}
+
+impl Clone for ServerHandle {
+    fn clone(&self) -> ServerHandle {
+        ServerHandle { stop: self.stop.clone() }
+    }
+}
+
+/// The keys of the listener and of the waker in the server's poller. Connections use the
+/// keys from `FIRST_CONNECTION` on.
+const LISTENER: usize = 0;
+const WAKER: usize = 1;
+const FIRST_CONNECTION: usize = 2;
+
+/// How many connections are accepted before those that are open are looked at again.
+const ACCEPTS_AT_ONCE: usize = 64;
+
+/// How long a connection that was refused is kept to take what the client still sends,
+/// in milliseconds, and how many are kept so at once. Closing it at once would have the
+/// system tell the client that the connection broke, and the refusal would be lost.
+const LINGER_MILLIS: u64 = 1000;
+const LINGERING_AT_ONCE: usize = 64;
+
 impl Server {
-    /// Listen on a port; see `TcpListener::bind` for `host` and port 0.
+    /// Creates a server that listens on a port. See `TcpListener::bind` for `host` and port 0.
     pub fn bind(host: str, port: u16) -> Result<Server, io::Error> {
         Ok(Server::from_listener(TcpListener::bind(host, port)?))
     }
 
     /// A server on a listener made elsewhere, which it takes.
     pub fn from_listener(listener: TcpListener) -> Server {
-        Server { listener, limits: Limits::standard(), timeout: Some(Duration::from_secs(30)) }
+        Server {
+            listener,
+            limits: Limits::standard(),
+            timeout: Some(Duration::from_secs(30)),
+            idle_timeout: Some(Duration::from_secs(60)),
+            head_timeout: Some(Duration::from_secs(10)),
+            max_connections: 1024,
+            stop: Arc::new(StopSignal { stopped: Atomic::new(false), waker: Mutex::new(None) }),
+        }
     }
 
     /// The port the server is on: the one the system picked, for port 0.
@@ -59,106 +138,532 @@ impl Server {
         server
     }
 
-    /// The server, closing a connection that sends nothing for `limit`.
+    /// Sets how long the server waits for each read of a body and each write of a response.
+    /// `None` waits without a limit. Returns the server.
     pub fn timeout(self, limit: Option<Duration>) -> Server {
         let mut server = self;
         server.timeout = limit;
         server
     }
 
-    /// Answer requests with `handler` on `threads` threads, for as long as the program
-    /// runs. A connection carries one request after another, each answered in turn.
+    /// Sets how long a connection may wait for its next request before the server closes
+    /// it. `None` keeps it open until the client closes it. Returns the server.
+    pub fn idle_timeout(self, limit: Option<Duration>) -> Server {
+        let mut server = self;
+        server.idle_timeout = limit;
+        server
+    }
+
+    /// Sets how long the head of a request may take from its first byte to its last. After
+    /// that, the server answers 408 and closes the connection. `None` waits without a
+    /// limit. Returns the server.
+    pub fn head_timeout(self, limit: Option<Duration>) -> Server {
+        let mut server = self;
+        server.head_timeout = limit;
+        server
+    }
+
+    /// Sets how many connections may be open at once. 0 counts as 1. Returns the server.
+    pub fn max_connections(self, count: usize) -> Server {
+        let mut server = self;
+        server.max_connections = if count == 0 { 1 } else { count };
+        server
+    }
+
+    /// Returns a handle that stops the server from another thread.
+    ///
+    /// ```no_run
+    /// use core::http::{Response, Server};
+    /// use core::signal;
+    ///
+    /// let server = Server::bind("127.0.0.1", 8080)?;
+    /// let handle = server.handle();
+    /// signal::on_interrupt(|| handle.stop())?;       // Ctrl-C
+    /// server.serve(8, |_request| Response::text(200, "hello"))?;
+    /// println("stopped");
+    /// ```
+    pub fn handle(&self) -> ServerHandle {
+        ServerHandle { stop: self.stop.clone() }
+    }
+
+    /// Answers requests with `handler` on `threads` threads. It returns `Ok(())` after a
+    /// [ServerHandle] stops the server, or an error when accepting connections fails. A
+    /// connection carries one request after another, and the server answers them in order.
     pub fn serve(&self, threads: usize, handler: sync |&Request| -> Response) -> Result<(), io::Error> {
         let handler = Arc::new(handler);
+        let poller = Poller::new()?;
+        let waker = poller.waker(WAKER)?;
+        {
+            let mut slot = self.stop.waker.lock();
+            *slot = Some(waker.clone());
+        }
+        let returns = Arc::new(Returns { back: Mutex::new(Vec::new()), waker });
+        self.listener.set_nonblocking(true)?;
+        poller.add(&self.listener, LISTENER, Interest::readable())?;
         let pool = Pool::new(threads);
         let limits = self.limits;
         let timeout = self.timeout;
-        loop {
-            let stream = match self.listener.accept() {
-                Ok(stream) => stream,
-                Err(e) => {
-                    // out of descriptors, most likely: wait for some to come back
-                    if e.kind == ErrorKind::Other || e.kind == ErrorKind::ConnectionAborted {
-                        time::sleep(Duration::from_millis(10));
-                        continue;
+        let mut waiting: Map<usize, Waiting> = Map::new();
+        // connections that a thread of the pool has, or that are queued for one
+        let mut busy: usize = 0;
+        let mut next_key = FIRST_CONNECTION;
+        let mut events: Vec<Event> = Vec::new();
+        let mut outcome: Result<(), io::Error> = Ok(());
+        let mut serving = true;
+        while serving && !self.stop.stopped.load() {
+            if let Err(e) = poller.wait(&mut events, self.next_deadline(&waiting)) {
+                outcome = Err(e);
+                break;
+            }
+            let mut ready: Vec<usize> = Vec::new();
+            for event in events.iter() {
+                if event.key == WAKER {
+                    let came_back = {
+                        let mut back = returns.back.lock();
+                        core::replace(&mut *back, Vec::new())
+                    };
+                    for one in came_back.into_iter() {
+                        busy -= 1;
+                        if let Back::Keep(held) = one {
+                            let key = next_key;
+                            next_key += 1;
+                            let head_since = if held.rest().len() > 0 { Some(Instant::now()) } else { None };
+                            if held.stream.set_nonblocking(true).is_ok() && poller.add(&held.stream, key, Interest::readable()).is_ok() {
+                                waiting.insert(key, Waiting { held, since: Instant::now(), head_since, refused: false });
+                            }
+                        }
                     }
-                    return Err(e);
+                } else if event.key == LISTENER {
+                    let mut accepted = 0;
+                    while accepted < ACCEPTS_AT_ONCE {
+                        accepted += 1;
+                        let stream = match self.listener.accept() {
+                            Ok(stream) => stream,
+                            Err(e) => {
+                                if e.kind == ErrorKind::WouldBlock {
+                                    break;
+                                }
+                                // out of descriptors, most likely: wait for some to come back
+                                if e.kind == ErrorKind::Other || e.kind == ErrorKind::ConnectionAborted {
+                                    time::sleep(Duration::from_millis(10));
+                                    break;
+                                }
+                                outcome = Err(e);
+                                serving = false;
+                                break;
+                            }
+                        };
+                        let full = waiting.len() + busy >= self.max_connections && !make_room(&poller, &mut waiting);
+                        let mut held = Held { stream, buffer: Vec::new(), at: 0 };
+                        let key = next_key;
+                        next_key += 1;
+                        if held.stream.set_nonblocking(true).is_err() || poller.add(&held.stream, key, Interest::readable()).is_err() {
+                            continue;
+                        }
+                        let fresh = Waiting { held, since: Instant::now(), head_since: None, refused: false };
+                        if full {
+                            let refusal = Response::text(503, "the server has too many connections open\n");
+                            refuse(&poller, &mut waiting, key, fresh, &refusal);
+                        } else {
+                            waiting.insert(key, fresh);
+                        }
+                    }
+                } else {
+                    ready.push(event.key);
                 }
+            }
+            // what the connections that are readable sent: a head that is whole goes to
+            // the pool, a connection that was closed goes away
+            for key in ready {
+                let mut whole = false;
+                let mut gone = false;
+                if let Some(one) = waiting.get_mut(&key) {
+                    let mut chunk: [u8; 16384] = [0; 16384];
+                    match one.held.stream.read(chunk.as_mut_slice()) {
+                        Ok(count) => {
+                            if one.refused {
+                                // what a client that was refused still sends is dropped
+                                gone = count == 0;
+                            } else if count == 0 {
+                                // closed: quietly between requests; what came of a head
+                                // is answered as the broken request it is
+                                gone = one.held.rest().len() == 0;
+                                whole = !gone;
+                            } else {
+                                one.held.buffer.extend_from_slice(chunk.as_slice()[0..count]);
+                                if one.head_since.is_none() {
+                                    one.head_since = Some(Instant::now());
+                                }
+                                whole = head_arrived(one.held.rest(), limits);
+                            }
+                        }
+                        Err(e) => gone = e.kind != ErrorKind::WouldBlock && e.kind != ErrorKind::TimedOut,
+                    }
+                }
+                if !whole && !gone {
+                    continue;
+                }
+                if let Some(one) = waiting.remove(&key) {
+                    let Waiting { held, since: _, head_since: _, refused: _ } = one;
+                    let _ = poller.delete(&held.stream);
+                    if whole {
+                        busy += 1;
+                        let job = Job { held, handler: handler.clone(), returns: returns.clone(), stop: self.stop.clone() };
+                        pool.run_with(job, |job| answer(job, limits, timeout));
+                    }
+                }
+            }
+            self.close_late(&poller, &mut waiting);
+        }
+        // the connections that wait are closed, and the pool is done when the requests
+        // it has are answered
+        let _ = poller.delete(&self.listener);
+        let _ = self.listener.set_nonblocking(false);
+        {
+            let mut slot = self.stop.waker.lock();
+            *slot = None;
+        }
+        waiting.clear();
+        let Pool { .. } = pool;
+        outcome
+    }
+
+    /// How long a connection may wait from `since`, as it is now: `None` for as long as
+    /// it likes.
+    fn patience(&self, one: &Waiting) -> Option<(Instant, Duration)> {
+        if one.refused {
+            return Some((one.since, Duration::from_millis(LINGER_MILLIS)));
+        }
+        match one.head_since {
+            Some(started) => self.head_timeout.map(|limit| (started, limit)),
+            None => self.idle_timeout.map(|limit| (one.since, limit)),
+        }
+    }
+
+    /// How long the poller may wait before a connection that waits is late: `None` when
+    /// none can be.
+    fn next_deadline(&self, waiting: &Map<usize, Waiting>) -> Option<Duration> {
+        let now = Instant::now();
+        let mut nearest: Option<Duration> = None;
+        for (_, one) in waiting.iter() {
+            let left = match self.patience(one) {
+                Some((since, limit)) => limit - now.since(since),
+                None => continue,
             };
-            let job = Job { stream, handler: handler.clone() };
-            pool.run_with(job, |job| {
-                let Job { stream, handler } = job;
-                let _ = stream.set_timeout(timeout);
-                let _ = serve_connection(stream, limits, &*handler);
-            });
+            let sooner = match nearest {
+                Some(known) => left < known,
+                None => true,
+            };
+            if sooner {
+                nearest = Some(left);
+            }
+        }
+        // a moment more, so that the wait does not end just before the time is up
+        nearest.map(|left| left + Duration::from_millis(1))
+    }
+
+    /// Closes the connections that have waited too long: without a word between requests,
+    /// with 408 in the middle of a head.
+    fn close_late(&self, poller: &Poller, waiting: &mut Map<usize, Waiting>) {
+        let now = Instant::now();
+        let mut late: Vec<usize> = Vec::new();
+        for (key, one) in waiting.iter() {
+            let over = match self.patience(one) {
+                Some((since, limit)) => now.since(since) >= limit,
+                None => false,
+            };
+            if over {
+                late.push(*key);
+            }
+        }
+        for key in late {
+            if let Some(one) = waiting.remove(&key) {
+                if one.head_since.is_some() && !one.refused {
+                    let refusal = Response::text(408, "the request took too long to arrive\n");
+                    refuse(poller, waiting, key, one, &refusal);
+                } else {
+                    let _ = poller.delete(&one.held.stream);
+                }
+            }
         }
     }
 }
 
-/// A connection, and the handler that answers it.
-struct Job {
-    stream: TcpStream,
-    handler: Arc<sync |&Request| -> Response>,
+/// Answers a connection that is not served with `refusal`, and keeps it for a moment to
+/// take what the client still sends, unless too many are kept so already.
+fn refuse(poller: &Poller, waiting: &mut Map<usize, Waiting>, key: usize, one: Waiting, refusal: &Response) {
+    let mut one = one;
+    let _ = write_response(&mut one.held, refusal, false, false);
+    let _ = one.held.stream.shutdown(Shutdown::Write);
+    let mut lingering = 0;
+    for (_, other) in waiting.iter() {
+        if other.refused {
+            lingering += 1;
+        }
+    }
+    if lingering >= LINGERING_AT_ONCE {
+        let _ = poller.delete(&one.held.stream);
+        return;
+    }
+    one.refused = true;
+    one.since = Instant::now();
+    one.held.buffer.clear();
+    one.held.at = 0;
+    waiting.insert(key, one);
 }
 
-/// Answer the requests that come on one connection with `handler`, until the client closes
-/// it or asks to. For servers that accept connections their own way.
+/// Closes the connection that has waited longest between requests, to make room for a new
+/// one. Returns whether there was one.
+fn make_room(poller: &Poller, waiting: &mut Map<usize, Waiting>) -> bool {
+    let mut oldest: Option<(usize, Instant)> = None;
+    for (key, one) in waiting.iter() {
+        if one.refused {
+            // one that is only kept to be closed goes first
+            oldest = Some((*key, one.since));
+            break;
+        }
+        if one.head_since.is_some() {
+            continue;
+        }
+        let older = match oldest {
+            Some((_, since)) => one.since < since,
+            None => true,
+        };
+        if older {
+            oldest = Some((*key, one.since));
+        }
+    }
+    match oldest {
+        Some((key, _)) => {
+            if let Some(one) = waiting.remove(&key) {
+                let _ = poller.delete(&one.held.stream);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether what a connection sent is enough to hand it to the pool: the head of a
+/// request, whole, or something that can only be answered as an error.
+fn head_arrived(bytes: [u8], limits: Limits) -> bool {
+    match parse_request_head(bytes, limits) {
+        Ok(found) => found.is_some(),
+        Err(_) => true,
+    }
+}
+
+/// A connection of a `Server`, with what arrived on it and was not read yet.
+struct Held {
+    stream: TcpStream,
+    /// The bytes received. Those from `at` on are still to be read.
+    buffer: Vec<u8>,
+    at: usize,
+}
+
+impl Held {
+    /// The bytes received and not read yet.
+    fn rest(&self) -> [u8] {
+        self.buffer.as_slice()[self.at..self.buffer.len()]
+    }
+}
+
+impl Read for Held {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, io::Error> {
+        let have = self.buffer.len() - self.at;
+        if have == 0 {
+            return self.stream.read(buffer);
+        }
+        let count = if have < buffer.len() { have } else { buffer.len() };
+        let mut i = 0;
+        while i < count {
+            buffer[i] = self.buffer[self.at + i];
+            i += 1;
+        }
+        self.at += count;
+        Ok(count)
+    }
+}
+
+impl BufRead for Held {
+    fn fill_buf(&mut self) -> Result<[u8], io::Error> {
+        if self.at >= self.buffer.len() {
+            self.buffer.clear();
+            self.at = 0;
+            let mut chunk: [u8; 8192] = [0; 8192];
+            let count = self.stream.read(chunk.as_mut_slice())?;
+            self.buffer.extend_from_slice(chunk.as_slice()[0..count]);
+        }
+        Ok(self.rest())
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.at += count;
+    }
+}
+
+impl Write for Held {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, io::Error> {
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> Result<(), io::Error> {
+        Ok(())
+    }
+}
+
+/// A connection that waits for a request, with the thread that serves.
+struct Waiting {
+    held: Held,
+    /// When it was accepted, or its last request answered.
+    since: Instant,
+    /// When the first byte of a head that is not whole yet arrived.
+    head_since: Option<Instant>,
+    /// It was answered with a refusal, and only waits to be closed; `since` is when.
+    refused: bool,
+}
+
+/// The result of a pool thread when it is done with a connection.
+enum Back {
+    /// The connection, kept for another request.
+    Keep(Held),
+    /// The connection was closed.
+    Closed,
+}
+
+/// Where the threads of the pool leave connections for the thread that serves.
+struct Returns {
+    back: Mutex<Vec<Back>>,
+    waker: Waker,
+}
+
+/// A connection with the head of a request, and what a thread needs to answer it.
+struct Job {
+    held: Held,
+    handler: Arc<sync |&Request| -> Response>,
+    returns: Arc<Returns>,
+    stop: Arc<StopSignal>,
+}
+
+/// Answers the request that a connection holds, and any further requests that have already arrived
+/// completely. Then returns the connection to the server's waiting set, or closes it.
+fn answer(job: Job, limits: Limits, timeout: Option<Duration>) {
+    let Job { held, handler, returns, stop } = job;
+    let mut held = held;
+    let _ = held.stream.set_nonblocking(false);
+    let _ = held.stream.set_timeout(timeout);
+    let mut keep = false;
+    loop {
+        let (back, served) = serve_request(held, limits, &*handler, Some(&*stop));
+        held = back;
+        let more = match served {
+            Ok(more) => more,
+            Err(_) => false,
+        };
+        if !more {
+            break;
+        }
+        if held.rest().len() == 0 || !head_arrived(held.rest(), limits) {
+            keep = true;
+            break;
+        }
+    }
+    {
+        let mut back = returns.back.lock();
+        if keep {
+            // only what is still to be read goes back
+            let rest = held.rest().to_vec();
+            held.buffer = rest;
+            held.at = 0;
+            back.push(Back::Keep(held));
+        } else {
+            back.push(Back::Closed);
+        }
+    }
+    let _ = returns.waker.wake();
+}
+
+/// Answers the requests of one connection with `handler`, until the client closes it or
+/// asks to. Use it in a server that accepts connections in its own way. The caller limits
+/// the time of a request, with the timeouts of the stream.
 pub fn serve_connection<S: Read + Write>(stream: S, limits: Limits, handler: &sync |&Request| -> Response) -> Result<(), Error> {
     let mut connection = BufReader::new(stream);
     loop {
-        let head = match read_request_head(&mut connection, limits) {
-            Ok(Some(head)) => head,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                answer_failure(&mut connection, &e);
-                return Err(e);
-            }
-        };
-        let framing = match request_framing(&head.headers) {
-            Ok(framing) => framing,
-            Err(e) => {
-                answer_failure(&mut connection, &e);
-                return Err(e);
-            }
-        };
-        if head.headers.has_token("Expect", "100-continue") {
-            if let Err(e) = connection.write_str("HTTP/1.1 100 Continue\r\n\r\n") {
-                return Err(Error::Io(e));
-            }
-        }
-        let mut reader = BodyReader::new(connection, framing);
-        let body = read_body(&mut reader, limits.body_bytes);
-        connection = reader.into_inner();
-        let body = match body {
-            Ok(body) => body,
-            Err(e) => {
-                answer_failure(&mut connection, &e);
-                return Err(e);
-            }
-        };
-        let url = match request_url(&head) {
-            Ok(url) => url,
-            Err(e) => {
-                answer_failure(&mut connection, &e);
-                return Err(e);
-            }
-        };
-        let keep = if head.minor_version == 1 { !head.headers.has_token("Connection", "close") } else { head.headers.has_token("Connection", "keep-alive") };
-        let RequestHead { method, target: _, minor_version: _, headers } = head;
-        let request = Request { method, url, headers, body };
-        let response = handler(&request);
-        let keep = keep && !response.headers.has_token("Connection", "close");
-        let head_only = match request.method {
-            Method::Head => true,
-            _ => false,
-        };
-        if let Err(e) = write_response(&mut connection, &response, head_only, keep) {
-            return Err(Error::Io(e));
-        }
-        if !keep {
+        let (back, served) = serve_request(connection, limits, handler, None);
+        connection = back;
+        if !served? {
             return Ok(());
         }
     }
+}
+
+/// Reads one request from a connection and writes the response that `handler` returns. Returns the
+/// connection and whether to keep it open for another request. It is not kept when the client
+/// closed it or asked to close it, when the response closes it, or when `stop` reports that the
+/// server is stopping.
+fn serve_request<C: BufRead + Write>(connection: C, limits: Limits, handler: &sync |&Request| -> Response, stop: Option<&StopSignal>) -> (C, Result<bool, Error>) {
+    let mut connection = connection;
+    let head = match read_request_head(&mut connection, limits) {
+        Ok(Some(head)) => head,
+        Ok(None) => return (connection, Ok(false)),
+        Err(e) => {
+            answer_failure(&mut connection, &e);
+            return (connection, Err(e));
+        }
+    };
+    let framing = match request_framing(&head.headers) {
+        Ok(framing) => framing,
+        Err(e) => {
+            answer_failure(&mut connection, &e);
+            return (connection, Err(e));
+        }
+    };
+    if head.headers.has_token("Expect", "100-continue") {
+        if let Err(e) = connection.write_str("HTTP/1.1 100 Continue\r\n\r\n") {
+            return (connection, Err(Error::Io(e)));
+        }
+    }
+    let mut reader = BodyReader::new(connection, framing);
+    let body = read_body(&mut reader, limits.body_bytes);
+    let mut connection = reader.into_inner();
+    let body = match body {
+        Ok(body) => body,
+        Err(e) => {
+            answer_failure(&mut connection, &e);
+            return (connection, Err(e));
+        }
+    };
+    let url = match request_url(&head) {
+        Ok(url) => url,
+        Err(e) => {
+            answer_failure(&mut connection, &e);
+            return (connection, Err(e));
+        }
+    };
+    let keep = if head.minor_version == 1 { !head.headers.has_token("Connection", "close") } else { head.headers.has_token("Connection", "keep-alive") };
+    let RequestHead { method, target: _, minor_version: _, headers } = head;
+    let request = Request { method, url, headers, body };
+    let response = handler(&request);
+    let stopped = match stop {
+        Some(signal) => signal.stopped.load(),
+        None => false,
+    };
+    let keep = keep && !stopped && !response.headers.has_token("Connection", "close");
+    let head_only = match request.method {
+        Method::Head => true,
+        _ => false,
+    };
+    if let Some(what) = response_fault(&response) {
+        // a header that would be read as two, or as the start of a body: nothing of
+        // the response is sent
+        let refusal = Response::text(500, "the server made a response that cannot be sent\n");
+        let _ = write_response(&mut connection, &refusal, head_only, false);
+        return (connection, Err(Error::Malformed(what)));
+    }
+    if let Err(e) = write_response(&mut connection, &response, head_only, keep) {
+        return (connection, Err(Error::Io(e)));
+    }
+    (connection, Ok(keep))
 }
 
 /// The URL a request asks for: its target, on the host its `Host` header names.
@@ -189,22 +694,29 @@ fn request_url(head: &RequestHead) -> Result<Url, Error> {
     }
 }
 
-/// Tell the client why its request is not answered, as far as the connection still works.
+/// Tells the client why its request is not answered, as far as the connection still works.
 fn answer_failure<W: Write>(out: &mut W, error: &Error) {
     let status = match error {
         Error::TooLarge(what) => if what.contains("head") || what.contains("headers") { 431 } else { 413 },
         Error::Unsupported(_) => 501,
-        Error::Io(_) => return,
+        // a body that breaks its framing, such as a chunk size that is not a number, is a
+        // bad request; any other failure of the connection has nobody to answer
+        Error::Io(e) => if e.kind == ErrorKind::InvalidData { 400 } else { return },
         _ => 400,
     };
     let response = Response::text(status, format("{}\n", error).as_str());
     let _ = write_response(out, &response, false, false);
 }
 
-/// Write `response` on a connection: its status line, the headers a server adds (`Date`,
-/// `Content-Length`, `Connection: close` when `keep` is false), its own headers and, unless
-/// `head_only`, its body.
+/// Writes `response` to a connection: the status line, the headers that a server adds
+/// (`Date`, `Content-Length`, and `Connection: close` when `keep` is false), the response's
+/// own headers, and its body unless `head_only` is set. Returns an error of kind
+/// `InvalidInput`, and writes nothing, for a header that cannot be sent. That is a name
+/// that is not a token, or a value or a reason with a line break or a NUL byte.
 pub fn write_response<W: Write>(out: &mut W, response: &Response, head_only: bool, keep: bool) -> Result<(), io::Error> {
+    if let Some(what) = response_fault(response) {
+        return Err(io::Error::new(ErrorKind::InvalidInput, what.as_str()));
+    }
     let mut bytes: Vec<u8> = Vec::new();
     bytes.extend_from_slice(format("HTTP/1.1 {} {}\r\n", response.status, response.reason).as_str().bytes());
     if !response.headers.contains("Date") {

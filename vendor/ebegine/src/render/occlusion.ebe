@@ -1,60 +1,61 @@
-//! The light from all around that corners and creases do not get: [Occlusion].
+//! Screen-space ambient occlusion, which darkens the ambient light in corners and creases:
+//! [Occlusion].
 //!
-//! Light from the sky and from everything around comes to a surface from every side it
-//! faces, unless something near stands in the way: the foot of a wall, the inside of a
-//! fold, the ground under a chair. The maps that shadows are read from know nothing of
-//! that light, so without more a scene's corners are as bright as its open floor, and
-//! nothing seems to stand on anything.
+//! Ambient light reaches a surface from every direction it faces, unless nearby geometry blocks it.
+//! The foot of a wall, the inside of a fold and the ground under a chair receive less of it. Shadow
+//! maps only handle direct light. Without ambient occlusion, corners are as bright as an open floor
+//! and objects seem to float above the ground.
 //!
-//! On [Tier::High] a view drawn after a prepass already knows how deep and which way
-//! round everything it sees is. [Renderer::render_view] looks along a few directions
-//! across the picture from each texel for what rises above the surface there, within
-//! [Occlusion::radius], and has the light from all around dimmed by how much of the sky
-//! over the surface that hides, and taken from the side that is left open. The few
-//! directions are others at each texel and in each frame; what is found is smoothed over
-//! the texels around and joined to what the frames before found.
+//! The effect needs [Tier::High] and a view drawn after a depth prepass, which provides the depth
+//! and normal of each texel. For each texel, [Renderer::render_view] searches a few directions
+//! across the image for geometry that rises above the surface within [Occlusion::radius] (a horizon
+//! search). The result dims the ambient light by the blocked share, and takes the light from the
+//! direction that is most open.
+//!
+//! The search directions vary per texel and per frame. The result is blurred over neighboring
+//! texels and accumulated over the previous frames.
 
 use core::math3d::{Mat4, Vec4};
 use ebegine::gpu;
 use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Sampler, SamplerDesc, Texture, VertexLayout};
 use ebegine::shader::Library;
 
-/// How [Renderer::render_view] finds what stands in the way of the light from all around
-/// ([SceneSettings::occlusion]).
+/// The settings of ambient occlusion in [Renderer::render_view] ([SceneSettings::occlusion]).
 #[copy]
 pub struct Occlusion {
-    /// How far around a point things are looked for that stand in the light's way, in the
-    /// world's units. 0 looks for nothing.
+    /// The radius around a point in which geometry blocks its ambient light, in world units. 0
+    /// turns the effect off.
     pub radius: f32,
-    /// The power the part of the light that comes is raised to: more than 1 darkens the
-    /// corners further.
+    /// The exponent applied to the visible share of the ambient light. Values above 1 darken
+    /// corners more.
     pub power: f32,
-    /// How many directions across the picture are looked along from each texel, 1 to 8.
+    /// The number of search directions per texel, 1 to 8.
     pub slices: u32,
-    /// How many places are looked at along each direction, each way, 1 to 8.
+    /// The number of samples along each search direction, per side, 1 to 8.
     pub steps: u32,
-    /// How much of what is shown is the frame's own answer, 0 to 1: less is smoother, and
-    /// slower to follow what moves.
+    /// The weight of the current frame in the accumulated result, 0 to 1. A lower value is smoother
+    /// and follows motion more slowly.
     pub blend: f32,
 }
 
 impl Occlusion {
-    /// Nothing is looked for.
+    /// Returns settings that turn the effect off.
     pub fn off() -> Occlusion {
         Occlusion { radius: 0.0, ..Occlusion::new() }
     }
 
-    /// Half a unit around each point, along three directions, three places each way.
+    /// Returns the default settings: a radius of 0.5 units, three directions, and three samples per
+    /// side.
     pub fn new() -> Occlusion {
         Occlusion { radius: 0.5, power: 1.5, slices: 3, steps: 3, blend: 0.1 }
     }
 
-    /// Looking `radius` units around each point.
+    /// Returns the settings with the given radius, in world units.
     pub fn with_radius(self, radius: f32) -> Occlusion {
         Occlusion { radius, ..self }
     }
 
-    /// Whether anything is looked for.
+    /// Returns whether the effect is on.
     pub fn is_on(self) -> bool {
         self.radius > 0.0
     }
@@ -219,10 +220,12 @@ impl Occluder {
     }
 }
 
-/// The module `occlusion`: how much of the light from all around reaches each texel of a
-/// view, found in what the view saw (its depth as floats, with levels, and its normals),
-/// and the way the middle of that light comes from (Jimenez et al. 2016, as Intel's XeGTAO
-/// has it).
+/// The shader module `occlusion`, which implements ground-truth ambient occlusion (GTAO) after
+/// Jimenez et al. (2016), as in Intel's XeGTAO.
+///
+/// It reads the view's depth, as floats with mip levels, and its normals. For each texel it
+/// computes the visible share of the ambient light and the bent normal, the average unblocked
+/// direction.
 pub const OCCLUSION_WGSL: str = "
 struct Occlusion {
     // from the clip space of the view as it was drawn to its camera's space, and back

@@ -212,6 +212,9 @@ struct ThreadData {
     // while reading
     stack: Vec<Frame>,
     active: Vec<u32>,
+    /// The open calls of each call edge (caller, callee) that has had a call inside another
+    /// of its calls.
+    nested: HashMap<(u32, u32), u32>,
 }
 
 /// A loaded recording.
@@ -293,6 +296,7 @@ impl Loader {
             lod: [Vec::new(), Vec::new(), Vec::new()],
             stack: Vec::new(),
             active: Vec::new(),
+            nested: HashMap::new(),
         });
         self.thread_index.insert((pid, tid), t);
         t
@@ -311,11 +315,21 @@ impl Loader {
             }
             node
         };
-        thread.stack.push(Frame { node, func, start: ns, child: 0 });
         let f = func as usize;
         if thread.active.len() <= f {
             thread.active.resize(f + 1, 0);
         }
+        // a call of a function that is already running may be inside the same call edge:
+        // count the calls of the edge that are open, so that its time is added once
+        if thread.active[f] > 0
+            && let Some(caller) = thread.stack.last().map(|frame| frame.func)
+        {
+            let open = thread.nested.entry((caller, func)).or_insert_with(|| {
+                thread.stack.windows(2).filter(|pair| pair[0].func == caller && pair[1].func == func).count() as u32
+            });
+            *open += 1;
+        }
+        thread.stack.push(Frame { node, func, start: ns, child: 0 });
         thread.active[f] += 1;
     }
 
@@ -355,9 +369,23 @@ impl Loader {
         }
         match parent_func {
             Some(parent) => {
+                // the time of a call inside another call of the same edge (recursion) is
+                // already in that one's
+                let mut outermost = true;
+                if !thread.nested.is_empty()
+                    && let Some(open) = thread.nested.get_mut(&(parent, frame.func))
+                {
+                    *open -= 1;
+                    outermost = *open == 0;
+                    if outermost {
+                        thread.nested.remove(&(parent, frame.func));
+                    }
+                }
                 let edge = self.edges.entry((parent, frame.func)).or_insert((0, 0));
                 edge.0 += 1;
-                edge.1 += dur;
+                if outermost {
+                    edge.1 += dur;
+                }
                 if self.fns[parent as usize].package != self.fns[f].package {
                     self.candidate(frame.start, parent, frame.func, dur);
                 }
@@ -895,8 +923,10 @@ impl Trace {
 }
 
 /// Load coverage counts from a directory containing `coverage-map.json` + `.cov` files (or an
-/// LCOV `lcov.info` file) and project them onto `WorkspaceGraph` symbols & lines.
-pub fn load_coverage_overlay(path: &Path, graph: &WorkspaceGraph) -> Result<CoverageOverlay, String> {
+/// LCOV `lcov.info` file) and project them onto `WorkspaceGraph` symbols & lines. `root` is
+/// the project's directory, where the files the map names are read to tell the lines with
+/// code from those without, as the LCOV file was written.
+pub fn load_coverage_overlay(path: &Path, graph: &WorkspaceGraph, root: &Path) -> Result<CoverageOverlay, String> {
     let mut file_lines: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
 
     if path.is_file() {
@@ -934,7 +964,11 @@ pub fn load_coverage_overlay(path: &Path, graph: &WorkspaceGraph) -> Result<Cove
                 counted.push(std::fs::read_to_string(&p).map_err(|error| format!("cannot read {}: {error}", p.display()))?);
             }
         }
-        for fc in crate::coverage::collect(&map, &counted) {
+        let mut collected = crate::coverage::collect(&map, &counted);
+        crate::coverage::keep_code_lines(&map, &mut collected, |file| {
+            std::fs::read_to_string(file.split('/').fold(root.to_path_buf(), |path, part| path.join(part))).ok()
+        });
+        for fc in collected {
             if graph.files.iter().any(|file| file.path == fc.file) {
                 file_lines.insert(fc.file, fc.lines);
             }
@@ -1039,6 +1073,41 @@ mod tests {
         assert_eq!((report.sequence[1].to_package.as_str(), report.sequence[1].count), ("store", 2));
         let edge = report.dynamic_edges.iter().find(|e| e.from == "root::main" && e.to == "store::add").unwrap();
         assert_eq!(edge.calls, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_time_of_a_recursive_edge_counts_nested_calls_once() {
+        let dir = temp("recursive-edge");
+        std::fs::write(dir.join("t.map.json"), serde_json::to_vec(&map()).unwrap()).unwrap();
+        let path = write(&dir, "t.ebetrace", |w| {
+            w.segment(&header()).unwrap();
+            w.thread(100, "").unwrap();
+            // main > add > add > add, then main > add > leaf > add > leaf, then add > add again
+            w.events(100, &[
+                (0, Event::Enter(1)),
+                (100, Event::Enter(2)), (200, Event::Enter(2)), (300, Event::Enter(2)),
+                (400, Event::Exit), (500, Event::Exit), (600, Event::Exit),
+                (1000, Event::Enter(2)), (1100, Event::Enter(3)), (1200, Event::Enter(2)), (1300, Event::Enter(3)),
+                (1400, Event::Exit), (1500, Event::Exit), (1600, Event::Exit),
+                (1700, Event::Enter(2)), (1750, Event::Exit),
+                (1800, Event::Exit),
+                (2000, Event::Exit),
+            ]).unwrap();
+            w.end(&EndInfo::default()).unwrap();
+        });
+        let report = Trace::open(&path, None, |_, _| {}).unwrap().report(100);
+        let edge = |from: &str, to: &str| {
+            let e = report.dynamic_edges.iter().find(|e| e.from == from && e.to == to).unwrap();
+            (e.calls, e.total_ns)
+        };
+        // add > add: 200..500 holds 300..400; 1700..1750 is a call of its own
+        assert_eq!(edge("store::add", "store::add"), (3, 350));
+        // add > leaf: 1100..1600 holds 1300..1400
+        assert_eq!(edge("store::add", "store::leaf"), (2, 500));
+        assert_eq!(edge("store::leaf", "store::add"), (1, 300));
+        assert_eq!(edge("root::main", "store::add"), (2, 1300));
+        assert!(report.dynamic_edges.iter().all(|e| e.total_ns <= report.total_ns));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

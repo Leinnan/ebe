@@ -1,0 +1,68 @@
+//! Pathfinding and crowd avoidance for games, on the CPU and with no dependencies besides
+//! `core`, so the same code runs on servers, in tests and in the browser.
+//!
+//! The package finds paths with A* (A-star), a search that expands the most promising nodes
+//! first by adding the distance traveled to an estimate of the distance left. It searches
+//! either a grid of cells or a navigation mesh, a set of convex polygons that cover the
+//! walkable ground.
+//!
+//! Start with these:
+//!
+//! - [NavGrid]: a 2D grid of cells, each with a cost (`1.0` for normal ground, `0.0` or less
+//!   for blocked). [NavGrid::find_path] returns a path in world coordinates, and
+//!   [NavGrid::smooth_path] removes the waypoints that a straight line can skip.
+//! - [NavMesh]: a navigation mesh. [NavMesh::add_polygon] adds a convex polygon,
+//!   [NavMesh::build_links] connects polygons that share an edge, and [NavMesh::find_path]
+//!   returns the shortest path.
+//! - [Agent] and [step_avoidance]: local collision avoidance for a crowd of agents, which
+//!   steers each agent around its neighbors on the way to its next waypoint.
+//!
+//! ```ebe
+//! use core::math3d::Vec2;
+//! use nav::{NavGrid, NavMesh};
+//!
+//! // A 5 by 5 grid with a wall at x = 2 that leaves a gap at the top.
+//! let mut grid = NavGrid::new(5, 5, 1.0);
+//! grid.allow_diagonal = false;
+//! for y in 0..4 {
+//!     grid.set_blocked(2, y, true);
+//! }
+//! let cells = grid.find_cell_path((0, 2), (4, 2)).unwrap();
+//! cells.len()        // => 9
+//! cells[4]           // => (2, 4)
+//!
+//! // Three unit squares in an L shape. The path bends at the inner corner.
+//! let mut mesh = NavMesh::new();
+//! let square: [Vec2; 4] = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)];
+//! mesh.add_polygon(square.as_slice());
+//! let right: [Vec2; 4] = [Vec2::new(1.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 1.0), Vec2::new(1.0, 1.0)];
+//! mesh.add_polygon(right.as_slice());
+//! let top: [Vec2; 4] = [Vec2::new(1.0, 1.0), Vec2::new(2.0, 1.0), Vec2::new(2.0, 2.0), Vec2::new(1.0, 2.0)];
+//! mesh.add_polygon(top.as_slice());
+//! mesh.build_links(0.001);
+//! let path = mesh.find_path(Vec2::new(0.2, 0.2), Vec2::new(1.2, 1.8)).unwrap();
+//! path.len()                         // => 3
+//! path[1] == Vec2::new(1.0, 1.0)     // => true
+//! ```
+//!
+//! ## Grid paths
+//!
+//! [NavGrid] runs A* with a binary heap. Diagonal moves are allowed unless
+//! [NavGrid::allow_diagonal] is `false`, and [NavGrid::no_corner_cutting] stops a diagonal
+//! move past the corner of a blocked cell. [NavGrid::smooth_path] uses line-of-sight checks
+//! to pull the path straight, a method called string pulling.
+//!
+//! ## Navigation mesh paths
+//!
+//! [NavMesh::build_links] finds the edges that two polygons share and records each as a
+//! portal. [NavMesh::find_path] runs A* over the graph of polygons, then straightens the
+//! corridor of polygons with the Simple Stupid Funnel Algorithm, which returns the shortest
+//! path through it.
+//!
+//! ## Crowd avoidance
+//!
+//! [step_avoidance] moves every [Agent] by one time step. For each pair of nearby agents, it
+//! predicts the time to collision, assuming that each agent does half of the avoiding, as
+//! reciprocal velocity obstacles (RVO) do. It then steers the agent aside and separates
+//! agents that overlap. [AvoidanceSettings] sets the neighbor distance and the time horizon.
+//! It works on 2D positions, which can represent the XZ plane of a 3D game.

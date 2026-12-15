@@ -779,17 +779,9 @@ impl Engine {
     ) -> BuildResult {
         let mut result = BuildResult::default();
         if let Ok(profile) = crate::profile::resolve(&self.workspace().manifest, options.profile_name()) {
-            if options.cpu == ebe_codegen::TargetCpu::Generic
-                && let Some(cpu) = profile.cpu
-            {
-                options.cpu = cpu;
-            }
-            if options.lto == ebe_codegen::Lto::None
-                && let Some(lto) = profile.lto
-            {
-                options.lto = lto;
-            }
+            options = profile.tune(options);
         }
+        options.cpu_given = false;
         if options.hot || options.backend != ebe_codegen::Backend::Llvm {
             options.lto = ebe_codegen::Lto::None;
         }
@@ -855,7 +847,8 @@ impl Engine {
                 s.require_core(ebe_sema::scope::TESTING);
             }
             result.revision = s.st.disk_revision;
-            result.diagnostics = s.diagnostics();
+            // what cannot be instantiated shows when the link is planned
+            result.diagnostics = s.checked_diagnostics();
             s.flush();
             // a program is built without its tests and the package's examples, so what is
             // wrong in them does not stop it
@@ -944,6 +937,14 @@ impl Engine {
                     Err(BuildError::Diagnostic(path, d)) => {
                         s.flush();
                         result.diagnostics.entry(s.absolute(&path)).or_default().push(d);
+                        return result;
+                    }
+                    Err(BuildError::Instantiation(placed, other)) => {
+                        s.flush();
+                        for (path, d) in placed {
+                            result.diagnostics.entry(s.absolute(&path)).or_default().push(d);
+                        }
+                        result.error = other.into_iter().next();
                         return result;
                     }
                     Err(BuildError::Other(message)) => {
@@ -1221,6 +1222,9 @@ impl Session<'_> {
 
 enum BuildError {
     Diagnostic(String, FileDiagnostic),
+    /// What cannot be instantiated: the problems that have a place in a file, by the file's
+    /// logical name, and the ones that have none.
+    Instantiation(Vec<(String, FileDiagnostic)>, Vec<String>),
     Other(String),
     /// A hot patch cannot bring the change into the running program, for this reason.
     Restart(String),
@@ -1232,6 +1236,52 @@ impl From<String> for BuildError {
     fn from(message: String) -> Self {
         BuildError::Other(message)
     }
+}
+
+impl From<Vec<mono::MonoError>> for BuildError {
+    fn from(errors: Vec<mono::MonoError>) -> Self {
+        let (placed, other) = instantiation_diagnostics(errors);
+        BuildError::Instantiation(placed, other)
+    }
+}
+
+/// The diagnostics for what monomorphisation could not make. Each is put where code that is
+/// not generic first asks for the instance; the uses on the way from there to the instance,
+/// which may be in other files, are lines of the message.
+fn instantiation_diagnostics(errors: Vec<mono::MonoError>) -> (Vec<(String, FileDiagnostic)>, Vec<String>) {
+    /// More uses than this are not told one by one: a long chain is mostly a repetition.
+    const SHOWN: usize = 6;
+    let mut placed: Vec<(String, FileDiagnostic)> = Vec::new();
+    let mut other = Vec::new();
+    for error in errors {
+        let mut trace = error.trace;
+        // a function that calls itself with a larger type each time uses itself at one place
+        trace.dedup_by(|b, a| a.file == b.file && a.span == b.span);
+        let Some(first) = trace.first().cloned() else {
+            other.push(error.message);
+            continue;
+        };
+        let mut message = error.message;
+        let skipped = trace.len().saturating_sub(SHOWN);
+        for (index, u) in trace.iter().enumerate() {
+            // the first of them and the last ones, nearest to the problem
+            if index >= 1 && index <= skipped {
+                if index == 1 {
+                    message.push_str(&format!("\n  ... ({skipped} more)"));
+                }
+                continue;
+            }
+            message.push_str(&match u.uses.is_empty() {
+                true => format!("\n  the problem is in {} at {}:{}", u.within, u.file, u.line),
+                false => format!("\n  {} needs {} at {}:{}", u.within, u.uses, u.file, u.line),
+            });
+        }
+        let d = FileDiagnostic::new(first.span, Severity::Error, message);
+        if !placed.iter().any(|(path, old)| *path == first.file && *old == d) {
+            placed.push((first.file, d));
+        }
+    }
+    (placed, other)
 }
 
 /// What `ebe test` calls a test: `package::function`, the bare function in the project's
@@ -1509,6 +1559,79 @@ impl Session<'_> {
             .collect();
         tests.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         tests
+    }
+
+    /// What a build could not instantiate, by the logical name of the file each problem is
+    /// put in: cloning a type that has no clone in generic code, describing a type that is
+    /// not `#[reflect]`, and the rest of what is only known once a generic function meets
+    /// its types. A build finds them when it plans the link; this finds them for a check,
+    /// which makes nothing. It starts from all of the project's own code, tests and
+    /// examples included, so it covers every program the project builds. Call it only when
+    /// checking found no errors: a function with errors has no body to instantiate.
+    pub(crate) fn instantiation_errors(&mut self) -> BTreeMap<String, Vec<FileDiagnostic>> {
+        let packages = self.packages();
+        let env = packages.env.clone();
+        let Ok(lang) = GlueLang::find(&env) else { return BTreeMap::new() };
+        let mut checked = Vec::new();
+        let mut key = Fingerprint::new("check-instances");
+        key.hash(&packages.global);
+        for path in &packages.active_paths {
+            if let Some((c, fp)) = self.checked(path) {
+                key.str(path).hash(&fp);
+                checked.push((path.clone(), c, fp));
+            }
+        }
+        // nothing changed since the last check: an editor asks after every pause in typing
+        let key = key.finish();
+        if let Some((last, found)) = &self.st.check_instances
+            && *last == key
+        {
+            return found.clone();
+        }
+        let unhashed: Vec<usize> = (0..checked.len())
+            .filter(|&i| !checked[i].1.mir.is_empty() && !checked[i].1.has_mir_fingerprints())
+            .collect();
+        if !unhashed.is_empty() {
+            par::map(&unhashed, |&i| checked[i].1.mir_fingerprint(0));
+        }
+        let mut bodies: HashMap<DefId, &Body> = HashMap::new();
+        let mut fingerprints: HashMap<DefId, (Hash, Hash)> = HashMap::new();
+        let mut whole: Vec<&Body> = Vec::new();
+        for (path, c, file_fp) in &checked {
+            // as a build has it, with the examples, which a build of them reaches from their `main`
+            let own = match self.engine.scope {
+                TestScope::Project => path.starts_with("src/") || path.starts_with("examples/"),
+                TestScope::Core | TestScope::CoreDoc => path.starts_with("core/") && workspace::is_test_file(path),
+            };
+            for (index, body) in c.mir.iter().enumerate() {
+                bodies.insert(body.def, body);
+                fingerprints.insert(body.def, (c.mir_fingerprint(index), *file_fp));
+                if own && body.generics.is_empty() {
+                    whole.push(body);
+                }
+            }
+        }
+        let collected = mono::collect(
+            &[],
+            &whole,
+            &|id| bodies.get(&id).copied(),
+            &|id| fingerprints.get(&id).copied(),
+            &env,
+            &lang,
+            &mono::AppInfo::default(),
+            &mut self.st.check_mono_cache,
+            packages.global,
+        );
+        let mut found: BTreeMap<String, Vec<FileDiagnostic>> = BTreeMap::new();
+        if let Err(errors) = collected {
+            // one with no place in a file is a build's to report
+            let (placed, _) = instantiation_diagnostics(errors);
+            for (path, d) in placed {
+                found.entry(path).or_default().push(d);
+            }
+        }
+        self.st.check_instances = Some((key, found.clone()));
+        found
     }
 
     /// Decide what a link needs: the object code that is cached already and the functions
@@ -2137,6 +2260,19 @@ impl Session<'_> {
         // high-fanout `core` generics stay spread by full symbol for cold-build parallelism.
         let count = shard_count(items.len() + statics.len());
         let mut shards: BTreeMap<u64, Shard> = BTreeMap::new();
+        // the type arguments of each instance, for a trace to tell `largest<i32>` from
+        // `largest<f64>`
+        let mut trace_targs: HashMap<String, String> = HashMap::new();
+        if options.instrument == ebe_codegen::Instrument::Trace {
+            for item in items.values() {
+                if let Instance::Fn(_, targs) | Instance::Closure { targs, .. } = &item.instance
+                    && !targs.is_empty()
+                {
+                    let shown: Vec<String> = targs.iter().map(|ty| env.display(ty, &[])).collect();
+                    trace_targs.insert(item.symbol.clone(), format!("<{}>", shown.join(", ")));
+                }
+            }
+        }
         for item in items.into_values() {
             let key = match &item.instance {
                 Instance::Fn(def, _) | Instance::Closure { def, .. }
@@ -2183,6 +2319,9 @@ impl Session<'_> {
         let mut coverage_map = crate::coverage::CoverageMap::default();
         let mut trace_map = crate::trace::TraceMap::default();
         let trace_exclude = if options.instrument == ebe_codegen::Instrument::Trace { self.engine.trace_exclude() } else { Vec::new() };
+        // a traced function is shown by the name `ebe inspect` gives it inside its package:
+        // `Circle::Shape::area`, where the bare `area` is the name of every impl's method
+        let trace_names = (options.instrument == ebe_codegen::Instrument::Trace).then(|| crate::inspect::build_symbol_ids(&env));
         for unit in &mut units {
             unit.configs = unit
                 .fns
@@ -2233,10 +2372,19 @@ impl Session<'_> {
                 } else if config.instrument == ebe_codegen::Instrument::Trace {
                     let body = code.body();
                     let pkg = env.scope_of(body.def.file).map_or_else(String::new, |s| s.path.clone());
+                    let prefix = format!("{}::", crate::inspect::pkg_prefix(&pkg));
+                    let mut name = trace_names
+                        .as_ref()
+                        .and_then(|names| names.get(&body.def))
+                        .and_then(|(id, _)| id.strip_prefix(&prefix))
+                        .map_or_else(|| body.name.clone(), str::to_string);
+                    if let Some(targs) = trace_targs.get(symbol) {
+                        name.push_str(targs);
+                    }
                     trace_map.functions.push(crate::trace::TracedFn {
                         id: ebe_mir::passes::trace_fn_id(symbol),
                         symbol: symbol.clone(),
-                        name: body.name.clone(),
+                        name,
                         package: pkg,
                         file: body.lines.file.clone(),
                         line: body.lines.line_of(body.span.0),

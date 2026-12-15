@@ -1,5 +1,5 @@
-//! The renderer: it knows the kinds of material, makes materials, and draws a [DrawList]
-//! as a [View] sees it into a pass.
+//! The renderer: it stores the material kinds, creates materials, and draws a [DrawList] as seen
+//! from a [View] into a render pass.
 
 use core::{Ordering, replace, swap};
 use core::env;
@@ -12,8 +12,8 @@ use ebegine::shader;
 use ebegine::shader::Library;
 use ebegine::kit::LoadTimer;
 
-/// The size in bytes of an instance in the vertex buffer the Baseline tier sends them in:
-/// three rows of its matrix, a tint and four numbers.
+/// The size in bytes of an instance in the vertex buffer of the Baseline tier: three rows of its
+/// matrix, a tint and four numbers.
 pub const INSTANCE_SIZE: u32 = 80;
 
 // how many views a frame can be drawn from: every camera, and every face of every shadow
@@ -68,25 +68,25 @@ fn instance_attrs() -> [VertexAttr; 5] {
     ]
 }
 
-/// What a pass draws into, as far as pipelines care: the format of its colour target, of
-/// its depth target if it has one, and the samples a texel.
+/// The texture formats that a render pass draws into, which its pipelines must match: the format of
+/// the color target, the format of the depth target if there is one, and the samples per texel.
 #[copy]
 pub struct Target {
-    /// The format of the colour target.
+    /// The format of the color target.
     pub format: Format,
     /// The format of the depth target, or `None` for a pass without one.
     pub depth: Option<Format>,
-    /// Samples a texel: 1 without multisampling.
+    /// The samples per texel. 1 means no multisampling.
     pub samples: u32,
 }
 
 impl Target {
-    /// One sample a texel.
+    /// Returns a target with one sample per texel.
     pub fn new(format: Format, depth: Option<Format>) -> Target {
         Target { format, depth, samples: 1 }
     }
 
-    /// What a pass into `color` and `depth` draws into.
+    /// Returns the target of a pass that draws into `color` and `depth`.
     pub fn of(color: &TextureView, depth: Option<&TextureView>) -> Target {
         let depth_format = match depth {
             Some(view) => Some(view.format()),
@@ -95,7 +95,7 @@ impl Target {
         Target { format: color.format(), depth: depth_format, samples: color.samples() }
     }
 
-    /// With `samples` samples a texel.
+    /// Returns the target with `samples` samples per texel.
     pub fn multisampled(self, samples: u32) -> Target {
         Target { samples, ..self }
     }
@@ -109,35 +109,36 @@ impl Target {
     }
 }
 
-/// What a scene's lights at points and spots came to: [Renderer::lamp_stats].
+/// Counters of the scene's point lights and spot lights ([Renderer::lamp_stats]).
 #[copy]
 pub struct LampStats {
-    /// How many light the scene: those past what the tier takes are left out.
+    /// The number of lights that illuminate the scene. Lights beyond the limit of the tier are left
+    /// out.
     pub lights: u32,
-    /// How many asked for shadows and cast none: past [MAX_POINT_SHADOWS], or with no
-    /// room left in the atlas, or spots on a tier where spots cast none.
+    /// The number of lights that request shadows and cast none. The causes are the limit
+    /// [MAX_POINT_SHADOWS], a full shadow atlas, or a spot light on a tier without spot shadows.
     pub unshadowed: u32,
-    /// How many times a light was left out of the list of a cluster it reaches because
-    /// the lists were full ([MAX_CLUSTER_ITEMS]).
+    /// The number of times a light was left out of a cluster it reaches because the light lists
+    /// were full ([MAX_CLUSTER_ITEMS]).
     pub dropped: u32,
 }
 
-/// What the renderer did since [Renderer::begin].
+/// Counters of the renderer's work since [Renderer::begin].
 #[copy]
 pub struct Stats {
-    /// Draw calls.
+    /// The number of draw calls.
     pub draws: u32,
-    /// Meshes drawn, each instance counted.
+    /// The number of meshes drawn. Each instance counts.
     pub instances: u32,
-    /// Triangles drawn.
+    /// The number of triangles drawn.
     pub triangles: u64,
-    /// Meshes left out for being outside the view.
+    /// The number of meshes left out because they are outside the view.
     pub culled: u32,
-    /// Views drawn from.
+    /// The number of views drawn.
     pub views: u32,
-    /// Instances tested against their views on the GPU ([SceneSettings::gpu_culling]):
-    /// not counted in `instances` or `culled`, which only the GPU knows
-    /// ([Renderer::gpu_culled_counts]).
+    /// The number of instances tested against their views on the GPU
+    /// ([SceneSettings::gpu_culling]). They are not part of `instances` or `culled`, because only
+    /// the GPU has the results ([Renderer::gpu_culled_counts]).
     pub gpu_tested: u32,
 }
 
@@ -822,8 +823,8 @@ fn same_more(a: &ViewMore, b: &ViewMore) -> bool {
     }
 }
 
-/// Draws [DrawList]s. One for a game: it keeps the kinds of material and the pipelines
-/// made for them.
+/// Draws [DrawList]s. A game has one renderer, which stores the material kinds and the pipelines
+/// created for them.
 ///
 /// ```ebe no_run
 /// # use core::math3d::{Mat4, Vec3, Vec4};
@@ -851,10 +852,12 @@ fn same_more(a: &ViewMore, b: &ViewMore) -> bool {
 /// renderer.draw(app.gpu(), &pass, Target::of(frame.view(), Some(depth.view())), &camera.seen_in(Viewport::new(frame.width(), frame.height())), &list);
 /// ```
 ///
-/// With lights, a frame goes: [Renderer::begin], [Renderer::set_lighting] for the view
-/// the frame is seen from, [Renderer::draw_shadows] before the pass that shows the scene,
-/// then in that pass [Renderer::draw_solid], [Renderer::draw_sky] and
-/// [Renderer::draw_blended].
+/// A frame with lights takes these steps:
+///
+/// 1. Call [Renderer::begin].
+/// 2. Call [Renderer::set_lighting] with the view of the frame.
+/// 3. Call [Renderer::draw_shadows] before the pass that shows the scene.
+/// 4. In that pass, call [Renderer::draw_solid], [Renderer::draw_sky] and [Renderer::draw_blended].
 pub struct Renderer {
     kinds: Vec<Kind>,
     unlit: usize,
@@ -1040,9 +1043,9 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// A renderer whose shaders are put together in `library`, which gets the modules
-    /// `scene`, `render`, `sky`, `unlit` and `pbr`. Everything is lit as
-    /// [Lighting::new] has it until [Renderer::set_lighting] says otherwise.
+    /// Creates a renderer that composes its shaders in `library`, to which it adds the modules
+    /// `scene`, `render`, `sky`, `unlit` and `pbr`. The scene is lit with [Lighting::new] until
+    /// [Renderer::set_lighting] changes it.
     pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Renderer, Error> {
         let timer = LoadTimer::start();
         let view_layout = gpu.bind_layout("view", [LayoutEntry::dynamic_uniform(0, gpu::BOTH)].as_slice());
@@ -1376,11 +1379,12 @@ impl Renderer {
         Ok(renderer)
     }
 
-    /// Makes a kind of material of a module of `library`: see the notes of the package's
-    /// materials. The shaders every material of the kind may be drawn with are compiled
-    /// here, with one wait for the GPU's word on them all, so what is wrong with the module
-    /// is known at once. Those that only materials with features need are compiled by
-    /// [Renderer::prepare].
+    /// Creates a material kind from a module of `library`. The package's notes on materials
+    /// describe such a module.
+    ///
+    /// The call compiles the shaders that every material of the kind may need, and waits once for
+    /// the GPU to check them. An error in the module is therefore returned here. Shaders that only
+    /// materials with features need are compiled by [Renderer::prepare].
     pub fn kind(&mut self, gpu: &Gpu, library: &mut Library, desc: &KindDesc) -> Result<KindId, Error> {
         if !library.has("scene") {
             library.add("scene", SCENE_WGSL);
@@ -1483,10 +1487,9 @@ impl Renderer {
         Ok(KindId { index })
     }
 
-    /// Recompiles every custom material kind whose WGSL module lives in `library` (for
-    /// hot-reloading after [Library::changed] returns true). Returns how many shader
-    /// variants were rebuilt. On any compile error every existing shader and pipeline stays
-    /// active so the game keeps rendering cleanly.
+    /// Recompiles every custom material kind whose WGSL module is in `library`, for hot reload.
+    /// Call it after [Library::changed] returns true. Returns the number of rebuilt shader
+    /// variants. If any shader does not compile, all existing shaders and pipelines stay in use.
     pub fn reload(&mut self, gpu: &Gpu, library: &mut Library) -> Result<usize, Error> {
         if !library.has("scene") {
             library.add("scene", SCENE_WGSL);
@@ -1545,8 +1548,8 @@ impl Renderer {
         Ok(count)
     }
 
-    /// The bit of the feature `name` of a kind, for [MaterialDesc::with_features]; 0 when
-    /// the kind has no feature of that name.
+    /// Returns the bit of the feature `name` of a kind, for [MaterialDesc::with_features], or 0 if
+    /// the kind has no such feature.
     pub fn feature(&self, kind: KindId, name: str) -> u32 {
         let features = &self.kinds[kind.index].features;
         for index in 0..features.len() {
@@ -1557,11 +1560,11 @@ impl Renderer {
         0
     }
 
-    /// The defines one of a kind's variants is composed with, always in the same order:
-    /// what the kind is (`DISPLACE`, `LIT`, `FOG`), the variant's switches
-    /// ([Variant::defines]), and the kind's features that are on. With
-    /// [Library::compose] and the module `render with NAME` they give the WGSL of any of a
-    /// kind's shaders ahead of time.
+    /// Returns the defines that a variant of a kind is composed with, always in the same order.
+    ///
+    /// They are the properties of the kind (`DISPLACE`, `LIT`, `FOG`), the switches of the variant
+    /// ([Variant::defines]) and the enabled features of the kind. Pass them to [Library::compose]
+    /// with the module `render with NAME` to get the WGSL of any shader of a kind ahead of time.
     pub fn defines(&self, kind: KindId, variant: Variant) -> Vec<String> {
         let mut defines: Vec<String> = Vec::new();
         for name in self.kinds[kind.index].defines(variant).iter() {
@@ -1570,15 +1573,15 @@ impl Renderer {
         defines
     }
 
-    /// A variant as this renderer draws it: with the switches its tier adds to every
-    /// shader. On [Tier::High] that is [Variant::STORAGE_INSTANCES], instances and bones
-    /// read from storage buffers; on the Baseline tier nothing.
+    /// Returns the variant with the switches that this renderer's tier adds to every shader. On
+    /// [Tier::High] that is [Variant::STORAGE_INSTANCES], which reads instances and bones from
+    /// storage buffers. The Baseline tier adds nothing.
     pub fn drawn_as(&self, variant: Variant) -> Variant {
         variant.with(self.tier_bits)
     }
 
-    /// Whether the shader of one of a kind's variants is compiled, as this renderer draws
-    /// it ([Renderer::drawn_as]).
+    /// Returns whether the shader of a kind's variant is compiled, with the switches of this
+    /// renderer's tier ([Renderer::drawn_as]).
     pub fn has_variant(&self, kind: KindId, variant: Variant) -> bool {
         match self.kinds[kind.index].shaders.get(&(variant.bits | self.tier_bits)) {
             Some(place) => *place >= 0,
@@ -1586,9 +1589,9 @@ impl Renderer {
         }
     }
 
-    /// Says that `material` is going to be drawn, so that [Renderer::prepare] compiles the
-    /// shaders its features and its baked light take before a frame needs them. A
-    /// material without either takes none: those are compiled with its kind.
+    /// Requests the shaders that `material` needs for its features and its lightmap, so that
+    /// [Renderer::prepare] compiles them before a frame uses them. A material without features and
+    /// lightmap needs no request, because its shaders are compiled with its kind.
     pub fn want(&mut self, material: &Material) {
         if material.features == 0 && !material.lightmapped {
             return;
@@ -1627,22 +1630,24 @@ impl Renderer {
         self.wanted.push(Wanted { kind, bits });
     }
 
-    /// How many shaders [Renderer::prepare] would compile now: those [Renderer::want] was
-    /// told of, and those a frame needed and did not find.
+    /// Returns the number of shaders that [Renderer::prepare] would compile now: those requested
+    /// with [Renderer::want], and those that a frame needed but were not compiled.
     pub fn pending(&self) -> usize {
         self.wanted.len()
     }
 
-    /// Compiles the shaders that materials with features need and that are not compiled
-    /// yet: those [Renderer::want] was told of, and those a frame needed, did not find and
-    /// drew without the features instead. It waits for the GPU's word on them, once for
-    /// each kind, so it belongs between frames: after the materials are made, and again
-    /// whenever [Renderer::pending] is not zero (calling it with nothing to do costs
-    /// nothing). In a browser a wait in the middle of a frame loses the frame.
+    /// Compiles the missing shaders of materials with features: those requested with
+    /// [Renderer::want], and those that a frame needed. Such a frame drew the materials without
+    /// their features.
     ///
-    /// Gives how many it compiled. The error is the first shader that does not compile;
-    /// the others are among [Renderer::take_errors], and their materials keep being drawn
-    /// without the features.
+    /// The call waits for the GPU once per kind, so make it between frames. Call it after the
+    /// materials are created, and again whenever [Renderer::pending] is not zero. It costs nothing
+    /// if there is nothing to compile. In a browser, waiting in the middle of a frame loses the
+    /// frame.
+    ///
+    /// Returns the number of compiled shaders. The error is that of the first shader that does not
+    /// compile. [Renderer::take_errors] returns the errors of the others. Their materials are still
+    /// drawn without the features.
     pub fn prepare(&mut self, gpu: &Gpu, library: &Library) -> Result<usize, Error> {
         if self.wanted.len() == 0 {
             return Ok(0);
@@ -1704,33 +1709,33 @@ impl Renderer {
         (compiled, failed)
     }
 
-    /// The built-in kind `unlit`: see [UNLIT_WGSL].
+    /// Returns the built-in kind `unlit` ([UNLIT_WGSL]).
     pub fn unlit(&self) -> KindId {
         KindId { index: self.unlit }
     }
 
-    /// The built-in kind `pbr`, lit: see [PBR_WGSL] and [Pbr].
+    /// Returns the built-in lit kind `pbr` ([PBR_WGSL], [Pbr]).
     pub fn pbr(&self) -> KindId {
         KindId { index: self.pbr }
     }
 
-    /// Whether materials of `kind` read the light baked for them
-    /// ([MaterialDesc::with_lightmap]): kinds that are lit, unless their textures and the
-    /// scene's leave no room for one more, as `layered`'s six do on the High tier.
+    /// Returns whether materials of `kind` can use a lightmap ([MaterialDesc::with_lightmap]). Lit
+    /// kinds can, unless their textures and the scene's textures leave no free texture slot. That
+    /// is the case for the six textures of `layered` on the High tier.
     pub fn takes_lightmap(&self, kind: KindId) -> bool {
         kind.index < self.kinds.len() && self.kinds[kind.index].baked_layout.is_some()
     }
 
-    /// The built-in kind `layered`, lit with layers: see [LAYERED_WGSL] and [Layered]. A
-    /// renderer has it once [Renderer::add_layered] has made it; until then `None`, and
-    /// models are drawn with `pbr` without their layers.
+    /// Returns the built-in lit kind `layered`, which adds material layers ([LAYERED_WGSL],
+    /// [Layered]). Returns `None` until [Renderer::add_layered] creates it. Until then, models are
+    /// drawn with `pbr`, without their layers.
     pub fn layered(&self) -> Option<KindId> {
         if self.layered < 0 { None } else { Some(KindId { index: self.layered as usize }) }
     }
 
-    /// Makes the built-in kind `layered`, whose module `library` gets, and gives it; made
-    /// once, so that a renderer that draws no clear coats, sheen or brushed metal compiles
-    /// none of its shaders.
+    /// Creates the built-in kind `layered`, adds its module to `library`, and returns the kind.
+    /// Further calls return the same kind. A renderer that draws no clear coats, sheen or brushed
+    /// metal does not need to compile these shaders.
     pub fn add_layered(&mut self, gpu: &Gpu, library: &mut shader::Library) -> Result<KindId, Error> {
         if let Some(kind) = self.layered() {
             return Ok(kind);
@@ -1837,7 +1842,7 @@ impl Renderer {
         self.blanks.push((code, texture));
     }
 
-    /// Makes a material.
+    /// Creates a material.
     pub fn material(&self, gpu: &Gpu, desc: &MaterialDesc) -> Material {
         let kind = &self.kinds[desc.kind.index];
         let params = if kind.params_size > 0 {
@@ -1886,15 +1891,19 @@ impl Renderer {
         self.material(gpu, &MaterialDesc::new(self.unlit()).with_params(gpu::bytes_of(unlit_params(rgba).as_slice())))
     }
 
-    /// Draws the materials of the built-in kinds `pbr` and `unlit` bindless, or as before:
-    /// their values and textures in one table bound once a pass, each instance finding its
-    /// material there by a number of its own, so that the GPU changes no group between
-    /// them. The picture is the same. Says whether they are: only on the Ultra tier, where
-    /// the device has binding arrays of [BINDLESS_TEXTURES] textures. A material with baked
-    /// light or streamed textures, or that does not fit the table, is drawn as before.
-    /// Off at first, unless the environment variable `EBEGINE_BINDLESS=1`.
-    /// Their shaders that read the table are compiled by the next [Renderer::prepare]; until
-    /// then materials are drawn as before.
+    /// Turns bindless drawing of the materials of the built-in kinds `pbr` and `unlit` on or off.
+    ///
+    /// With bindless drawing, the values and textures of the materials are in one table that is
+    /// bound once per pass. Each instance finds its material there by an index, so the GPU does not
+    /// change bind groups between materials. The image is the same.
+    ///
+    /// Returns whether bindless drawing is on. It requires the Ultra tier, where the device has
+    /// binding arrays of [BINDLESS_TEXTURES] textures. Materials with a lightmap or streamed
+    /// textures, and those that do not fit in the table, are still drawn with separate bind groups.
+    ///
+    /// It is off by default, unless the environment variable `EBEGINE_BINDLESS=1` is set. The next
+    /// [Renderer::prepare] compiles the shaders that read the table. Until then, materials are
+    /// drawn with separate bind groups.
     pub fn set_bindless(&mut self, gpu: &Gpu, on: bool) -> bool {
         let now = self.bindless.set_on(gpu, on && self.stored.is_some());
         if now {
@@ -1909,33 +1918,38 @@ impl Renderer {
         now
     }
 
-    /// Whether materials are drawn bindless ([Renderer::set_bindless]).
+    /// Returns whether materials are drawn bindless ([Renderer::set_bindless]).
     pub fn bindless(&self) -> bool {
         self.bindless.on
     }
 
-    /// How many materials are in the table of those drawn bindless.
+    /// Returns the number of materials in the table for bindless drawing.
     pub fn bindless_materials(&self) -> usize {
         self.bindless.values.len()
     }
 
-    /// Draws each instance of [MeshLods] at the simplest level whose error covers at most
-    /// `pixels` pixels of its view: 1 at first. More is faster and shows more.
+    /// Sets the largest error of a level of detail, in pixels. Each instance of [MeshLods] is drawn
+    /// at the simplest level whose error covers at most `pixels` pixels of its view. The default is
+    /// 1. Higher values are faster and make the simplification more visible.
     pub fn set_lod_error(&mut self, pixels: f32) {
         self.lod_error = pixels.max(0.0);
     }
 
-    /// How many pixels the error of a level of detail may cover ([Renderer::set_lod_error]).
+    /// Returns the largest error of a level of detail, in pixels ([Renderer::set_lod_error]).
     pub fn lod_error(&self) -> f32 {
         self.lod_error
     }
 
-    /// Fades a level of detail into the next instead of changing at once, through a
-    /// pattern of the screen's pixels: over the last `fade` of the way (0.5: while the next
-    /// level's error is down from one and a half times [Renderer::set_lod_error] to it). 0,
-    /// as at first, for not at all. Says whether levels fade: only where instances are
-    /// stored ([Tier::High]). The shaders that fade are compiled by the next
-    /// [Renderer::prepare]; until then levels change at once.
+    /// Makes levels of detail fade into each other through a screen-space dither pattern, instead
+    /// of changing at once.
+    ///
+    /// `fade` sets how early the fade to the next level starts, as a share of
+    /// [Renderer::set_lod_error]. With 0.5, it starts when the error of the next level has fallen
+    /// to 1.5 times that limit, and ends when it reaches the limit. 0, the default, turns fading
+    /// off.
+    ///
+    /// Returns whether levels fade, which requires [Tier::High]. The next [Renderer::prepare]
+    /// compiles the shaders for it. Until then, levels change at once.
     pub fn set_lod_fade(&mut self, fade: f32) -> bool {
         self.lod_fade = fade.max(0.0);
         if self.lod_fade <= 0.0 || self.stored.is_none() {
@@ -1951,7 +1965,7 @@ impl Renderer {
         true
     }
 
-    /// How far before a change of level a level of detail fades ([Renderer::set_lod_fade]).
+    /// Returns how early levels of detail start to fade ([Renderer::set_lod_fade]).
     pub fn lod_fade(&self) -> f32 {
         self.lod_fade
     }
@@ -2000,8 +2014,8 @@ impl Renderer {
         rooms
     }
 
-    /// Starts a frame, `time` seconds into the game: what materials read as
-    /// `view.position.w`. Before the frame's first [Renderer::draw].
+    /// Starts a frame. Call it before the first [Renderer::draw] of the frame. `time` is the game
+    /// time in seconds, which materials read as `view.position.w`.
     pub fn begin(&mut self, gpu: &Gpu, time: f32) {
         self.time = time;
         self.frame += 1;
@@ -2049,11 +2063,11 @@ impl Renderer {
         }
     }
 
-    /// Sets the light of the scene as seen from `view`: the view the sun's shadows are
-    /// fitted to. It lights what is drawn from here to the next call or the end of the
-    /// frame, so a frame of several views (a screen split between players) sets the
-    /// light, draws the shadows and draws the scene once for each. After
-    /// [Renderer::begin] and before [Renderer::draw_shadows].
+    /// Sets the light of the scene. `view` is the view that the sun's shadow maps are fitted to.
+    ///
+    /// The light applies to all draws until the next call or the end of the frame. In a frame with
+    /// several views, such as a split screen, set the light, draw the shadows and draw the scene
+    /// once per view. Call it after [Renderer::begin] and before [Renderer::draw_shadows].
     pub fn set_lighting(&mut self, gpu: &Gpu, lighting: &Lighting, view: &View) {
         self.light_scene(gpu, lighting, view, ViewReads::none());
     }
@@ -2213,16 +2227,15 @@ impl Renderer {
         self.lit += 1;
     }
 
-    /// What the lamps of the light set last came to: how many light the scene, and how
-    /// many were left short.
+    /// Returns counters of the point lights and spot lights from the last [Renderer::set_lighting]:
+    /// how many illuminate the scene, and how many lack shadows or were left out of clusters.
     pub fn lamp_stats(&self) -> LampStats {
         self.lamps
     }
 
-    /// Sets the image of everything around that lights the scene and is mirrored in it,
-    /// or takes it away; with `as_sky` it is also what [Renderer::draw_sky] draws. It
-    /// counts from the next [Renderer::set_lighting], whose `environment` says how bright
-    /// it is.
+    /// Sets the environment map that lights the scene and appears in reflections, or removes it
+    /// with `None`. With `as_sky`, [Renderer::draw_sky] also draws it as the sky. The change takes
+    /// effect at the next [Renderer::set_lighting], whose `environment` sets the brightness.
     pub fn set_environment(&mut self, gpu: &Gpu, environment: Option<Environment>, as_sky: bool) {
         if environment.is_some() {
             self.need_brdf(gpu);
@@ -2360,15 +2373,15 @@ impl Renderer {
         if self.lit == 0 { 0 } else { self.lit - 1 }
     }
 
-    /// How many shadow maps [Renderer::draw_shadows] draws this frame: the sun's slices,
-    /// six a point light that casts shadows, and one a spot that does.
+    /// Returns the number of shadow maps that [Renderer::draw_shadows] draws this frame: one per
+    /// cascade of the sun, six per point light with shadows and one per spot light with shadows.
     pub fn shadow_views(&self) -> usize {
         self.shadow_views.len()
     }
 
-    /// Draws the frame's shadow maps: a pass each, of the solid things of `list` whose
-    /// materials cast shadows, as the lights set by [Renderer::set_lighting] see them.
-    /// Between passes, before the pass that shows the scene.
+    /// Draws the shadow maps of the frame, each in a separate pass. They contain the opaque objects
+    /// of `list` whose materials cast shadows, as seen from the lights of [Renderer::set_lighting].
+    /// Call it outside a pass, before the pass that shows the scene.
     pub fn draw_shadows(&mut self, gpu: &Gpu, encoder: &Encoder, list: &DrawList) {
         let no_colors: Vec<ColorAttachment> = Vec::new();
         for place in 0..self.shadow_views.len() {
@@ -2415,9 +2428,9 @@ impl Renderer {
         }
     }
 
-    /// As [Renderer::draw_shadows], with each pass begun through `graph`: named
-    /// (`sun shadows 0`, `point shadows 0` and so on, a number a map; `shadow atlas` for
-    /// all the lamps' maps where they share one) and timed with the graph's other passes.
+    /// Draws the shadow maps like [Renderer::draw_shadows], with passes that `graph` begins, names
+    /// and times. The names are `sun shadows 0`, `point shadows 0` and so on, with one number per
+    /// map. If the lamps share one atlas, all their maps are drawn in the pass `shadow atlas`.
     pub fn draw_shadows_in(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, list: &DrawList) {
         let no_colors: Vec<ColorAttachment> = Vec::new();
         for place in 0..self.shadow_views.len() {
@@ -2450,10 +2463,10 @@ impl Renderer {
         self.more = more;
     }
 
-    /// Draws the sky behind what a pass has drawn so far: the colours of the lighting's
-    /// [Sky] with the sun's disc, or the environment when it was set as the sky. After the
-    /// solid things ([Renderer::draw_solid]), so that only the texels they left are
-    /// filled, and before the see-through ones.
+    /// Draws the sky behind everything the pass has drawn so far: the colors of the lighting's
+    /// [Sky] with the sun's disc, or the environment if it was set as the sky. Call it after
+    /// [Renderer::draw_solid], so that only uncovered texels are filled, and before the transparent
+    /// objects.
     pub fn draw_sky(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View) {
         let slot = match self.view_slot_of(gpu, view) {
             Some(slot) => slot,
@@ -2511,13 +2524,14 @@ impl Renderer {
         }
     }
 
-    /// What it did since [Renderer::begin].
+    /// Returns the counters of the renderer's work since [Renderer::begin].
     pub fn stats(&self) -> Stats {
         self.stats
     }
 
-    /// What went wrong while drawing since this was last asked: pipelines the GPU refused.
-    /// What is drawn with them is left out.
+    /// Returns the errors since the last call and clears them. They come from pipelines that the
+    /// GPU rejected, whose draws are left out, and from shaders that [Renderer::prepare] could not
+    /// compile.
     pub fn take_errors(&mut self) -> Vec<String> {
         let mut errors: Vec<String> = Vec::new();
         for error in self.errors.iter() {
@@ -2527,21 +2541,20 @@ impl Renderer {
         errors
     }
 
-    /// Draws everything of `list` that `view` sees into `pass`, whose targets are as
-    /// `target` says: the solid things first, then the see-through ones from the farthest.
-    /// The viewport of the pass is set to the view's.
+    /// Draws everything of `list` that is in `view` into `pass`: the opaque objects first, then the
+    /// transparent ones from far to near. `target` describes the targets of the pass. The call sets
+    /// the viewport of the pass to that of the view.
     pub fn draw(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList) {
         self.draw_some(gpu, pass, target, view, list, true, true, false);
     }
 
-    /// Draws the solid things of `list` only ([Queue::Opaque] and [Queue::Masked]): for a
-    /// game that draws something of its own, such as a sky, between them and the rest.
+    /// Draws only the opaque objects of `list` ([Queue::Opaque] and [Queue::Masked]). Use it to
+    /// draw something else, such as a sky, before the transparent ones.
     pub fn draw_solid(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList) {
         self.draw_some(gpu, pass, target, view, list, true, false, false);
     }
 
-    /// Draws the see-through things of `list` only ([Queue::Transparent] and
-    /// [Queue::Additive]).
+    /// Draws only the transparent objects of `list` ([Queue::Transparent] and [Queue::Additive]).
     pub fn draw_blended(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList) {
         self.draw_some(gpu, pass, target, view, list, false, true, false);
     }
@@ -2977,17 +2990,18 @@ impl Renderer {
         (place, room.is_some() && place >= 0 && self.bindless_places.get(&place).is_some())
     }
 
-    /// How many instances of each indirect draw of the last cull on the GPU
-    /// ([SceneSettings::gpu_culling]) were found in view, in the order they are drawn: one
-    /// for each material and mesh. It waits for the GPU, so it is for tests and tools.
+    /// Returns the number of visible instances for each indirect draw of the last GPU culling
+    /// ([SceneSettings::gpu_culling]), in drawing order. There is one draw per material and mesh.
+    /// The call waits for the GPU, so use it only in tests and tools.
     pub fn gpu_culled_counts(&self, gpu: &Gpu) -> Vec<u32> {
         self.counts_of(gpu, false)
     }
 
-    /// How many instances of each indirect draw of the last cull on the GPU were found in
-    /// view only by its second turn ([SceneSettings::occlusion_culling]): hidden in the
-    /// frame before, and not by what the first turn drew. Zeros where it had no second
-    /// turn. It waits for the GPU, so it is for tests and tools.
+    /// Returns the number of instances of each indirect draw that only the second pass of the last
+    /// GPU culling found visible ([SceneSettings::occlusion_culling]). They were hidden in the
+    /// previous frame and are not hidden by the objects that the first pass drew. All counts are
+    /// zero if there was no second pass. The call waits for the GPU, so use it only in tests and
+    /// tools.
     pub fn gpu_late_counts(&self, gpu: &Gpu) -> Vec<u32> {
         self.counts_of(gpu, true)
     }
@@ -3008,8 +3022,8 @@ impl Renderer {
         counts
     }
 
-    /// Whether views drawn with [SceneSettings::gpu_culling] are culled on the GPU here:
-    /// the High tier, with indirect draws that start at any instance.
+    /// Returns whether [SceneSettings::gpu_culling] works on this device. It requires the High tier
+    /// and indirect draws that can start at any instance.
     pub fn culls_on_gpu(&self) -> bool {
         self.culler.is_some()
     }
@@ -3336,8 +3350,8 @@ fn same_view(a: &View, b: &View) -> bool {
     true
 }
 
-/// `stem` and `index` as one name ("sun shadows 2"), made the first time it is asked for and
-/// kept in `names` from then on.
+/// Returns the name made of `stem` and `index` ("sun shadows 2"). The first call for an index
+/// creates the name and stores it in `names`.
 fn numbered_name(names: &mut Vec<String>, stem: str, index: usize) -> str {
     while names.len() <= index {
         names.push(format("{} {}", stem, names.len()));

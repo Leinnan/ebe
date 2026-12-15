@@ -1,9 +1,9 @@
 // Lua values on the Ebe side: plain values copied out, tables and functions held by a
 // reference in the state's registry.
 
-/// A Lua value. Numbers, booleans and strings are copied out of the state; a table, a
-/// function and anything else are held in it until the last copy of the [Table],
-/// [Function] or [Opaque] is dropped.
+/// A Lua value. Numbers, booleans and strings are copied out of the state. A table, a function or
+/// any other value stays in the state until the last copy of its [Table], [Function] or [Opaque] is
+/// dropped.
 pub enum Value {
     /// Nil.
     Nil,
@@ -39,7 +39,8 @@ impl Value {
         }
     }
 
-    /// What Lua's `type` calls it: `"nil"`, `"number"`, `"table"`, ...
+    /// Returns the name of the value's type: `"nil"`, `"boolean"`, `"number"`, `"string"`,
+    /// `"table"`, `"function"`, `"userdata"` for a handle, or `"other"` for an [Opaque].
     pub fn type_name(&self) -> str {
         match self {
             Value::Nil => "nil",
@@ -171,7 +172,7 @@ impl Ref {
         Ref { lua, id }
     }
 
-    /// Push the value.
+    /// Pushes the value.
     unchecked fn push(&self) {
         ebe_lua_registry_get(self.lua.raw(), self.id);
     }
@@ -198,8 +199,8 @@ impl Drop for Ref {
     }
 }
 
-/// A Lua table. [Table::get] and [Table::set] work as a script's `t[k]` does, metamethods
-/// and all; the `raw_` ones leave metatables out.
+/// A Lua table. [Table::get] and [Table::set] behave like `t[k]` in a script, including
+/// metamethods. The `raw_` methods ignore metatables.
 pub struct Table {
     r: Ref,
 }
@@ -274,7 +275,8 @@ impl Table {
         }
     }
 
-    /// `t[key] = value` without metatables; a nil or NaN key is not stored, as Lua cannot.
+    /// Sets `t[key] = value` without metatables. A nil or NaN key is ignored, because Lua cannot
+    /// store it.
     pub fn raw_set(&self, key: Value, value: Value) {
         if !usable_key(&key) {
             return;
@@ -355,7 +357,7 @@ impl Table {
         out
     }
 
-    /// Every key with its value, in the order `next` gives them, without metatables.
+    /// Returns every key with its value, in the order of Lua's `next`, without metatables.
     pub fn pairs(&self) -> Vec<(Value, Value)> {
         let lua = self.r.lua;
         let l = lua.raw();
@@ -375,7 +377,7 @@ impl Table {
         out
     }
 
-    /// Put `f` in the table under `name`.
+    /// Puts `f` in the table under `name`.
     pub fn set_function(&self, name: str, f: |&mut Call| -> Result<i32, String>) {
         let function = self.r.lua.function(f);
         self.raw_set(Value::str(name), Value::Function(function));
@@ -460,7 +462,7 @@ impl Function {
 }
 
 /// A value Ebe holds without reading it: a coroutine, a light userdata, a userdata that is
-/// not a handle. It can be handed back to Lua as it is.
+/// not a handle. It can be passed back to Lua unchanged.
 pub struct Opaque {
     r: Ref,
 }
@@ -471,7 +473,7 @@ impl Clone for Opaque {
     }
 }
 
-/// What sort of failure an [Error] is.
+/// The kind of failure that an [Error] reports.
 #[copy]
 pub enum ErrorKind {
     /// The code does not compile.
@@ -482,10 +484,10 @@ pub enum ErrorKind {
     Memory,
 }
 
-/// A script that would not compile or that failed: Lua's message, which says where, and for
-/// a failed call a traceback after it.
+/// A script that would not compile or that failed: Lua's message, which includes the location, and
+/// for a failed call a traceback after it.
 pub struct Error {
-    /// What sort of failure it is.
+    /// The kind of failure.
     pub kind: ErrorKind,
     /// Lua's message, with the traceback of a failed call after it.
     pub message: String,
@@ -553,7 +555,7 @@ unchecked fn value_at(lua: Lua, l: *u8, index: i32) -> Value {
     }
 }
 
-/// Push `value`; a table, a function or an opaque value of another state is a mistake.
+/// Pushes `value`. Panics if it is a table, a function or an opaque value of another state.
 unchecked fn push_value(lua: Lua, l: *u8, value: &Value) {
     match value {
         Value::Nil => lua_pushnil(l),

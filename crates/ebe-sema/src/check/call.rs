@@ -23,6 +23,9 @@ impl<'a> Checker<'a> {
             let what = format!("calling unchecked function `{}`", sig.name);
             self.require_unchecked(span, &what);
         }
+        if self.in_const > 0 && !sig.is_const {
+            self.error(span, format!("cannot call non-const function `{}` in a constant context", sig.name));
+        }
         self.reject_destructor(id, span);
         if sig.trait_decl.is_some_and(|t| env.lang_trait(t) == Some(LangTrait::Drop)) {
             self.error(
@@ -196,6 +199,9 @@ impl<'a> Checker<'a> {
         {
             return traits::explain_blocked(self.env, &self.sig.generics, ty, marker, &found, origin);
         }
+        if traits::gave_up() {
+            return traits::gave_up_message(&self.show(ty), &name(tr));
+        }
         let mut out = format!("`{}` does not implement `{}`", self.show(ty), name(tr));
         if failed.ty != *ty || failed.trait_ref != *tr {
             out.push_str(&format!(
@@ -294,13 +300,80 @@ impl<'a> Checker<'a> {
         ))
     }
 
-    pub(super) fn call_expr(&mut self, c: &ast::CallExpr, span: Span) -> ExprId {
+    /// `Email::parse(raw)` and `Email::from_str("...")` for `schema Name = Base where { .. };`.
+    pub(super) fn schema_newtype_call(&mut self, path: &ast::Path, args: &[ast::Expr], span: Span) -> Option<ExprId> {
+        let segments: Vec<String> = path.segments().map(|s| s.text()).collect::<Option<_>>()?;
+        let (last, head) = segments.split_last()?;
+        if (last != "parse" && last != "from_str") || head.is_empty() {
+            return None;
+        }
+        let env = self.env;
+        let adt = self.resolver.resolve_adt_path(head)?;
+        let def = env.adt(adt)?;
+        let base_ty = def.schema_newtype_inner()?.clone();
+        if env.method(adt, last).is_some() {
+            return None;
+        }
+        let is_from_str = last == "from_str";
+        if is_from_str && env.core_type("String").is_none_or(|s| base_ty != Ty::Adt(s, Vec::new())) {
+            return None;
+        }
+        if args.len() != 1 {
+            self.error(span, format!("`{last}` takes 1 argument but {} were supplied", args.len()));
+            return Some(self.err(span));
+        }
+        let expected_arg = if is_from_str { Ty::Str } else { base_ty.clone() };
+        let arg = self.expr_expecting(&args[0], Some(&expected_arg));
+        self.coerce(&expected_arg, arg);
+        let newtype_ty = Ty::Adt(adt, Vec::new());
+        let err_ty = match env.schema_type("ValidationError") {
+            Some(e) => Ty::Adt(e, Vec::new()),
+            None => {
+                self.error(span, "the core library is missing `schema::ValidationError`");
+                Ty::Error
+            }
+        };
+        let ret_ty = match env.core_type("Result") {
+            Some(res) => Ty::Adt(res, vec![newtype_ty.clone(), err_ty]),
+            None => Ty::Error,
+        };
+        let builtin = if is_from_str { Builtin::SchemaFromStr } else { Builtin::SchemaParse };
+        Some(self.alloc(
+            ExprKind::Call { callee: Callee::Builtin(builtin, vec![newtype_ty]), args: vec![arg] },
+            ret_ty,
+            span,
+        ))
+    }
+
+    /// Settle the type arguments of a constructor that are still open by the type that is
+    /// expected of what it makes: `Some(..)` where an `Option<Box<dyn Shape>>` is expected
+    /// is one, so its argument is expected to be a `Box<dyn Shape>`. An argument that was
+    /// written, or settled otherwise, stays; the two are compared where the value is used.
+    pub(super) fn meet_hint(&mut self, adt: DefId, targs: &[Ty], hint: Option<&Ty>) {
+        let Some(Ty::Adt(wanted, wanted_args)) = hint.map(|h| self.shallow(h)) else { return };
+        if wanted != adt || wanted_args.len() != targs.len() {
+            return;
+        }
+        for (targ, wanted) in targs.iter().zip(&wanted_args) {
+            let snapshot = self.infer.snapshot();
+            let fits = self.infer.unify(targ, wanted);
+            self.infer.restore(snapshot);
+            if fits {
+                self.infer.unify(targ, wanted);
+            }
+        }
+    }
+
+    pub(super) fn call_expr(&mut self, c: &ast::CallExpr, span: Span, hint: Option<Ty>) -> ExprId {
         let args: Vec<ast::Expr> = c.args().collect();
         let env = self.env;
         let Some(callee) = c.callee() else { return self.err(span) };
         if let ast::Expr::Path(p) = &callee {
             let Some(path) = p.path() else { return self.err(span) };
             if let Some(found) = self.enum_from_number(&path, &args, span) {
+                return found;
+            }
+            if let Some(found) = self.schema_newtype_call(&path, &args, span) {
                 return found;
             }
             match self.resolve_path(&path) {
@@ -320,6 +393,7 @@ impl<'a> Checker<'a> {
                         return self.err(span);
                     }
                     let targs = self.adt_targs(adt, head);
+                    self.meet_hint(adt, &targs, hint.as_ref());
                     if args.len() != variant.fields.len() {
                         self.error(
                             span,
@@ -333,11 +407,15 @@ impl<'a> Checker<'a> {
                     }
                     let mut fields = Vec::new();
                     for (i, a) in args.iter().enumerate() {
-                        let id = self.expr(a);
-                        if let Some(f) = variant.fields.get(i) {
-                            let expected = f.ty.subst(&targs);
-                            self.coerce(&expected, id);
-                        }
+                        let id = match variant.fields.get(i) {
+                            Some(f) => {
+                                let expected = f.ty.subst(&targs);
+                                let id = self.expr_expecting(a, Some(&expected));
+                                self.coerce(&expected, id);
+                                id
+                            }
+                            None => self.expr(a),
+                        };
                         fields.push(id);
                     }
                     let ty = Ty::Adt(adt, targs.clone());
@@ -360,7 +438,7 @@ impl<'a> Checker<'a> {
                     let f = self.static_place(id, sp(callee.syntax()));
                     return self.call_ptr(f, args, span);
                 }
-                PathRes::Const(_) | PathRes::Adt(..) | PathRes::Lit(..) => {
+                PathRes::Const(..) | PathRes::Adt(..) | PathRes::Lit(..) => {
                     self.error(sp(callee.syntax()), "expected a function");
                     for a in &args {
                         self.expr(a);
@@ -382,8 +460,24 @@ impl<'a> Checker<'a> {
     /// An expression whose type is expected to be `expected`. The expectation is what
     /// gives the parameters of a closure their types before its body is checked.
     pub(super) fn expr_expecting(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> ExprId {
+        // what is expected reaches the parts of a constructor or a literal when one of
+        // them is to become a pointer to a `dyn` value
+        // or a closure, which a named function becomes: `[inc, |x| x * x]`
+        self.hint = expected.map(|t| self.infer.resolve(t)).filter(|t| {
+            t.has_dyn()
+                || match t {
+                    Ty::Array(elem, _) => self.env.closure_sig(elem).is_some(),
+                    Ty::Adt(id, args) if self.resolver.tuple_type(args.len()) == Some(*id) => {
+                        args.iter().any(|a| self.env.closure_sig(a).is_some())
+                    }
+                    _ => false,
+                }
+        });
         match e {
-            ast::Expr::Closure(c) => self.closure_expr(c, sp(c.syntax()), expected),
+            ast::Expr::Closure(c) => {
+                self.hint = None;
+                self.closure_expr(c, sp(c.syntax()), expected)
+            }
             // an `if` or a `match` whose branches are to meet in a pointer to a `dyn` value
             ast::Expr::If(_) | ast::Expr::Match(_) | ast::Expr::Block(_) | ast::Expr::Paren(_) => {
                 let target = expected.map(|t| self.shallow(t)).filter(|t| {
@@ -702,6 +796,17 @@ impl<'a> Checker<'a> {
             return self.simd_call(op, &targs, arg_ids, span);
         }
         let (builtin, targ, ret) = match name {
+            "const_assert" => {
+                if arg_ids.is_empty() || arg_ids.len() > 2 {
+                    self.error(span, "`const_assert` takes 1 or 2 arguments: a `bool` condition and an optional `str` message");
+                    return self.err(span);
+                }
+                self.coerce(&Ty::Bool, arg_ids[0]);
+                if let Some(&msg) = arg_ids.get(1) {
+                    self.coerce(&Ty::Str, msg);
+                }
+                (Builtin::ConstAssert, Ty::Unit, Ty::Unit)
+            }
             "size_of" | "align_of" => {
                 if !arity(self, 0) {
                     return self.err(span);
@@ -765,6 +870,48 @@ impl<'a> Checker<'a> {
                 self.obligations.push(Obligation::Reflect(targs[0].clone(), span));
                 let info = Ty::reference(Ty::Adt(info, Vec::new()), false);
                 (Builtin::TypeInfo, targs[0].clone(), info)
+            }
+            "schema_info" => {
+                if !arity(self, 0) {
+                    return self.err(span);
+                }
+                if targs.len() != 1 {
+                    self.error(span, "`schema_info` needs a type argument, as in `schema_info::<T>()`");
+                    return self.err(span);
+                }
+                let Some(info) = self.env.schema_type("SchemaInfo") else {
+                    self.error(span, "the core library is missing `schema::SchemaInfo`");
+                    return self.err(span);
+                };
+                self.obligations.push(Obligation::Schema(targs[0].clone(), span));
+                let info = Ty::reference(Ty::Adt(info, Vec::new()), false);
+                (Builtin::SchemaInfo, targs[0].clone(), info)
+            }
+            "openapi_json" | "api_info" => {
+                if !arity(self, 0) {
+                    return self.err(span);
+                }
+                if targs.len() != 1 {
+                    self.error(span, format!("`{name}` needs an `api` argument, as in `{name}::<MyApi>()`"));
+                    return self.err(span);
+                }
+                let ok_api = matches!(&targs[0], Ty::Adt(id, a) if a.is_empty() && self.env.api(*id).is_some());
+                if !ok_api && !targs[0].is_error() {
+                    self.error(
+                        span,
+                        format!("`{name}` requires an `api` contract type, found `{}`", self.show(&targs[0])),
+                    );
+                    return self.err(span);
+                }
+                if name == "openapi_json" {
+                    (Builtin::OpenApiJson, targs[0].clone(), Ty::Str)
+                } else {
+                    let Some(info) = self.env.schema_type("ApiInfo") else {
+                        self.error(span, "the core library is missing `schema::ApiInfo`");
+                        return self.err(span);
+                    };
+                    (Builtin::ApiInfo, targs[0].clone(), Ty::reference(Ty::Adt(info, Vec::new()), false))
+                }
             }
             "null" => {
                 if !arity(self, 0) {
@@ -1115,6 +1262,33 @@ impl<'a> Checker<'a> {
             let recv_arg = self.adjust_receiver(recv, kind, name_span);
             return self.call_fn(mid, head, m.generic_args(), Some(recv_arg), args, span);
         }
+        // Built-in `into_inner()` and `as_inner()` on `schema Name = Base where { .. };` newtypes.
+        if let Ty::Adt(adt, targs) = &base
+            && let Some(def) = env.adt(*adt)
+            && let Some(inner_ty) = def.schema_newtype_inner()
+            && matches!(name.as_str(), "into_inner" | "as_inner")
+        {
+            if !args.is_empty() {
+                self.error(span, format!("`{name}` takes no arguments"));
+                for a in &args {
+                    self.expr(a);
+                }
+                return self.err(span);
+            }
+            let inner = inner_ty.subst(targs);
+            if name == "into_inner" {
+                let by_val = self.adjust_receiver(recv, SelfKind::Value, name_span);
+                return self.alloc(ExprKind::Field { base: by_val, index: 0 }, inner, span);
+            } else {
+                let stripped = self.strip_refs(recv);
+                let fld = self.alloc(ExprKind::Field { base: stripped, index: 0 }, inner.clone(), span);
+                return self.alloc(
+                    ExprKind::Ref { expr: fld, mutable: false },
+                    Ty::reference(inner, false),
+                    span,
+                );
+            }
+        }
         // Methods `core` defines on built-in types. A type that can view itself as a `str`
         // borrows the methods of `str`, one that can view itself as a `[T]` (a `Vec`, an
         // array) those of `[T]`, as `as_slice` lends a type indexing; one that can also
@@ -1255,6 +1429,13 @@ impl<'a> Checker<'a> {
             };
             let recv_arg = self.adjust_receiver(recv, kind, name_span);
             return self.call_fn(mid, impl_targs, m.generic_args(), Some(recv_arg), args, span);
+        }
+        if let Some(given) = m.generic_args()
+            && Self::is_builtin_method(&base, &name)
+        {
+            // none of the built-in methods has type parameters
+            let msg = format!("`{name}` takes 0 generic argument(s) but {} were supplied", given.types().count());
+            self.error(name_span, msg);
         }
         self.builtin_method(recv, base, &name, name_span, args, span)
     }

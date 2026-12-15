@@ -1,19 +1,39 @@
-//! Command-line arguments: say what a program takes, and get what it was given, with
-//! `--help`, `--version` and error messages made from that.
+//! Command-line argument parsing, with `--help`, `--version` and error messages generated from
+//! a description of the arguments.
 //!
-//! The arguments themselves are a parameter of `main`, `fn main(args: Vec<String>)`, the
-//! program's name first; this package makes sense of them. There are two ways to describe
-//! what a program takes. A [Command] built from [Arg]s parses `args` into [Matches], which
-//! are asked for each argument by name. Or a struct marked `#[reflect]` describes them, and
-//! [parse] or [parse_or_exit] fills one in: each field is an argument, its `///` comment
-//! its help.
+//! A program receives its arguments as a parameter of `main`, `fn main(args: Vec<String>)`,
+//! with the program's name first. Describe the arguments in one of two ways:
 //!
-//! Flags, counts (`-vvv`), options with values (`-n 5`, `--count=5`), positional arguments,
-//! defaults, environment variables, choices and subcommands are understood, with the
-//! conventions of common tools: `--` ends the options, and a mistake suggests the closest
-//! name. A mistake is an [Error]; [Command::parse_or_exit] and [Error::exit] print it and
-//! end the program with status [USAGE] (2), or 0 for `--help` and `--version`. Help and
-//! mistakes are coloured when [core::term::colors_enabled] allows it.
+//! - Build a [Command] from [Arg]s. [Command::parse] returns [Matches], which look up each
+//!   argument by name.
+//! - Mark a struct `#[reflect]` and call [parse] or [parse_or_exit]. Each field is an
+//!   argument, and its `///` comment is the argument's help.
+//!
+//! ```
+//! use core::cli::{Arg, Command};
+//!
+//! let command = Command::new("seek")
+//!     .arg(Arg::flag("ignore-case").short('i'))
+//!     .arg(Arg::option("max-count").short('m').default("100"))
+//!     .arg(Arg::positional("pattern").required());
+//! // The arguments as `main` receives them, the program's name first.
+//! let args: Vec<String> = "seek -i TODO".split(" ").map(|s| String::from(s)).collect();
+//! let found = command.parse(args.as_slice())?;
+//! found.flag("ignore-case")     // => true
+//! found.value("max-count")      // => Some("100")
+//! found.value("pattern")        // => Some("TODO")
+//! ```
+//!
+//! ## Accepted arguments and errors
+//!
+//! The parser accepts flags, counts (`-vvv`), options with values (`-n 5`, `--count=5`),
+//! positional arguments, defaults, environment variables, choices and subcommands. It follows
+//! the conventions of common tools. `--` ends the options, and an unknown name gets a
+//! suggestion of the closest known one.
+//!
+//! A parse failure is an [Error]. [Command::parse_or_exit] and [Error::exit] print it and end
+//! the program with status [USAGE] (2), or with 0 for `--help` and `--version`. Help and error
+//! messages are in color when [core::term::colors_enabled] returns `true`.
 
 use core::process;
 use core::term;
@@ -46,7 +66,7 @@ enum ArgKind {
 /// ```
 ///
 /// The name is how `Matches` finds the argument, and also its long form, `--name`,
-/// unless `long` says otherwise.
+/// unless `long` sets another.
 pub struct Arg {
     name: String,
     kind: ArgKind,
@@ -115,7 +135,7 @@ impl Arg {
         me
     }
 
-    /// What `--help` says about the argument.
+    /// The text that `--help` shows for the argument.
     pub fn help(self, help: str) -> Arg {
         let mut me = self;
         me.help = String::from(help);
@@ -167,7 +187,7 @@ impl Arg {
         me
     }
 
-    /// Leave the argument out of `--help`.
+    /// Leaves the argument out of `--help`.
     pub fn hide(self) -> Arg {
         let mut me = self;
         me.hidden = true;
@@ -228,8 +248,8 @@ impl Arg {
 /// ```
 ///
 /// `-h`/`--help` prints the help and ends the program with status 0, as `-V`/`--version`
-/// does when there is a version; a mistake prints what went wrong and the usage, and ends
-/// it with status 2.
+/// does when there is a version; an error prints a description and the usage, and ends it with
+/// status 2.
 pub struct Command {
     name: String,
     about: String,
@@ -286,15 +306,21 @@ impl Command {
     }
 
     /// The command with `command` as one of its subcommands, chosen by its name before any
-    /// positional argument; its own arguments come after its name. [Matches::subcommand]
-    /// tells which was given.
+    /// positional argument; its own arguments come after its name. [Matches::subcommand] returns
+    /// the one given.
+    ///
+    /// A command that has both subcommands and positional arguments takes one or the other:
+    /// `seek index` or `seek <PATTERN>`, never both. When a subcommand is given, the
+    /// positional arguments are left out, even the `required` ones. `seek -- index` passes
+    /// `index` as the positional argument.
     pub fn subcommand(self, command: Command) -> Command {
         let mut me = self;
         me.subcommands.push(command);
         me
     }
 
-    /// One of the subcommands must be given.
+    /// Requires one of the subcommands. Such a command cannot have positional arguments,
+    /// because none could ever be given. Parsing panics when it has any.
     pub fn subcommand_required(self) -> Command {
         let mut me = self;
         me.subcommand_required = true;
@@ -306,7 +332,7 @@ impl Command {
         self.name.as_str()
     }
 
-    /// Parse the arguments a program got: `main`'s `args`, the program's name first.
+    /// Parses the arguments a program got: `main`'s `args`, the program's name first.
     pub fn parse(&self, args: [String]) -> Result<Matches, Error> {
         let mut rest: Vec<String> = Vec::new();
         let mut i = 1;
@@ -314,10 +340,26 @@ impl Command {
             rest.push(args[i].clone());
             i += 1;
         }
+        self.check_grammar();
         self.parse_from(self.name.as_str(), rest.as_slice())
     }
 
-    /// `parse`, and on a mistake, `--help` or `--version`, print what should be printed and
+    /// Panics for a command that no command line can satisfy. This is an error in the
+    /// program, so it is found the first time the program runs.
+    fn check_grammar(&self) {
+        if self.subcommand_required {
+            for spec in &self.args {
+                if spec.kind == ArgKind::Positional {
+                    panic("cli: the command `{}` requires a subcommand, so its positional argument `{}` could never be given", self.name, spec.name);
+                }
+            }
+        }
+        for sub in &self.subcommands {
+            sub.check_grammar();
+        }
+    }
+
+    /// `parse`, and on an error, `--help` or `--version`, print what should be printed and
     /// end the program.
     pub fn parse_or_exit(&self, args: [String]) -> Matches {
         match self.parse(args) {
@@ -326,7 +368,8 @@ impl Command {
         }
     }
 
-    /// The usage line: `Usage: seek [OPTIONS] <PATTERN> [PATHS]...`.
+    /// The usage line: `Usage: seek [OPTIONS] <PATTERN> [PATHS]...`. A command with
+    /// both positional arguments and subcommands has a second line for the subcommands.
     pub fn usage(&self) -> String {
         self.usage_for(self.name.as_str())
     }
@@ -371,7 +414,7 @@ impl Command {
         None
     }
 
-    /// Parse `args` (without the program's name) for this command, whose full name in
+    /// Parses `args` (without the program's name) for this command, whose full name in
     /// messages is `path`.
     fn parse_from(&self, path: str, args: [String]) -> Result<Matches, Error> {
         let mut found = Matches { values: Vec::new(), counts: Vec::new(), explicit: Vec::new(), sub: None };
@@ -520,7 +563,9 @@ impl Command {
                         found.values.push((spec.name.clone(), vec_of(value)));
                     }
                     None => {
-                        if spec.required {
+                        // a subcommand stands in for the command's own positional arguments
+                        let stood_in = spec.kind == ArgKind::Positional && found.sub.is_some();
+                        if spec.required && !stood_in {
                             return Err(self.error(path, ErrorKind::MissingArgument, format("the following required argument was not provided:\n  {}", spec.display()).as_str()));
                         }
                     }
@@ -618,36 +663,39 @@ impl Command {
     }
 
     fn usage_for(&self, path: str) -> String {
-        let mut out = format("Usage: {}", path);
+        let mut start = format("Usage: {}", path);
         if self.has_options() {
-            out.push_str(" [OPTIONS]");
+            start.push_str(" [OPTIONS]");
         }
         for spec in &self.args {
             if spec.kind == ArgKind::Option && spec.required && !spec.hidden {
-                out.push_str(format(" {}", spec.display()).as_str());
+                start.push_str(format(" {}", spec.display()).as_str());
             }
         }
+        let mut positional = String::new();
         for spec in &self.args {
             if spec.kind == ArgKind::Positional && !spec.hidden {
                 let name = spec.shown_value_name();
                 if spec.required {
-                    out.push_str(format(" <{}>", name).as_str());
+                    positional.push_str(format(" <{}>", name).as_str());
                 } else {
-                    out.push_str(format(" [{}]", name).as_str());
+                    positional.push_str(format(" [{}]", name).as_str());
                 }
                 if spec.many {
-                    out.push_str("...");
+                    positional.push_str("...");
                 }
             }
         }
-        if !self.subcommands.is_empty() {
-            if self.subcommand_required {
-                out.push_str(" <COMMAND>");
-            } else {
-                out.push_str(" [COMMAND]");
-            }
+        if self.subcommands.is_empty() {
+            return format("{}{}", start, positional);
         }
-        out
+        if positional.is_empty() || self.subcommand_required {
+            let command = if self.subcommand_required { " <COMMAND>" } else { " [COMMAND]" };
+            return format("{}{}", start, command);
+        }
+        // positional arguments or a subcommand, never both: a line for each
+        let second = start.replace("Usage:", "      ");
+        format("{}{}\n{} <COMMAND>", start, positional, second)
     }
 
     fn help_for(&self, path: str) -> String {
@@ -873,7 +921,7 @@ fn edit_distance(a: str, b: str) -> usize {
     row[right.len()]
 }
 
-/// What the arguments of a program said, as `Command::parse` found them.
+/// The parsed arguments of a program, as returned by `Command::parse`.
 pub struct Matches {
     values: Vec<(String, Vec<String>)>,
     counts: Vec<(String, usize)>,
@@ -997,7 +1045,7 @@ impl Matches {
         }
     }
 
-    /// The subcommand that was given, and what its own arguments said.
+    /// The subcommand that was given, and its parsed arguments.
     pub fn subcommand(&self) -> Option<(str, &Matches)> {
         match &self.sub {
             Some((name, inner)) => Some((name.as_str(), inner.as_ref())),
@@ -1035,7 +1083,7 @@ pub enum ErrorKind {
     MissingSubcommand,
 }
 
-/// A mistake in the arguments, or a request for help or the version. `{}` prints it as the
+/// An error in the arguments, or a request for help or the version. `{}` prints it as the
 /// program should show it; `exit()` shows it and ends the program.
 pub struct Error {
     /// What went wrong, or what was asked for.
@@ -1046,13 +1094,13 @@ pub struct Error {
 }
 
 impl Error {
-    /// A mistake of the program's own making, after parsing, shown like the others:
+    /// An error that the program itself creates after parsing, shown like the others:
     /// `cli::Error::new("--from must come before --to")`.
     pub fn new(message: str) -> Error {
         Error { kind: ErrorKind::InvalidValue, message: String::from(message), usage: String::new() }
     }
 
-    /// 0 for `--help` and `--version`, 2 for a mistake.
+    /// 0 for `--help` and `--version`, 2 for an error.
     pub fn exit_code(&self) -> i32 {
         match self.kind {
             ErrorKind::Help => 0,
@@ -1061,8 +1109,8 @@ impl Error {
         }
     }
 
-    /// Print the help or the version to standard output, or the mistake to standard
-    /// error, and end the program with `exit_code()`.
+    /// Prints the help or the version to standard output, or the error to standard error,
+    /// and ends the program with `exit_code()`.
     pub fn exit(&self) -> ! {
         match self.kind {
             ErrorKind::Help => print("{}", self.message),

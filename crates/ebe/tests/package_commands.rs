@@ -314,6 +314,43 @@ fn add_declares_a_path_dependency() {
     assert_eq!(text(&out), "app\n└── lib ../lib\n");
 }
 
+/// `ebe tree` fails when a dependency is missing or the dependencies go in a circle: it
+/// printed the errors and exited with success. A build names a cycle as `ebe tree` does, by
+/// its packages in order, where it gave one directory with `..` in it.
+#[test]
+fn tree_fails_when_it_reports_an_error() {
+    let s = Scratch::new("tree-errors");
+    let package = |name: &str, dependencies: &str| {
+        write(&s.base.join(name).join("ebe.toml"), &format!("[package]\nname = \"{name}\"\n\n[dependencies]\n{dependencies}"));
+        let source = if name == "app" { "src/main.ebe".to_string() } else { format!("src/{name}.ebe") };
+        write(&s.base.join(name).join(source), if name == "app" { "fn main() {}\n" } else { "pub fn here() {}\n" });
+    };
+    package("app", "a = { path = \"../a\" }\ngone = { path = \"../gone\" }\n");
+    package("a", "b = { path = \"../b\" }\n");
+    package("b", "");
+    let out = s.ebe("app", &["tree"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("app\n├── a ../a\n│   └── b ../b\n└── gone ../gone\n"), "{}", text(&out));
+    let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(errors.contains("dependency `gone`: directory `../gone` does not exist"), "{errors}");
+    // one cause, one error: not also that `gone` has no default features
+    assert_eq!(errors.lines().filter(|line| line.starts_with("error in ")).count(), 1, "{errors}");
+    let out = s.ebe("app", &["build"]);
+    let errors = text(&out);
+    assert!(!out.status.success() && errors.contains("ebe.toml:6:1") && !errors.contains("is not a dependency"), "{errors}");
+
+    package("app", "a = { path = \"../a\" }\n");
+    let out = s.ebe("app", &["tree"]);
+    assert_eq!((out.status.code(), text(&out).as_str()), (Some(0), "app\n└── a ../a\n    └── b ../b\n"));
+    package("b", "a = { path = \"../a\" }\n");
+    let out = s.ebe("app", &["tree"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("dependency cycle: a -> b -> a"), "{}", text(&out));
+    let out = s.ebe("app", &["build"]);
+    assert!(!out.status.success() && text(&out).contains("dependency cycle: a -> b -> a"), "{}", text(&out));
+    assert!(!text(&out).contains("cyclic dependency involving"), "{}", text(&out));
+}
+
 #[test]
 fn vendor_dependencies_come_with_the_compiler() {
     let s = Scratch::new("vendor");

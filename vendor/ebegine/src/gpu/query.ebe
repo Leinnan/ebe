@@ -1,10 +1,10 @@
-//! What is asked of the GPU and answered some frames later, without the frame waiting:
-//! the texels of a texture ([Readback]) and how long passes took ([GpuTimer]).
+//! Results that the GPU returns a few frames later, without making the frame wait: the texels of a
+//! texture ([Readback]) and the duration of passes ([GpuTimer]).
 
 use wgpu;
 
-/// The texels of a texture on their way back from the GPU: from
-/// [Gpu::read_texture_later]. Ask [Readback::take] once a frame until it has them.
+/// A pending read of a texture's texels, started by [Gpu::read_texture_later]. Call
+/// [Readback::take] once per frame until it returns the texels.
 ///
 /// ```ebe no_run
 /// # let gpu = Gpu::headless()?;
@@ -32,23 +32,23 @@ pub struct Readback {
 }
 
 impl Readback {
-    /// How many texels wide the image is.
+    /// Returns the width of the image in texels.
     pub fn width(&self) -> u32 {
         self.width
     }
 
-    /// How many texels high the image is.
+    /// Returns the height of the image in texels.
     pub fn height(&self) -> u32 {
         self.height
     }
 
-    /// Whether [Readback::take] has given its answer.
+    /// Returns whether [Readback::take] has already returned the result.
     pub fn is_finished(&self) -> bool {
         self.finished
     }
 
-    /// The texels, rows from the top, once the GPU has them: `None` while it has not, and
-    /// after they were given once.
+    /// Returns the texels, with rows from the top, once the GPU has delivered them. Returns `None`
+    /// before that, and after the result was returned once.
     pub fn take(&mut self, gpu: &Gpu) -> Option<Result<Vec<u8>, Error>> {
         if self.finished {
             return None;
@@ -79,16 +79,16 @@ impl Readback {
     }
 }
 
-/// How long one pass took on the GPU.
+/// The duration of one pass on the GPU.
 pub struct PassTime {
-    /// The name the pass was timed under.
+    /// The name passed to [GpuTimer::time].
     pub name: String,
-    /// The time between its start and its end, in milliseconds.
+    /// The time between the start and the end of the pass, in milliseconds.
     pub ms: f32,
 }
 
-/// Where a pass writes the times of its start and end: from [GpuTimer::time], for
-/// [PassDesc::timing].
+/// The place where a pass writes its start and end times. [GpuTimer::time] returns it, and
+/// [PassDesc::timing] accepts it.
 #[copy]
 pub struct PassTiming {
     set: &wgpu::QuerySet,
@@ -104,11 +104,11 @@ struct TimerSlot {
     names: Vec<String>,
 }
 
-/// Measures how long passes take on the GPU itself, which a clock around the calls that
-/// record them cannot tell. The answer for a frame comes a few frames later:
-/// [GpuTimer::times] is the last one that has come.
+/// Measures how long passes take on the GPU. A CPU clock cannot measure this, because the CPU only
+/// records the passes. The times of a frame arrive a few frames later, and [GpuTimer::times]
+/// returns the most recent ones.
 ///
-/// It needs timestamp queries ([Caps::timestamps]); without them it times nothing and
+/// The timer needs timestamp queries ([Caps::timestamps]). Without them it measures nothing and
 /// [GpuTimer::times] stays empty.
 ///
 /// ```ebe no_run
@@ -145,13 +145,13 @@ pub struct GpuTimer {
 const TIMER_SLOTS: usize = 4;
 
 impl GpuTimer {
-    /// Whether it can time passes: whether the GPU has timestamp queries.
+    /// Returns whether the GPU has timestamp queries, which the timer needs.
     pub fn is_supported(&self) -> bool {
         self.set.is_some()
     }
 
-    /// Starts a frame: takes the answers that have come and forgets the passes of the
-    /// frame before.
+    /// Starts a frame: collects the results that have arrived and clears the passes of the
+    /// previous frame.
     pub fn begin(&mut self, gpu: &Gpu) {
         self.names.clear();
         if self.set.is_none() {
@@ -192,9 +192,9 @@ impl GpuTimer {
         }
     }
 
-    /// Where the pass called `name` writes its times: what goes in [PassDesc::timing].
-    /// `None`, which times nothing, without timestamp queries and past the number of
-    /// passes the timer was made for.
+    /// Returns the timing slot for the pass called `name`, to set as [PassDesc::timing]. Returns
+    /// `None` without timestamp queries, or when the frame already has as many timed passes as the
+    /// timer was created for.
     pub fn time(&mut self, name: str) -> Option<PassTiming> {
         if self.names.len() as u32 >= self.capacity {
             return None;
@@ -208,8 +208,8 @@ impl GpuTimer {
         }
     }
 
-    /// Ends a frame's timing: records on `encoder`, after the frame's last timed pass,
-    /// the copy of the times to where they are read from.
+    /// Ends the timing of a frame by recording a copy of the times on `encoder`. Call it after the
+    /// frame's last timed pass.
     pub fn resolve(&mut self, encoder: &Encoder) {
         let count = self.names.len();
         if count == 0 {
@@ -229,13 +229,14 @@ impl GpuTimer {
         // every slot is still on its way: this frame is not read
     }
 
-    /// The passes of the last frame whose answer has come, in the order they were timed.
+    /// Returns the times of the most recent frame whose results have arrived, in the order the
+    /// passes were timed.
     pub fn times(&self) -> [PassTime] {
         self.times.as_slice()
     }
 
-    /// How long the pass called `name` took, in milliseconds, in the last frame whose
-    /// answer has come.
+    /// Returns the duration in milliseconds of the pass called `name`, in the most recent frame
+    /// whose results have arrived.
     pub fn ms(&self, name: str) -> Option<f32> {
         for time in self.times.iter() {
             if time.name.as_str() == name {
@@ -245,7 +246,7 @@ impl GpuTimer {
         None
     }
 
-    /// The time of all its passes together, in milliseconds.
+    /// Returns the total duration of that frame's timed passes in milliseconds.
     pub fn total_ms(&self) -> f32 {
         let mut sum = 0.0;
         for time in self.times.iter() {
@@ -265,10 +266,10 @@ fn ticks(bytes: [u8], at: usize) -> u64 {
 }
 
 impl Gpu {
-    /// Starts reading one image of one level of a [TextureDesc::readable] texture as it is
-    /// after what has been submitted so far, without waiting for the GPU: the [Readback]
-    /// has the texels some frames later. For screenshots and for what a game reads from
-    /// its own targets while it runs.
+    /// Starts reading one layer of one mip level of a [TextureDesc::readable] texture, without
+    /// waiting for the GPU. The returned [Readback] has the texels some frames later. They include
+    /// all work submitted before this call. Use it for screenshots and for a game that reads its
+    /// own render targets while it runs.
     pub fn read_texture_later(&self, texture: &Texture, layer: u32, mip: u32) -> Readback {
         let (width, height) = (level_size(texture.width, mip), level_size(texture.height, mip));
         let row = width * texture.format.bytes_per_texel();
@@ -284,8 +285,8 @@ impl Gpu {
         Readback { buffer, request: Some(request), width, height, row, padded, finished: false }
     }
 
-    /// A timer of up to `passes` passes a frame. Without timestamp queries
-    /// ([Caps::timestamps]) it is one that times nothing.
+    /// Creates a timer for up to `passes` passes per frame. Without timestamp queries
+    /// ([Caps::timestamps]) the timer measures nothing.
     pub fn timer(&self, passes: u32) -> GpuTimer {
         let capacity = passes.max(1);
         let mut timer = GpuTimer { set: None, resolved: None, slots: Vec::new(), names: Vec::new(), capacity, period: 1.0, times: Vec::new() };

@@ -1,23 +1,21 @@
-//! Materials drawn bindless, on the Ultra tier ([Renderer::set_bindless]): the values and
-//! textures of every material of the built-in kinds `pbr` and `unlit` are kept in one
-//! table that is bound once, and a draw finds its material there by a number its instances
-//! carry. Materials of one pipeline are then drawn without a bind between them, which is
-//! what lets one call draw many of them.
+//! Bindless materials, on the Ultra tier ([Renderer::set_bindless]). One table, bound once, holds
+//! the parameters and textures of every material of the built-in kinds `pbr` and `unlit`. Each
+//! instance carries the index of its material in the table. Materials that share a pipeline need no
+//! bind group change between draws, so one indirect draw call can cover many of them.
 //!
-//! A material has a room of 256 bytes in the table: the places of its textures and of
-//! their samplers (8 of each), then its values, at most 192 bytes. Textures and samplers
-//! are kept once however many materials read them, at most [BINDLESS_TEXTURES] and
-//! [BINDLESS_SAMPLERS]. What does not fit, or has baked light or streamed textures, is
-//! drawn with its own group as before.
+//! Each material takes 256 bytes of the table: the indices of its textures and samplers (8 of
+//! each), then its parameters (at most 192 bytes). Textures and samplers that several materials
+//! share are stored once, up to [BINDLESS_TEXTURES] and [BINDLESS_SAMPLERS]. A material that does
+//! not fit, or that has baked light or streamed textures, is drawn with a separate bind group.
 
 use ebegine::gpu;
 use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferDesc, Gpu, LayoutEntry, Sampler, TextureView};
 
-/// How many textures the table holds: the size of `material_textures` in the shader.
+/// The maximum number of textures in the table: the size of `material_textures` in the shader.
 pub const BINDLESS_TEXTURES: u32 = 1024;
-/// How many samplers the table holds: the size of `material_samplers`.
+/// The maximum number of samplers in the table: the size of `material_samplers` in the shader.
 pub const BINDLESS_SAMPLERS: u32 = 16;
-/// How many materials the table holds.
+/// The maximum number of materials in the table.
 pub const BINDLESS_MATERIALS: u32 = 4096;
 // the bytes of a material's room, and where its values start in it
 const ROOM: u64 = 256;
@@ -51,7 +49,8 @@ struct Bindless {
     copies: Vec<u32>,
 }
 
-/// Whether `gpu` can draw materials bindless: binding arrays as large as the table's.
+/// Returns whether `gpu` supports bindless materials: binding arrays at least as large as the table
+/// needs.
 pub fn can_draw_bindless(gpu: &Gpu) -> bool {
     let caps = gpu.caps();
     caps.binding_arrays && caps.max_binding_array >= BINDLESS_TEXTURES && caps.max_sampler_array >= BINDLESS_SAMPLERS

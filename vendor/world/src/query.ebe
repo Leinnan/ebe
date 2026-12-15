@@ -4,11 +4,11 @@
 /// The most component terms a query may have, counting those inside nested tuples.
 const MAX_TERMS: usize = 16;
 
-/// What a query slot holds for an optional term whose component the entity lacks.
+/// The slot value of an optional term whose component the entity does not have.
 const NO_SLOT: usize = usize::MAX;
 
-/// The change ticks that every [Mut] of one term (or one [World::edit_component]) shares:
-/// the tick a write is marked with, the tick changes are compared with, and whether
+/// The change ticks shared by every [Mut] of one term or one [World::edit_component] call. They are
+/// the tick that marks a write and the tick that changes are compared with. `wrote` records whether
 /// anything was marked, so that the table's upper bound is raised once afterwards.
 #[copy]
 struct Ticks {
@@ -61,7 +61,7 @@ impl<T> Mut<T> {
         unchecked { &mut *self.value }
     }
 
-    /// Mark the component changed without writing to it.
+    /// Marks the component changed without writing to it.
     #[inline]
     pub fn set_changed(&mut self) {
         unchecked {
@@ -99,7 +99,7 @@ impl<T> Fmt for Mut<T> {
 }
 
 /// Shared access to a component together with its change ticks: the query term `Ref<T>`
-/// yields `&Ref<T>`, which reads as the component and says whether it was added or changed
+/// yields `&Ref<T>`, which reads as the component and reports whether it was added or changed
 /// since the running system last ran.
 pub struct Ref<T> {
     value: *T,
@@ -167,7 +167,7 @@ impl<T> AsSlice for MutSlice<T> {
 impl<T> AsMutSlice for MutSlice<T> {
     type Item = T;
 
-    /// The components, to change; every one of them counts as changed.
+    /// Returns the components as a mutable slice and marks all of them as changed.
     fn as_mut_slice(&mut self) -> [mut T] {
         self.set_changed();
         unchecked { slice_from_raw_mut(self.values, self.len) }
@@ -196,7 +196,7 @@ impl<T> MutSlice<T> {
         unchecked { &*self.values.add(i) }
     }
 
-    /// Component `i`, to change; it counts as changed.
+    /// Returns a mutable reference to component `i` and marks it as changed.
     pub fn get_mut(&mut self, i: usize) -> &mut T {
         assert(i < self.len);
         unchecked {
@@ -225,7 +225,7 @@ impl<T> MutSlice<T> {
         }
     }
 
-    /// Mark every component changed without writing to them.
+    /// Marks every component changed without writing to them.
     pub fn set_changed(&mut self) {
         unchecked {
             let ticks = &mut *self.ticks;
@@ -250,7 +250,7 @@ pub struct Write<T> {}
 /// one of its components.
 pub struct Opt<Q> {}
 
-/// Ask whether an entity has a `T` in a [Query], without accessing it: the term yields
+/// Tests whether an entity has a `T` in a [Query], without accessing it: the term yields
 /// `bool`, and the query visits entities with or without the component.
 pub struct Has<T> {}
 
@@ -319,7 +319,7 @@ const BORROWS_NOT: u8 = 0;
 const BORROWS_READ: u8 = 1;
 const BORROWS_WRITE: u8 = 2;
 
-/// What a query fetches each row from: the tables of its terms and the ticks of each term.
+/// The data a query reads each row from: the tables of its terms and the change ticks of each term.
 struct Fetch {
     tables: [TableView; MAX_TERMS],
     ticks: [Ticks; MAX_TERMS],
@@ -349,7 +349,7 @@ trait QueryData {
     type Row;
     type Slice;
     fn describe(out: &mut Terms);
-    /// How many terms this stands for.
+    /// How many terms this represents.
     fn width() -> usize;
     fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> Row;
     fn item(row: &mut Row) -> Item;
@@ -915,7 +915,8 @@ fn find_slot<D>(table: &TableView, entity: Entity, row: usize) -> u32 {
     if slot != ABSENT && unchecked { table.rows.add(slot as usize).read() } == entity { slot } else { ABSENT }
 }
 
-/// How many filters a [Query] and a [Plan] keep without allocating; more go to a `Vec`.
+/// The number of filters that a [Query] and a [Plan] store without allocating. Further filters go
+/// to a `Vec`.
 const INLINE_FILTERS: usize = 8;
 
 // How the slot of a term is found for each row.
@@ -955,8 +956,8 @@ struct Plan {
 }
 
 impl Plan {
-    /// A plan of nothing, which [Query::plan] fills in place: a plan is too large to be
-    /// given back by value on every run.
+    /// A plan of nothing, which [Query::plan] fills in place: a plan is too large to be returned by
+    /// value on every run.
     #[inline]
     fn empty() -> Plan {
         Plan {
@@ -1151,7 +1152,7 @@ impl QueryWorld {
         self.access()
     }
 
-    /// Read `entity`'s `T` during `visit`; `None` when it has none. Return an owned value
+    /// Reads `entity`'s `T` during `visit`; `None` when it has none. Return an owned value
     /// to keep it afterwards.
     pub fn with_component<T, R>(&self, entity: Entity, visit: |&T| -> R) -> Option<R> {
         self.access().with_component::<T, R>(entity, visit)
@@ -1162,20 +1163,20 @@ impl QueryWorld {
         self.access().component::<T>(entity)
     }
 
-    /// Edit `entity`'s `T` during `visit`; `None` when it has none. The edit handle can only
+    /// Edits `entity`'s `T` during `visit`; `None` when it has none. The edit handle can only
     /// be used inside the callback.
     pub fn edit_component<T, R>(&mut self, entity: Entity, visit: |&mut Mut<T>| -> R) -> Option<R> {
         self.access_mut().edit_component::<T, R>(entity, visit)
     }
 
-    /// Read `entity`'s registered component `id` by description during `visit`. Returns
+    /// Reads `entity`'s registered component `id` by description during `visit`. Returns
     /// whether it exists.
     pub fn with_reflected(&self, entity: Entity, id: u64, visit: |core::reflect::Ref| -> ()) -> bool {
         self.access().with_reflected(entity, id, visit)
     }
 
-    /// Edit `entity`'s registered component `id` by description; the callback returns
-    /// whether it changed it. Returns whether the component exists.
+    /// Edits the registered component `id` of `entity` through its type description. The callback
+    /// returns whether it changed the component. Returns whether the component exists.
     pub fn edit_reflected(&mut self, entity: Entity, id: u64, visit: |core::reflect::Mut| -> bool) -> bool {
         self.access_mut().edit_reflected(entity, id, visit)
     }
@@ -1205,61 +1206,61 @@ impl QueryWorld {
         self.access_mut().resource_mut::<T>()
     }
 
-    /// Visit every entity `query` matches, inside this visit: [Query::for_each].
+    /// Visits every entity `query` matches, inside this visit: [Query::for_each].
     pub fn for_each<D: QueryData>(&mut self, query: &Query<D>, visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
         query.for_each(self.access_mut(), visit);
     }
 
-    /// Visit the entities `query` matches until the callback returns `Some`, and give that
+    /// Visits the entities `query` matches until the callback returns `Some`, and gives that
     /// back: [Query::find_map].
     pub fn find_map<D: QueryData, R>(&mut self, query: &Query<D>, visit: |&mut QueryWorld, Entity, D::Item| -> Option<R>) -> Option<R> {
         query.find_map::<R>(self.access_mut(), visit)
     }
 
-    /// Visit `entity` when `query` matches it, and give back what the callback returns:
+    /// Visits `entity` when `query` matches it, and returns what the callback returns:
     /// [Query::get].
     pub fn get<D: QueryData, R>(&mut self, query: &Query<D>, entity: Entity, visit: |&mut QueryWorld, D::Item| -> R) -> Option<R> {
         query.get::<R>(self.access_mut(), entity, visit)
     }
 
-    /// Reserve an entity now and make it alive at the next [World::apply_deferred]; give it
-    /// components with [QueryWorld::defer_insert].
+    /// Reserves an entity now and spawns it at the next [World::apply_deferred]. Add components to
+    /// it with [QueryWorld::defer_insert].
     pub fn spawn(&mut self) -> Entity {
         self.access_mut().spawn_deferred()
     }
 
-    /// Run `change` at the next [World::apply_deferred], when no query is going.
+    /// Runs `change` at the next [World::apply_deferred], when no query is going.
     pub fn defer_change(&mut self, change: |&mut World| -> ()) {
         self.access_mut().defer_change(change);
     }
 
-    /// Give `entity` a `T` at the next [World::apply_deferred], if it is alive then.
+    /// Gives `entity` a `T` at the next [World::apply_deferred], if it is alive then.
     pub fn defer_insert<T>(&mut self, entity: Entity, value: T) {
         self.access_mut().defer_insert(entity, value);
     }
 
-    /// Take `entity`'s `T` away at the next [World::apply_deferred].
+    /// Takes `entity`'s `T` away at the next [World::apply_deferred].
     pub fn defer_remove<T>(&mut self, entity: Entity) {
         self.access_mut().defer_remove::<T>(entity);
     }
 
-    /// Despawn `entity` at the next [World::apply_deferred].
+    /// Despawns `entity` at the next [World::apply_deferred].
     pub fn defer_despawn(&mut self, entity: Entity) {
         self.access_mut().defer_despawn(entity);
     }
 
-    /// Trigger `event` at the next [World::apply_deferred].
+    /// Triggers `event` at the next [World::apply_deferred].
     pub fn defer_trigger<E>(&mut self, event: E) {
         self.access_mut().defer_trigger(event);
     }
 
-    /// Trigger `event` on `entity` at the next [World::apply_deferred], if it is still
+    /// Triggers `event` on `entity` at the next [World::apply_deferred], if it is still
     /// alive then.
     pub fn defer_trigger_on<E>(&mut self, entity: Entity, event: E) {
         self.access_mut().defer_trigger_on(entity, event);
     }
 
-    /// Send a message of type `T`, as [World::send] does.
+    /// Sends a message of type `T`, as [World::send] does.
     pub fn send<T>(&mut self, message: T) {
         self.access_mut().send(message);
     }
@@ -1315,9 +1316,9 @@ impl<D: QueryData> Query<D> {
         self.filter_count += 1;
     }
 
-    /// Whether a `changed` or `added` filter rules every row out, because nothing of its
-    /// component was added or changed since the running system last ran: a test made
-    /// before a plan is, so that a scan that finds nothing costs no more than this.
+    /// Returns whether a `changed` or `added` filter excludes every row, because no component of
+    /// its type was added or changed since the running system last ran. This test runs before the
+    /// query is planned, so a query that finds nothing costs no more than the test.
     #[inline]
     fn unchanged(&self, world: &World) -> bool {
         if !self.changes {
@@ -1385,21 +1386,21 @@ impl<D: QueryData> Query<D> {
         self
     }
 
-    /// Visit [Disabled] entities too.
+    /// Visits [Disabled] entities too.
     pub fn with_disabled(mut self) -> Query<D> {
         self.include_disabled = true;
         self
     }
 
-    /// Only entities for which `test` says yes.
+    /// Only entities for which `test` returns `true`.
     pub fn matching(mut self, test: |Entity| -> bool) -> Query<D> {
         self.keep.push(test);
         self
     }
 
-    /// Find the tables and choose what drives the rows, in `plan` (from [Plan::empty]);
-    /// false when nothing can match. A point plan (`point`) looks every term up, for
-    /// entities given one at a time.
+    /// Finds the tables and chooses the one that drives the iteration, and stores both in `plan`
+    /// (from [Plan::empty]). Returns `false` when nothing can match. A point plan (`point`) looks
+    /// up every term, for queries on single entities.
     fn plan(&self, world: &World, point: bool, plan: &mut Plan) -> bool {
         plan.since = world.last_run;
         let mut described = Terms::empty();
@@ -1561,7 +1562,7 @@ impl<D: QueryData> Query<D> {
         true
     }
 
-    /// Take the ticks and the access of a plan, before its rows are visited.
+    /// Takes the ticks and the access of a plan, before its rows are visited.
     fn begin(&self, world: &mut World, plan: &mut Plan) {
         let tick = if plan.writes { world.write_tick() } else { world.tick };
         let ticks = Ticks { tick, last_run: plan.since, wrote: false };
@@ -1575,7 +1576,7 @@ impl<D: QueryData> Query<D> {
         }
     }
 
-    /// Give back what [Query::begin] took, and raise the change bounds of tables written.
+    /// Gives back what [Query::begin] took, and raises the change bounds of tables written.
     fn end(&self, plan: &Plan) {
         for i in 0..plan.terms {
             let table = plan.fetch.tables[i];
@@ -1594,13 +1595,13 @@ impl<D: QueryData> Query<D> {
         }
     }
 
-    /// Visit every matching entity. Use the supplied world to read disjoint components or
-    /// queue structural changes for later. The row can only be used during this call.
+    /// Visits every matching entity. Use the supplied world to read disjoint components or queue
+    /// structural changes for later. The row can only be used during this call.
     ///
-    /// The row matching is written out in this method, and in [Query::find_map] and
-    /// [Query::count], rather than called: where the code generator does not inline the
-    /// call (instances of generic functions are compiled apart), a call per row costs more
-    /// than the matching itself. Keep the three copies alike.
+    /// The row matching is copied into this method, [Query::find_map] and [Query::count] instead of
+    /// being a shared function. The code generator does not always inline the call, because
+    /// instances of generic functions are compiled separately, and one call per row costs more than
+    /// the matching. Keep the three copies identical.
     pub fn for_each(&self, world: &mut World, visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
         if self.unchanged(world) {
             return;
@@ -1713,7 +1714,7 @@ impl<D: QueryData> Query<D> {
         }
     }
 
-    /// Stop at the first callback that returns `Some`. Return owned values only.
+    /// Stops at the first callback that returns `Some`. Return owned values only.
     pub fn find_map<R>(&self, world: &mut World, visit: |&mut QueryWorld, Entity, D::Item| -> Option<R>) -> Option<R> {
         if self.unchanged(world) {
             return None;
@@ -1813,7 +1814,7 @@ impl<D: QueryData> Query<D> {
         None
     }
 
-    /// Visit matching entities as slices: runs of consecutive rows, each with the entities
+    /// Visits matching entities as slices: runs of consecutive rows, each with the entities
     /// and, for each term, its components side by side. A [Write] term gives a [MutSlice].
     /// Without filters a run is the whole table. The query needs one required component,
     /// or required components that a [World::group] owns; [Opt] and [Has] terms cannot be
@@ -1857,7 +1858,7 @@ impl<D: QueryData> Query<D> {
         let _ = slots;
     }
 
-    /// Visit `entity` when it matches, and give back what the callback returns.
+    /// Visits `entity` when it matches, and returns what the callback returns.
     pub fn get<R>(&self, world: &mut World, entity: Entity, visit: |&mut QueryWorld, D::Item| -> R) -> Option<R> {
         if !world.is_alive(entity) {
             return None;
@@ -1895,7 +1896,7 @@ impl<D: QueryData> Query<D> {
         self.plan(world, true, &mut plan) && plan.lookup::<D>(entity, slots.as_mut_slice())
     }
 
-    /// Visit the entities of `entities` that match, in that order.
+    /// Visits the entities of `entities` that match, in that order.
     pub fn for_each_of(&self, world: &mut World, entities: [Entity], visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
         if self.unchanged(world) {
             return;
@@ -1918,7 +1919,7 @@ impl<D: QueryData> Query<D> {
         }
     }
 
-    /// Visit the only matching entity; `None`, without a visit, when there are none or
+    /// Visits the only matching entity; `None`, without a visit, when there are none or
     /// several.
     pub fn single<R>(&self, world: &mut World, visit: |&mut QueryWorld, Entity, D::Item| -> R) -> Option<R> {
         let found = self.matching_entities(world, 2);
@@ -1956,7 +1957,7 @@ impl<D: QueryData> Query<D> {
         found
     }
 
-    /// Count matching entities without visiting their components.
+    /// Counts matching entities without visiting their components.
     pub fn count(&self, world: &World) -> usize {
         if self.unchanged(world) {
             return 0;
@@ -2053,8 +2054,8 @@ impl<D: QueryData> Query<D> {
         count
     }
 
-    /// Visit matching entities in the order of the keys `key` gives them, smallest first;
-    /// entities with equal keys in the order a visit takes them.
+    /// Visits matching entities in ascending order of the key that `key` returns for each one.
+    /// Entities with equal keys keep the query's usual order.
     pub fn for_each_sorted_by_key<K>(&self, world: &mut World, key: |&mut QueryWorld, Entity, D::Item| -> K, visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
         let mut keyed: Vec<(K, Entity)> = Vec::new();
         let collect = &mut keyed;

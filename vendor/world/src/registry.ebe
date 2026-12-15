@@ -115,7 +115,7 @@ fn mark_resource<T>(world: &mut World) {
 }
 
 impl World {
-    /// Let the world reach the components of type `T` by description: for an inspector
+    /// Lets the world reach the components of type `T` by description: for an inspector
     /// ([World::with_reflected]), for saves ([World::save]), and for whatever else works from a
     /// type's number or name. `T` must be `#[reflect]`. Registering a type twice does
     /// nothing. [ChildOf], [Children] and [Name] are registered from the start.
@@ -137,7 +137,7 @@ impl World {
         self.registry.components.push(registration);
     }
 
-    /// Let the world reach the resource of type `T` by description. `T` must be
+    /// Lets the world reach the resource of type `T` by description. `T` must be
     /// `#[reflect]`.
     pub fn register_resource<T>(&mut self) {
         let info = type_info::<T>();
@@ -210,9 +210,11 @@ impl World {
         }
     }
 
-    /// The change tick `entity`'s component numbered `id` was last changed at (or added
-    /// at, if it has not changed since), registered or not; `None` when it has none. What
-    /// sends changes elsewhere compares it with the tick it last sent at.
+    /// Returns the change tick of the last write to component `id` of `entity`, or the tick it was
+    /// added at if it has not changed since. Returns `None` when the entity does not have the
+    /// component. The type does not have to be registered.
+    ///
+    /// Code that sends changes over a network compares this tick with the tick of its last send.
     pub fn changed_tick(&self, entity: Entity, id: u64) -> Option<u64> {
         match self.column_of(id) {
             Some(column) => match self.columns[column as usize].ticks_of(entity) {
@@ -234,7 +236,7 @@ impl World {
         }
     }
 
-    /// Read a registered component by description during `visit`. Returns whether it exists.
+    /// Reads a registered component by description during `visit`. Returns whether it exists.
     pub fn with_reflected(&self, entity: Entity, id: u64, visit: |reflect::Ref| -> ()) -> bool {
         if let Some(registration) = self.registration(id) {
             (registration.visit)(self, entity, &visit)
@@ -243,7 +245,7 @@ impl World {
         }
     }
 
-    /// Edit a registered component by description. The callback returns whether it changed.
+    /// Edits a registered component by description. The callback returns whether it changed.
     /// Returns whether the component exists. Hierarchy components are read-only here.
     pub fn edit_reflected(&mut self, entity: Entity, id: u64, visit: |reflect::Mut| -> bool) -> bool {
         self.check_relation_id(id);
@@ -255,7 +257,7 @@ impl World {
         }
     }
 
-    /// Mark the component numbered `id` of `entity` changed, as writing through a [Mut]
+    /// Marks the component numbered `id` of `entity` changed, as writing through a [Mut]
     /// does.
     pub fn mark_changed(&mut self, entity: Entity, id: u64) {
         if let Some(r) = self.registration(id) {
@@ -264,8 +266,8 @@ impl World {
         }
     }
 
-    /// Give `entity` the component in `value`, whose type must be registered. The value
-    /// comes back when it is not.
+    /// Adds the component in `value` to `entity`. When the type of `value` is not registered,
+    /// nothing is added and the value is returned.
     pub fn insert_reflected(&mut self, entity: Entity, value: Value) -> Result<(), Value> {
         self.check_relation_id(value.info().id);
         self.check_structural();
@@ -276,8 +278,8 @@ impl World {
         insert(self, entity, value)
     }
 
-    /// Take the component numbered `id` from `entity`; false when the type is not
-    /// registered or the entity has none.
+    /// Removes component `id` from `entity`. Returns `false` when the type is not registered or the
+    /// entity does not have the component.
     pub fn remove_reflected(&mut self, entity: Entity, id: u64) -> bool {
         self.check_relation_id(id);
         self.check_structural();
@@ -296,7 +298,7 @@ impl World {
         (registration.get_mut)(self)
     }
 
-    /// Mark the resource numbered `id` changed.
+    /// Marks the resource numbered `id` changed.
     pub fn mark_resource_changed(&mut self, id: u64) {
         if let Some(at) = self.registry.resources_by_id.get(&id) {
             let registration = unchecked { &*(&self.registry.resources[*at] as *ResourceRegistration) };
@@ -304,7 +306,7 @@ impl World {
         }
     }
 
-    /// Write `entities` and their registered components as MessagePack: an array with an
+    /// Writes `entities` and their registered components as MessagePack: an array with an
     /// entry for each entity, its [Entity::to_bits] and a map from each component's type
     /// path to the component. Components are written as `rmp_serde` writes them, structs
     /// as arrays of their fields, or as maps from their fields' names when `named` (larger,
@@ -339,13 +341,15 @@ impl World {
         Ok(out)
     }
 
-    /// Spawn the entities [World::save] wrote, with their components, and give back the new
-    /// entities in the order they were saved. Each saved entity becomes a new one, and
-    /// every [Entity] inside the components that names a saved entity is changed to name
-    /// the new one ([map_entities]); one that names an entity that was not saved becomes
-    /// [Entity::placeholder], and a [ChildOf] whose parent was not saved is left out.
-    /// Components of types that are not registered are skipped. On an error the entities
-    /// spawned so far are despawned.
+    /// Spawns the entities that [World::save] wrote, with their components, and returns the new
+    /// entities in the order they were saved.
+    ///
+    /// Each [Entity] inside the components that refers to a saved entity is changed to refer to the
+    /// new one ([map_entities]). A reference to an entity that was not saved becomes
+    /// [Entity::placeholder], and a [ChildOf] whose parent was not saved is left out. Components of
+    /// types that are not registered are skipped.
+    ///
+    /// Fails when `bytes` is not a valid save. The entities spawned so far are then despawned.
     pub fn load(&mut self, bytes: [u8]) -> Result<Vec<Entity>, msgpack::Error> {
         self.check_structural();
         let mut spawned: Vec<Entity> = Vec::new();
@@ -497,10 +501,12 @@ fn bad<T>(message: str) -> Result<T, msgpack::Error> {
     Err(msgpack::Error { message: String::from(message) })
 }
 
-/// Change every [Entity] inside `value` to `map(entity)`: in its fields, the variant an
-/// enum holds, an `Option`, and the elements of lists, arrays and the values of maps. What
-/// references and pointers point at is left alone. Loading a save and receiving entities
-/// over the network need this, since an entity's number is good only in its own world.
+/// Replaces every [Entity] inside `value` with `map(entity)`. It covers fields, the active variant
+/// of an enum, an `Option`, the elements of lists and arrays, and the values of maps. Data behind
+/// references and pointers is not changed.
+///
+/// An entity's ID is valid only in its own world. Entities that are loaded from a save or received
+/// over the network must therefore be mapped.
 pub fn map_entities(value: reflect::Mut, map: &|Entity| -> Entity) {
     let info = value.info();
     if info.is(type_info::<Entity>()) {

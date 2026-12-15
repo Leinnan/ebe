@@ -298,3 +298,43 @@ fn main() -> Result<(), io::Error> {
     assert_eq!(out.stdout, "no notes yet\na note\nmissing.txt: not found\nfirst\n\nlast\n");
 }
 
+
+/// The `ebe` blocks of a Markdown file that are whole programs: those with a `fn main`.
+fn programs_in(markdown: &str) -> Vec<(usize, String)> {
+    let mut programs = Vec::new();
+    let mut block: Option<(usize, String)> = None;
+    for (index, line) in markdown.lines().enumerate() {
+        match &mut block {
+            None if line.trim_end() == "```ebe" => block = Some((index + 1, String::new())),
+            None => {}
+            Some(_) if line.trim_end() == "```" => {
+                let (at, text) = block.take().unwrap();
+                if text.contains("fn main(") {
+                    programs.push((at, text));
+                }
+            }
+            Some((_, text)) => {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    programs
+}
+
+/// The programs a visitor copies first build as they are printed: the one in `README.md`
+/// and those of the error-handling page. They are built, not run: they write files.
+#[test]
+fn the_programs_printed_in_the_readme_build() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (file, at_least) in [("README.md", 1), ("docs/language/errors.md", 1)] {
+        let markdown = std::fs::read_to_string(root.join(file)).unwrap();
+        let programs = programs_in(&markdown);
+        assert!(programs.len() >= at_least, "{file}: found {} programs", programs.len());
+        for (line, program) in programs {
+            let ws = Workspace::single(&program);
+            let result = ws.engine().build();
+            assert!(result.output.is_some(), "{file}:{line}:\n{}", common::render(&ws.root, &result));
+        }
+    }
+}

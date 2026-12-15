@@ -67,10 +67,12 @@ pub enum Stage {
     Instances,
     /// Marker that a linked output is current.
     Links,
+    /// Parsed and lowered external OpenAPI specifications.
+    OpenApi,
 }
 
 impl Stage {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub const ALL: [Stage; Self::COUNT] = [
         Stage::Syntax,
@@ -80,6 +82,7 @@ impl Stage {
         Stage::Objects,
         Stage::Instances,
         Stage::Links,
+        Stage::OpenApi,
     ];
 
     pub const fn index(self) -> usize {
@@ -96,6 +99,7 @@ impl Stage {
             Stage::Objects => "objects",
             Stage::Instances => "instances",
             Stage::Links => "links",
+            Stage::OpenApi => "openapi",
         }
     }
 
@@ -103,7 +107,10 @@ impl Stage {
     /// the project is, so that the machine-wide cache can hold it for every project: not a
     /// package's scope (which names the project's packages) nor a link (its outputs).
     pub fn shareable(self) -> bool {
-        matches!(self, Stage::Syntax | Stage::Items | Stage::Checked | Stage::Objects | Stage::Instances)
+        matches!(
+            self,
+            Stage::Syntax | Stage::Items | Stage::Checked | Stage::Objects | Stage::Instances | Stage::OpenApi
+        )
     }
 
     fn table(self) -> TableDefinition<'static, &'static str, &'static [u8]> {
@@ -115,6 +122,7 @@ impl Stage {
             Stage::Objects => "objects",
             Stage::Instances => "instances",
             Stage::Links => "links",
+            Stage::OpenApi => "openapi",
         })
     }
 }
@@ -123,7 +131,7 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
 
 /// Bump when the on-disk format of any table changes.
-const SCHEMA_VERSION: u32 = 30;
+const SCHEMA_VERSION: u32 = 31;
 
 /// Identity and change timestamps from a single metadata read. On Windows `device` and
 /// `inode` are zero and `changed` is the creation time.

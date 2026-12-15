@@ -1,7 +1,7 @@
 //! Blocking client side: connect to the workspace daemon, starting it when necessary.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use ebe_engine::Snapshot;
 
 use crate::configuration::{Configuration, compiler_build, lifecycle_lock, named_lock};
 use crate::proto::{Channel, Hello, HelloReply, ProgressFrame, Request, Response};
-use crate::server::{WorkspaceLock, detach_generated, remove_detached, try_lock_workspace};
+use crate::server::{DaemonInfo, WorkspaceLock, detach_generated, read_daemon_info, remove_detached, try_lock_workspace};
 use crate::transport::{self, StdStream};
 
 fn read_line(stream: &mut StdStream) -> std::io::Result<String> {
@@ -25,7 +25,7 @@ fn read_line(stream: &mut StdStream) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&line).to_string())
 }
 
-fn spawn_daemon(root: &Path, config: &Configuration, build: bool) -> Result<Child, String> {
+fn spawn_daemon(root: &Path, config: &Configuration, build: bool, editor: bool) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
     command
@@ -39,6 +39,9 @@ fn spawn_daemon(root: &Path, config: &Configuration, build: bool) -> Result<Chil
     }
     if build {
         command.arg("--build-context");
+    }
+    if editor {
+        command.arg("--editor");
     }
     // Own process group so the daemon outlives the terminal or editor.
     #[cfg(unix)]
@@ -203,7 +206,7 @@ fn start_or_connect(
             started = None;
         }
         if started.is_none() && last_spawn.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
-            started = Some(spawn_daemon(root, config, context.is_some())?);
+            started = Some(spawn_daemon(root, config, context.is_some(), channel == Channel::Lsp)?);
             last_spawn = Some(Instant::now());
         }
         std::thread::sleep(Duration::from_micros(PAUSES_US[pause_idx]));
@@ -352,29 +355,102 @@ fn stop_instances(root: &Path, includes: impl Fn(&str) -> bool) -> Result<bool, 
     Ok(stopped)
 }
 
+/// The endpoints a daemon of `id` may listen on: the one this environment computes, and the
+/// one the daemon recorded, which differs when it was started with another `TMPDIR` or
+/// `XDG_RUNTIME_DIR`.
+fn daemon_endpoints(socket: PathBuf, info: Option<&DaemonInfo>) -> Vec<PathBuf> {
+    let recorded = info.map(|info| info.endpoint.clone()).filter(|endpoint| *endpoint != socket);
+    std::iter::once(socket).chain(recorded).collect()
+}
+
 /// The socket can close before the build and cache have drained. Wait for the instance lock
 /// even if another client has already asked it to stop.
+///
+/// A daemon keeps the `TMPDIR` and `XDG_RUNTIME_DIR` of the terminal that started it, so this
+/// environment may compute another endpoint than the one the daemon bound. The daemon's record
+/// names the endpoint it bound, and a daemon that answers on neither endpoint is asked to stop
+/// by signal.
 fn stop_instance(root: &Path, id: &str) -> Result<bool, String> {
-    let socket = transport::endpoint(root, id);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let info = read_daemon_info(root, id);
+    let endpoints = daemon_endpoints(transport::endpoint(root, id), info.as_ref());
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    // A daemon that is still opening its workspace, or one that is already exiting, needs this
+    // much before it answers again. Neither is signalled before it.
+    let grace = Instant::now() + STOP_GRACE;
     let mut stopped = false;
+    let mut signalled = false;
     loop {
-        if let Some((stream, _)) = open_channel(&socket, "", Channel::Control, false) {
-            let response = exchange(stream, &Request::Stop, &mut |_| {})?;
-            if let Some(error) = response.error {
-                return Err(error);
+        let mut reached = false;
+        for endpoint in &endpoints {
+            if let Some((stream, _)) = open_channel(endpoint, "", Channel::Control, false) {
+                reached = true;
+                let response = exchange(stream, &Request::Stop, &mut |_| {})?;
+                if let Some(error) = response.error {
+                    return Err(error);
+                }
+                stopped = true;
             }
-            stopped = true;
         }
         match try_lock_workspace(root, id, false)? {
             WorkspaceLock::Held(_) | WorkspaceLock::Missing => return Ok(stopped),
             WorkspaceLock::Busy => stopped = true,
         }
+        if !reached && !signalled && Instant::now() >= grace {
+            signalled = true;
+            if let Some(pid) = info.as_ref().map(|info| info.pid) {
+                signal_daemon(pid);
+            }
+        }
         if Instant::now() > deadline {
-            return Err(format!("timed out waiting for daemon {id} to stop"));
+            return Err(stop_timeout(root, id, info.as_ref(), !reached));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// How long `stop_instance` waits for a daemon to release its workspace lock.
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long `stop_instance` waits for a daemon that answers on neither endpoint before it
+/// sends `SIGTERM`.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// Ask a daemon that answers on neither endpoint to stop. It drains the same way a
+/// `Request::Stop` does: it ends its builds, flushes the machine-wide cache and releases its
+/// lock. `SIGKILL` is not used, because a daemon killed outright writes no cache.
+#[cfg(unix)]
+fn signal_daemon(pid: u32) {
+    // A record of a daemon that is gone can name a process id that this client now has
+    if pid == std::process::id() {
+        return;
+    }
+    // SAFETY: sends a signal to a process, and does nothing but fail when it is gone.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+}
+
+#[cfg(not(unix))]
+fn signal_daemon(_pid: u32) {}
+
+/// Why a daemon still holds its workspace lock after `STOP_TIMEOUT`: what this process knows
+/// about it and where to read what it did.
+fn stop_timeout(root: &Path, id: &str, info: Option<&DaemonInfo>, unreachable: bool) -> String {
+    let daemon = match info {
+        Some(info) => format!("daemon {id} (pid {})", info.pid),
+        None => format!("daemon {id}"),
+    };
+    let state = if !unreachable {
+        "it was asked to stop and still holds the workspace lock"
+    } else if info.is_some() {
+        "it answers on neither its recorded endpoint nor the one computed here"
+    } else {
+        "it does not answer on its control socket"
+    };
+    let log = ebe_engine::state_dir(root, id).join("daemon.log");
+    format!(
+        "{daemon} did not stop within {} s, because {state}. Its log is {}",
+        STOP_TIMEOUT.as_secs(),
+        log.strip_prefix(root).unwrap_or(&log).display()
+    )
 }
 
 /// Report the daemons that answer on their control channel, including older compiler builds.
@@ -383,8 +459,10 @@ pub fn statuses(root: &Path) -> Vec<(String, bool, String)> {
     instances(root)
         .into_iter()
         .filter_map(|id| {
-            let socket = transport::endpoint(root, &id);
-            let (stream, _) = open_channel(&socket, "", Channel::Control, false)?;
+            let endpoints = daemon_endpoints(transport::endpoint(root, &id), read_daemon_info(root, &id).as_ref());
+            let (stream, _) = endpoints
+                .into_iter()
+                .find_map(|endpoint| open_channel(&endpoint, "", Channel::Control, false))?;
             let info = exchange(stream, &Request::Status, &mut |_| {}).ok()?.info?;
             Some((id.clone(), compiler_build(&id) == own, info))
         })
@@ -396,4 +474,37 @@ pub fn is_running(root: &Path) -> bool {
     transport::connect(&transport::endpoint(root, &ebe_engine::client_build_id(root))).is_ok()
 }
 
-pub use crate::lsp_bridge::lsp_bridge;
+pub use crate::lsp_bridge::{lsp_bridge, lsp_without_project};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_endpoint_is_tried_beside_the_computed_one() {
+        let computed = PathBuf::from("/run/user/1000/ebe/0123456789abcdef.sock");
+        let elsewhere = PathBuf::from("/tmp/ebe-1000/0123456789abcdef.sock");
+        let recorded = DaemonInfo { pid: 7, endpoint: elsewhere.clone() };
+        assert_eq!(daemon_endpoints(computed.clone(), Some(&recorded)), vec![computed.clone(), elsewhere]);
+        // the daemon was started in this environment after all
+        let same = DaemonInfo { pid: 7, endpoint: computed.clone() };
+        assert_eq!(daemon_endpoints(computed.clone(), Some(&same)), vec![computed.clone()]);
+        assert_eq!(daemon_endpoints(computed.clone(), None), vec![computed]);
+    }
+
+    #[test]
+    fn the_timeout_names_the_process_and_the_log() {
+        let root = Path::new("/work/demo");
+        let info = DaemonInfo { pid: 42, endpoint: PathBuf::from("/tmp/ebe-1000/0123456789abcdef.sock") };
+        let message = stop_timeout(root, "0.1.0-0123456789abcdef", Some(&info), true);
+        assert!(message.contains("(pid 42)"), "{message}");
+        assert!(message.contains(".ebe/builds/0.1.0-0123456789abcdef/daemon.log"), "{message}");
+        assert!(message.contains("answers on neither"), "{message}");
+
+        // a daemon that left no record is reported without a process
+        let message = stop_timeout(root, "0.1.0-0123456789abcdef", None, true);
+        assert!(message.starts_with("daemon 0.1.0-0123456789abcdef did not stop"), "{message}");
+        assert!(message.contains("does not answer on its control socket"), "{message}");
+        assert!(!message.contains("pid"), "{message}");
+    }
+}

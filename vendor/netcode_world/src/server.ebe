@@ -6,8 +6,8 @@ use core::reflect::Ref;
 use netcode::{seq_diff, ClientId, Delivery, DisconnectReason, Reader, SendError, Server, ServerEvent, Tick, Writer};
 use world::{Entity, Query, Read, World};
 
-/// What happened on a [NetServer] since [NetServer::events] was last called. Messages of
-/// the protocol go to the world instead, as [FromClient] values.
+/// An event of a [NetServer], returned by [NetServer::events]. Protocol messages are not events.
+/// They are sent to the world as [FromClient] values.
 pub enum NetServerEvent {
     /// A client connected, with the data it sent along; [HOST] for the host client.
     Connected(ClientId, Vec<u8>),
@@ -18,30 +18,30 @@ pub enum NetServerEvent {
 }
 
 /// How many snapshot packets a server remembers for each client, to know what an
-/// acknowledgement confirms.
+/// acknowledgment confirms.
 const SENT_SLOTS: usize = 1024;
 
-/// What a client has of one component of an entity, as far as the server knows.
+/// The server's record of one component of an entity on a client.
 struct KnownComponent {
-    number: u16,
     /// The change tick of the newest value the client acknowledged; 0 for none.
     acked: u64,
+    number: u16,
     /// A value was sent that may have arrived.
     maybe: bool,
 }
 
-/// What a client has of one entity, as far as the server knows.
+/// The server's record of one entity on a client.
 struct Known {
+    components: Vec<KnownComponent>,
     entity: Entity,
+    role: Role,
+    priority: f32,
+    seen: u32,
     /// The client acknowledged a packet that spawned it.
     spawned: bool,
-    role: Role,
     role_acked: u8,
-    components: Vec<KnownComponent>,
-    priority: f32,
     /// It is to go: despawned on the server, or no longer for this client.
     gone: bool,
-    seen: u32,
 }
 
 impl Known {
@@ -74,8 +74,8 @@ impl Known {
 
 #[copy]
 struct SentComponent {
-    number: u16,
     tick: u64,
+    number: u16,
     removed: bool,
 }
 
@@ -179,9 +179,9 @@ struct Packet {
     record: SentPacket,
 }
 
-/// A `netcode::Server` that replicates a world: for each client, the entities whose
-/// [Replicate] names it, with their components of the [Protocol], sent when they change
-/// until the client acknowledges them; spawns, despawns and removals with them.
+/// A `netcode::Server` that replicates a world to its clients. Each client receives the entities
+/// whose [Replicate] includes it, with their components of the [Protocol]. Changes, spawns,
+/// despawns and removed components are sent until the client acknowledges them.
 ///
 /// ```no_run
 /// # use netcode::{Server, Tick, UdpTransport};
@@ -205,9 +205,8 @@ struct Packet {
 /// }
 /// ```
 ///
-/// A listen-server's own player is the host client ([NetServer::add_host]): it shares the
-/// server's world, so nothing is replicated to it, and messages to and from it go straight
-/// into the world.
+/// The player of a listen server is the host client ([NetServer::add_host]). It shares the server's
+/// world, so nothing is replicated to it, and its messages go directly into the world.
 pub struct NetServer {
     net: Server,
     protocol: Protocol,
@@ -235,13 +234,14 @@ impl NetServer {
         &self.protocol
     }
 
-    /// Send at most `n` datagrams to a client for one snapshot (32 by default); what does
-    /// not fit waits for the next, the entities that waited longest first.
+    /// Sets the largest number of datagrams sent to a client per snapshot. The default is 32.
+    /// Entities that do not fit wait for the next snapshot, and their priority grows while they
+    /// wait.
     pub fn set_max_packets(&mut self, n: usize) {
         self.max_packets = n.max(1);
     }
 
-    /// Add the host client, which plays in the server's own world, with `data` as a remote
+    /// Adds the host client, which plays in the server's own world, with `data` as a remote
     /// client sends it when it connects; [NetServerEvent::Connected] with [HOST] follows.
     pub fn add_host(&mut self, data: [u8]) -> ClientId {
         if !self.host {
@@ -251,7 +251,7 @@ impl NetServer {
         HOST
     }
 
-    /// Take the host client away.
+    /// Takes the host client away.
     pub fn remove_host(&mut self) {
         if self.host {
             self.host = false;
@@ -286,7 +286,7 @@ impl NetServer {
         None
     }
 
-    /// Put a client in a room, for entities and messages with [Target::Room].
+    /// Puts a client in a room, for entities and messages with [Target::Room].
     pub fn join_room(&mut self, client: ClientId, room: u32) {
         if client == HOST {
             if !self.host_rooms.contains(&room) {
@@ -299,7 +299,7 @@ impl NetServer {
         }
     }
 
-    /// Take a client out of a room: entities it got for being in it are despawned there.
+    /// Takes a client out of a room: entities it got for being in it are despawned there.
     pub fn leave_room(&mut self, client: ClientId, room: u32) {
         if client == HOST {
             self.host_rooms.retain(|r| *r != room);
@@ -380,12 +380,12 @@ impl NetServer {
         }
     }
 
-    /// What happened since the last call, oldest first.
+    /// Returns the events since the last call, oldest first, and clears them.
     pub fn events(&mut self) -> Vec<NetServerEvent> {
         core::replace(&mut self.events, Vec::new())
     }
 
-    /// Queue bytes of the game's own for a client; they arrive as [NetClientEvent::Raw].
+    /// Queues application-defined bytes for a client, which receives them as [NetClientEvent::Raw].
     pub fn send_raw(&mut self, client: ClientId, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
         let mut w = Writer::with_capacity(bytes.len() + 1);
         w.write_u8(TAG_RAW);
@@ -393,7 +393,7 @@ impl NetServer {
         self.net.send(client, delivery, w.bytes())
     }
 
-    /// Send a message of the protocol to the clients `to` names. The host client, if `to`
+    /// Sends a message of the protocol to the clients `to` names. The host client, if `to`
     /// names it, gets it in the world straight away.
     pub fn send_message<T>(&mut self, world: &mut World, to: Target, message: T) {
         let number = self.protocol.message_index::<T>();
@@ -417,18 +417,18 @@ impl NetServer {
         }
     }
 
-    /// What the host client does to send the server a message: it goes into the world as a
-    /// [FromClient] from [HOST].
+    /// Sends a message from the host client to the server. The message is added to the world as a
+    /// [FromClient] with the client [HOST].
     pub fn host_send<T>(&mut self, world: &mut World, message: T) {
         world.send(FromClient { client: HOST, message });
     }
 
-    /// Send what is queued.
+    /// Sends what is queued.
     pub fn flush(&mut self, now: f64) {
         self.net.flush(now);
     }
 
-    /// End a client's connection.
+    /// Ends a client's connection.
     pub fn disconnect(&mut self, client: ClientId, now: f64) {
         if client == HOST {
             self.remove_host();
@@ -437,7 +437,7 @@ impl NetServer {
         }
     }
 
-    /// Tell every client the server is going.
+    /// Tells every client the server is going.
     pub fn shutdown(&mut self, now: f64) {
         self.remove_host();
         self.net.shutdown(now);
@@ -457,7 +457,7 @@ impl NetServer {
         out
     }
 
-    /// Send every client a snapshot of tick `tick`: what changed since what it
+    /// Sends every client a snapshot of tick `tick`: what changed since what it
     /// acknowledged, what it newly gets, what it no longer has. Call it at the snapshot
     /// rate, after the tick's systems.
     pub fn replicate(&mut self, world: &mut World, tick: Tick) {

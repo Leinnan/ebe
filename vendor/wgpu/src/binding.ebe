@@ -1,9 +1,9 @@
 use wgpu::sys;
 
-/// The shape of a bind group: which binding numbers there are, what kind of thing each
-/// takes, and which shader stages see it. Made by [Device::create_bind_group_layout]; a
-/// pipeline without a layout of its own gives the ones it worked out
-/// ([RenderPipeline::get_bind_group_layout]).
+/// The layout of a bind group: its binding numbers, the type of resource each binding takes, and
+/// the shader stages that can use it. [Device::create_bind_group_layout] creates one. A pipeline
+/// created without an explicit layout derives its layouts from the shaders, and
+/// [RenderPipeline::get_bind_group_layout] returns them.
 pub struct BindGroupLayout {
     raw: *sys::WGPUBindGroupLayoutImpl,
 }
@@ -32,11 +32,11 @@ impl BindGroupLayout {
     }
 }
 
-/// What a binding takes.
+/// The type of resource a binding takes.
 #[copy]
 pub enum BindingType {
-    /// A buffer: `Uniform`, `Storage` or `ReadOnlyStorage`. With `has_dynamic_offset` the
-    /// place in the buffer is given when the group is set ([RenderPass::set_bind_group]).
+    /// A buffer: `Uniform`, `Storage` or `ReadOnlyStorage`. With `has_dynamic_offset` the offset
+    /// into the buffer is given when the group is set ([RenderPass::set_bind_group]).
     /// `min_binding_size` is the least number of bytes bound, 0 to have it checked at each
     /// draw instead.
     Buffer { ty: BufferBindingType, has_dynamic_offset: bool, min_binding_size: u64 },
@@ -52,15 +52,16 @@ pub enum BindingType {
 /// One binding of a [BindGroupLayout].
 #[copy]
 pub struct BindGroupLayoutEntry {
-    /// The number the shader gives it: `@binding(n)`.
-    pub binding: u32,
-    /// The stages that see it: a sum of `wgpu::SHADER_STAGE_..`.
+    /// The shader stages that can use the binding: a sum of `wgpu::SHADER_STAGE_..`.
     pub visibility: u64,
-    /// What it takes.
+    /// The type of resource the binding takes.
     pub ty: BindingType,
-    /// How many of it a binding array holds (`binding_array<T, N>` in the shader): 0 for one,
-    /// as WebGPU has it. Binding arrays are the desktop's, with
-    /// [NativeFeature::TextureBindingArray]; elsewhere it is not read.
+    /// The binding's number in the shader: `@binding(n)`.
+    pub binding: u32,
+    /// The number of elements of a binding array (`binding_array<T, N>` in the shader), or 0 for a
+    /// single resource, which is all that WebGPU itself supports. Binding arrays need
+    /// [NativeFeature::TextureBindingArray], which browsers lack. In a browser the field is
+    /// ignored.
     pub count: u32,
 }
 
@@ -86,7 +87,7 @@ impl BindGroupLayoutEntry {
         BindGroupLayoutEntry { binding, visibility, ty: BindingType::Sampler(SamplerBindingType::Comparison), count: 0 }
     }
 
-    /// A 2D colour texture that a filtering sampler reads.
+    /// A 2D color texture that a filtering sampler reads.
     pub fn texture(binding: u32, visibility: u64) -> BindGroupLayoutEntry {
         BindGroupLayoutEntry {
             binding,
@@ -96,7 +97,7 @@ impl BindGroupLayoutEntry {
         }
     }
 
-    /// A colour texture of another shape: an array, a cube, a volume.
+    /// A color texture of another shape: an array, a cube, a volume.
     pub fn texture_of(binding: u32, visibility: u64, view_dimension: TextureViewDimension) -> BindGroupLayoutEntry {
         BindGroupLayoutEntry { binding, visibility, ty: BindingType::Texture { sample_type: TextureSampleType::Float, view_dimension, multisampled: false }, count: 0 }
     }
@@ -137,7 +138,7 @@ impl BindGroupLayoutEntry {
     }
 }
 
-/// What a binding of a [BindGroup] is bound to.
+/// The resource that a binding of a [BindGroup] refers to.
 #[copy]
 pub enum BindingResource {
     /// A part of a buffer: `size` bytes from `offset`, `wgpu::WHOLE_SIZE` for all the rest.
@@ -146,19 +147,19 @@ pub enum BindingResource {
     Sampler(&Sampler),
     /// A view of a texture.
     TextureView(&TextureView),
-    /// Views of textures, for a binding array of them ([BindGroupLayoutEntry::count]). The
-    /// desktop only.
+    /// Views of textures, for a binding array of them ([BindGroupLayoutEntry::count]). Not
+    /// available in browsers.
     TextureViews([&TextureView]),
-    /// Samplers, for a binding array of them. The desktop only.
+    /// Samplers, for a binding array of them. Not available in browsers.
     Samplers([&Sampler]),
 }
 
 /// One binding of a [BindGroup].
 #[copy]
 pub struct BindGroupEntry {
-    /// The number the layout gives it.
+    /// The binding's number in the layout.
     pub binding: u32,
-    /// What is bound.
+    /// The resource that the binding refers to.
     pub resource: BindingResource,
 }
 
@@ -183,12 +184,12 @@ impl BindGroupEntry {
         BindGroupEntry { binding, resource: BindingResource::TextureView(view) }
     }
 
-    /// Views of textures, for a binding array of them. The desktop only.
+    /// Views of textures, for a binding array of them. Not available in browsers.
     pub fn textures(binding: u32, views: [&TextureView]) -> BindGroupEntry {
         BindGroupEntry { binding, resource: BindingResource::TextureViews(views) }
     }
 
-    /// Samplers, for a binding array of them. The desktop only.
+    /// Samplers, for a binding array of them. Not available in browsers.
     pub fn samplers(binding: u32, samplers: [&Sampler]) -> BindGroupEntry {
         BindGroupEntry { binding, resource: BindingResource::Samplers(samplers) }
     }
@@ -215,8 +216,8 @@ impl BindGroupEntry {
     }
 }
 
-/// Buffers, textures and samplers bound together for a shader's `@group(n)`. Made by
-/// [Device::create_bind_group]; it keeps what it binds alive.
+/// Buffers, textures and samplers bound together for a shader's `@group(n)`.
+/// [Device::create_bind_group] creates one. The bind group keeps its resources alive.
 pub struct BindGroup {
     raw: *sys::WGPUBindGroupImpl,
 }

@@ -138,7 +138,7 @@ if (shell && editor) {
     if (!lastTypes.length) return;
     const b = byteOffsetOf(editor.value, idx);
     const hit = lastTypes.find((t) => b >= t.start && b <= t.end);
-    cursorTypeEl.textContent = hit ? hit.ty : 'Move cursor over any expression…';
+    cursorTypeEl.textContent = hit ? hit.ty : 'Move the cursor over an expression…';
   };
 
   const renderDiagnostics = (res: CheckResult, elapsedMs: number) => {
@@ -167,7 +167,7 @@ if (shell && editor) {
         .map((d, i) => {
           const notesHtml = d.notes.length
             ? `<ul class="diag-notes">${d.notes
-                .map((n) => `<li><strong>line ${n.line}:${n.col}</strong> — ${escapeHtml(n.message)}</li>`)
+                .map((n) => `<li><strong>line ${n.line}:${n.col}</strong>: ${escapeHtml(n.message)}</li>`)
                 .join('')}</ul>`
             : '';
           return `<button type="button" class="diag-card diag-card-${d.severity}" data-diag-index="${i}">
@@ -223,7 +223,7 @@ if (shell && editor) {
       const bin = atob(b64);
       const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
       editor.value = new TextDecoder().decode(bytes);
-      presetSummaryEl.textContent = 'Loaded snippet from shared URL hash.';
+      presetSummaryEl.textContent = 'Loaded the code from the link.';
       for (const b of presetBtns) b.setAttribute('aria-pressed', 'false');
       return true;
     } catch {
@@ -288,7 +288,7 @@ if (shell && editor) {
   shell.querySelector('[data-action="reset"]')?.addEventListener('click', () => {
     if (activePreset) {
       selectPreset(activePreset);
-      showToast('Preset reset');
+      showToast('Example restored');
     }
   });
   shell.querySelector('[data-action="copy"]')?.addEventListener('click', async () => {
@@ -308,9 +308,9 @@ if (shell && editor) {
     history.replaceState(null, '', `#code=${b64}`);
     try {
       await navigator.clipboard.writeText(url);
-      showToast('Share URL copied');
+      showToast('Link copied');
     } catch {
-      showToast('URL hash updated');
+      showToast('Link updated in the address bar');
     }
   });
 
@@ -353,7 +353,7 @@ if (shell && editor) {
       runCheck();
     } catch (err) {
       statusEl.dataset.state = 'err';
-      statusEl.textContent = 'WASM load failed';
+      statusEl.textContent = 'The compiler did not load';
       diagsPanel.innerHTML = `<p class="output-placeholder">Could not initialize WebAssembly compiler: ${escapeHtml(String(err))}</p>`;
     }
   })();

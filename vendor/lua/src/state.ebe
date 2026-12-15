@@ -2,9 +2,9 @@
 
 use core::{Map, alloc, dealloc, replace};
 
-/// What a function registered with Lua does when a script calls it: it reads its arguments
-/// from the [Call], pushes its results onto it and says how many, or fails with a message,
-/// which the script gets as an error raised where it called.
+/// A callback that Lua can call. A registered function reads its arguments from the [Call], pushes
+/// its results onto it and returns their number. When it returns an error instead, the script gets
+/// a Lua error raised at the call.
 enum Slot {
     Function(|&mut Call| -> Result<i32, String>),
     /// `__index` of a kind of handle: its methods, then its getters.
@@ -31,7 +31,8 @@ struct KindInfo {
     field_docs: Vec<(String, Doc)>,
 }
 
-/// What a handle is in Lua: a full userdata of these bytes, with its kind's metatable.
+/// The contents of a handle in Lua: the bytes of a full userdata, which has the metatable of its
+/// kind.
 #[copy]
 struct Payload {
     kind: u32,
@@ -46,13 +47,14 @@ struct Inner {
     open: bool,
     /// The [State] and every value that holds a reference into the registry.
     holders: usize,
-    /// Each in a place of its own, so that registering a function while another runs does
-    /// not move the one running.
+    /// The registered callbacks. Each has its own heap allocation, so that registering a function
+    /// while another runs does not move the running one.
     slots: Vec<*Slot>,
     kinds: Vec<KindInfo>,
     /// The functions [Lua::register] put in global tables, by path, for [Lua::definitions].
     registered: Vec<(String, Doc)>,
-    /// Calls into Lua from Ebe that are running; the outermost refills the instruction budget.
+    /// The number of nested calls from Ebe into Lua in progress. The outermost one refills the
+    /// instruction budget.
     depth: u32,
 }
 
@@ -65,7 +67,7 @@ unchecked fn release(inner: *Inner) {
 }
 
 /// The function every function registered with Lua is called through: `data` is the state's
-/// [Inner] and `index` the place of the [Slot] in it. Returns how many results it pushed, or
+/// [Inner] and `index` the index of the [Slot] in it. Returns how many results it pushed, or
 /// -1 with the message on top, which `ebe_lua.c` raises once this has returned.
 fn dispatch(data: *u8, index: i64, l: *u8) -> i32 {
     unchecked {
@@ -196,7 +198,7 @@ impl State {
         }
     }
 
-    /// What the state is used through.
+    /// Returns the [Lua] handle through which the state is used.
     pub fn lua(&self) -> Lua {
         self.lua
     }
@@ -232,15 +234,18 @@ pub struct Kind {
     index: u32,
 }
 
-/// A value of the program a script holds: its kind and a number that says which. Scripts
-/// call its methods (`location:set_known()`) and read and set its fields (`location.st = 5`)
-/// as the kind's [Lua::method], [Lua::getter] and [Lua::setter] say, and compare handles
-/// with `==`. What the number stands for (an index, an entity's bits) is the program's.
+/// A reference to a value of the program, held by a script: the value's kind and a number that
+/// identifies it.
+///
+/// Scripts call its methods (`location:set_known()`) and read and set its fields
+/// (`location.st = 5`), as defined with the kind's [Lua::method], [Lua::getter] and [Lua::setter].
+/// They compare handles with `==`. The program chooses the meaning of the number, such as an index
+/// or an entity's bits.
 #[copy]
 pub struct Handle {
     /// Its kind, as [Lua::kind] made it.
     pub kind: Kind,
-    /// Which value of the kind it is; what the number stands for is the program's.
+    /// The number that identifies the value within its kind. The program chooses its meaning.
     pub id: u64,
 }
 
@@ -252,7 +257,7 @@ pub struct Lua {
 }
 
 impl Lua {
-    /// The `lua_State *`, for the package's own calls; a closed state is a mistake.
+    /// The `lua_State *`, for the package's own calls. Panics if the state is closed.
     fn raw(self) -> *u8 {
         unchecked {
             if !(*self.inner).open {
@@ -285,12 +290,12 @@ impl Lua {
         self.globals().get(Value::str(name))
     }
 
-    /// Set the global variable `name`.
+    /// Sets the global variable `name`.
     pub fn set_global(self, name: str, value: Value) -> Result<(), Error> {
         self.globals().set(Value::str(name), value)
     }
 
-    /// Compile `code` without running it: the chunk as a function. `name` is what messages
+    /// Compiles `code` without running it: the chunk as a function. `name` is what messages
     /// call the chunk (`"quests/wolf_hunt.lua"`).
     pub fn load(self, code: str, name: str) -> Result<Function, Error> {
         let l = self.raw();
@@ -323,7 +328,7 @@ impl Lua {
         }
     }
 
-    /// Make `f` the function scripts call by `path`: a global name (`"spawn"`) or one in a
+    /// Makes `f` the function scripts call by `path`: a global name (`"spawn"`) or one in a
     /// global table, made where missing (`"World.closest_location"`). `doc` describes it in
     /// [Lua::definitions].
     pub fn register(self, path: str, doc: Doc, f: |&mut Call| -> Result<i32, String>) -> Result<(), Error> {
@@ -394,7 +399,7 @@ impl Lua {
         unchecked { (*self.inner).kinds[kind.index as usize].name.clone() }
     }
 
-    /// Give handles of `kind` the method `name`, called as `handle:name(...)`: the handle is
+    /// Gives handles of `kind` the method `name`, called as `handle:name(...)`: the handle is
     /// argument 1 of the [Call], and [Call::handle] reads it.
     pub fn method(self, kind: Kind, name: str, doc: Doc, f: |&mut Call| -> Result<i32, String>) {
         let function = self.function(f);
@@ -410,7 +415,7 @@ impl Lua {
         }
     }
 
-    /// Give handles of `kind` the field `name`, read as `handle.name`: `f` gets the handle as
+    /// Gives handles of `kind` the field `name`, read as `handle.name`: `f` gets the handle as
     /// argument 1 and pushes the field's value. `doc` names the field's type in its
     /// [Doc::returns].
     pub fn getter(self, kind: Kind, name: str, doc: Doc, f: |&mut Call| -> Result<i32, String>) {
@@ -422,7 +427,7 @@ impl Lua {
         }
     }
 
-    /// Let scripts set the field `name` of handles of `kind`, as `handle.name = value`: `f`
+    /// Lets scripts set the field `name` of handles of `kind`, as `handle.name = value`: `f`
     /// gets the handle as argument 1, the name as 2 and the value as 3.
     pub fn setter(self, kind: Kind, name: str, f: |&mut Call| -> Result<i32, String>) {
         let index = self.add_slot(Slot::Function(f));
@@ -437,7 +442,7 @@ impl Lua {
         Value::Handle(Handle { kind, id })
     }
 
-    /// Stop a script with an error once it has run about `count` instructions in one call
+    /// Stops a script with an error once it has run about `count` instructions in one call
     /// from Ebe ([Lua::run], [Function::call] and the like); 0, as at first, for no limit.
     /// It is counted in steps of 1000.
     pub fn set_instruction_limit(self, count: i64) {
@@ -449,7 +454,7 @@ impl Lua {
         unchecked { ebe_lua_memory(self.raw()) }
     }
 
-    /// Collect the garbage now, all of it.
+    /// Collects the garbage now, all of it.
     pub fn collect(self) {
         unchecked { ebe_lua_collect(self.raw()) }
     }
@@ -625,7 +630,7 @@ impl Call {
         Err(self.bad(n, format("a {}", wanted).as_str()))
     }
 
-    /// Push a result.
+    /// Pushes a result.
     pub fn push(&mut self, value: Value) {
         unchecked {
             lua_checkstack(self.l, 4);
@@ -633,7 +638,7 @@ impl Call {
         }
     }
 
-    /// Push `value` and return 1, for a function of one result: `call.returns(Value::Int(3))`.
+    /// Pushes `value` and returns 1, for a function of one result: `call.returns(Value::Int(3))`.
     pub fn returns(&mut self, value: Value) -> Result<i32, String> {
         self.push(value);
         Ok(1)
@@ -645,7 +650,7 @@ impl Call {
     }
 }
 
-/// What Lua calls the type of the value at `index`.
+/// Returns Lua's name for the type of the value at `index`.
 fn type_name_at(l: *u8, index: i32) -> str {
     match unchecked { lua_type(l, index) } {
         TNIL => "nil",

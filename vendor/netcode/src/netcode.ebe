@@ -1,30 +1,96 @@
-//! Netcode for games where a server decides what happens and clients predict it, as in
-//! Overwatch or Rocket League.
+//! Networking for server-authoritative games, where the server runs the simulation and
+//! decides what happens, and each client predicts its own player to hide the latency.
 //!
-//! The layers, bottom up:
+//! The package covers the layers of such a game: connections over UDP or an in-memory
+//! loopback network, a fixed tick rate, inputs sent with redundancy, snapshot interpolation
+//! of other players, client-side prediction with rollback, and lag compensation. The
+//! `netcode_iroh` package adds a transport over iroh.
 //!
-//! - [Transport]: datagrams to numbered peers. [UdpTransport] on a socket, [LoopbackNet]
-//!   in the process with made-up latency and loss; `netcode_iroh` adds iroh.
-//! - [Server] and [Client]: connections with a handshake, timeouts and keepalives,
-//!   carrying [Delivery::Reliable] messages (sent until acknowledged, in order, of any size)
-//!   and [Delivery::Unreliable] ones (sent once). [Writer] and [Reader] turn values into
-//!   bytes, quantized where that saves room.
-//! - Game time: [FixedTicks] steps a simulation at a fixed rate, [TickSync] keeps a
-//!   client's ticks ahead of the server's by just enough for its inputs to arrive in time.
-//! - Inputs: [InputSender] sends each tick's input with the ones before it, so a lost
-//!   packet costs nothing; [InputQueue] on the server hands them out by tick and repeats
-//!   the last one when an input is late.
-//! - State: [SnapshotBuffer] keeps what the server sent of other players' objects and
-//!   gives them in between snapshots, a little in the past; [Predictor] keeps the local
-//!   player's predicted states, compares them with the server's, and says when and from
-//!   where to simulate again.
+//! Start with these:
 //!
-//! - Lag compensation: a [History] keeps a thing's states on the last ticks, and
-//!   [rewind_tick] reads the tick a client showed when it acted, so the server judges its
-//!   hit against what it saw.
-//! - Around it: [Config::with_passphrase] makes a server take only clients that prove they
-//!   have its key, by answering a challenge; a [Responder] answers a [Browser]'s broadcast
-//!   queries so players find games on their network ([LobbyInfo]).
+//! - [Server] and [Client]: a connection with a handshake, timeouts and keepalives, which
+//!   carries [Delivery::Reliable] and [Delivery::Unreliable] messages.
+//! - [UdpTransport] and [LoopbackNet]: transports that carry datagrams over a UDP socket, or
+//!   inside the process with simulated latency and loss.
+//! - [Writer] and [Reader]: encode values to bytes and decode them, quantized where that
+//!   saves space.
+//! - [FixedTicks] and [TickSync]: run the simulation at a fixed rate, and keep a client's
+//!   ticks ahead of the server's.
+//! - [SnapshotBuffer] and [Predictor]: interpolate other players' objects between snapshots,
+//!   and predict the local player's state.
 //!
-//! None of it waits or starts threads: a game calls `update`, reads `events`, and calls
-//! `flush` once a tick, with the time in seconds. `netcode_box3d` puts Box3D bodies on top.
+//! This example connects a client to a server over a simulated poor network and sends a
+//! reliable message.
+//!
+//! ```ebe
+//! use netcode::{Client, ClientEvent, Conditions, Config, Delivery, LoopbackNet, Server, ServerEvent};
+//!
+//! let config = Config::named("my-game/1");
+//! let net = LoopbackNet::new(Conditions::poor(), 1);
+//! let server_end = net.endpoint();
+//! let server_peer = server_end.id();
+//! let mut server = Server::new(Box::new(server_end), config);
+//! let mut client = Client::new(Box::new(net.endpoint()), server_peer, config, "Ada".bytes(), 0.0);
+//!
+//! let mut greeting = String::new();
+//! let mut now = 0.0;
+//! for _ in 0..120 {
+//!     now += 1.0 / 60.0;
+//!     server.update(now);
+//!     for event in server.events().into_iter() {
+//!         if let ServerEvent::Connected(id, _name) = event {
+//!             server.send(id, Delivery::Reliable, "welcome".bytes())?;
+//!         }
+//!     }
+//!     client.update(now);
+//!     for event in client.events().into_iter() {
+//!         if let ClientEvent::Message(bytes) = event {
+//!             greeting = String::from_utf8_lossy(bytes.as_slice());
+//!         }
+//!     }
+//!     server.flush(now);
+//!     client.flush(now);
+//! }
+//! greeting       // => "welcome"
+//! ```
+//!
+//! Nothing in the package blocks or starts threads. Once per tick, a game calls `update`
+//! with the time in seconds, reads `events`, and calls `flush`. The `netcode_box3d` package
+//! replicates Box3D bodies on top of it.
+//!
+//! ## Connections and messages
+//!
+//! A [Transport] sends datagrams to numbered peers. A reliable message is resent until the
+//! other side acknowledges it, arrives in order and can be of any size. An unreliable
+//! message is sent once. [Config::with_passphrase] makes a server accept only clients that
+//! prove they know its passphrase, by answering a challenge.
+//!
+//! ## Ticks and inputs
+//!
+//! A tick is one fixed step of the simulation. [FixedTicks] counts ticks at a fixed rate.
+//! [TickSync] keeps a client's ticks ahead of the server's by just enough for the client's
+//! inputs to arrive before the server simulates their tick. [InputSender] sends each tick's
+//! input together with the inputs before it, so a lost packet loses no input. On the server,
+//! [InputQueue] returns the inputs by tick and repeats the last input when one is late.
+//!
+//! ## Interpolation and prediction
+//!
+//! Snapshot interpolation shows other players' objects slightly in the past, blended between
+//! the last two snapshots that the server sent. [SnapshotBuffer] keeps the snapshots and
+//! returns the blended states.
+//!
+//! Client-side prediction simulates the local player's inputs at once, without waiting for
+//! the server. [Predictor] keeps the predicted states and compares them with the server's
+//! confirmed state. When they disagree, it returns the tick to roll back to, and the game
+//! simulates again from there.
+//!
+//! ## Lag compensation
+//!
+//! Lag compensation judges a client's action against the world as that client saw it. A
+//! [History] keeps an object's states over the last ticks, and [rewind_tick] returns the
+//! tick that a client showed when it acted, so the server can check a hit against it.
+//!
+//! ## Finding games on the local network
+//!
+//! A [Responder] answers the broadcast queries of a [Browser], so players can find games on
+//! their local network. Each answer carries a [LobbyInfo].

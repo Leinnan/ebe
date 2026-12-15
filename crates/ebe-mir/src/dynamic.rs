@@ -65,6 +65,45 @@ pub fn callee(
     Some((copy(function), copy(data)))
 }
 
+/// The method a call through a table runs, as its trait declares it: the reverse of
+/// [callee], for tools that read the calls of a body. `function` is what the call in
+/// `block` calls. `None` for a call of anything else: a closure, a function pointer.
+pub fn called_method(body: &Body, block: &Block, function: &Operand, env: &Env) -> Option<DefId> {
+    let Operand::Copy(place) = function else { return None };
+    if !place.proj.is_empty() {
+        return None;
+    }
+    let value_of = |local: LocalIdx| {
+        block.stmts.iter().rev().find_map(|stmt| match stmt {
+            Stmt::Assign(dest, rv) if dest.proj.is_empty() && dest.local == local => Some(rv),
+            _ => None,
+        })
+    };
+    let local_of = |op: &Operand| match op {
+        Operand::Copy(p) if p.proj.is_empty() => Some(p.local),
+        _ => None,
+    };
+    // the steps of `callee`, last to first
+    let Rvalue::Cast(code, ..) = value_of(place.local)? else { return None };
+    let Rvalue::Use(Operand::Copy(entry)) = value_of(local_of(code)?)? else { return None };
+    let [Proj::Deref] = entry.proj[..] else { return None };
+    let Rvalue::PtrOffset { ptr, offset: Operand::Const(Const::Int(slot, _)), .. } = value_of(entry.local)? else {
+        return None;
+    };
+    let Rvalue::Cast(table, ..) = value_of(local_of(ptr)?)? else { return None };
+    let Rvalue::Len(receiver) = value_of(local_of(table)?)? else { return None };
+    let d = match place_ty(&body.locals, receiver, env) {
+        Ty::Ref(inner, _) | Ty::Ptr(inner) => match *inner {
+            Ty::Dyn(d) => d,
+            _ => return None,
+        },
+        Ty::Dyn(d) => d,
+        _ => return None,
+    };
+    let index = usize::try_from(*slot).ok()?.checked_sub(FIXED_SLOTS)?;
+    traits::object_methods(env, &d).get(index).map(|(method, _)| *method)
+}
+
 /// The table of the methods `concrete` has as a `dyn_ty`.
 pub fn vtable(concrete: &Ty, dyn_ty: &Ty, env: &Env) -> Result<Static, String> {
     let Ty::Dyn(d) = dyn_ty else {

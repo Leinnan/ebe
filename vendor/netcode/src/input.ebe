@@ -2,12 +2,12 @@
 //! several times over, as datagrams get lost, and the server's [InputQueue] hands it out on
 //! the tick it is for.
 
-/// An input a client sends for each tick: what the buttons and sticks were. It should be
-/// small; it is sent several times over.
+/// The input that a client sends for each tick, such as the state of buttons and sticks. Keep it
+/// small, because each input is sent several times.
 pub trait NetInput: Clone {
-    /// Write the input.
+    /// Writes the input.
     fn write(&self, w: &mut Writer);
-    /// Read an input [NetInput::write] wrote.
+    /// Reads an input [NetInput::write] wrote.
     fn read(r: &mut Reader) -> Result<Self, CodecError>;
 }
 
@@ -39,9 +39,11 @@ impl<I: NetInput> InputSender<I> {
         self.delay
     }
 
-    /// Record the input sampled on tick `now`, and say the tick it is for. A tick skipped
-    /// since the last call gets the last input again; going back (after
-    /// [TickSync::jump]) forgets the inputs from there on.
+    /// Records the input sampled on tick `now` and returns the tick it applies to.
+    ///
+    /// Ticks skipped since the last call repeat the previous input. A gap of more than 256 ticks
+    /// clears the recorded inputs instead. Going back to an earlier tick, after [TickSync::jump],
+    /// discards the inputs from that tick on.
     pub fn push(&mut self, now: Tick, input: I) -> Tick {
         let tick = now + self.delay;
         if self.inputs.is_empty() || tick < self.first {
@@ -83,7 +85,7 @@ impl<I: NetInput> InputSender<I> {
         if self.inputs.is_empty() { None } else { Some(self.first + self.inputs.len() as u32 - 1) }
     }
 
-    /// Forget the inputs for ticks before `tick`, once the server has confirmed them.
+    /// Forgets the inputs for ticks before `tick`, once the server has confirmed them.
     pub fn forget_before(&mut self, tick: Tick) {
         if tick <= self.first {
             return;
@@ -93,7 +95,7 @@ impl<I: NetInput> InputSender<I> {
         self.first += drop as u32;
     }
 
-    /// Write the newest inputs for a packet: the newest tick, how many, and the inputs,
+    /// Writes the newest inputs for a packet: the newest tick, how many, and the inputs,
     /// newest first. [InputQueue::read] reads it. Send it unreliably, every tick.
     pub fn write(&self, w: &mut Writer) {
         let n = (self.inputs.len() as u32).min(self.redundancy);
@@ -111,9 +113,9 @@ impl<I: NetInput> InputSender<I> {
 
 /// The inputs of one client on the server, by tick.
 ///
-/// [InputQueue::read] takes in packets from [InputSender::write]; [InputQueue::take] gives
-/// the input for the tick being simulated. When none came in time, the last one is used
-/// again (a held button stays held), and [InputQueue::missed] counts it.
+/// [InputQueue::read] reads the packets that [InputSender::write] wrote, and [InputQueue::take]
+/// returns the input for the tick being simulated. When no input arrived in time, the last one is
+/// used again, so a held button stays held. [InputQueue::missed] counts these ticks.
 pub struct InputQueue<I> {
     slots: Vec<Option<(Tick, I)>>,
     last: Option<I>,
@@ -164,7 +166,7 @@ impl<I: NetInput> InputQueue<I> {
         Ok(())
     }
 
-    /// Add one input for `tick`, as [InputQueue::read] does for each it reads.
+    /// Adds one input for `tick`, as [InputQueue::read] does for each it reads.
     pub fn insert(&mut self, tick: Tick, input: I, current: Tick) {
         let done = match self.taken {
             Some(t) => tick <= t,
@@ -223,7 +225,7 @@ impl<I: NetInput> InputQueue<I> {
         self.newest
     }
 
-    /// How many ticks had no input of their own and used the last one again.
+    /// Returns the number of ticks that had no input and reused the last one.
     pub fn missed(&self) -> u32 {
         self.missed
     }

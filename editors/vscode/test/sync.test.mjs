@@ -1,6 +1,7 @@
 // Keeps the extension in step with the compiler: every keyword and primitive type the
 // compiler knows must be highlighted by the TextMate grammar, and every non-standard
-// semantic token modifier the server sends must be declared in package.json.
+// semantic token modifier the server sends must be declared in package.json. The Zed
+// extension's styles for the server's semantic tokens are checked here too.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -96,6 +97,19 @@ test("semantic token types are all standard", () => {
   const declared = new Set((manifest.contributes.semanticTokenTypes ?? []).map((t) => t.id));
   const missing = types.filter((t) => !standard.has(t) && !declared.has(t));
   assert.deepEqual(missing, [], "add these to contributes.semanticTokenTypes");
+});
+
+test("the Zed extension has a style for every semantic token type", () => {
+  const block = /pub const LEGEND[^=]*=\s*&\[([\s\S]*?)\];/.exec(ideRs);
+  assert.ok(block, "LEGEND not found in crates/ebe-ide/src/ide.rs");
+  const types = [...block[1].matchAll(/"(\w+)"/g)].map((m) => m[1]);
+  assert.ok(types.length >= 17, `found only ${types.length} token types`);
+  const rules = JSON.parse(read(join(repo, "editors", "zed", "languages", "ebe", "semantic_token_rules.json")));
+  const styled = new Set(rules.filter((rule) => rule.style?.length > 0).map((rule) => rule.token_type));
+  const missing = types.filter((t) => !styled.has(t));
+  assert.deepEqual(missing, [], "add these to editors/zed/languages/ebe/semantic_token_rules.json");
+  const unknown = [...styled].filter((t) => !types.includes(t));
+  assert.deepEqual(unknown, [], "token types the server does not send");
 });
 
 test("grammar regexes compile", () => {

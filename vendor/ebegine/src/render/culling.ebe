@@ -1,14 +1,16 @@
-//! What the GPU finds in view of the solid things a view draws, on the High tier
-//! ([SceneSettings::gpu_culling]): every instance of the meshes that can be drawn so is
-//! tested against the view in a compute pass, which writes the places of those in view and
-//! how many each draw has; the draws are then indirect, one for each material and mesh,
-//! from meshes kept together in one pool. What is skinned, morphed, ordered, see-through,
-//! refracting, a decal's drawing or of a mesh that changes stays with the CPU.
+//! GPU culling of opaque meshes on the High tier ([SceneSettings::gpu_culling]).
 //!
-//! With [SceneSettings::occlusion_culling] what is hidden is left out too, in two turns:
-//! first against the farthest depth of each part of the picture of the frame before (the
-//! view's `hzb`, a texture with every smaller level), and what that finds hidden is
-//! tested again against the depth of what the first turn drew, before it is drawn after.
+//! A compute pass tests every instance of the eligible meshes against the view frustum. It writes
+//! the indices of the visible instances and the instance count of each draw. The meshes are then
+//! drawn with indirect draws, one per material and mesh, from vertex and index buffers that all
+//! these meshes share. The CPU still culls meshes that are skinned, morphed, drawn in a fixed
+//! order, transparent, refracting or dynamic, and the flat drawings of decals.
+//!
+//! [SceneSettings::occlusion_culling] also skips instances hidden behind others, in two passes. The
+//! first pass tests each instance against the view's `hzb` (hierarchical z-buffer) of the previous
+//! frame, a depth texture whose mip levels hold the farthest depth of each area. The second pass
+//! tests the instances the first pass rejected against the depth of what the first pass drew, and
+//! draws those that are visible after all.
 
 use core::Ordering;
 use core::math3d::{Frustum, Mat4, Vec3};
@@ -96,10 +98,10 @@ impl MeshPool {
 // what orders the items a cull draws: the cut-out ones after, by material, then mesh
 #[copy]
 struct CullKey {
-    class: u32,
     kind: usize,
     material: u64,
     mesh: u64,
+    class: u32,
     item: u32,
 }
 
@@ -210,8 +212,8 @@ fn cull_buffer(gpu: &Gpu, label: str, size: u64, args: bool) -> Buffer {
     gpu.buffer_of(&BufferDesc { storage: true, indirect: args, readable: args, ..BufferDesc::new(label, size) })
 }
 
-/// What a view's `hzb` is for a view `width` by `height`: floats of the farthest depth each
-/// texel covers, with every smaller level.
+/// Returns the description of the `hzb` texture for a view of `width` by `height`: 32-bit float
+/// depth with a full mip chain, in which each texel holds the farthest depth of the area it covers.
 pub fn hzb_desc(width: u32, height: u32) -> TextureDesc {
     TextureDesc { mips: gpu::mip_count(width, height), storage: true, ..TextureDesc::target(width, height, Format::R32Float) }
 }
@@ -452,9 +454,9 @@ impl Culler {
     }
 }
 
-/// The compute shaders that cull: a thread for each candidate, whose record's box is
-/// tested against the view's planes as the CPU tests it, and then, where the cull is told
-/// to, against the farthest depth of what was drawn where the box covers.
+/// The compute shaders for culling, with one thread per candidate instance. Each thread tests the
+/// instance's bounding box against the frustum planes, like the CPU test. If occlusion culling is
+/// on, it then tests the box against the farthest depth in the area the box covers.
 pub const CULL_WGSL: str = "
 struct CullNumbers {
     planes: array<vec4f, 6>,
@@ -615,7 +617,7 @@ fn cs_late(@builtin(global_invocation_id) id: vec3u) {
 }
 ";
 
-/// The first level of a view's `hzb`: its depth as floats.
+/// The shader that fills the first mip level of a view's `hzb` with the view's depth.
 pub const HZB_FIRST_WGSL: str = "
 @group(0) @binding(0) var depth: texture_depth_2d;
 @group(0) @binding(1) var first: texture_storage_2d<r32float, write>;
@@ -629,7 +631,8 @@ pub const HZB_FIRST_WGSL: str = "
 }
 ";
 
-/// A smaller level of a view's `hzb`: the farthest of what each texel covers.
+/// The shader that fills each smaller mip level of a view's `hzb` with the farthest depth of the
+/// texels it covers.
 pub const HZB_DOWN_WGSL: str = "
 @group(0) @binding(0) var above: texture_2d<f32>;
 @group(0) @binding(1) var below: texture_storage_2d<r32float, write>;

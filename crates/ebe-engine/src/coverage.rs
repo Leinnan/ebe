@@ -32,9 +32,10 @@ pub struct MappedFn {
     pub file: String,
     /// The line it starts on.
     pub line: u32,
-    /// The line each block starts on, by the block's number; 0 for a block that is no line
-    /// of its own, such as one that cannot be reached.
-    pub blocks: Vec<u32>,
+    /// The lines the statements of each block start on, by the block's number, in order
+    /// and each once; none for a block that is no line of its own, such as one that cannot
+    /// be reached.
+    pub blocks: Vec<Vec<u32>>,
 }
 
 impl MappedFn {
@@ -43,13 +44,26 @@ impl MappedFn {
         let lines = &body.lines;
         let start = *lines.starts.first()?;
         let line_of = |offset: u32| if offset < start { 0 } else { lines.line_of(offset) };
+        // every statement of a block runs when the block does, so each line one starts on is
+        // a line of the block, not only the first: `let y = x * 2;` and the `y + 1` after it
         let blocks = body
             .blocks
             .iter()
-            .map(|block| match (block.spans.first(), &block.term) {
-                (None, Term::Unreachable) => 0,
-                (Some(span), _) => line_of(span.0),
-                (None, _) => line_of(block.term_span.0),
+            .map(|block| {
+                if block.spans.is_empty() && matches!(block.term, Term::Unreachable) {
+                    return Vec::new();
+                }
+                // where the block ends is a line of it when that is a call, or when the block
+                // has nothing else: a jump is written where the code it leaves ends
+                let ends = matches!(block.term, Term::Call { .. }) || block.spans.is_empty();
+                let mut lines: Vec<u32> = Vec::new();
+                for span in block.spans.iter().chain(ends.then_some(&block.term_span)) {
+                    let line = line_of(span.0);
+                    if line != 0 && !lines.contains(&line) {
+                        lines.push(line);
+                    }
+                }
+                lines
             })
             .collect();
         Some(MappedFn {
@@ -113,8 +127,8 @@ pub fn collect(map: &CoverageMap, counted: &[String]) -> Vec<FileCoverage> {
         let counts = totals.get(function.symbol.as_str());
         let count = |block: usize| counts.and_then(|c| c.get(block)).copied().unwrap_or(0);
         let mut own: BTreeMap<u32, u64> = BTreeMap::new();
-        for (block, &line) in function.blocks.iter().enumerate() {
-            if line != 0 {
+        for (block, lines) in function.blocks.iter().enumerate() {
+            for &line in lines.iter().filter(|&&line| line != 0) {
                 let most = own.entry(line).or_insert(0);
                 *most = (*most).max(count(block));
             }
@@ -125,6 +139,30 @@ pub fn collect(map: &CoverageMap, counted: &[String]) -> Vec<FileCoverage> {
         *file.functions.entry((function.line, function.name.clone())).or_insert(0) += count(0);
     }
     files.into_values().collect()
+}
+
+/// Leave out the lines that hold no code of their own, given the text of each file
+/// (`source` reads one by the name the project gives it): a line with nothing but what
+/// closes a block or a call (`}`, `);`, `} else {`), which a block is on only because it ends there,
+/// and the line a function starts on when its body starts on a later one. A file that
+/// cannot be read is left as it is.
+pub fn keep_code_lines(map: &CoverageMap, files: &mut [FileCoverage], source: impl Fn(&str) -> Option<String>) {
+    for file in files {
+        let Some(text) = source(&file.file) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let text_of = |line: u32| lines.get(line.saturating_sub(1) as usize).map_or("", |text| text.trim());
+        let closes = |line: u32| {
+            let text = text_of(line);
+            text.chars().all(|c| matches!(c, '}' | ')' | ']' | ';' | ',')) || text == "} else {" || text == "else {"
+        };
+        let opens: Vec<u32> = map
+            .functions
+            .iter()
+            .filter(|function| function.file == file.file && text_of(function.line).ends_with('{'))
+            .map(|function| function.line)
+            .collect();
+        file.lines.retain(|&line, _| !closes(line) && !opens.contains(&line));
+    }
 }
 
 /// The coverage in the LCOV format that editors and coverage services read, with each file
@@ -200,7 +238,7 @@ mod tests {
             name: name.into(),
             file: "src/main.ebe".into(),
             line,
-            blocks: blocks.to_vec(),
+            blocks: blocks.iter().map(|&line| if line == 0 { Vec::new() } else { vec![line] }).collect(),
         };
         CoverageMap {
             functions: vec![
@@ -231,6 +269,36 @@ mod tests {
         let start = format!("TN:\nSF:{}\nFN:1,pick\nFN:10,id\nFN:20,never\nFNDA:3,pick\n", file.display());
         assert!(lcov.starts_with(&start), "{lcov}");
         assert!(lcov.ends_with("DA:21,0\nLF:8\nLH:5\nend_of_record\n"), "{lcov}");
+    }
+
+    /// A block is on every line one of its statements starts on; a line that only closes
+    /// one is not code, and neither is the first line of a function whose body is below.
+    #[test]
+    fn lines_are_those_with_code_of_their_own() {
+        let source = "fn add(a: i32, b: i32) -> i32 {\n    if a > 9 {\n        return a - b;\n    }\n    a + b\n}\n\nfn twice(x: i32) -> i32 { x * 2 }\n\nfn never(x: i32) -> i32 {\n    let y = x * 2;\n    y + 1\n}\n";
+        let f = |symbol: &str, line, blocks: &[&[u32]]| MappedFn {
+            symbol: symbol.into(),
+            name: symbol.into(),
+            file: "src/main.ebe".into(),
+            line,
+            blocks: blocks.iter().map(|lines| lines.to_vec()).collect(),
+        };
+        let map = CoverageMap {
+            functions: vec![
+                f("add", 1, &[&[1, 2], &[3], &[4], &[5, 6]]),
+                f("twice", 8, &[&[8]]),
+                f("never", 10, &[&[11, 12, 13]]),
+            ],
+        };
+        let mut files = collect(&map, &["add 4 2 0 2 2\ntwice 1 5\n".into()]);
+        let listed = |files: &[FileCoverage]| files[0].lines.iter().map(|(l, n)| (*l, *n)).collect::<Vec<_>>();
+        assert_eq!(listed(&files), [(1, 2), (2, 2), (3, 0), (4, 2), (5, 2), (6, 2), (8, 5), (11, 0), (12, 0), (13, 0)]);
+        keep_code_lines(&map, &mut files, |file| (file == "src/main.ebe").then(|| source.to_string()));
+        assert_eq!(listed(&files), [(2, 2), (3, 0), (5, 2), (8, 5), (11, 0), (12, 0)]);
+        // a file that cannot be read keeps its lines
+        let mut files = collect(&map, &[]);
+        keep_code_lines(&map, &mut files, |_| None);
+        assert_eq!(files[0].lines.len(), 10);
     }
 
     #[test]

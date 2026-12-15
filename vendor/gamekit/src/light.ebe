@@ -1,42 +1,44 @@
 //! Lighting: point lights with shadows, linear distance fog and tone mapping, in one shader
-//! for meshes and billboards; on request also mist that lies low and drifts, light that
-//! glows in the fog, and a game's own shading of its surfaces.
+//! for meshes and billboards. On request, it adds mist that lies low and drifts, light that
+//! glows in the fog, and the game's own surface shading.
 //!
-//! Each frame: `update` with the camera and the lights (the 16 nearest the camera light the
-//! scene, and the 4 nearest of those that cast shadows get shadow maps), draw meshes with a
-//! material from `material` and billboards between `begin` and `end`, then `end`. Shadow
-//! maps are drawn by `render_shadows`, which draws the scene once for each face of each map.
+//! Each frame, call `update` with the camera and the lights. The 16 lights nearest the camera
+//! light the scene, and the 4 nearest of those that cast shadows get shadow maps. Then draw
+//! meshes with a material from `material`, and billboards between `begin` and `end`.
+//! `render_shadows` draws the shadow maps, rendering the scene once per face of each map.
 //!
-//! Shadows are cube maps of the distance from the light, kept in eight-bit colour channels,
-//! which every OpenGL 3.3 and WebGL 2 implementation can draw into.
+//! Shadows are cube maps of the distance from the light, stored in eight-bit color channels,
+//! which every OpenGL 3.3 and WebGL 2 implementation can render into.
 //!
-//! Everything past the lights, the fog and the shadows is off until asked for, and then the
-//! shader works out exactly what it did before:
+//! Everything beyond the lights, the fog and the shadows is off until requested. While it is
+//! off, the shader computes exactly what it did before:
 //!
-//! * `mist` lies low and pools in hollows, thickest at its base; with a noise texture
+//! * `mist` lies low and pools in hollows, thickest at its base. With a noise texture
 //!   (`set_noise`, see `noise_texture`) it drifts in banks, and `mist_clears` part it where
 //!   something walks or strikes.
-//! * `fog_scatter` brightens the fog and the mist in front of what the lights light, so a
-//!   torch glows through the haze; it follows the shadows, as it is the light on the surface.
-//! * `texel_snap` works the light, the shadows and the fog out at the centre of each texel of
-//!   the meshes' pixel art, so they fall in its own squares.
-//! * `with_surface` takes GLSL that changes a surface before it is lit: its colour, how
-//!   glossy it is (lights then glint on it), what light it gives off, and how much mist
-//!   covers it. It may read `time`, `noiseTex`, `viewPos`, its own uniforms (set through
-//!   `shader`) and up to three textures of its own (`set_texture`).
+//! * `fog_scatter` brightens the fog and the mist in front of lit surfaces, so a torch glows
+//!   through the haze. It follows the shadows, because it is the light on the surface.
+//! * `texel_snap` computes the light, the shadows and the fog at the center of each texel of
+//!   the meshes' pixel art, so they fall in whole texels.
+//! * `with_surface` takes GLSL that changes a surface before it is lit: its color, its
+//!   glossiness (lights then glint on it), the light it emits, and how much mist covers it.
+//!   The GLSL may read `time`, `noiseTex`, `viewPos`, its own uniforms (set through `shader`)
+//!   and up to three more textures (`set_texture`).
 
 use raylib;
 use raylib::{Camera3D, Color, Material, Matrix, Shader, Texture, Vector2, Vector3, Vector4};
 
-/// How many lights light the scene at once: [Lighting::update] picks those nearest the camera.
+/// The maximum number of lights in a frame. When there are more, [Lighting::update] keeps the
+/// lights whose range comes closest to the camera.
 pub const MAX_LIGHTS: usize = 16;
-/// How many of those lights cast shadows at once, each with a cube map of its own.
+/// The maximum number of lights that cast shadows at once. Each uses a separate cube map.
 pub const MAX_SHADOWS: usize = 4;
 /// How many places the mist can part at once (`Lighting::mist_clears`).
 pub const MAX_MIST_CLEARS: usize = 8;
-/// How many textures a surface shader can have of its own (`Lighting::set_texture`).
+/// The maximum number of textures that can be added to a surface shader with
+/// `Lighting::set_texture`.
 pub const MAX_SURFACE_TEXTURES: usize = 3;
-/// The texture units the shadow maps are bound to, out of the way of raylib's own.
+/// The first texture unit for the shadow maps, above the units that raylib uses.
 const SHADOW_UNIT: i32 = 8;
 /// The unit of the noise texture, and the first of a surface shader's own textures.
 const NOISE_UNIT: i32 = 12;
@@ -48,13 +50,14 @@ const SURFACE_UNIT: i32 = 13;
 pub struct PointLight {
     /// Where it is, in world units.
     pub position: Vector3,
-    /// The colour of its light.
+    /// The color of its light.
     pub color: Color,
-    /// How bright: 1.0 lights a surface facing it at distance 1 with its full colour.
+    /// How bright: 1.0 lights a surface facing it at distance 1 with its full color.
     pub intensity: f32,
     /// Nothing farther than this is lit.
     pub range: f32,
-    /// Whether it casts shadows; only the [MAX_SHADOWS] nearest the camera do.
+    /// Whether the light casts shadows. When more than [MAX_SHADOWS] lights do, only the ones
+    /// whose range comes closest to the camera are used.
     pub shadows: bool,
 }
 
@@ -89,9 +92,9 @@ pub struct Mist {
     pub base: f32,
     /// How fast it thins upwards: a third as thick `1.1 / falloff` units up.
     pub falloff: f32,
-    /// Its colour above `base`.
+    /// Its color above `base`.
     pub color: Color,
-    /// The colour it turns below `base`, fully `deep` units down: the glow of a pit.
+    /// The color it turns below `base`, fully `deep` units down: the glow of a pit.
     pub deep_color: Color,
     /// How many units below `base` it takes to turn fully `deep_color`.
     pub deep: f32,
@@ -99,7 +102,7 @@ pub struct Mist {
     pub patchiness: f32,
     /// Units across one tile of the noise the banks are made from.
     pub scale: f32,
-    /// How the banks drift, in units a second along x and z.
+    /// How the banks drift, in units per second along x and z.
     pub wind: Vector2,
 }
 
@@ -136,37 +139,39 @@ pub struct Lighting {
     /// The shader of the shadow pass, which [Lighting::depth_material] puts in its materials
     /// and [Lighting::render_shadows] hands to its closure.
     pub depth_shader: Shader,
-    /// Light that reaches everything, in the scene's colour.
+    /// Light that reaches everything, in the scene's color.
     pub ambient: Color,
     /// How much of `ambient` reaches everything: 0 none, 1 all of it. 0.05 at first.
     pub ambient_strength: f32,
-    /// The colour everything fades to in the fog.
+    /// The color everything fades to in the fog.
     pub fog_color: Color,
     /// Fog begins at this distance from the camera and hides everything past `fog_end`.
     pub fog_start: f32,
     /// The distance from the camera past which the fog hides everything. At first the fog
     /// lies between 1000 and 1001 units away, out of sight in a scene of usual size.
     pub fog_end: f32,
-    /// Map the light to the screen with AgX, as a film would; off clamps it.
+    /// Whether the light is tone mapped with AgX, a film-like curve. Without it, the light is
+    /// clamped.
     pub tonemap: bool,
     /// Pixels on each side of a face of a shadow map.
     pub shadow_size: i32,
-    /// How much nearer a surface must be than the shadow map says to count as lit; raise it
+    /// How much nearer a surface must be than the depth in the shadow map to count as lit. Raise it
     /// when surfaces shadow themselves in stripes.
     pub shadow_bias: f32,
-    /// Seconds, for what moves in the shader: the mist's banks and a surface shader's
-    /// animations. It goes back to 0 every hour, so it never loses its precision.
+    /// The time in seconds, for the motion of the mist's banks and for animations in a surface
+    /// shader. Shaders receive it modulo 3600, so that it keeps its precision.
     pub time: f32,
     /// The mist; [Mist::none] at first.
     pub mist: Mist,
-    /// Where the mist parts: the x and z of the middle, the radius, and how much, from 0 to 1.
-    /// Up to `MAX_MIST_CLEARS`; it parts above the mist's base only.
+    /// The places where the mist clears, at most `MAX_MIST_CLEARS`. Each holds the x and z of its
+    /// center, its radius, and how much of the mist it removes, from 0 to 1. The mist clears only
+    /// above its base.
     pub mist_clears: Vec<Vector4>,
     /// How much the light on a surface brightens the fog and the mist in front of it; 0 none.
     pub fog_scatter: f32,
-    /// Texels a unit of the meshes' textures: light, shadows and fog are worked out at the
-    /// centre of each, in squares like the pixel art's. 0 works them out smoothly. Meshes in
-    /// `MODE_LIT` only, whose quads lie along the axes.
+    /// The number of texels per unit of the meshes' textures. Lighting, shadows and fog are
+    /// computed once per texel, at its center, for the square steps of pixel art. 0 computes them
+    /// smoothly. It applies only to meshes in `MODE_LIT` whose quads lie along the axes.
     pub texel_snap: f32,
     shadows: Vec<ShadowCube>,
     /// A one-pixel cube map bound where no shadow map is, so every sampler sees a texture.
@@ -174,7 +179,7 @@ pub struct Lighting {
     /// The lights in use this frame, nearest first, and which shadow map each has (-1 none).
     active: Vec<PointLight>,
     shadow_of: Vec<i32>,
-    /// One grey pixel, bound for the noise until `set_noise` gives a texture.
+    /// One gray pixel, bound as the noise texture until `set_noise` sets one.
     blank_noise: Texture,
     noise: u32,
     surface_textures: Vec<SurfaceTexture>,
@@ -227,19 +232,19 @@ struct DepthLocs {
 pub const MODE_LIT: i32 = 0;
 /// Lit as if it faced every light, for flat sprites that should not go dark side-on.
 pub const MODE_SPRITE: i32 = 1;
-/// Not lit: drawn in its own colours, as a flame is.
+/// Not lit: drawn in its own colors, as a flame is.
 pub const MODE_UNLIT: i32 = 2;
 
 impl Lighting {
-    /// Compile the shaders. Call after `init_window`.
+    /// Compiles the shaders. Call after `init_window`.
     pub fn new() -> Result<Lighting, String> {
         Lighting::with_surface(DEFAULT_SURFACE)
     }
 
-    /// Compile the shaders with `source` shading the surfaces: GLSL that defines
-    /// `void surface(inout Surface s)` and whatever uniforms and functions it needs. It is
-    /// called for every pixel after the texture is read, before the light; see `Surface` in
-    /// the shader below for what it may change. Call after `init_window`.
+    /// Compiles the lighting shaders with `source` as the surface shader. `source` is GLSL that
+    /// defines `void surface(inout Surface s)` and any uniforms and functions it needs. The
+    /// function runs for every pixel after the texture is read and before the lighting. `Surface`
+    /// in the shader below lists the values it may change. Call after `init_window`.
     pub fn with_surface(source: str) -> Result<Lighting, String> {
         let mut fs = String::from(LIT_FS_HEAD);
         fs.push_str(source);
@@ -331,7 +336,7 @@ impl Lighting {
         })
     }
 
-    /// Free the shaders and the shadow maps. Call before `close_window`.
+    /// Frees the shaders and the shadow maps. Call before `close_window`.
     pub fn unload(self) {
         for cube in self.shadows.iter() {
             unchecked {
@@ -368,15 +373,15 @@ impl Lighting {
         &self.active
     }
 
-    /// The noise the mist's banks and a surface shader read through `noiseTex`, such as
-    /// `noise_texture` makes. It should repeat; the caller keeps and frees it.
+    /// Sets the noise texture for the banks of mist, such as one from `noise_texture`. A surface
+    /// shader can read it as `noiseTex`. The texture should repeat. The caller keeps and frees it.
     pub fn set_noise(&mut self, texture: Texture) {
         self.noise = texture.id;
     }
 
-    /// A texture of the surface shader's own, read through its `uniform sampler2D` named
-    /// `uniform`. Giving another texture for the same name replaces it; the caller keeps and
-    /// frees them. At most `MAX_SURFACE_TEXTURES` names.
+    /// Sets a texture that the surface shader reads through its `uniform sampler2D` named
+    /// `uniform`. Another texture for the same name replaces the first. The caller keeps and frees
+    /// the textures. At most `MAX_SURFACE_TEXTURES` names can be used.
     pub fn set_texture(&mut self, uniform: str, texture: Texture) -> Result<(), String> {
         let location = raylib::shader_location(self.shader, uniform);
         for t in self.surface_textures.iter_mut() {
@@ -394,7 +399,7 @@ impl Lighting {
         Ok(())
     }
 
-    /// Choose this frame's lights and send them and the fog to the shader.
+    /// Chooses this frame's lights and sends them and the fog to the shader.
     pub fn update(&mut self, camera: Camera3D, lights: &Vec<PointLight>) {
         let eye = camera.position;
         let mut order: Vec<usize> = (0..lights.len()).collect();
@@ -469,9 +474,9 @@ impl Lighting {
         raylib::set_shader_value_f32(s, self.locs.texel_snap, self.texel_snap.max(0.0));
     }
 
-    /// Draw the shadow maps of this frame's shadow-casting lights: `draw` is called once for
-    /// each face of each map, with the depth shader, and draws whatever casts shadows (with
-    /// materials from `depth_material`, and billboards as they are). Call outside
+    /// Draws the shadow maps of this frame's shadow-casting lights. It calls `draw` once for each
+    /// face of each map with the depth shader, and `draw` draws everything that casts shadows.
+    /// Meshes need a material from `depth_material`, and billboards need no change. Call outside
     /// `begin_drawing` and `begin_mode_3d`, after `update`.
     pub fn render_shadows(&self, draw: |Shader|) {
         let dirs = [
@@ -531,7 +536,7 @@ impl Lighting {
         }
     }
 
-    /// Start drawing lit things: binds the shadow maps and the shader, for billboards and
+    /// Starts drawing lit things: binds the shadow maps and the shader, for billboards and
     /// other immediate drawing. Meshes drawn with `material` use the shader by themselves.
     /// Call inside `begin_mode_3d`.
     pub fn begin(&self) {
@@ -565,7 +570,7 @@ impl Lighting {
         raylib::set_shader_value_i32(self.shader, self.locs.mode, mode);
     }
 
-    /// Stop drawing lit things, after [Lighting::begin]: unbinds the shader and the shadow
+    /// Stops drawing lit things, after [Lighting::begin]: unbinds the shader and the shadow
     /// maps.
     pub fn end(&self) {
         raylib::end_shader_mode();
@@ -585,9 +590,9 @@ impl Lighting {
     }
 }
 
-/// Draw what `draw` draws over the scene without hiding what is drawn after it: tested
-/// against what is nearer, but leaving no depth of its own. For particles, halos and other
-/// see-through things, inside `begin_mode_3d` after what they lie over.
+/// Calls `draw` with depth writes turned off. Its drawing is hidden by nearer objects, but does
+/// not hide anything drawn later. Use it for particles, halos and other transparent objects,
+/// inside `begin_mode_3d`, after the opaque objects behind them.
 pub fn draw_without_depth_write(draw: ||) {
     unchecked {
         raylib::rlDrawRenderBatchActive();
@@ -621,18 +626,18 @@ fn make_shadow_cube(size: i32) -> ShadowCube {
     }
 }
 
-/// A colour in linear light, from the sRGB a colour is given in.
+/// A color in linear light, from the sRGB a color is given in.
 pub fn linear(c: Color) -> Vector3 {
     let v = c.to_vector3();
     Vector3::new(v.x.powf(2.2), v.y.powf(2.2), v.z.powf(2.2))
 }
 
-/// The colour as the shader's `colDiffuse` takes it.
+/// The color as the shader's `colDiffuse` takes it.
 pub fn shader_color(c: Color) -> Vector4 {
     c.to_vector4()
 }
 
-/// GLSL source with the version line this platform's OpenGL wants in front.
+/// Returns GLSL source with the `#version` line for this platform's OpenGL in front.
 pub fn glsl(source: str) -> String {
     let mut out = String::from(GLSL_VERSION);
     out.push_str(source);

@@ -1,31 +1,51 @@
-//! Reflection: descriptions of types that a program can read while it runs.
+//! Reflection: descriptions of types that a program reads while it runs.
 //!
 //! `type_info::<T>()` returns the description of a type marked `#[reflect]`. The compiler
-//! writes each description once, as read-only data; nothing is built at run time, and a
-//! type nobody asks about costs nothing.
+//! writes each description once, as read-only data. Nothing is built at run time, and a
+//! type that no code asks about costs nothing.
 //!
-//! A [TypeInfo] gives a type's name, its [Kind], size and alignment, its fields or
-//! variants, the types it is made from, its `///` comments and the attributes written on
-//! it. Values are reached through their descriptions: [of] gives a [Ref] to read one,
-//! [of_mut] a [Mut] to change one in place, and a [Value] owns a value whose type is known
-//! only by its description. A [Builder] puts a struct, a tuple, an array or an enum variant
-//! together from its parts. What cannot be done is an [Error].
+//! Start with these:
+//!
+//! * [TypeInfo] is a type's description: its name, its [Kind], size and alignment, its
+//!   fields or variants, the types it is made from, its `///` comment and the attributes
+//!   written on it.
+//! * [of] returns a [Ref] to read a value through its description.
+//! * [of_mut] returns a [Mut] to change a value in place.
+//! * [Value] owns a value whose type is known only by its description.
+//! * [Builder] puts a struct, a tuple, an array or an enum variant together from its parts.
+//!
+//! ```
+//! use core::reflect;
+//!
+//! #[reflect]
+//! struct Player { name: String, level: u32 }
+//!
+//! let info = type_info::<Player>();
+//! info.name                         // => "Player"
+//! info.field("level")               // => Some(1)
+//! let mut player = Player { name: String::from("Ana"), level: 3 };
+//! reflect::of(&player).field("level").unwrap().as_i64()   // => Some(3)
+//! reflect::of_mut(&mut player).field("level").unwrap().set_i64(4)?;
+//! player.level                      // => 4
+//! ```
+//!
+//! An operation that cannot be done returns an [Error].
 //!
 //! [core::json], [core::ron], [core::toml], [core::csv], [core::msgpack] and the `#[reflect]`
 //! struct form of [core::cli] are built on this package.
 
 use core::{alloc_zeroed_bytes, char_from, dealloc_bytes};
 
-/// What sort of type a `TypeInfo` describes.
+/// The kind of type that a `TypeInfo` describes.
 #[copy]
 pub enum Kind {
     /// `bool`.
     Bool,
-    /// A signed integer; `size` tells which.
+    /// A signed integer of `size` bytes.
     Int,
-    /// An unsigned integer; `size` tells which.
+    /// An unsigned integer of `size` bytes.
     Uint,
-    /// `f32` or `f64`; `size` tells which.
+    /// `f32` or `f64`, depending on `size`.
     Float,
     /// `char`.
     Char,
@@ -43,19 +63,24 @@ pub enum Kind {
     Option,
     /// An owned `String`.
     String,
-    /// `Vec<T>`: `args[0]` is `T`.
+    /// A collection whose elements have the type `args[0]`. It is a `Vec<T>`, a `Deque<T>`
+    /// from front to back, a `Set<T>` or a `SortedSet<T>` in the order of the values, or a
+    /// `Heap<T>` from the greatest. `name` identifies which.
     List,
-    /// `Map<K, V>`: `args[0]` is `K` and `args[1]` is `V`.
+    /// `Map<K, V>` or `SortedMap<K, V>`: `args[0]` is `K` and `args[1]` is `V`.
     Map,
+    /// `Box<T>`, where `args[0]` is `T`. [Ref::deref] returns the value inside. A
+    /// `Box<dyn Trait>` is `Opaque`.
+    Box,
     /// `[T; N]`: `args[0]` is `T` and `len` is `N`.
     Array,
     /// `[T]`: `args[0]` is `T`.
     Slice,
     /// `&T`: `args[0]` is `T`.
     Ref,
-    /// `*T`. What it points at is not described.
+    /// `*T`. The type it points to is not described.
     Pointer,
-    /// A function or a closure: something with no parts to look at.
+    /// A function or a closure, which has no parts to inspect.
     Opaque,
 }
 
@@ -74,7 +99,7 @@ pub enum VariantKind {
 /// `key = "text"`. Numbers and booleans are kept as they are written.
 #[copy]
 pub struct Arg {
-    /// The name before `=`, or of a bare `flag`; empty for an argument without a key.
+    /// The name before `=`, or the name of a bare `flag`. Empty for an argument without a key.
     pub key: str,
     /// The value: the text of a string, without its quotes and escapes, or a number or
     /// boolean as written. Empty for a bare `flag`.
@@ -87,7 +112,7 @@ pub struct Arg {
 pub struct Attr {
     /// The name of the attribute: `range` for `#[range(min = 0)]`.
     pub name: str,
-    /// The arguments in parentheses, in the order written; empty without parentheses.
+    /// The arguments in parentheses, in source order. Empty when there are no parentheses.
     pub args: [Arg],
 }
 
@@ -103,7 +128,7 @@ pub struct Field {
     pub offset: usize,
     /// Whether the field is declared `pub`.
     pub is_pub: bool,
-    /// The `///` comment above the field; empty when there is none.
+    /// The `///` comment above the field. Empty when there is none.
     pub doc: str,
     /// The attributes written on the field, such as `#[json(rename = "id")]`.
     pub attrs: [Attr],
@@ -119,9 +144,9 @@ pub struct Variant {
     pub value: i64,
     /// How the variant is written: without fields, with a tuple of them or with named ones.
     pub kind: VariantKind,
-    /// The fields of the variant; empty for a unit variant.
+    /// The fields of the variant. Empty for a unit variant.
     pub fields: [Field],
-    /// The `///` comment above the variant; empty when there is none.
+    /// The `///` comment above the variant. Empty when there is none.
     pub doc: str,
     /// The attributes written on the variant.
     pub attrs: [Attr],
@@ -131,22 +156,27 @@ pub struct Variant {
 /// when the type has no such operation.
 #[copy]
 struct Ops {
-    /// `fn(value: *u8)`: destroy the value in place. Null when there is nothing to do.
+    /// `fn(value: *u8)`: drops the value in place. Null when there is nothing to do.
     drop: *u8,
-    /// `fn(from: *u8, to: *u8)`: write a copy of `*from` to the uninitialised `*to`. Null
+    /// `fn(from: *u8, to: *u8)`: write a copy of `*from` to the uninitialized `*to`. Null
     /// when the type cannot be cloned.
     clone: *u8,
     /// `fn(value: *u8, out: &mut String)`: what `{}` prints.
     fmt: *u8,
-    /// `fn(to: *u8)`: write an empty `Vec<T>` to the uninitialised `*to`.
+    /// `fn(to: *u8)`: write an empty list to the uninitialized `*to`.
     list_new: *u8,
     /// `fn(list: *u8) -> usize`
     list_len: *u8,
-    /// `fn(list: *u8) -> *u8`: the first element.
+    /// `fn(list: *u8) -> *u8`: the first element, when the elements lie side by side in
+    /// the order of the list. Null when they do not: see `list_items`.
     list_data: *u8,
-    /// `fn(list: *u8, item: *u8)`: move `*item` to the end of the list.
+    /// `fn(list: *u8) -> Vec<*u8>`: every element in the order of the list. Null when
+    /// `list_data` is not.
+    list_items: *u8,
+    /// `fn(list: *u8, item: *u8)`: move `*item` into the list: to the end of a `Vec` or
+    /// a `Deque`, to its place in the others.
     list_push: *u8,
-    /// `fn(to: *u8)`: write an empty `Map<K, V>` to the uninitialised `*to`.
+    /// `fn(to: *u8)`: write an empty map to the uninitialized `*to`.
     map_new: *u8,
     /// `fn(map: *u8) -> usize`
     map_len: *u8,
@@ -156,22 +186,25 @@ struct Ops {
     map_get: *u8,
     /// `fn(map: *u8, key: *u8, value: *u8)`: move `*key` and `*value` into the map.
     map_insert: *u8,
-    /// `fn(to: *u8)`: write the type's `Default::default()` to the uninitialised `*to`. Null
+    /// `fn(to: *u8)`: write the type's `Default::default()` to the uninitialized `*to`. Null
     /// when the type does not implement `Default`.
     default: *u8,
+    /// `fn(to: *u8, value: *u8)`: move `*value` into a new `Box` written to the
+    /// uninitialized `*to`.
+    box_new: *u8,
 }
 
 /// The description of a type.
 pub struct TypeInfo {
     /// The type as `{}` and error messages name it: `Vec<Player>`.
     pub name: str,
-    /// The same with every struct and enum named by its package: `Vec<game::Player>`. Types of
-    /// the root package and of `core` itself stand without one. `type_name::<T>()` gives it.
+    /// The name with every struct and enum qualified by its package: `Vec<game::Player>`. Types of
+    /// the root package and of `core` have no package prefix. `type_name::<T>()` returns this path.
     pub path: str,
-    /// A number made from the type's packages and names: different for every type and the
-    /// same in every build, so it can go into a file. `type_id::<T>()` gives it.
+    /// A number computed from the type's packages and names. It is different for every type and the
+    /// same in every build, so you can store it in a file. `type_id::<T>()` returns it.
     pub id: u64,
-    /// What sort of type this is, which says which of the other fields mean something.
+    /// The kind of the type, which determines which of the other fields are used.
     pub kind: Kind,
     /// How many bytes a value of the type takes.
     pub size: usize,
@@ -186,7 +219,7 @@ pub struct TypeInfo {
     pub args: [&TypeInfo],
     /// The length of an array.
     pub len: usize,
-    /// The `///` comment above the type; empty when there is none.
+    /// The `///` comment above the type. Empty when there is none.
     pub doc: str,
     /// The attributes written on a `#[reflect]` type other than the compiler's own, such as
     /// `#[about("...")]`.
@@ -212,7 +245,7 @@ impl TypeInfo {
         find_attr(self.attrs, name)
     }
 
-    /// The field of a struct or a tuple with this name, and its position.
+    /// The position of the field of a struct or a tuple with this name.
     pub fn field(&self, name: str) -> Option<usize> {
         index_of_field(self.fields, name)
     }
@@ -222,7 +255,7 @@ impl TypeInfo {
         !self.ops.default.is_null()
     }
 
-    /// The variant of an enum with this name, and its position.
+    /// The position of the variant of an enum with this name.
     pub fn variant(&self, name: str) -> Option<usize> {
         let mut i = 0;
         while i < self.variants.len() {
@@ -288,11 +321,12 @@ impl Attr {
     }
 }
 
-/// `name`, a field's `snake_case` or a variant's `PascalCase` name, in the `case` a
-/// `rename_all = "case"` attribute names, as `serde` renames: `snake_case`, `camelCase`,
-/// `PascalCase`, `kebab-case`, `SCREAMING_SNAKE_CASE`, `SCREAMING-KEBAB-CASE`, and
-/// `lowercase` or `UPPERCASE`, which change the letters only. Any other case leaves the name
-/// as it is.
+/// Converts the name of a field (`snake_case`) or a variant (`PascalCase`) to the `case` that a
+/// `rename_all = "case"` attribute names. The results match those of `serde`.
+///
+/// The cases are `snake_case`, `camelCase`, `PascalCase`, `kebab-case`, `SCREAMING_SNAKE_CASE`,
+/// `SCREAMING-KEBAB-CASE`, `lowercase` and `UPPERCASE`. The last two change only the letters and
+/// add no separators. Any other `case` returns the name unchanged.
 ///
 /// ```
 /// use core::reflect;
@@ -357,7 +391,7 @@ pub fn recase(name: str, case: str) -> String {
     out
 }
 
-/// An ASCII letter in upper or lower case; any other character as it is.
+/// Converts an ASCII letter to upper or lower case. Returns any other character unchanged.
 fn letter_case(c: char, upper: bool) -> char {
     if upper && c >= 'a' && c <= 'z' {
         char_from(c as u32 - 32)
@@ -462,6 +496,161 @@ unchecked fn op_map_insert<K, V>(map: *u8, key: *u8, value: *u8) {
     map.insert((key as *K).read(), (value as *V).read());
 }
 
+// The other lists. A `Deque` goes round in its buffer and a `Set` is in no order, so their
+// elements are listed one by one; the elements of a `SortedSet` lie in order. A `Heap` is
+// listed from the greatest, the order it gives its elements out in, which is also the
+// order in which putting them back costs least.
+
+/// How two values are ordered by `<`.
+fn order_of<T>(a: &T, b: &T) -> Ordering {
+    if *a < *b {
+        Ordering::Less
+    } else if *b < *a {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+unchecked fn op_deque_new<T>(to: *u8) {
+    let empty: Deque<T> = Deque::new();
+    (to as *Deque<T>).write(empty);
+}
+
+unchecked fn op_deque_len<T>(list: *u8) -> usize {
+    let list = &*(list as *Deque<T>);
+    list.len()
+}
+
+unchecked fn op_deque_items<T>(list: *u8) -> Vec<*u8> {
+    let list = &*(list as *Deque<T>);
+    let mut out: Vec<*u8> = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        out.push(item as *T as *u8);
+    }
+    out
+}
+
+unchecked fn op_deque_push<T>(list: *u8, item: *u8) {
+    let list = &mut *(list as *Deque<T>);
+    list.push_back((item as *T).read());
+}
+
+unchecked fn op_heap_new<T>(to: *u8) {
+    let empty: Heap<T> = Heap::new();
+    (to as *Heap<T>).write(empty);
+}
+
+unchecked fn op_heap_len<T>(list: *u8) -> usize {
+    let list = &*(list as *Heap<T>);
+    list.len()
+}
+
+unchecked fn op_heap_items<T>(list: *u8) -> Vec<*u8> {
+    let list = &*(list as *Heap<T>);
+    let mut items: Vec<&T> = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        items.push(item);
+    }
+    items.sort_by(|a: &&T, b: &&T| order_of(*b, *a));
+    let mut out: Vec<*u8> = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        out.push(*item as *T as *u8);
+    }
+    out
+}
+
+unchecked fn op_heap_push<T>(list: *u8, item: *u8) {
+    let list = &mut *(list as *Heap<T>);
+    list.push((item as *T).read());
+}
+
+unchecked fn op_set_new<T>(to: *u8) {
+    let empty: Set<T> = Set::new();
+    (to as *Set<T>).write(empty);
+}
+
+unchecked fn op_set_len<T>(list: *u8) -> usize {
+    let list = &*(list as *Set<T>);
+    list.len()
+}
+
+unchecked fn op_set_items<T>(list: *u8) -> Vec<*u8> {
+    let list = &*(list as *Set<T>);
+    let mut items: Vec<&T> = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        items.push(item);
+    }
+    // a set has no order of its own; sorted, the same set is always the same list
+    items.sort_by(|a: &&T, b: &&T| order_of(*a, *b));
+    let mut out: Vec<*u8> = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        out.push(*item as *T as *u8);
+    }
+    out
+}
+
+unchecked fn op_set_push<T>(list: *u8, item: *u8) {
+    let list = &mut *(list as *Set<T>);
+    list.insert((item as *T).read());
+}
+
+unchecked fn op_sorted_set_new<T>(to: *u8) {
+    let empty: SortedSet<T> = SortedSet::new();
+    (to as *SortedSet<T>).write(empty);
+}
+
+unchecked fn op_sorted_set_len<T>(list: *u8) -> usize {
+    let list = &*(list as *SortedSet<T>);
+    list.len()
+}
+
+unchecked fn op_sorted_set_data<T>(list: *u8) -> *u8 {
+    let list = &*(list as *SortedSet<T>);
+    list.as_slice().ptr() as *u8
+}
+
+unchecked fn op_sorted_set_push<T>(list: *u8, item: *u8) {
+    let list = &mut *(list as *SortedSet<T>);
+    list.insert((item as *T).read());
+}
+
+unchecked fn op_sorted_map_new<K, V>(to: *u8) {
+    let empty: SortedMap<K, V> = SortedMap::new();
+    (to as *SortedMap<K, V>).write(empty);
+}
+
+unchecked fn op_sorted_map_len<K, V>(map: *u8) -> usize {
+    let map = &*(map as *SortedMap<K, V>);
+    map.len()
+}
+
+unchecked fn op_sorted_map_entries<K, V>(map: *u8) -> Vec<RawEntry> {
+    let map = &*(map as *SortedMap<K, V>);
+    let mut out: Vec<RawEntry> = Vec::with_capacity(map.len());
+    for (key, value) in map.iter() {
+        out.push(RawEntry { key: key as *K as *u8, value: value as *V as *u8 });
+    }
+    out
+}
+
+unchecked fn op_sorted_map_get<K, V>(map: *u8, key: *u8) -> *u8 {
+    let map = &*(map as *SortedMap<K, V>);
+    match map.get(&*(key as *K)) {
+        Some(value) => value as *V as *u8,
+        None => null(),
+    }
+}
+
+unchecked fn op_sorted_map_insert<K, V>(map: *u8, key: *u8, value: *u8) {
+    let map = &mut *(map as *SortedMap<K, V>);
+    map.insert((key as *K).read(), (value as *V).read());
+}
+
+unchecked fn op_box_new<T>(to: *u8, value: *u8) {
+    (to as *Box<T>).write(Box::new((value as *T).read()));
+}
+
 unchecked fn op_default<T: Default>(to: *u8) {
     (to as *T).write(T::default());
 }
@@ -478,18 +667,18 @@ unchecked fn room_for(info: &TypeInfo) -> *u8 {
     alloc_zeroed_bytes(room_size(info), info.align)
 }
 
-/// How many bytes `room_for` gives a value of the described type: a type without any bytes
-/// still has one, so that it has an address.
+/// Returns the number of bytes that `room_for` allocates for a value of the described type. It is
+/// at least 1, so that a zero-sized value also has an address.
 fn room_size(info: &TypeInfo) -> usize {
     if info.size == 0 { 1 } else { info.size }
 }
 
-/// Give back the room `room_for` made for a value, without destroying the value.
+/// Gives back the room `room_for` made for a value, without destroying the value.
 unchecked fn free_room(ptr: *u8, info: &TypeInfo) {
     dealloc_bytes(ptr, room_size(info), info.align);
 }
 
-/// Destroy the value at `ptr`, leaving its bytes behind.
+/// Drops the value at `ptr`, leaving its bytes behind.
 unchecked fn drop_in_place(ptr: *u8, info: &TypeInfo) {
     if !info.ops.drop.is_null() {
         let run = info.ops.drop as fn(*u8);
@@ -523,7 +712,7 @@ unchecked fn read_unsigned(ptr: *u8, size: usize) -> u64 {
     *(ptr as *u64)
 }
 
-/// Write the low `size` bytes of `bits`.
+/// Writes the low `size` bytes of `bits`.
 unchecked fn write_bits(ptr: *u8, size: usize, bits: u64) {
     if size == 1 {
         (ptr as *u8).write(bits as u8);
@@ -608,7 +797,7 @@ pub struct Entry {
     pub value: Ref,
 }
 
-/// Look at a value through its description.
+/// Looks at a value through its description.
 pub fn of<T>(value: &T) -> Ref {
     Ref { ptr: unchecked { value as *T as *u8 }, info: type_info::<T>() }
 }
@@ -642,19 +831,50 @@ unchecked fn count_at(ptr: *u8, info: &TypeInfo) -> usize {
 /// Where element `index` of a list, an array or a slice is. Panics when there is none.
 unchecked fn element_at(ptr: *u8, info: &TypeInfo, index: usize) -> *u8 {
     let count = count_at(ptr, info);
+    if index >= count {
+        match info.kind {
+            Kind::List | Kind::Array | Kind::Slice => panic("index {} out of bounds (length {})", index, count),
+            _ => panic("a `{}` has no elements", info.name),
+        }
+    }
     let first = match info.kind {
         Kind::List => {
+            if info.ops.list_data.is_null() {
+                // the elements are not side by side: every one is listed to find this one
+                let items = info.ops.list_items as fn(*u8) -> Vec<*u8>;
+                return items(ptr)[index];
+            }
             let data = info.ops.list_data as fn(*u8) -> *u8;
             data(ptr)
         }
         Kind::Array => ptr,
-        Kind::Slice => *(ptr as **u8),
-        _ => panic("a `{}` has no elements", info.name),
+        _ => *(ptr as **u8),
     };
-    if index >= count {
-        panic("index {} out of bounds (length {})", index, count);
-    }
     first.add(index * info.args[0].size)
+}
+
+/// An iterator over the elements of a list, an array or a slice. [Ref::elements] returns
+/// it.
+pub struct Elements {
+    /// Whether the elements lie side by side from `first`, or are each in `listed`.
+    side_by_side: bool,
+    first: *u8,
+    listed: Vec<*u8>,
+    info: &TypeInfo,
+    at: usize,
+    count: usize,
+}
+
+impl Iterator for Elements {
+    type Item = Ref;
+    fn next(&mut self) -> Option<Ref> {
+        if self.at >= self.count {
+            return None;
+        }
+        let ptr = if self.side_by_side { unchecked { self.first.add(self.at * self.info.size) } } else { self.listed[self.at] };
+        self.at += 1;
+        Some(Ref { ptr, info: self.info })
+    }
 }
 
 impl Ref {
@@ -663,7 +883,7 @@ impl Ref {
         self.info
     }
 
-    /// What sort of type the value has: `info().kind`.
+    /// Returns the kind of the value's type: `info().kind`.
     pub fn kind(&self) -> Kind {
         self.info.kind
     }
@@ -789,7 +1009,8 @@ impl Ref {
         }
     }
 
-    /// What an `Option` holds, when it holds something.
+    /// Returns the value inside an `Option`, or `None` when the option is empty or the value is not
+    /// an `Option`.
     pub fn some(&self) -> Option<Ref> {
         match self.info.kind {
             Kind::Option => {
@@ -808,9 +1029,46 @@ impl Ref {
         unchecked { count_at(self.ptr, self.info) }
     }
 
-    /// An element of a list, an array or a slice. Panics when there is none.
+    /// Returns an element of a list, an array or a slice. Panics when the index is out of
+    /// range. For a `Deque`, a `Set` or a `Heap`, each call lists every element, so use
+    /// [Ref::elements] to go through all of them.
     pub fn at(&self, index: usize) -> Ref {
         Ref { ptr: unchecked { element_at(self.ptr, self.info, index) }, info: self.info.args[0] }
+    }
+
+    /// Returns an iterator over the elements of a list, an array or a slice, in order. It
+    /// is empty for any other value.
+    ///
+    /// ```
+    /// use core::reflect;
+    ///
+    /// let mut tags: Set<i32> = Set::new();
+    /// tags.insert(3);
+    /// tags.insert(1);
+    /// let mut seen: Vec<i64> = Vec::new();
+    /// for tag in reflect::of(&tags).elements() {
+    ///     seen.push(tag.as_i64().unwrap());
+    /// }
+    /// seen     // => [1, 3]
+    /// ```
+    pub fn elements(&self) -> Elements {
+        let none = Elements { side_by_side: false, first: null(), listed: Vec::new(), info: self.info, at: 0, count: 0 };
+        unchecked {
+            let count = count_at(self.ptr, self.info);
+            match self.info.kind {
+                Kind::List => {
+                    if self.info.ops.list_data.is_null() {
+                        let items = self.info.ops.list_items as fn(*u8) -> Vec<*u8>;
+                        return Elements { side_by_side: false, first: null(), listed: items(self.ptr), info: self.info.args[0], at: 0, count };
+                    }
+                    let data = self.info.ops.list_data as fn(*u8) -> *u8;
+                    Elements { side_by_side: true, first: data(self.ptr), listed: Vec::new(), info: self.info.args[0], at: 0, count }
+                }
+                Kind::Array => Elements { side_by_side: true, first: self.ptr, listed: Vec::new(), info: self.info.args[0], at: 0, count },
+                Kind::Slice => Elements { side_by_side: true, first: *(self.ptr as **u8), listed: Vec::new(), info: self.info.args[0], at: 0, count },
+                _ => none,
+            }
+        }
     }
 
     /// The entries of a map, in no particular order.
@@ -852,10 +1110,11 @@ impl Ref {
         }
     }
 
-    /// What a reference refers to; any other value as it is.
+    /// Returns the value that a reference points to or that a `Box` holds. Returns any
+    /// other value unchanged.
     pub fn deref(&self) -> Ref {
         match self.info.kind {
-            Kind::Ref => Ref { ptr: unchecked { *(self.ptr as **u8) }, info: self.info.args[0] },
+            Kind::Ref | Kind::Box => Ref { ptr: unchecked { *(self.ptr as **u8) }, info: self.info.args[0] },
             _ => *self,
         }
     }
@@ -875,7 +1134,7 @@ impl Ref {
 }
 
 impl Fmt for Ref {
-    /// What `{}` prints for the value.
+    /// Formats the value as `{}` prints it.
     fn fmt(&self, out: &mut String) {
         if self.info.ops.fmt.is_null() {
             out.push_str("?");
@@ -897,12 +1156,12 @@ pub struct Mut {
     info: &TypeInfo,
 }
 
-/// Look at a value through its description, to change it.
+/// Looks at a value through its description, to change it.
 pub fn of_mut<T>(value: &mut T) -> Mut {
     Mut { ptr: unchecked { value as *T as *u8 }, info: type_info::<T>() }
 }
 
-/// Move the value out of its box into `to`, which holds nothing.
+/// Moves the value out of its box into `to`, which holds nothing.
 unchecked fn move_into(value: Value, to: *u8) {
     memcpy(to, value.ptr, value.info.size);
     free_room(value.ptr, value.info);
@@ -919,7 +1178,7 @@ impl Mut {
         self.info
     }
 
-    /// What sort of type the value has: `info().kind`.
+    /// Returns the kind of the value's type: `info().kind`.
     pub fn kind(&self) -> Kind {
         self.info.kind
     }
@@ -952,7 +1211,8 @@ impl Mut {
         }
     }
 
-    /// What an `Option` holds, when it holds something.
+    /// Returns the value inside an `Option`, or `None` when the option is empty or the value is not
+    /// an `Option`.
     pub fn some(&self) -> Option<Mut> {
         match self.as_ref().some() {
             Some(inner) => Some(Mut { ptr: inner.ptr, info: inner.info }),
@@ -973,7 +1233,7 @@ impl Mut {
         }
     }
 
-    /// Store an integer in an integer of any width.
+    /// Stores an integer in an integer of any width.
     pub fn set_i64(&self, value: i64) -> Result<(), Error> {
         let size = self.info.size;
         match self.info.kind {
@@ -995,7 +1255,7 @@ impl Mut {
         Ok(())
     }
 
-    /// Store an integer in an integer of any width.
+    /// Stores an integer in an integer of any width.
     pub fn set_u64(&self, value: u64) -> Result<(), Error> {
         let size = self.info.size;
         match self.info.kind {
@@ -1017,22 +1277,28 @@ impl Mut {
         Ok(())
     }
 
-    /// Store a number in an `f32` or an `f64`.
+    /// Stores a number in an `f32` or an `f64`. Returns [Error::OutOfRange] for a number
+    /// too large for an `f32`. An infinity and a NaN are stored.
     pub fn set_f64(&self, value: f64) -> Result<(), Error> {
         match self.info.kind {
-            Kind::Float => unchecked {
-                if self.info.size == 4 {
-                    (self.ptr as *f32).write(value as f32);
-                } else {
-                    (self.ptr as *f64).write(value);
+            Kind::Float => {
+                if self.info.size == 4 && value.is_finite() && !(value as f32).is_finite() {
+                    return Err(Error::OutOfRange { ty: self.info.name });
                 }
-            },
+                unchecked {
+                    if self.info.size == 4 {
+                        (self.ptr as *f32).write(value as f32);
+                    } else {
+                        (self.ptr as *f64).write(value);
+                    }
+                }
+            }
             _ => return Err(Error::Mismatch { expected: self.info.name, found: "f64" }),
         }
         Ok(())
     }
 
-    /// Replace a `bool`. [Error::Mismatch] for a value of any other type.
+    /// Replaces a `bool`. [Error::Mismatch] for a value of any other type.
     pub fn set_bool(&self, value: bool) -> Result<(), Error> {
         match self.info.kind {
             Kind::Bool => unchecked {
@@ -1043,7 +1309,7 @@ impl Mut {
         Ok(())
     }
 
-    /// Replace a `char`. [Error::Mismatch] for a value of any other type.
+    /// Replaces a `char`. [Error::Mismatch] for a value of any other type.
     pub fn set_char(&self, value: char) -> Result<(), Error> {
         match self.info.kind {
             Kind::Char => unchecked {
@@ -1054,7 +1320,7 @@ impl Mut {
         Ok(())
     }
 
-    /// Replace the text of a `String`.
+    /// Replaces the text of a `String`.
     pub fn set_str(&self, value: str) -> Result<(), Error> {
         match self.info.kind {
             Kind::String => unchecked {
@@ -1066,7 +1332,7 @@ impl Mut {
         Ok(())
     }
 
-    /// Replace the value with another of the same type. The old value is destroyed.
+    /// Replaces the value with another of the same type. The old value is dropped.
     pub fn set(&self, value: Value) -> Result<(), Error> {
         if !value.info.is(self.info) {
             return Err(mismatch(self.info, value.info));
@@ -1078,7 +1344,8 @@ impl Mut {
         Ok(())
     }
 
-    /// Add an element to the end of a list.
+    /// Adds an element to a list. A `Vec` or a `Deque` adds it at the end, and a `Set`, a
+    /// `SortedSet` or a `Heap` puts it in its place.
     pub fn push(&self, value: Value) -> Result<(), Error> {
         match self.info.kind {
             Kind::List => {}
@@ -1096,7 +1363,7 @@ impl Mut {
         Ok(())
     }
 
-    /// Store a value under a key of a map, replacing what was there.
+    /// Stores a value under a key of a map, replacing what was there.
     pub fn insert(&self, key: Value, value: Value) -> Result<(), Error> {
         match self.info.kind {
             Kind::Map => {}
@@ -1122,8 +1389,8 @@ impl Mut {
 
 // --- owning and building -----------------------------------------------------------------------
 
-/// A value of any described type, owned: it lives in a box of its own and is destroyed with
-/// it.
+/// An owned value of any described type. The value is stored on the heap, and dropping the `Value`
+/// drops it.
 pub struct Value {
     ptr: *u8,
     info: &TypeInfo,
@@ -1212,8 +1479,8 @@ impl Value {
         }
     }
 
-    /// The value of the described type that its `Default` gives. [Error::Unsupported] when
-    /// the type does not implement `Default`.
+    /// Creates a value of the described type with its `Default` implementation. Fails with
+    /// [Error::Unsupported] if the type does not implement `Default`.
     pub fn default_of(info: &TypeInfo) -> Result<Value, Error> {
         if !info.has_default() {
             return Err(Error::Unsupported { ty: info.name, operation: "make the default of" });
@@ -1231,6 +1498,25 @@ impl Value {
         match info.kind {
             Kind::Unit => Ok(Value { ptr: unchecked { room_for(info) }, info }),
             _ => Err(Error::Mismatch { expected: info.name, found: "()" }),
+        }
+    }
+
+    /// Returns a `Box` of the described type that holds `inner`.
+    pub fn boxed(info: &TypeInfo, inner: Value) -> Result<Value, Error> {
+        match info.kind {
+            Kind::Box => {}
+            _ => return Err(Error::Mismatch { expected: info.name, found: "Box" }),
+        }
+        if !inner.info.is(info.args[0]) {
+            return Err(mismatch(info.args[0], inner.info));
+        }
+        unchecked {
+            let room = room_for(info);
+            let make = info.ops.box_new as fn(*u8, *u8);
+            make(room, inner.ptr);
+            free_room(inner.ptr, inner.info);
+            forget(inner);
+            Ok(Value { ptr: room, info })
         }
     }
 
@@ -1297,8 +1583,8 @@ impl Fmt for Value {
 }
 
 /// A struct, a tuple, an array or a variant of an enum that is being put together from its
-/// parts. Parts can be given in any order; `finish` hands out the value once all are there.
-/// A builder that is dropped destroys the parts it was given.
+/// parts. Parts can be given in any order; `finish` returns the value once all are there.
+/// A builder that is dropped drops the parts it was given.
 pub struct Builder {
     ptr: *u8,
     info: &TypeInfo,
@@ -1320,7 +1606,7 @@ impl Builder {
         Builder { ptr: unchecked { room_for(info) }, info, variant, fields, given }
     }
 
-    /// Start a struct, a tuple or an array.
+    /// Starts a struct, a tuple or an array.
     pub fn new(info: &TypeInfo) -> Result<Builder, Error> {
         match info.kind {
             Kind::Struct | Kind::Tuple => Ok(Builder::start(info, 0, info.fields, info.fields.len())),
@@ -1332,7 +1618,7 @@ impl Builder {
         }
     }
 
-    /// Start a variant of an enum.
+    /// Starts a variant of an enum.
     pub fn variant(info: &TypeInfo, name: str) -> Result<Builder, Error> {
         match info.kind {
             Kind::Enum | Kind::Option => {}
@@ -1382,7 +1668,7 @@ impl Builder {
         self.given[index]
     }
 
-    /// Give part `index` its value. A value it already had is destroyed.
+    /// Gives part `index` its value. A value it already had is dropped.
     pub fn set(&mut self, index: usize, value: Value) -> Result<(), Error> {
         if index >= self.given.len() {
             return Err(Error::UnknownField { ty: self.info.name, field: format("{}", index) });
@@ -1402,7 +1688,7 @@ impl Builder {
         Ok(())
     }
 
-    /// Give the field with this name its value.
+    /// Gives the field with this name its value.
     pub fn set_named(&mut self, name: str, value: Value) -> Result<(), Error> {
         match index_of_field(self.fields, name) {
             Some(index) => self.set(index, value),

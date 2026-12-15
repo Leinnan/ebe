@@ -28,6 +28,6 @@ density. A program drawing with [`canvas`](../canvas) calls `canvas::flush()` be
 
 ```toml
 [dependencies]
-imgui = { path = "../../vendor/imgui" }
-imgui_sdl3_gl = { path = "../../vendor/imgui_sdl3_gl" }
+imgui = { vendor = true }
+imgui_sdl3_gl = { vendor = true }
 ```

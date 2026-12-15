@@ -1,6 +1,6 @@
-//! Reading HTTP/1.1 messages: heads from bytes as they arrive, and bodies in their
-//! framings, within [Limits]. The client and the server are made of these, and so is any
-//! code that speaks HTTP over a connection of its own.
+//! A parser for HTTP/1.1 messages. It reads the head of a message as its bytes arrive, and the body
+//! in any of the HTTP framings, within [Limits]. The client and the server use it, and you can use
+//! it to speak HTTP over another kind of connection.
 
 use core::io;
 use core::io::{BufRead, ErrorKind, Read};
@@ -25,9 +25,9 @@ impl Limits {
 
 /// The start of a request: its line and headers.
 pub struct RequestHead {
-    /// What the request asks the server to do.
+    /// The method: the action asked of the server.
     pub method: Method,
-    /// What the request line asks for, as written: `/path?query`, or a whole URL.
+    /// The target of the request line, as written: `/path?query`, or a whole URL.
     pub target: String,
     /// 1 for HTTP/1.1, 0 for HTTP/1.0.
     pub minor_version: u8,
@@ -77,6 +77,14 @@ fn head_lines(bytes: [u8]) -> Result<Vec<str>, Error> {
         let line = if line.ends_with("\r") { line.slice(0, line.len() - 1) } else { line };
         if line.is_empty() {
             break;
+        }
+        // a carriage return that ends no line, or a NUL: some programs take the first
+        // for a line end and the second for the end of the text, and so read another
+        // message than this one
+        for b in line.bytes() {
+            if b == b'\r' || b == 0 {
+                return Err(malformed("a carriage return without a line feed, or a NUL byte, in a head"));
+            }
         }
         lines.push(line);
     }
@@ -133,7 +141,7 @@ fn parse_version(text: str) -> Result<u8, Error> {
     Err(malformed(format("`{}` is not HTTP/1.0 or HTTP/1.1", text).as_str()))
 }
 
-/// Read the head of a request from the start of `bytes`: the head, and how many bytes it
+/// Reads the head of a request from the start of `all`: the head, and how many bytes it
 /// took, or `None` when it has not all arrived.
 pub fn parse_request_head(all: [u8], limits: Limits) -> Result<Option<(RequestHead, usize)>, Error> {
     // an empty line or two before a request is to be ignored
@@ -168,7 +176,7 @@ pub fn parse_request_head(all: [u8], limits: Limits) -> Result<Option<(RequestHe
     Ok(Some((head, skip + end)))
 }
 
-/// Read the head of a response from the start of `bytes`, as `parse_request_head` does.
+/// Reads the head of a response from the start of `bytes`, as `parse_request_head` does.
 pub fn parse_response_head(bytes: [u8], limits: Limits) -> Result<Option<(ResponseHead, usize)>, Error> {
     let end = match head_end(bytes) {
         Some(end) => end,
@@ -196,7 +204,7 @@ pub fn parse_response_head(bytes: [u8], limits: Limits) -> Result<Option<(Respon
         Some(pair) => pair,
         None => (rest, ""),
     };
-    let status = match code.parse_uint() {
+    let status = match code.parse_uint_radix(10) {
         Ok(n) => {
             if code.len() != 3 || n < 100 {
                 return Err(malformed(format("`{}` is not a status", code).as_str()));
@@ -209,7 +217,7 @@ pub fn parse_response_head(bytes: [u8], limits: Limits) -> Result<Option<(Respon
     Ok(Some((ResponseHead { minor_version, status, reason: String::from(reason), headers }, end)))
 }
 
-/// Read a head from `input`, whichever kind `parse` reads: it is given what has arrived so
+/// Reads a head from `input`, whichever kind `parse` reads: it is given what has arrived so
 /// far, and more is read until it has a head. `None` when the input ends before anything.
 fn read_head<R: BufRead, H>(input: &mut R, limits: Limits, parse: |[u8], Limits| -> Result<Option<(H, usize)>, Error>) -> Result<Option<H>, Error> {
     let mut gathered: Vec<u8> = Vec::new();
@@ -240,12 +248,12 @@ fn read_head<R: BufRead, H>(input: &mut R, limits: Limits, parse: |[u8], Limits|
     }
 }
 
-/// Read the head of the next request on a connection; `None` when the client closed it.
+/// Reads the head of the next request on a connection; `None` when the client closed it.
 pub fn read_request_head<R: BufRead>(input: &mut R, limits: Limits) -> Result<Option<RequestHead>, Error> {
     read_head(input, limits, |bytes, limits| parse_request_head(bytes, limits))
 }
 
-/// Read the head of a response.
+/// Reads the head of a response.
 pub fn read_response_head<R: BufRead>(input: &mut R, limits: Limits) -> Result<ResponseHead, Error> {
     match read_head(input, limits, |bytes, limits| parse_response_head(bytes, limits))? {
         Some(head) => Ok(head),
@@ -253,7 +261,7 @@ pub fn read_response_head<R: BufRead>(input: &mut R, limits: Limits) -> Result<R
     }
 }
 
-/// How the body of a message is told apart from what follows it.
+/// How the end of a message's body is found.
 #[copy]
 pub enum Framing {
     /// No body.
@@ -290,7 +298,7 @@ pub fn response_framing(method: &Method, status: u16, headers: &Headers) -> Resu
     Ok(Framing::UntilClose)
 }
 
-/// What `Transfer-Encoding` or `Content-Length` say, if either is there.
+/// The value of `Transfer-Encoding` or `Content-Length`, if either is present.
 fn coded_framing(headers: &Headers) -> Result<Option<Framing>, Error> {
     let codings = headers.get_all("Transfer-Encoding");
     if codings.len() > 0 {
@@ -312,7 +320,7 @@ fn coded_framing(headers: &Headers) -> Result<Option<Framing>, Error> {
     let mut length: Option<u64> = None;
     for value in lengths.iter() {
         for item in value.split(",") {
-            let n = match item.trim().parse_uint() {
+            let n = match item.trim().parse_uint_radix(10) {
                 Ok(n) => n,
                 Err(_) => return Err(malformed(format("`{}` is not a length", item.trim()).as_str())),
             };
@@ -334,13 +342,13 @@ fn coded_framing(headers: &Headers) -> Result<Option<Framing>, Error> {
 pub struct BodyReader<S> {
     input: S,
     framing: Framing,
-    /// What is left of the body, or of the chunk being read.
+    /// The number of bytes left in the body, or in the chunk being read.
     left: u64,
     done: bool,
 }
 
 impl<S> BodyReader<S> {
-    /// The body that `input`, which it takes, has next, framed as `framing` says. The
+    /// The body that `input`, which it takes, has next, framed as `framing` specifies. The
     /// head must have been read from `input` already.
     pub fn new(input: S, framing: Framing) -> BodyReader<S> {
         let (left, done) = match framing {
@@ -376,7 +384,7 @@ impl<S> BodyReader<S> {
 }
 
 impl<S: BufRead> BodyReader<S> {
-    /// Read the size line of the next chunk; zero ends the body, after its trailers.
+    /// Reads the size line of the next chunk. Zero ends the body, after its trailers.
     fn next_chunk(&mut self) -> Result<u64, io::Error> {
         let line = match self.input.read_line()? {
             Some(line) => line,
@@ -464,7 +472,7 @@ impl<S: BufRead> Read for BodyReader<S> {
     }
 }
 
-/// Read a whole body, `limit` bytes at most.
+/// Reads a whole body, `limit` bytes at most.
 pub fn read_body<R: Read>(body: &mut R, limit: u64) -> Result<Vec<u8>, Error> {
     let mut out: Vec<u8> = Vec::new();
     let mut chunk: [u8; 8192] = [0; 8192];
@@ -483,7 +491,7 @@ pub fn read_body<R: Read>(body: &mut R, limit: u64) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// `bytes` as one chunk of a chunked body; an empty slice is the last chunk.
+/// Writes `bytes` as one chunk of a chunked body. An empty slice is the last chunk.
 pub fn write_chunk<W: io::Write>(out: &mut W, bytes: [u8]) -> Result<(), io::Error> {
     let mut size = String::new();
     core::fmt_radix(&mut size, bytes.len() as u64, 64, 16, false, false);

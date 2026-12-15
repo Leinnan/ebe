@@ -1,0 +1,211 @@
+//! Origin-offset 2D walkability grid ([BlockGrid]) with surface costs and step-height rules,
+//! shared by [FlowField] and [astar].
+
+/// Surface classification for grid pathfinding traversal costs.
+#[copy]
+#[reflect]
+pub enum SurfaceKind {
+    /// Impassable cell.
+    Blocked = 0,
+    /// Normal walkable ground.
+    Solid = 1,
+    /// Slow walkable terrain.
+    Slow = 2,
+    /// Hazardous walkable terrain.
+    Hazard = 3,
+}
+
+impl SurfaceKind {
+    /// Base traversal cost for entering a cell with this surface.
+    pub fn base_cost(self) -> f32 {
+        match self {
+            SurfaceKind::Blocked => f32::MAX,
+            SurfaceKind::Solid => 1.0,
+            SurfaceKind::Slow => 2.5,
+            SurfaceKind::Hazard => 4.0,
+        }
+    }
+}
+
+/// Navigation data for one `(x, z)` cell in a [BlockGrid].
+#[copy]
+#[reflect]
+pub struct CellNav {
+    /// Surface elevation of the cell.
+    pub height: i32,
+    /// Surface classification.
+    pub surface: SurfaceKind,
+    /// Traversal cost.
+    pub cost: f32,
+}
+
+impl Default for CellNav {
+    fn default() -> CellNav {
+        CellNav { height: 0, surface: SurfaceKind::Blocked, cost: f32::MAX }
+    }
+}
+
+impl CellNav {
+    /// Returns `true` when the cell is not [SurfaceKind::Blocked].
+    pub fn walkable(&self) -> bool {
+        self.surface != SurfaceKind::Blocked
+    }
+}
+
+/// Maximum elevation difference an agent can step between adjacent cells.
+pub const MAX_STEP_HEIGHT: i32 = 1;
+
+/// Eight-connected neighbor offsets shared by [BlockGrid], [FlowField], and [astar].
+pub const OFFSETS: [(i32, i32); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
+
+fn nav_filled<T>(n: usize, value: T) -> Vec<T> {
+    let mut out: Vec<T> = Vec::with_capacity(n);
+    out.resize(n, value);
+    out
+}
+
+/// Origin-offset 2D walkability grid stored in row-major (`z`-major) order.
+#[reflect]
+pub struct BlockGrid {
+    /// Minimum X coordinate of the grid.
+    pub origin_x: i32,
+    /// Minimum Z coordinate of the grid.
+    pub origin_z: i32,
+    /// Number of cells along X.
+    pub width: u32,
+    /// Number of cells along Z.
+    pub depth: u32,
+    cells: Vec<CellNav>,
+}
+
+impl BlockGrid {
+    /// Creates an empty grid (all cells [SurfaceKind::Blocked]) covering
+    /// `(origin_x..origin_x + width, origin_z..origin_z + depth)`.
+    pub fn new(origin_x: i32, origin_z: i32, width: u32, depth: u32) -> BlockGrid {
+        BlockGrid { origin_x, origin_z, width, depth, cells: nav_filled((width * depth) as usize, CellNav::default()) }
+    }
+
+    /// Creates a grid from a flat row-major array of length `width * depth`.
+    pub fn from_cells(origin_x: i32, origin_z: i32, width: u32, depth: u32, cells: Vec<CellNav>) -> Option<BlockGrid> {
+        if cells.len() != (width * depth) as usize {
+            return None;
+        }
+        Some(BlockGrid { origin_x, origin_z, width, depth, cells })
+    }
+
+    /// Returns a deep copy of this grid.
+    pub fn copy(&self) -> BlockGrid {
+        let mut cells: Vec<CellNav> = Vec::new();
+        cells.extend_from_slice(self.cells.as_slice());
+        BlockGrid { origin_x: self.origin_x, origin_z: self.origin_z, width: self.width, depth: self.depth, cells }
+    }
+
+    fn index(&self, x: i32, z: i32) -> Option<usize> {
+        let lx = x - self.origin_x;
+        let lz = z - self.origin_z;
+        if lx < 0 || lz < 0 || lx >= self.width as i32 || lz >= self.depth as i32 {
+            return None;
+        }
+        Some((lz as u32 * self.width + lx as u32) as usize)
+    }
+
+    /// Returns the cell at `(x, z)`, or a blocked default cell when out of bounds.
+    pub fn get(&self, x: i32, z: i32) -> CellNav {
+        match self.index(x, z) {
+            Some(i) => self.cells[i],
+            None => CellNav::default(),
+        }
+    }
+
+    /// Sets the cell at `(x, z)`. Out-of-bounds writes are ignored.
+    pub fn set(&mut self, x: i32, z: i32, cell: CellNav) {
+        if let Some(i) = self.index(x, z) {
+            self.cells[i] = cell;
+        }
+    }
+
+    /// Returns `true` when `(x, z)` is in bounds and walkable.
+    pub fn is_walkable(&self, x: i32, z: i32) -> bool {
+        self.get(x, z).walkable()
+    }
+
+    /// Returns the traversal cost of `(x, z)`, or `f32::MAX` when blocked or out of bounds.
+    pub fn cost(&self, x: i32, z: i32) -> f32 {
+        self.get(x, z).cost
+    }
+
+    /// Returns `true` if stepping from `from` to `to` is legal without cutting blocked corners.
+    pub fn can_step(&self, from: (i32, i32), to: (i32, i32)) -> bool {
+        let (fx, fz) = from;
+        let (tx, tz) = to;
+        if !self.in_bounds(fx, fz) || !self.in_bounds(tx, tz) {
+            return false;
+        }
+        let here = self.get(fx, fz);
+        let there = self.get(tx, tz);
+        if !here.walkable() || !there.walkable() {
+            return false;
+        }
+        if (there.height - here.height).abs() > MAX_STEP_HEIGHT {
+            return false;
+        }
+        let dx = tx - fx;
+        let dz = tz - fz;
+        if dx != 0 && dz != 0 {
+            return self.is_walkable(fx + dx, fz) && self.is_walkable(fx, fz + dz);
+        }
+        true
+    }
+
+    /// Reads a cell at a pre-validated flat index (`0..width * depth`).
+    pub fn cell_at_index(&self, index: usize) -> CellNav {
+        self.cells[index]
+    }
+
+    /// Fast in-bounds step check using pre-validated local coordinates and flat indices.
+    pub fn can_step_local(&self, lx: usize, lz: usize, nlx: usize, nlz: usize, ci: usize, ni: usize) -> bool {
+        let here = self.cells[ci];
+        let there = self.cells[ni];
+        if !here.walkable() || !there.walkable() {
+            return false;
+        }
+        if (there.height - here.height).abs() > MAX_STEP_HEIGHT {
+            return false;
+        }
+        if lx != nlx && lz != nlz {
+            let w = self.width as usize;
+            return self.cells[lz * w + nlx].walkable() && self.cells[nlz * w + lx].walkable();
+        }
+        true
+    }
+
+    /// Returns walkable 8-connected neighbors of `(x, z)`.
+    pub fn walkable_neighbors(&self, x: i32, z: i32) -> Vec<(i32, i32)> {
+        if !self.get(x, z).walkable() {
+            return Vec::new();
+        }
+        let mut result: Vec<(i32, i32)> = Vec::with_capacity(8);
+        for (dx, dz) in OFFSETS {
+            let step = (x + dx, z + dz);
+            if self.can_step((x, z), step) {
+                result.push(step);
+            }
+        }
+        result
+    }
+
+    /// Returns the total number of cells (`width * depth`).
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Returns `true` when the grid has zero cells.
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    /// Returns `true` when `(x, z)` lies within the grid bounds.
+    pub fn in_bounds(&self, x: i32, z: i32) -> bool {
+        self.index(x, z).is_some()
+    }
+}

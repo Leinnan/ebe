@@ -3,13 +3,13 @@
 [Dear ImGui](../imgui) in a raylib window, through
 [rlImGui](https://github.com/raylib-extras/rlImGui): it feeds raylib's mouse, keyboard and
 gamepad to ImGui and draws ImGui's vertices with rlgl, over whatever raylib drew first. Use it
-for panels over a game or a visualisation.
+for panels over a game or a visualization.
 
 ```toml
 [dependencies]
-imgui = { path = "../../vendor/imgui" }
-imgui_raylib = { path = "../../vendor/imgui_raylib" }
-raylib = { path = "../../vendor/raylib" }
+imgui = { vendor = true }
+imgui_raylib = { vendor = true }
+raylib = { vendor = true }
 ```
 
 ```rust
@@ -49,7 +49,7 @@ starts a frame with a time step of your own instead of raylib's frame time.
 ## The vendored library
 
 `native/rlImGui` is raylib-extras/rlImGui at commit
-`5c17e70e98ae9f50ca94bdcad0e3b3536b46a203` (9 November 2026), under the zlib licence in
+`5c17e70e98ae9f50ca94bdcad0e3b3536b46a203` (9 November 2026), under the zlib license in
 `native/rlImGui/LICENSE`: `rlImGui.cpp`, `rlImGui.h`, `imgui_impl_raylib.h` and
 `rlImGuiColors.h`, unmodified. It is compiled against the ImGui of `vendor/imgui` and the
 raylib headers of `vendor/raylib`. `NO_FONT_AWESOME` is defined: the Font Awesome icons rlImGui

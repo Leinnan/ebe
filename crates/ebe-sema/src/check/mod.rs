@@ -80,10 +80,10 @@ impl LoopFrame {
 const MAX_AUTO_DEREF: usize = 8;
 
 pub const BUILTIN_FNS: &[&str] = &[
-    "println", "print", "eprintln", "eprint", "format", "panic", "assert", "size_of", "align_of", "debug_assertions", "development_build",
+    "println", "print", "eprintln", "eprint", "format", "panic", "assert", "const_assert", "size_of", "align_of", "debug_assertions", "development_build",
     "needs_drop", "is_copy", "type_id", "type_name",
     "null", "slice_from_raw", "str_from_raw", "hash_of", "forget", "fmt_into", "format_into",
-    "assert_eq", "assert_ne", "slice_from_raw_mut", "type_info", "drop_in_place", "atomic_load",
+    "assert_eq", "assert_ne", "slice_from_raw_mut", "type_info", "schema_info", "openapi_json", "api_info", "drop_in_place", "atomic_load",
     "atomic_store", "atomic_swap", "atomic_cas", "atomic_add", "atomic_sub", "atomic_and",
     "atomic_or", "atomic_xor", "caller_location", "frame_address", "unreachable", "todo", "debug_into",
     "int_add_overflows", "int_sub_overflows", "int_mul_overflows", "int_mul_high",
@@ -136,6 +136,7 @@ fn check_file_with(
     let mut out = FileCheck::default();
     let Some(scope) = env.scope_for_file(file) else { return out };
     check_impls(file, env, &mut out.diagnostics);
+    out.diagnostics.extend(crate::layout::layout_warnings(env, file));
     let test_file = env.is_test_file(file);
     if test_file {
         check_test_impls(file, env, &mut out.diagnostics);
@@ -154,6 +155,14 @@ fn check_file_with(
             DefAst::Static(s) => {
                 let (Some(sig), Some(value)) = (env.static_sig(id), s.value()) else { continue };
                 Checker::new(env, scope, file, &sig.init, include, collect_ide, check_test_isolation).check_static(&value, sig, sp(s.syntax()))
+            }
+            DefAst::Const(c) => {
+                let (Some(sig), Some(value)) = (env.const_sig(id), c.value()) else { continue };
+                if !sig.eval_in_mir {
+                    continue;
+                }
+                let Some(init) = sig.init.as_deref() else { continue };
+                Checker::new(env, scope, file, init, include, collect_ide, check_test_isolation).check_const(&value, &sig.ty, sp(c.syntax()))
             }
             _ => continue,
         };
@@ -375,6 +384,8 @@ pub(super) enum Obligation {
     Clone(Ty, Span),
     /// `type_info::<T>()` of this type.
     Reflect(Ty, Span),
+    /// `schema_info::<T>()` of this type.
+    Schema(Ty, Span),
     /// `hash_of` a value of this type.
     Hash(Ty, Span),
     /// `==`, `<` and the like on values of this type.
@@ -391,6 +402,8 @@ pub(super) enum Obligation {
     /// A type argument has to implement a trait; `origin` says who asks.
     Bound { bound: Bound, span: Span, origin: BoundOrigin },
     LitRange(i128, Ty, Span),
+    /// A float literal without a suffix that is too large for an `f32`, should it be one.
+    FloatRange(Ty, Span),
     /// An argument passed in the `...` of a C function.
     Variadic(Ty, Span),
 }
@@ -422,7 +435,7 @@ enum PathRes {
     Local(LocalId),
     /// Function with the generic arguments given on the type part of the path.
     Fn(DefId, Vec<Ty>, Option<ast::GenericArgs>),
-    Const(DefId),
+    Const(DefId, Vec<Ty>),
     Static(DefId),
     Variant(DefId, u32, Vec<Ty>),
     Adt(DefId, Vec<Ty>),
@@ -445,15 +458,22 @@ pub(super) struct Checker<'a> {
     locals: Vec<Local>,
     params: Vec<LocalId>,
     scopes: Vec<HashMap<String, LocalId>>,
+    local_consts: Vec<HashMap<String, (Ty, Lit)>>,
     infer: InferTable,
     diags: Vec<Diagnostic>,
     refs: Vec<PendingRef>,
     unchecked: u32,
+    in_const: u32,
+    /// `scopes.len()` when entering each enclosing `const { ... }` block, so outer runtime
+    /// locals cannot be captured inside a `const` block.
+    const_scope_depth: Vec<usize>,
     loops: Vec<LoopFrame>,
     in_defer: u32,
     obligations: Vec<Obligation>,
     matches: Vec<ExprId>,
     deferred_init: HashSet<LocalId>,
+    /// How many patterns are being checked, one inside the other.
+    pat_depth: u32,
     /// `[T]` views created implicitly for indexing and iteration, with the expression they
     /// view. Writing through such a view writes to that expression.
     views: HashMap<ExprId, ExprId>,
@@ -484,6 +504,14 @@ pub(super) struct Checker<'a> {
     /// A pointer to a `dyn` value that the expression being checked is expected to be:
     /// branches of different types meet in it.
     branch_target: Option<Ty>,
+    /// A type with a `dyn` type in it that the next expression checked is expected to be.
+    /// `expr` takes it, so it is never that of a later expression: a constructor or a
+    /// literal gives it to its parts (`Some(Box::new(circle))` where an
+    /// `Option<Box<dyn Shape>>` is expected), a block to its value, an `if` or a `match`
+    /// to its branches.
+    hint: Option<Ty>,
+    /// `hint`, for the value of the next block checked.
+    tail_hint: Option<Ty>,
     /// `a[i]` read through `Index::index`, and what a `Box` holds read through
     /// `Deref::deref`: the dereference, with the call, the reference to `a` given to it,
     /// `a` itself, and the method that gives the same place to write to. Writing there
@@ -574,15 +602,19 @@ impl<'a> Checker<'a> {
             locals: Vec::new(),
             params: Vec::new(),
             scopes: Vec::new(),
+            local_consts: Vec::new(),
             infer: InferTable::default(),
             diags: Vec::new(),
             refs: Vec::new(),
             unchecked: sig.unchecked as u32,
+            in_const: sig.is_const as u32,
+            const_scope_depth: Vec::new(),
             loops: Vec::new(),
             in_defer: 0,
             obligations: Vec::new(),
             matches: Vec::new(),
             deferred_init: HashSet::new(),
+            pat_depth: 0,
             views: HashMap::new(),
             used: HashSet::new(),
             mutated: HashSet::new(),
@@ -596,6 +628,8 @@ impl<'a> Checker<'a> {
             self_assoc,
             saw_proj: sig.has_proj,
             branch_target: None,
+            hint: None,
+            tail_hint: None,
             index_calls: HashMap::new(),
             pointer_derefs: HashMap::new(),
             closure_writes: HashMap::new(),

@@ -1,0 +1,79 @@
+//! In-game developer tools for games on ebegine and `ebegine_world`: a Dear ImGui overlay
+//! with a profiler, a scene inspector, lighting and audio panels, and a 3D transform gizmo.
+//!
+//! The overlay draws with the `imgui` library through `ebegine_imgui`, and inspects
+//! `world::World` entities with `world_imgui`. Start with these items:
+//!
+//! - [DevOverlay]: the overlay. Each `draw_` method draws one ImGui window, and
+//!   [DevOverlay::handle_default_toggle] shows or hides all of them with F1.
+//! - [DevOverlay::draw_profiler]: frames per second, a graph of recent frame times, GPU
+//!   timings per render pass, and the renderer's statistics.
+//! - [DevOverlay::draw_scene_editor]: the entity tree and component inspector, buttons for
+//!   the gizmo's mode, and a button that exports the scene as RON.
+//! - [DevOverlay::draw_environment] and [DevOverlay::draw_audio_mixer]: sliders for
+//!   lighting, post-processing and scene settings, and for the mixer's bus volumes, with
+//!   peak meters.
+//! - [TransformGizmo]: moves, rotates and scales an entity's `Transform3d` by dragging its
+//!   axis handles with the mouse.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::audio::Mixer;
+//! # use ebegine::input::Input;
+//! # use ebegine::post::PostSettings;
+//! # use ebegine::render::{FrameGraph, Lighting, SceneSettings};
+//! # use world::{Entity, World};
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let input = Input::new();
+//! # let mut world = World::new();
+//! # let roots: Vec<Entity> = Vec::new();
+//! # let graph = FrameGraph::new();
+//! # let mut lighting = Lighting::day(Vec3::new(-0.3, -1.0, -0.2));
+//! # let mut post = PostSettings::film();
+//! # let mut scene = SceneSettings::new();
+//! # let mut mixer = Mixer::new_or_silent()?;
+//! let mut overlay = DevOverlay::new();
+//! // each frame, between `tools.begin(..)` and `tools.draw(..)` of ebegine_imgui:
+//! overlay.handle_default_toggle(&input);
+//! overlay.record_frame(frame.dt);
+//! overlay.draw_profiler(Some(&graph), None, None, None);
+//! if let Some(ron) = overlay.draw_scene_editor(&mut world, roots.as_slice()) {
+//!     // .. save `ron` to a scene file ..
+//! }
+//! overlay.draw_environment(&mut lighting, &mut post, &mut scene);
+//! overlay.draw_audio_mixer(&mut mixer);
+//! overlay.draw_toasts();
+//! ```
+//!
+//! # The transform gizmo
+//!
+//! [TransformGizmo::update] takes a pick ray from the camera through the mouse pointer and
+//! the mouse button state. It returns whether it changed the transform. The gizmo needs no
+//! GPU to update, and [TransformGizmo::draw] draws its handles into an
+//! `ebegine::gizmos::Gizmos` batch.
+//!
+//! ```ebe
+//! use core::math3d::{Ray3, Vec3};
+//! use ebegine_world::Transform3d;
+//!
+//! let mut gizmo = TransformGizmo::new();
+//! let eye = Vec3::new(0.0, 0.0, 5.0);
+//! let mut crate_transform = Transform3d::from_xyz(0.0, 0.0, 0.0);
+//! // press the mouse button on the x handle, then drag 2 units to the right
+//! let press = Ray3::new(eye, (Vec3::new(0.4, 0.0, 0.0) - eye).normalize());
+//! let _ = gizmo.update(press, eye, true, true, &mut crate_transform);
+//! gizmo.is_dragging()                                          // => true
+//! let drag = Ray3::new(eye, (Vec3::new(2.4, 0.0, 0.0) - eye).normalize());
+//! gizmo.update(drag, eye, false, true, &mut crate_transform)   // => true
+//! (crate_transform.translation.x - 2.0).abs() < 0.05           // => true
+//! ```
+//!
+//! [TransformGizmo::snap_move], [TransformGizmo::snap_angle] and
+//! [TransformGizmo::snap_scale] snap the changes to steps.
+//!
+//! # Other features
+//!
+//! - [DevOverlay::toast] shows a short notification, for example after a shader reloads.
+//! - [DevOverlay::push_undo] records an undo snapshot of entities.

@@ -1,21 +1,25 @@
-//! The light of everything around a scene, from an image of it: what shiny things mirror
-//! and what lights the sides no lamp reaches.
+//! Image-based lighting: ambient light and reflections from an image of a scene's surroundings
+//! ([Environment]).
 //!
-//! An [Environment] holds the image's soft light as nine numbers a colour (spherical
-//! harmonics: enough for light that soft, and no texture spent on it) and its mirrored
-//! light as a cube texture whose mip levels hold the image blurred, sharp at the top for
-//! smooth surfaces and soft at the last for rough ones. `.snowcube` files hold such cubes
-//! ready-made ([Environment::from_snowcubes]); six plain images get their levels by
-//! halving ([Environment::from_faces]), which is less exact and often enough. An
-//! [EnvironmentFilter] draws the levels as surfaces of each roughness mirror the image,
-//! from a cube or a picture laid out flat, and keeps the soft light in a level too.
+//! An [Environment] holds two parts. The diffuse light is stored as spherical harmonics, with nine
+//! coefficients per color, which is enough for such smooth light and needs no texture. The specular
+//! light is a cube texture whose mip levels hold increasingly blurred versions of the image: the
+//! first level for smooth surfaces and the last for rough ones.
+//!
+//! There are three ways to create one:
+//!
+//! - [Environment::from_snowcubes] loads `.snowcube` files, which hold prefiltered cubes.
+//! - [Environment::from_faces] takes six plain images and downsamples them for the other levels. It
+//!   is less exact, but often good enough.
+//! - An [EnvironmentFilter] filters a cube texture or a panorama for each roughness on the GPU. It
+//!   stores the diffuse light in a mip level too.
 
 use core::math3d::{Vec2, Vec3};
 use ebegine::gpu;
 use ebegine::gpu::{Format, Gpu, Texture, TextureDesc, TextureKind};
 use gfx_core::{Image, decode_srgb};
 
-/// The light of an image of everything around, given to [Renderer::set_environment].
+/// Image-based lighting for a scene, set with [Renderer::set_environment].
 pub struct Environment {
     specular: Texture,
     sh: [Vec3; 9],
@@ -28,8 +32,8 @@ pub struct Environment {
 }
 
 impl Environment {
-    /// An environment of a cube texture with mip levels blurred for rougher surfaces, and
-    /// the nine coefficients of its soft light ([soften_sh] of [project_sh]).
+    /// Creates an environment from a cube texture with prefiltered mip levels and the nine
+    /// coefficients of its diffuse light ([soften_sh] of [project_sh]).
     pub fn new(specular: Texture, sh: [Vec3; 9]) -> Environment {
         let rough = specular.mips();
         Environment { specular, sh, rough, soft: 0, sun_disc: false }
@@ -41,8 +45,8 @@ impl Environment {
         Environment { specular, sh: [Vec3::ZERO; 9], rough: soft, soft, sun_disc: false }
     }
 
-    /// An environment of six square images of one size, in the order +X, -X, +Y, -Y, +Z,
-    /// -Z, their colours sRGB. `None` when they are not that.
+    /// Creates an environment from six square sRGB images of the same size, in the order +X, -X,
+    /// +Y, -Y, +Z, -Z. Returns `None` if the images do not meet these requirements.
     pub fn from_faces(gpu: &Gpu, label: str, faces: [Image]) -> Option<Environment> {
         if faces.len() != 6 || faces[0].width < 1 {
             return None;
@@ -77,9 +81,9 @@ impl Environment {
         Some(Environment { specular: texture, sh: soften_sh(project_sh(small as u32, texels.as_slice())), rough: gpu::mip_count(side, side), soft: 0, sun_disc: false })
     }
 
-    /// An environment of two `.snowcube` files: the soft light is read from `diffuse`
-    /// (which holds it already gathered, as Bevy's diffuse environment maps do), the
-    /// mirrored light is `specular` with its levels.
+    /// Creates an environment from two `.snowcube` files. `diffuse` holds the diffuse light,
+    /// already convolved (as in Bevy's diffuse environment maps). `specular` holds the specular
+    /// light with its mip levels.
     pub fn from_snowcubes(gpu: &Gpu, diffuse: [u8], specular: [u8]) -> Result<Environment, String> {
         let (size, levels) = snowcube_header(diffuse)?;
         let per_face = snowcube_face_bytes(size, levels);
@@ -98,45 +102,44 @@ impl Environment {
         Ok(Environment { specular: texture, sh, rough, soft: 0, sun_disc: false })
     }
 
-    /// The environment as one over which, where it is drawn as the sky
-    /// ([Renderer::set_environment]), the sun's disc is drawn too, as big as
-    /// [Sky::sun_size] says: for an image of the sky that has no sun of its own in it, as
-    /// a [SkyMaker]'s.
+    /// Returns the environment with the sun's disc drawn over it where it is the visible sky
+    /// ([Renderer::set_environment]). [Sky::sun_size] sets the size of the disc. Use this for a sky
+    /// image that does not contain the sun, such as one from a [SkyMaker].
     pub fn with_sun_disc(self) -> Environment {
         Environment { sun_disc: true, ..self }
     }
 
-    /// Whether the sun's disc is drawn over it where it is the sky.
+    /// Returns whether the sun's disc is drawn over the environment where it is the visible sky.
     pub fn has_sun_disc(&self) -> bool {
         self.sun_disc
     }
 
-    /// The cube texture of the mirrored light.
+    /// Returns the cube texture of the specular light.
     pub fn texture(&self) -> &Texture {
         &self.specular
     }
 
-    /// How many of the texture's levels, from the first, hold the image blurred for
-    /// rougher and rougher surfaces: the last of them is for the roughest.
+    /// Returns the number of mip levels, from the first, that are prefiltered for increasing
+    /// roughness. The last of them is for the roughest surfaces.
     pub fn levels(&self) -> u32 {
         self.rough
     }
 
-    /// The level of the texture that holds the soft light, where an [EnvironmentFilter]
-    /// drew it there: in the direction of each texel, the light a surface facing that
-    /// way gathers, over pi. `None` where the nine coefficients hold it.
+    /// Returns the mip level that holds the diffuse light, if an [EnvironmentFilter] stored it
+    /// there. Each texel holds the irradiance of a surface facing in the texel's direction, divided
+    /// by pi. Returns `None` if the nine coefficients hold the diffuse light.
     pub fn soft_level(&self) -> Option<u32> {
         if self.soft > 0 { Some(self.soft) } else { None }
     }
 
-    /// The nine coefficients of the soft light. All zeros where a level of the texture
-    /// holds it instead ([Environment::soft_level]).
+    /// Returns the nine spherical harmonics coefficients of the diffuse light. They are all zero if
+    /// a mip level holds it instead ([Environment::soft_level]).
     pub fn sh(&self) -> [Vec3; 9] {
         self.sh
     }
 
-    /// The soft light that reaches a surface facing `normal`, over pi, as the nine
-    /// coefficients have it.
+    /// Returns the irradiance of a surface facing `normal`, divided by pi, computed from the nine
+    /// coefficients.
     pub fn irradiance(&self, normal: Vec3) -> Vec3 {
         let basis = sh_basis(normal);
         let mut out = Vec3::ZERO;
@@ -166,8 +169,8 @@ fn sh_basis(d: Vec3) -> [f32; 9] {
     ]
 }
 
-/// The direction from the middle of a cube through the middle of a texel of one of its
-/// faces, `size` texels on a side; faces 0 to 5 are +X, -X, +Y, -Y, +Z, -Z, rows from the
+/// Returns the direction from the center of a cube through the center of a texel on one of its
+/// faces, each `size` texels per side. Faces 0 to 5 are +X, -X, +Y, -Y, +Z, -Z, with rows from the
 /// top.
 pub fn cube_texel_direction(face: u32, x: u32, y: u32, size: u32) -> Vec3 {
     let sc = 2.0 * (x as f32 + 0.5) / size as f32 - 1.0;
@@ -183,9 +186,9 @@ pub fn cube_texel_direction(face: u32, x: u32, y: u32, size: u32) -> Vec3 {
     d.normalize()
 }
 
-/// A cube of colours in linear light as nine coefficients a colour: its spherical
-/// harmonics of bands 0 to 2, which keep the soft part of it. `texels` are the six faces
-/// one after another, each `size` rows of `size`.
+/// Projects a cube map of linear colors onto spherical harmonics of bands 0 to 2, and returns the
+/// nine coefficients per color. These keep only its smooth variation. `texels` holds the six faces
+/// one after another, each with `size` rows of `size` texels.
 pub fn project_sh(size: u32, texels: [Vec3]) -> [Vec3; 9] {
     let mut sh = [Vec3::ZERO; 9];
     if size == 0 || texels.len() < (size * size * 6) as usize {
@@ -218,9 +221,9 @@ pub fn project_sh(size: u32, texels: [Vec3]) -> [Vec3; 9] {
     sh
 }
 
-/// The coefficients of an image of what is around ([project_sh]) as those of the light a
-/// rough surface gathers from it, over pi: what an [Environment] keeps, and what a shader
-/// multiplies a surface's colour by.
+/// Converts the spherical harmonics of an environment image ([project_sh]) to those of its diffuse
+/// light: the irradiance divided by pi. An [Environment] stores these coefficients, and a shader
+/// multiplies the result by a surface's color.
 pub fn soften_sh(sh: [Vec3; 9]) -> [Vec3; 9] {
     // each band spread over the half of the sphere a surface sees
     let spread = [1.0f32, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25];
@@ -240,9 +243,10 @@ fn snowcube_face_bytes(size: u32, levels: u32) -> usize {
     n
 }
 
-/// The size of a face and the number of mip levels of a `.snowcube` file: eight bytes
-/// `SNOWCUB1`, the width, the height and the levels as little-endian `u32`s, then for each
-/// face its levels, four half floats a texel.
+/// Returns the face size and the number of mip levels of a `.snowcube` file.
+///
+/// The file starts with the eight bytes `SNOWCUB1`, then the width, the height and the number of
+/// levels as little-endian `u32`s. The levels of each face follow, with four half floats per texel.
 pub fn snowcube_header(bytes: [u8]) -> Result<(u32, u32), String> {
     let magic = [83u8, 78, 79, 87, 67, 85, 66, 49];
     if bytes.len() < 20 {
@@ -268,7 +272,7 @@ fn u32_at(bytes: [u8], at: usize) -> u32 {
     bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24
 }
 
-/// A `.snowcube` file as a cube texture of half floats with its mip levels.
+/// Loads a `.snowcube` file into a cube texture of half floats with its mip levels.
 pub fn load_snowcube(gpu: &Gpu, bytes: [u8]) -> Result<Texture, String> {
     let (size, levels) = snowcube_header(bytes)?;
     let per_face = snowcube_face_bytes(size, levels);
@@ -285,12 +289,15 @@ pub fn load_snowcube(gpu: &Gpu, bytes: [u8]) -> Result<Texture, String> {
     Ok(texture)
 }
 
-/// Texels on a side of the table [brdf_table] makes.
+/// The width and height of the table that [brdf_table] creates, in texels.
 pub const BRDF_TABLE_SIZE: u32 = 32;
 
-/// The texels of the table a shader mirrors an environment with: for the cosine of the
-/// angle to the eye across and the roughness down, the scale and the bias that the
-/// reflectance at a straight look takes. Two half floats a texel.
+/// Returns the texels of the BRDF lookup table for environment reflections (the split-sum
+/// approximation).
+///
+/// The column is the cosine of the angle between the normal and the view direction, and the row is
+/// the roughness. Each texel holds two half floats: the scale and the bias to apply to the
+/// reflectance at normal incidence (F0).
 pub fn brdf_table_data(size: u32, samples: u32) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
@@ -305,7 +312,7 @@ pub fn brdf_table_data(size: u32, samples: u32) -> Vec<u8> {
     out
 }
 
-/// The table of [brdf_table_data] as a texture.
+/// Creates a texture from the table of [brdf_table_data].
 pub fn brdf_table(gpu: &Gpu) -> Texture {
     let data = brdf_table_data(BRDF_TABLE_SIZE, 64);
     let texture = gpu.texture(&TextureDesc { label: "brdf table", ..TextureDesc::new(BRDF_TABLE_SIZE, BRDF_TABLE_SIZE, Format::Rg16Float) });
@@ -313,9 +320,10 @@ pub fn brdf_table(gpu: &Gpu) -> Texture {
     texture
 }
 
-/// The scale and the bias of the reflectance at a straight look, for a surface of this
-/// roughness seen at an angle whose cosine is `nv`: the GGX lobe summed over a white sky
-/// with `samples` samples.
+/// Returns the scale and the bias to apply to the reflectance at normal incidence (F0), for a
+/// surface with the given roughness. `nv` is the cosine of the angle between the normal and the
+/// view direction. The GGX specular lobe is integrated over a uniform white environment with
+/// `samples` samples.
 pub fn integrate_brdf(nv: f32, roughness: f32, samples: u32) -> Vec2 {
     let v = Vec3::new((1.0 - nv * nv).max(0.0).sqrt(), 0.0, nv);
     let a = roughness * roughness;
@@ -362,7 +370,7 @@ fn radical_inverse(i: u32) -> f32 {
     b as f32 * 2.3283064365386963e-10
 }
 
-/// The bits of `v` as a half float, the nearest it has.
+/// Returns the bits of the half float nearest to `v`.
 pub fn half_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -382,7 +390,8 @@ pub fn half_bits(v: f32) -> u16 {
     sign | h.min(0x7bff) as u16
 }
 
-/// The number a half float's bits stand for; infinities as the largest it has.
+/// Returns the value of the half float with the bits `h`. Infinities become the largest finite half
+/// float.
 pub fn half_to_f32(h: u16) -> f32 {
     let sign = if (h & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
     let exp = ((h >> 10) & 0x1f) as i32;

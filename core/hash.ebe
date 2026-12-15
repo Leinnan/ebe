@@ -1,10 +1,10 @@
-//! Hashing and comparison as compiler-derived `==`, `<` and `hash_of` do them. Most of
-//! these functions are what the derived code calls, and programs never name them; [min],
-//! [max] and [clamp], for any type `<` orders, are the exceptions.
+//! Hashing and comparison for the `==`, `<` and `hash_of` that the compiler derives. The derived
+//! code calls most of these functions, and programs never name them. The exceptions are [min],
+//! [max] and [clamp], which work for any type that `<` orders.
 //!
-//! Every `Map` and `Set` of a run hashes with one random seed, [hash_seed], so that keys
-//! sent by someone else cannot be chosen to collide. Setting `EBE_HASH_SEED` to a number
-//! fixes it, for a run that has to go exactly as another did.
+//! All `Map` and `Set` values in one run of a program hash with the same random seed, [hash_seed].
+//! An attacker who supplies the keys therefore cannot choose keys that collide. To make a run
+//! reproducible, set `EBE_HASH_SEED` to a number, which becomes the seed.
 
 extern "C" {
     fn getenv(name: *u8) -> *u8;
@@ -21,7 +21,7 @@ extern "C" {
     fn BCryptGenRandom(algorithm: *u8, buffer: *u8, count: u32, flags: u32) -> i32;
 }
 
-/// Fold `value` into the hash `state`: the two multiplied at 128 bits and the halves of the
+/// Folds `value` into the hash `state`: the two multiplied at 128 bits and the halves of the
 /// product folded together, so that every bit of the input reaches every bit of the result.
 /// (Arithmetic on 64 bits alone only carries bits upwards: keys that differ only in their high
 /// bits would all land in the same slots of a small map.)
@@ -30,7 +30,7 @@ pub fn hash_mix(state: u64, value: u64) -> u64 {
     low ^ high
 }
 
-/// Hash text eight bytes at a time.
+/// Hashes text eight bytes at a time.
 pub fn hash_str(state: u64, s: str) -> u64 {
     let bytes = s.bytes();
     let mut h = hash_mix(state, s.len() as u64);
@@ -57,12 +57,13 @@ pub fn hash_str(state: u64, s: str) -> u64 {
     h
 }
 
-/// The seed every `Map` of this run hashes its keys with: random, so that a program that
-/// puts what others send it in a map cannot be sent keys that all collide. `EBE_HASH_SEED`
-/// set to a number fixes it, for a run that has to go exactly as another did.
+/// The seed with which every `Map` of this run hashes its keys. It is random, so that an attacker
+/// who supplies the keys cannot choose keys that all collide. Setting `EBE_HASH_SEED` to a number
+/// fixes the seed and makes a run reproducible.
 static HASH_SEED: u64 = new_hash_seed();
 
-/// The seed of this run; see `HASH_SEED`.
+/// Returns the random seed with which every `Map` and `Set` of this run hashes its keys. The
+/// environment variable `EBE_HASH_SEED` fixes it to a number.
 pub fn hash_seed() -> u64 {
     HASH_SEED
 }
@@ -91,7 +92,7 @@ fn new_hash_seed() -> u64 {
     hash_mix(seed, 0x2545F4914F6CDD1D)
 }
 
-/// Fill eight bytes with randomness from the system.
+/// Fills eight bytes with randomness from the system.
 #[cfg(family = "unix")]
 fn entropy(buffer: *u8) -> bool {
     unchecked { getentropy(buffer, 8) == 0 }
@@ -103,8 +104,8 @@ fn entropy(buffer: *u8) -> bool {
     unchecked { BCryptGenRandom(null(), buffer, 8, 2) == 0 }
 }
 
-/// The hash of a slice: its length, then each element in turn. What derived hashing calls
-/// for slices and arrays.
+/// Returns the hash of a slice: its length, then each element in turn. The hashing that the
+/// compiler derives calls this for slices and arrays.
 pub fn slice_hash<T>(s: [T], state: u64) -> u64 {
     let mut h = hash_mix(state, s.len() as u64);
     for x in &s {
@@ -113,7 +114,8 @@ pub fn slice_hash<T>(s: [T], state: u64) -> u64 {
     h
 }
 
-/// Whether two texts have the same bytes. What derived `==` calls for `str`.
+/// Returns whether two texts have the same bytes. The `==` that the compiler derives calls this for
+/// `str`.
 pub fn str_eq(a: str, b: str) -> bool {
     if a.len() != b.len() {
         return false;
@@ -121,8 +123,8 @@ pub fn str_eq(a: str, b: str) -> bool {
     unchecked { memcmp(a.ptr(), b.ptr(), a.len()) == 0 }
 }
 
-/// Whether two slices have the same length and equal elements in the same places. What
-/// derived `==` calls for slices and arrays.
+/// Returns whether two slices have the same length and equal elements at each index. The `==` that
+/// the compiler derives calls this for slices and arrays.
 pub fn slice_eq<T>(a: [T], b: [T]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -147,7 +149,7 @@ fn order_lengths(a: usize, b: usize) -> Ordering {
     Ordering::Equal
 }
 
-/// Order of two texts by their bytes.
+/// Compares two texts by their bytes.
 pub fn str_cmp(a: str, b: str) -> Ordering {
     let mut shared = a.len();
     if b.len() < shared {
@@ -163,8 +165,8 @@ pub fn str_cmp(a: str, b: str) -> Ordering {
     order_lengths(a.len(), b.len())
 }
 
-/// Order of two sequences: the first elements that differ decide, and a sequence orders
-/// before any longer one it starts.
+/// Compares two slices lexicographically: the first elements that differ decide, and a slice comes
+/// before any longer one that it is a prefix of.
 pub fn slice_cmp<T>(a: [T], b: [T]) -> Ordering {
     let mut i = 0;
     while i < a.len() && i < b.len() {
@@ -179,17 +181,17 @@ pub fn slice_cmp<T>(a: [T], b: [T]) -> Ordering {
     order_lengths(a.len(), b.len())
 }
 
-/// The smaller of two values; the first when they are equal.
+/// Returns the smaller of two values, or the first when they are equal.
 pub fn min<T>(a: T, b: T) -> T {
     if b < a { b } else { a }
 }
 
-/// The larger of two values; the first when they are equal.
+/// Returns the larger of two values, or the first when they are equal.
 pub fn max<T>(a: T, b: T) -> T {
     if b > a { b } else { a }
 }
 
-/// `value` limited to the range `low..=high`.
+/// Returns `value` limited to the range `low..=high`.
 pub fn clamp<T>(value: T, low: T, high: T) -> T {
     if value < low {
         return low;

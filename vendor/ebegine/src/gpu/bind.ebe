@@ -1,4 +1,4 @@
-//! Bind groups: the buffers and textures a shader's `@group(n)` variables are.
+//! Bind groups: the buffers and textures assigned to a shader's `@group(n)` variables.
 
 use wgpu;
 
@@ -11,12 +11,12 @@ pub enum LayoutEntry {
         binding: u32,
         /// The stages that read it: [VERTEX], [FRAGMENT] or [BOTH].
         stages: u32,
-        /// The place in the buffer is given at each `bind`, so that one buffer serves many
-        /// draws ([RenderPass::bind_at]).
+        /// Whether the offset into the buffer is given at each `bind`, so that one buffer serves
+        /// many draws ([RenderPass::bind_at]).
         dynamic: bool,
     },
-    /// A texture at `@binding(binding)` and the sampler it is read with at
-    /// `@binding(sampler)`. The two always go together.
+    /// A texture at `@binding(binding)` and its sampler at `@binding(sampler)`. Both are always
+    /// set together.
     Texture {
         /// The texture's `@binding`.
         binding: u32,
@@ -24,39 +24,40 @@ pub enum LayoutEntry {
         sampler: u32,
         /// The stages that read it.
         stages: u32,
-        /// The shape: `texture_2d`, `texture_2d_array` or `texture_cube` in the shader.
+        /// The texture's shape: `texture_2d`, `texture_2d_array` or `texture_cube` in the shader.
         kind: TextureKind,
-        /// A depth texture read through a comparison sampler: `texture_depth_2d` (or
+        /// Whether this is a depth texture with a comparison sampler: `texture_depth_2d` (or
         /// `_array`, `_cube`) and `sampler_comparison` in the shader.
         shadow: bool,
     },
-    /// A `var<storage>` at `@binding(binding)`. Only where [Caps::storage_buffers] says so.
+    /// A `var<storage>` at `@binding(binding)`. Only where [Caps::storage_buffers] is `true`.
     Storage {
         /// The variable's `@binding`.
         binding: u32,
         /// The stages that read it.
         stages: u32,
-        /// The shader only reads it (`var<storage, read>`).
+        /// Whether the shader only reads it (`var<storage, read>`).
         read_only: bool,
     },
-    /// A texture a shader writes or reads texel by texel, at `@binding(binding)`:
-    /// `texture_storage_2d<rgba16float, write>` and the like. Only where [Gpu::supports]
-    /// says [Use::Storage] for the format. Its value is a [Bind::View] of one level.
+    /// A storage texture at `@binding(binding)`, which a shader reads or writes one texel at a
+    /// time, such as `texture_storage_2d<rgba16float, write>`. It requires that [Gpu::supports]
+    /// returns `true` for the format with [Use::Storage]. Its value is a [Bind::View] of one mip
+    /// level.
     StorageTexture {
         /// The variable's `@binding`.
         binding: u32,
         /// The stages that use it.
         stages: u32,
-        /// The format, which the shader names too.
+        /// The texture's format, which must match the one in the shader.
         format: Format,
-        /// The shape: `texture_storage_2d`, `_2d_array` or `_3d` in the shader.
+        /// The texture's shape: `texture_storage_2d`, `_2d_array` or `_3d` in the shader.
         kind: TextureKind,
-        /// What the shader does with it.
+        /// Whether the shader reads the texture, writes it or both.
         access: Access,
     },
-    /// A texture read without a sampler, with `textureLoad`, at `@binding(binding)`: depth
-    /// as a number, texels that are whole numbers, the samples of a multisampled target.
-    /// Only on [Tier::High]. Its value is a [Bind::View].
+    /// A texture at `@binding(binding)` that the shader reads without a sampler, with
+    /// `textureLoad`. Use it for depth values, integer texels and the samples of a multisampled
+    /// target. It requires [Tier::High]. Its value is a [Bind::View].
     TextureOnly {
         /// The variable's `@binding`.
         binding: u32,
@@ -64,43 +65,43 @@ pub enum LayoutEntry {
         stages: u32,
         /// The shape.
         kind: TextureKind,
-        /// What a texel is to the shader.
+        /// The type of the texels in the shader.
         sample: Sample,
-        /// A multisampled texture: `texture_multisampled_2d` or
+        /// Whether the texture is multisampled: `texture_multisampled_2d` or
         /// `texture_depth_multisampled_2d` in the shader.
         multisampled: bool,
     },
-    /// A binding array of 2D textures that a filtering sampler reads, indexed by a number
-    /// the shader has (`binding_array<texture_2d<f32>, N>`): what bindless materials read.
-    /// Only where [Caps::binding_arrays].
+    /// An array of 2D textures read with a filtering sampler, which the shader indexes
+    /// (`binding_array<texture_2d<f32>, N>`). Bindless materials use it. It requires
+    /// [Caps::binding_arrays].
     TextureArray {
         /// The variable's `@binding`.
         binding: u32,
         /// The stages that read it.
         stages: u32,
-        /// How many textures it holds: `N`.
+        /// The number of textures in the array (`N`).
         count: u32,
     },
-    /// A binding array of filtering samplers (`binding_array<sampler, N>`), indexed as
-    /// [LayoutEntry::TextureArray] is. Only where [Caps::binding_arrays].
+    /// An array of filtering samplers that the shader indexes (`binding_array<sampler, N>`), for
+    /// use with a [LayoutEntry::TextureArray]. It requires [Caps::binding_arrays].
     SamplerArray {
         /// The variable's `@binding`.
         binding: u32,
         /// The stages that read it.
         stages: u32,
-        /// How many samplers it holds: `N`.
+        /// The number of samplers in the array (`N`).
         count: u32,
     },
 }
 
-/// What a shader does with a [LayoutEntry::StorageTexture].
+/// The access that a shader has to a [LayoutEntry::StorageTexture].
 #[copy]
 pub enum Access {
-    /// Writes it (`write`).
+    /// Write-only access (`write`).
     Write,
-    /// Reads it (`read`).
+    /// Read-only access (`read`).
     Read,
-    /// Both (`read_write`): only [Format::R32Float] and [Format::R32Uint].
+    /// Read and write access (`read_write`), only for [Format::R32Float] and [Format::R32Uint].
     ReadWrite,
 }
 
@@ -114,17 +115,17 @@ impl Access {
     }
 }
 
-/// What a texel of a [LayoutEntry::TextureOnly] is to the shader.
+/// The type of the texels of a [LayoutEntry::TextureOnly] in the shader.
 #[copy]
 pub enum Sample {
     /// Floats: `texture_2d<f32>`.
     Float,
-    /// Floats that the sampler of another variable reads between: a texture that shares
-    /// a sampler, of a format that is filtered.
+    /// Floats of a filterable format, so that the texture can also be read with the sampler of
+    /// another variable.
     Filtered,
     /// A depth: `texture_depth_2d`.
     Depth,
-    /// Whole numbers: `texture_2d<u32>`.
+    /// Unsigned integers: `texture_2d<u32>`.
     Uint,
 }
 
@@ -146,7 +147,7 @@ impl LayoutEntry {
         LayoutEntry::Uniform { binding, stages, dynamic: false }
     }
 
-    /// A uniform buffer whose place is given at each `bind`.
+    /// A uniform buffer whose offset is given at each `bind`.
     pub fn dynamic_uniform(binding: u32, stages: u32) -> LayoutEntry {
         LayoutEntry::Uniform { binding, stages, dynamic: true }
     }
@@ -156,7 +157,7 @@ impl LayoutEntry {
         LayoutEntry::Texture { binding, sampler, stages: FRAGMENT, kind: TextureKind::D2, shadow: false }
     }
 
-    /// A texture of another shape and its sampler, read by the fragment stage.
+    /// A texture of the shape `kind` and its sampler, read by the fragment stage.
     pub fn texture_of(binding: u32, sampler: u32, kind: TextureKind) -> LayoutEntry {
         LayoutEntry::Texture { binding, sampler, stages: FRAGMENT, kind, shadow: false }
     }
@@ -182,8 +183,8 @@ impl LayoutEntry {
     }
 }
 
-/// What the variables of one `@group` are: their kinds, without the values. Pipelines are
-/// made for layouts, and bind groups of a layout fit every pipeline made for it.
+/// The layout of one `@group`: the kinds of its variables, without their values. A pipeline is
+/// created for a list of layouts, and a bind group fits every pipeline that uses its layout.
 pub struct BindLayout {
     raw: wgpu::BindGroupLayout,
     // the `@binding` of each binding array and how many it holds
@@ -191,7 +192,7 @@ pub struct BindLayout {
 }
 
 impl BindLayout {
-    /// The wgpu layout itself. Not portable.
+    /// Returns the underlying wgpu layout. Code that uses it is not portable.
     pub fn raw(&self) -> &wgpu::BindGroupLayout {
         &self.raw
     }
@@ -210,26 +211,26 @@ impl BindLayout {
 /// The value of one [LayoutEntry].
 #[copy]
 pub enum Bind {
-    /// A uniform buffer, or the part of one that the shader's struct covers.
+    /// A uniform buffer, or a range of one that holds the shader's struct.
     Uniform {
         /// The variable's `@binding`.
         binding: u32,
         /// The buffer.
         buffer: &Buffer,
-        /// Where in the buffer the values start.
+        /// The offset of the values in the buffer, in bytes.
         offset: u64,
-        /// How many bytes the shader sees; 0 for the rest of the buffer.
+        /// The number of bytes the shader sees, or 0 for the rest of the buffer.
         size: u64,
     },
-    /// A texture and the sampler it is read with.
+    /// A texture and its sampler.
     Texture {
         /// The texture's `@binding`.
         binding: u32,
-        /// What is read.
+        /// The texture view that the shader reads.
         view: &TextureView,
         /// The sampler's `@binding`.
         sampler_binding: u32,
-        /// How it is read.
+        /// The sampler.
         sampler: &Sampler,
     },
     /// A storage buffer.
@@ -244,17 +245,17 @@ pub enum Bind {
     View {
         /// The variable's `@binding`.
         binding: u32,
-        /// What is read or written.
+        /// The texture view that the shader reads or writes.
         view: &TextureView,
     },
-    /// Textures for a [LayoutEntry::TextureArray]: as many as it holds, or fewer.
+    /// Textures for a [LayoutEntry::TextureArray], at most as many as its count.
     Views {
         /// The variable's `@binding`.
         binding: u32,
         /// The textures, the first at index 0.
         views: [&TextureView],
     },
-    /// Samplers for a [LayoutEntry::SamplerArray]: as many as it holds, or fewer.
+    /// Samplers for a [LayoutEntry::SamplerArray], at most as many as its count.
     Samplers {
         /// The variable's `@binding`.
         binding: u32,
@@ -269,8 +270,8 @@ impl Bind {
         Bind::Uniform { binding, buffer, offset: 0, size: 0 }
     }
 
-    /// `size` bytes of a uniform buffer from `offset`: what a dynamic uniform sees, moved
-    /// along the buffer by the offsets of [RenderPass::bind_at].
+    /// A range of a uniform buffer: `size` bytes from `offset`. For a dynamic uniform, the offsets
+    /// passed to [RenderPass::bind_at] move the range along the buffer.
     pub fn uniform_range(binding: u32, buffer: &Buffer, offset: u64, size: u64) -> Bind {
         Bind::Uniform { binding, buffer, offset, size }
     }
@@ -307,7 +308,7 @@ pub struct BindGroup {
 }
 
 impl BindGroup {
-    /// The wgpu bind group itself. Not portable.
+    /// Returns the underlying wgpu bind group. Code that uses it is not portable.
     pub fn raw(&self) -> &wgpu::BindGroup {
         &self.raw
     }
@@ -328,7 +329,7 @@ fn stages_of(stages: u32) -> u64 {
 }
 
 impl Gpu {
-    /// Makes the layout of a `@group`.
+    /// Creates the layout of a `@group`.
     pub fn bind_layout(&self, label: str, entries: [LayoutEntry]) -> BindLayout {
         let mut raw: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
         let mut arrays: Vec<(u32, u32)> = Vec::new();
@@ -372,7 +373,7 @@ impl Gpu {
         BindLayout { raw: self.device.create_bind_group_layout(label, raw.as_slice()), arrays }
     }
 
-    /// Makes a bind group: a value for each entry of the layout.
+    /// Creates a bind group with a value for each entry of the layout.
     pub fn bind_group(&self, label: str, layout: &BindLayout, binds: [Bind]) -> BindGroup {
         // the wgpu views of each array of them, first, for the entries to point at. An array
         // given fewer than it holds is filled up with its last: wgpu on Direct3D 12 packs the

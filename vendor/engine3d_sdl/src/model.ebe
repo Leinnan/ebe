@@ -11,7 +11,7 @@ use gltf::Document;
 pub struct Bone {
     /// Its node's name.
     pub name: String,
-    /// The bone it hangs from, -1 for a root.
+    /// The index of the parent bone, or -1 for a root.
     pub parent: i32,
     /// The glTF node it is.
     pub node: usize,
@@ -28,7 +28,7 @@ pub struct Bone {
 pub struct Model {
     /// Its meshes.
     pub meshes: Vec<GpuMesh>,
-    /// What each mesh's vertices were, for code that reads them.
+    /// The vertices of each mesh on the CPU, for code that reads them.
     pub mesh_data: Vec<MeshBuilder>,
     /// The material of each mesh: the glTF material's index plus one, 0 for none.
     pub mesh_material: Vec<usize>,
@@ -42,12 +42,12 @@ pub struct Model {
     pub textures: Vec<Texture>,
     /// The skeleton.
     pub bones: Vec<Bone>,
-    /// Where each bone is as modelled, in the model's space.
+    /// Where each bone is as modeled, in the model's space.
     pub bind_pose: Vec<Transform>,
-    /// The skinning matrix of each bone, `pose · bind⁻¹`, as [Pose::apply] works it out;
-    /// identity as loaded.
+    /// The skinning matrix of each bone, `pose · bind⁻¹`. [Pose::apply] computes them, and they
+    /// are the identity in a newly loaded model.
     pub bone_matrices: Vec<Mat4>,
-    /// A transform before the one each draw gives.
+    /// A transform applied before the one passed to each draw.
     pub transform: Mat4,
     /// The box around its vertices, in its own space.
     pub bounds: Aabb3,
@@ -61,7 +61,7 @@ impl Model {
         Model::from_document(Document::from_glb(bytes)?)
     }
 
-    /// The model `document` describes; its images are decoded and uploaded.
+    /// Creates a model from the glTF `document`, and decodes and uploads its images.
     pub fn from_document(document: Document) -> Result<Model, String> {
         let mut meshes = Vec::new();
         let mut mesh_data = Vec::new();
@@ -176,8 +176,8 @@ impl Model {
         self.unload_gpu();
     }
 
-    /// Frees its meshes and textures through a reference, as a cache of models does; the
-    /// model must not be drawn after.
+    /// Frees the model's meshes and textures through a reference, for owners such as a cache of
+    /// models. The model must not be drawn afterwards.
     pub fn unload_gpu(&self) {
         for m in self.meshes.iter() {
             m.unload_parts();
@@ -234,7 +234,7 @@ fn primitive_builder(prim: &gltf::Primitive, world: Mat4, normal_matrix: Mat4) -
 }
 
 /// The document's materials, after a default one, and the textures they read: the factors,
-/// the five maps (base colour and emission as sRGB textures, the rest as data), the alpha
+/// the five maps (base color and emission as sRGB textures, the rest as data), the alpha
 /// mode's cut-off, two-sidedness and `KHR_materials_unlit`. Blended materials are drawn
 /// opaque.
 fn load_materials(doc: &Document) -> (Vec<PbrMaterial>, Vec<Texture>) {
@@ -274,7 +274,7 @@ fn load_materials(doc: &Document) -> (Vec<PbrMaterial>, Vec<Texture>) {
 }
 
 /// The GPU texture a material's texture reference reads, uploaded the first time: an sRGB
-/// texture for colours (`srgb`), else as stored.
+/// texture for colors (`srgb`), else as stored.
 fn material_texture(doc: &Document, r: Option<gltf::TextureRef>, srgb: bool, uploaded: &mut Vec<Option<Texture>>, textures: &mut Vec<Texture>) -> Option<Texture> {
     let Some(r) = r else { return None };
     if r.texture >= uploaded.len() {
@@ -309,11 +309,14 @@ impl PbrMaterial {
 }
 
 impl Renderer {
-    /// Draws each mesh of `model` lit, with the one of `materials` its material index picks
-    /// (the last for an index past them; [PbrMaterial::from_model] gives one each), placed by
-    /// `transform` after the model's own transform. Meshes with bone weights are skinned on
-    /// the GPU by the model's bone matrices, which [Pose::apply] works out. Call between
-    /// [Camera::begin] and [Camera::end], after [Renderer::prepare].
+    /// Draws each mesh of `model` with lighting. `transform` is applied after the model's own
+    /// transform. Each mesh uses the material in `materials` at its material index, or the last
+    /// one when the index is out of range. [PbrMaterial::from_model] returns one material for each
+    /// index.
+    ///
+    /// Meshes with bone weights are skinned on the GPU with the model's bone matrices, which
+    /// [Pose::apply] computes. Call between [Camera::begin] and [Camera::end], after
+    /// [Renderer::prepare].
     pub fn draw_model(&self, model: &Model, materials: [PbrMaterial], transform: Mat4) {
         let all: Vec<usize> = (0..model.meshes.len()).collect();
         self.draw_model_with(model, materials, transform, all.as_slice(), model.bone_matrices.as_slice(), false);
@@ -326,8 +329,8 @@ impl Renderer {
         self.draw_model_with(model, materials, transform, meshes, bones, false);
     }
 
-    /// Draws `model` into the shadow map as a caster, skinned as [Renderer::draw_model] draws
-    /// it; between [Renderer::begin_shadow] and [Renderer::end_shadow].
+    /// Draws `model` into the shadow map as a caster, skinned as in [Renderer::draw_model]. Call
+    /// between [Renderer::begin_shadow] and [Renderer::end_shadow].
     pub fn draw_shadow_model(&self, model: &Model, materials: [PbrMaterial], transform: Mat4) {
         let all: Vec<usize> = (0..model.meshes.len()).collect();
         self.draw_model_with(model, materials, transform, all.as_slice(), model.bone_matrices.as_slice(), true);

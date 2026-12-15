@@ -4,7 +4,7 @@ use wgpu::sys;
 /// How many errors a device keeps for [Device::take_errors]. More are printed and counted.
 const KEPT: usize = 64;
 
-/// Where a device's callbacks put what they are told. It is never freed: an encoder or a
+/// Where a device's callbacks store the messages they receive. It is never freed: an encoder or a
 /// queue can outlive every [Device] and still report through it.
 struct Sink {
     errors: Vec<Error>,
@@ -70,7 +70,7 @@ fn on_popped(status: i32, kind: i32, message: sys::WGPUStringView, at: *u8, _oth
     answered(at, status, kind, null::<u8>(), message);
 }
 
-/// What the end of an error scope answered: the error it held back, if any.
+/// Returns the error that an ended error scope caught, if any.
 fn scope_answer(answer: Option<Pending>) -> Option<Error> {
     match answer {
         None => Some(Error::Timeout(String::from("the end of an error scope was not answered"))),
@@ -121,7 +121,8 @@ impl Device {
         Queue { raw: unchecked { sys::wgpuDeviceGetQueue(self.raw) } }
     }
 
-    /// What this device can do at most: what it was asked for, not all its adapter can.
+    /// Returns the limits of this device: those requested in its [DeviceDescriptor], which may be
+    /// lower than the adapter's.
     pub fn limits(&self) -> Limits {
         unchecked {
             let mut raw = sys::WGPULimits::init();
@@ -135,18 +136,21 @@ impl Device {
         unchecked { sys::wgpuDeviceHasFeature(self.raw, feature as i32) != 0 }
     }
 
-    /// Whether the device was made with one of wgpu's own features. The desktop only.
+    /// Returns whether the device was created with the given wgpu-specific feature. Not available
+    /// in browsers.
     #[cfg(not(arch = "wasm32"))]
     pub fn has_native_feature(&self, feature: NativeFeature) -> bool {
         unchecked { sys::wgpuDeviceHasFeature(self.raw, feature as i32) != 0 }
     }
 
-    /// Gives the device a pipeline cache made from `data`, what [Device::pipeline_cache_data]
-    /// gave in an earlier run (empty for a new cache); every pipeline made afterwards reads
-    /// and fills it, so a driver need not compile the same pipeline again in the next run.
-    /// Data of another GPU or driver is ignored and an empty cache made. Needs
-    /// [NativeFeature::PipelineCache] (Vulkan has it); false without it. The desktop and
-    /// phones only: this package's copy of wgpu-native adds it (`native/VENDORED.md`).
+    /// Creates a pipeline cache for the device from `data`. Returns `false` without
+    /// [NativeFeature::PipelineCache], which the Vulkan backend has. Not available in browsers.
+    ///
+    /// Every pipeline created afterwards reads and fills the cache, so the driver need not compile
+    /// the same pipeline again in the next run. `data` is the result of
+    /// [Device::pipeline_cache_data] from an earlier run, or empty for a new cache. Data from
+    /// another GPU or driver is ignored, and the cache starts empty. This function comes from the
+    /// package's patched copy of wgpu-native (`native/VENDORED.md`).
     #[cfg(not(arch = "wasm32"))]
     pub fn set_pipeline_cache(&self, data: [u8]) -> bool {
         if !self.has_native_feature(NativeFeature::PipelineCache) {
@@ -155,8 +159,8 @@ impl Device {
         unchecked { sys::wgpuDeviceSetPipelineCacheEbe(self.raw, data.ptr(), data.len()) != 0 }
     }
 
-    /// What the device's pipeline cache holds now, to give [Device::set_pipeline_cache] in
-    /// the next run: empty without a cache.
+    /// Returns the contents of the device's pipeline cache, to pass to [Device::set_pipeline_cache]
+    /// in the next run. The result is empty when the device has no cache.
     #[cfg(not(arch = "wasm32"))]
     pub fn pipeline_cache_data(&self) -> Vec<u8> {
         unchecked {
@@ -231,11 +235,12 @@ impl Device {
         scope_answer(settle(at, self.raw))
     }
 
-    /// Ends the `count` scopes pushed last and gives what each held back, in the order the
-    /// scopes were pushed. All of them are asked about before any answer is waited for, so
-    /// a browser lets the page's events run once for the lot: the way to hear about many
-    /// objects made one after another (a scope pushed before each, each made with an
-    /// `_unchecked` constructor) at the price of one wait.
+    /// Ends the `count` most recently pushed error scopes. Returns the error that each one caught,
+    /// or `None`, in the order the scopes were pushed.
+    ///
+    /// The function requests every result before it waits for any of them, so a browser runs the
+    /// page's events only once. Use it to check many objects with a single wait: push a scope
+    /// before each object and create the object with an `_unchecked` constructor.
     pub fn pop_error_scopes(&self, count: usize) -> Vec<Option<Error>> {
         let mut asked: Vec<*Pending> = Vec::with_capacity(count);
         for _ in 0..count {
@@ -305,8 +310,8 @@ impl Device {
         self.raw
     }
 
-    /// Ends the validation scope a constructor began: the object, or the error with the
-    /// object given back.
+    /// Ends the validation scope a constructor began: the object, or the error with the object
+    /// returned.
     fn checked(&self) -> Result<(), Error> {
         match self.pop_error_scope() {
             Some(error) => Err(error),
@@ -366,7 +371,7 @@ impl Queue {
     }
 
     /// Copies texels into a part of a texture made with `TEXTURE_USAGE_COPY_DST`. `layout`
-    /// says how the rows lie in `data`; `size` is the part written.
+    /// describes how the rows are arranged in `data`, and `size` is the part written.
     pub fn write_texture(&self, destination: &TexelCopyTextureInfo, data: [u8], layout: &TexelCopyBufferLayout, size: Extent3d) {
         let to = destination.to_sys();
         let rows = layout.to_sys();

@@ -1,28 +1,67 @@
 # Generics and traits
 
+This chapter covers how to write code that works for many types. It has six parts:
+
+1. [Generics](#generics): functions and types with type parameters, and the bounds that
+   state what a type parameter must support.
+2. [Traits](#traits): sets of methods that types implement, with default bodies,
+   supertraits, associated types, and the traits that the language itself uses.
+3. [Operators](#operators): `+`, `*`, `[]` and the other operators on your own types.
+4. [Iterators](#iterators): the `Iterator` trait, its methods, `collect` and ranges.
+5. [Trait objects](#trait-objects): `dyn Trait`, for values whose type is known only when
+   the program runs.
+6. [`Box`](#box) and [`Deref`](#deref-a-value-that-stands-for-another): values on the heap,
+   and types that stand for another value.
+
 ## Generics
 
-Functions, structs, enums and impls can be generic. Instances are monomorphised.
+Functions, structs, enums and impls can be generic: they take type parameters, written in
+angle brackets.
 
 ```ebe
 fn first<T>(items: &Vec<T>) -> Option<&T> { items.get(0) }
 ```
 
-Type arguments are inferred or given with a turbofish: `Vec::<i32>::new()`,
-`size_of::<T>()`.
+Generic code is monomorphized: the compiler builds a separate copy of it for each set of
+type arguments that it is used with.
 
-Inside generic code a value of type `T` supports the operations every type has: moving it,
-borrowing it, `==` and `!=`, `<` `<=` `>` `>=`, `.clone()`, `hash_of(&value, state)`,
-formatting with `{}`, and `size_of`/`align_of`. `needs_drop::<T>()` (whether dropping a `T`
-runs any code) and `is_copy::<T>()` (whether `T` is `#[copy]`) answer once the type is known,
-so a generic body can skip work: `core::Vec` does not walk its elements to clear a
-`Vec<f32>`, and copies a slice of a copy type in one go. `type_id::<T>()` is a `u64` naming
-the type, the same in every build and different for every type (it is the `id` of the type's
-description when it is `#[reflect]`), so a table can hold values of many types keyed by their
-type; `type_name::<T>()` is the type's text with its packages, as `Vec<shapes::Circle>`.
-Anything more has to be asked for with a
-**bound**: `T: Shape` says that `T` implements the trait `Shape`, and gives a `T` the methods
-of that trait (see *Traits*).
+Type arguments are usually inferred. To give them explicitly, write `::<..>` after the
+name, which is called the turbofish syntax: `Vec::<i32>::new()`, `size_of::<T>()`.
+
+The type arguments of an enum go on the enum or on its variant, but not on both.
+`Option::<i64>::Some(5)` and `Some::<i64>(5)` are the same, and so are `Option::<u8>::None`
+and `None::<u8>`.
+
+### What a type parameter can do
+
+Inside generic code, a value of type `T` supports the operations that every type has:
+
+* moving and borrowing it;
+* `==` and `!=`, and `<`, `<=`, `>` and `>=`;
+* `.clone()` and `hash_of(&value, state)`;
+* formatting with `{}`;
+* `size_of` and `align_of`.
+
+These built-in functions return facts about `T` once the type is known:
+
+| Function | Returns |
+|---|---|
+| `needs_drop::<T>()` | Whether dropping a `T` runs any code. |
+| `is_copy::<T>()` | Whether `T` is a copy type (`#[copy]`). |
+| `type_id::<T>()` | A `u64` that identifies the type. It is the same in every build and different for every type. When the type is `#[reflect]`, it is the `id` of the type's description. |
+| `type_name::<T>()` | The type's name with its packages, such as `Vec<shapes::Circle>`. |
+
+A generic body can use them to skip work. `core::Vec` does not walk its elements to clear
+a `Vec<f32>`, and it copies a slice of a copy type in one step. A table can use
+`type_id` as a key to hold values of many types.
+
+Anything more requires a bound.
+
+### Bounds
+
+A **bound** states that a type parameter implements a trait. `T: Shape` states that `T`
+implements the trait `Shape`, and gives a value of type `T` the methods of that trait (see
+[*Traits*](#traits)).
 
 ```ebe
 fn total<T: Shape>(items: &Vec<T>) -> f64 {
@@ -36,19 +75,20 @@ fn pair<A, B>(a: &A, b: &B) -> String where A: Shape + Named, B: Named {
 }
 ```
 
-* A generic function is checked once, where it is written, against its bounds: a method
-  call or arithmetic on a `T` that no bound allows is an error there, not where the
-  function is used.
-* Where the function is used, the type arguments have to meet the bounds:
-  `total(&numbers)` with a `Vec<i32>` is an error unless `i32` implements `Shape`.
+* The compiler checks a generic function once, where it is written, against its bounds. A
+  method call or arithmetic on a `T` that no bound allows is an error in the generic
+  function, not where the function is used.
+* Where the function is used, the type arguments must meet the bounds. `total(&numbers)`
+  with a `Vec<i32>` is an error unless `i32` implements `Shape`.
 * Bounds are written after the parameter, `<T: Shape + Named>`, or in a `where` clause
-  before the body. Functions, methods and impls can have them; a struct or an enum cannot
-  ask anything of its type parameters.
+  before the body.
+* Functions, methods and impls can have bounds. A struct or an enum cannot put bounds on
+  its type parameters.
 
 ## Traits
 
-A trait names a set of methods. A type has them where an `impl` of the trait for that type
-says how:
+A trait is a named set of methods. A type has those methods when an `impl` of the trait
+for that type provides them:
 
 ```ebe
 trait Shape {
@@ -76,25 +116,35 @@ fn main() {
 }
 ```
 
-* An impl gives every method the trait declares without a body, each with the signature
-  the trait declares. `Self` is the type the impl is for. The methods are as visible as
-  the trait: they are written without `pub`.
-* Any package can implement any trait for a struct, an enum, a built-in type such as `i32`
-  or `str`, or a view `[T]`, also for a generic type as a whole: `impl<T> Shape for Vec<T>`.
-  This is how a type of another package gets new methods.
-* Two impls of one trait that would both apply to some type are an error, wherever in the
-  program they are written: `impl<T> Shape for Vec<T>` leaves no room for
+* An impl provides every method that the trait declares without a body, each with the
+  signature that the trait declares. Inside the impl, `Self` is the type the impl is for.
+* The methods of an impl are as visible as the trait, so they are written without `pub`.
+* A package can implement any trait for a struct, an enum, a built-in type such as `i32`
+  or `str`, or a slice `[T]`. An impl can also cover a generic type as a whole:
+  `impl<T> Shape for Vec<T>`. This is how a type from another package gets new methods.
+* The exceptions are the nine traits in
+  [*The traits the language knows*](#the-traits-the-language-knows), and `Send` and `Sync`
+  (see [*Threads*](threads.md#send-and-sync)). Their impls must be written in the package
+  that declares the type.
+* Two impls of one trait that could both apply to the same type are an error, wherever in
+  the program they are written. `impl<T> Shape for Vec<T>` leaves no room for
   `impl Shape for Vec<i32>`.
-* `value.method()` finds the method of a trait only where the trait is **in scope**: in the
-  package that declares it, and in a file that imports it with `use`. What the type has of
-  its own comes first. When two traits in scope give a type a method of the same name, say
-  which one is meant: `Shape::area(&c)`.
-* A function of a trait that takes no `self` is called through the type, `Circle::unit()`,
-  or through the trait where the type shows: `let c: Circle = Shape::unit();`.
-* Code sees the impls written in its own project or dependency and in what that depends
-  on. A dependency does not see the impls of the project that uses it; its generic
-  functions still work with the project's types, which meet the bounds where the project
-  calls them.
+
+### Calling trait methods
+
+* A method call `value.method()` finds a trait's method only where the trait is **in
+  scope**: in the package that declares the trait, and in a file that imports it with
+  `use`.
+* The type's own methods, from its `impl Type` blocks, take precedence over trait methods.
+* When two traits in scope give a type methods with the same name, call the method through
+  the trait to choose one: `Shape::area(&c)`.
+* A trait function without `self` is called through the type, `Circle::unit()`. It can
+  also be called through the trait when the type is known from the context:
+  `let c: Circle = Shape::unit();`.
+* A project or a dependency sees the impls written in itself and in the packages it
+  depends on. A dependency does not see the impls of the project that uses it. Its generic
+  functions still work with the project's types, because the bounds are checked where the
+  project calls them.
 
 ### Bounds, bodies and supertraits
 
@@ -125,23 +175,24 @@ fn largest<T: Shape>(a: T, b: T) -> T {
 
 * A type parameter with a bound has the methods of the bound's trait, whether or not the
   trait is imported: `item.area()`. A function of the trait without `self` is called as
-  `T::unit()`. When two bounds give a method of the same name, say which trait:
+  `T::unit()`. When two bounds provide a method with the same name, name the trait:
   `Shape::area(&item)`.
-* A method the trait gives a **body** is one every implementing type has. The body is
-  written for any `Self` that implements the trait, so it can call the trait's other
-  methods. An impl can replace it by writing the method itself.
-* `trait Shape: Named` makes `Named` a **supertrait**: a type has to implement `Named` to
-  implement `Shape`, and a `T: Shape` has the methods of both.
+* A method that the trait gives a **body**, also called a default method, is a method that
+  every implementing type has. The body is written for any `Self` that implements the
+  trait, so it can call the trait's other methods. An impl can replace the body by writing
+  the method itself.
+* `trait Shape: Named` makes `Named` a **supertrait** of `Shape`. A type must implement
+  `Named` to implement `Shape`, and a `T: Shape` has the methods of both traits.
 * `impl<T: Shape> Shape for Vec<T>` is an impl for every `Vec` whose elements are shapes.
-  The bounds of an impl are not looked at when impls are checked for conflicts: there can
-  be no second impl of `Shape` for a `Vec`.
-* Generic code is still compiled once for each set of types it is used with. A call of a
-  trait's method on a `T` becomes a direct call of the method of the type in question.
+  The compiler ignores the bounds of an impl when it checks impls for conflicts, so there
+  can be no second impl of `Shape` for any `Vec`.
+* Generic code is still compiled once for each set of types that it is used with. A call
+  of a trait method on a `T` becomes a direct call of the method of the actual type.
 
 ### Type parameters and associated types
 
-A trait can take type parameters. A type then implements it once for each set of
-arguments, and the arguments of a call say which impl is meant:
+A trait can take type parameters. A type then implements the trait once for each set of
+type arguments, and the argument types of a call select the impl:
 
 ```ebe
 trait Scale<By> {
@@ -157,8 +208,8 @@ v.scale(Vec2 { x: 1.0, y: 0.5 });      // Scale<Vec2>
 fn twice<T: Scale<f64>>(value: T) -> T { value.scale(2.0) }
 ```
 
-An **associated type** is a type each impl names: there is one per impl, so it follows
-from the type the trait is implemented for.
+An **associated type** is a type that each impl of a trait names. There is one per impl,
+so the type that implements the trait determines it.
 
 ```ebe
 trait Iter {
@@ -186,36 +237,39 @@ fn sum<I: Iter<Item = i32>>(mut it: I) -> i32 {
 }
 ```
 
-* Inside the trait and its impls an associated type is named as it is, `Item`, or as
-  `Self::Item`. Elsewhere it is named through a type parameter that the trait bounds:
-  `I::Item`. For a type that is known, `I::Item` is simply the type its impl gives.
-* A bound can say what an associated type has to be, `I: Iter<Item = i32>`, or leave it
-  open and name it with a type parameter that is then worked out from the argument:
+* Inside the trait and its impls, an associated type is named `Item` or `Self::Item`.
+  Elsewhere it is named through a type parameter with the trait as a bound: `I::Item`. For
+  a known type, `I::Item` is the type that its impl names.
+* A bound can fix an associated type, `I: Iter<Item = i32>`. It can also leave it open and
+  name it with another type parameter, which the compiler infers from the argument:
   `fn collect<I, T>(it: I) -> Vec<T> where I: Iter<Item = T>`.
-* A `where` clause can bound an associated type: `where I: Iter, I::Item: Shape`.
-* An impl gives every associated type of the trait once, with `type Name = ..;`, and can
-  build it from its own type parameters: `type Item = (I::Item, I::Item);`.
-* A trait with type parameters has its associated types per impl:
-  `trait Add<Rhs> { type Output; .. }` lets `Meters + Meters` and `Meters + f64` give
-  different types.
+* A `where` clause can put a bound on an associated type: `where I: Iter, I::Item: Shape`.
+* An impl names every associated type of the trait once, with `type Name = ..;`. It can
+  build the type from its own type parameters: `type Item = (I::Item, I::Item);`.
+* A trait with type parameters has separate associated types for each impl. With
+  `trait Add<Rhs> { type Output; .. }`, `Meters + Meters` and `Meters + f64` can have
+  different result types.
 
-Not possible yet: a struct or an enum cannot name `T::Item` in a field (give it another type
-parameter instead, as in `struct Map<I, A, B> { inner: I, f: |A| -> B }`), a trait cannot
-bound its own associated types or type parameters, and `T::Item` is an error when two bounds
-on `T` both declare an `Item`.
+These are not possible yet:
+
+* A struct or an enum cannot name `T::Item` in a field. Give it another type parameter
+  instead, as in `struct Map<I, A, B> { inner: I, f: |A| -> B }`.
+* A trait cannot put bounds on its own associated types or type parameters.
+* `T::Item` is an error when two bounds on `T` both declare an `Item`.
 
 ### The traits the language knows
 
-The operations every type has are the methods of traits in `core`, which are in scope
-everywhere. The compiler derives each of them for a type that has no impl. An impl
-replaces what is derived: for the operator, in generic code, and for every value that
-holds one of the type.
+The operations that every type has are the methods of traits in `core`. These traits are
+in scope everywhere. The compiler derives an implementation of each one for every type
+that has no impl of it. An impl that you write replaces the derived implementation in
+every place: for the operator, in generic code, and for every value that contains a value
+of the type.
 
 | Trait | Method | Used for |
 |---|---|---|
 | `Eq` | `fn eq(&self, other: &Self) -> bool` | `==` and `!=` |
-| `Ord` | `fn cmp(&self, other: &Self) -> Ordering` | `<` `<=` `>` `>=`, `Vec::sort`: `Less` when `self` comes first, `Equal` when neither does, `Greater` when `other` does |
-| `Hash` | `fn hash(&self, state: u64) -> u64` | `hash_of`, the keys of a `Map` |
+| `Ord` | `fn cmp(&self, other: &Self) -> Ordering` | `<` `<=` `>` `>=` and `Vec::sort`. Returns `Less` when `self` comes first, `Equal` when neither comes first, and `Greater` when `other` comes first. |
+| `Hash` | `fn hash(&self, state: u64) -> u64` | `hash_of`, and the keys of a `Map` |
 | `Fmt` | `fn fmt(&self, out: &mut String)` | `{}` |
 | `Clone` | `fn clone(&self) -> Self` | `.clone()` |
 
@@ -233,34 +287,45 @@ impl Fmt for Name {
 }
 ```
 
-* Without an impl the methods are there all the same: `a.cmp(&b)` gives the order of any
-  two values, and `T: Ord` is a bound every type meets, which lets generic code call it.
-* Equal values have to hash alike. Hashing a type that implements `Eq` and not `Hash` is an
-  error, also as the key of a `Map`.
-* `T: Clone` holds for every type that can be cloned. A type with a destructor can only be
-  cloned by an impl of its own. Such an impl is taken to clone the values of the type's
-  type arguments, except those it declares `?Sized`: `impl<T: ?Sized> Clone for Arc<T>`
-  cannot be copying a value that may have no size, so an `Arc` of anything can be cloned.
+* Without an impl, the methods exist all the same. `a.cmp(&b)` returns the order of any
+  two values, and `T: Ord` is a bound that every type meets, so generic code can call it.
+* Equal values must have equal hashes. Hashing a type that implements `Eq` but not `Hash`
+  is an error, also when the type is the key of a `Map`.
+* `T: Clone` holds for every type that can be cloned. A type with a destructor can be
+  cloned only through an impl of `Clone`.
+* The compiler assumes that an impl of `Clone` for a generic type clones the values of
+  the type's type arguments, so the type can be cloned only when they can. Type parameters
+  that the impl declares `?Sized` are the exception. A value that may have no known size
+  cannot be copied, so `impl<T: ?Sized> Clone for Arc<T>` makes another owner of the same
+  value, and an `Arc` of any type can be cloned.
 
-Four more traits say what the language can do with a type:
+Four more traits give a type abilities that the language provides:
 
 | Trait | Method | Gives the type |
 |---|---|---|
 | `Drop` | `fn drop(&mut self)` | A destructor (see [*Cleanup*](ownership.md#cleanup-drop-and-defer)). |
-| `AsStr` | `fn as_str(&self) -> str` | The methods of `str`, and slicing as one. |
+| `AsStr` | `fn as_str(&self) -> str` | The methods of `str`, and slicing like a `str`. |
 | `AsSlice` | `type Item; fn as_slice(&self) -> [Item]` | Indexing, slicing, `for` loops, and the methods of `[T]`. |
 | `AsMutSlice` | `type Item; fn as_mut_slice(&mut self) -> [mut Item]` | The methods of `[mut T]`, such as `sort`, on a mutable value. |
 
-An impl of any of these nine traits changes what the language itself does with a type, so
-it is written where the type is declared, for the type as a whole and without bounds:
-`impl<T> Fmt for Pair<T>`, not `impl Fmt for Pair<i32>`.
+An impl of any of these nine traits changes what the language itself does with a type.
+So the impl must be written in the package that declares the type, and for the type as a
+whole: `impl<T> Fmt for Pair<T>`, not `impl Fmt for Pair<i32>`. A built-in type such as
+`i32` cannot get an impl of these traits.
 
-`Send` and `Sync`, which say what may cross between threads, are described under [*Threads*](threads.md).
+The type parameters of such an impl can have bounds: `impl<T: Eq> Eq for Pair<T>`. A value
+whose type arguments do not meet the bounds cannot be used that way. If `Handle` is not
+`Eq`, comparing two `Pair<Handle>` is an error at the comparison. When the comparison is in
+generic code, the error lists the calls that lead to it from the program. An impl of `Drop` also cannot have bounds,
+because every value of the type must be droppable.
 
-### Operators
+`Send` and `Sync`, which control what may be passed between threads, are described in
+[*Threads*](threads.md).
 
-Arithmetic on numbers is built into the language. On any other type an operator is a method
-of a trait in `core`, also in scope everywhere:
+## Operators
+
+Arithmetic on numbers is built into the language. On any other type, an operator calls a
+method of a trait in `core`. These traits are also in scope everywhere:
 
 | Operator | Trait | Method |
 |---|---|---|
@@ -287,26 +352,28 @@ let moved = position + velocity * 0.5;
 fn sum<T: Add<T, Output = T>>(a: T, b: T) -> T { a + b }
 ```
 
-* `Rhs` is the type of the right operand and `Output` the type of the result, so
-  `Vec2 * f64` and `Vec2 * Vec2` can both exist and give different types.
+* `Rhs` is the type of the right operand and `Output` is the type of the result. So
+  `Vec2 * f64` and `Vec2 * Vec2` can both exist and have different result types.
 * A number type can be the left operand too: with `impl Mul<Vec2> for f64`, `2.0 * v`
-  works. A literal on the left takes the type whose impl takes the right operand, `f32`
-  before `f64` for a float literal.
-* An operator takes its operands: `a + b` moves an `a` that is not copy.
-* `a += b` on such a type is `a = a + b`, so `Add` has to give back the type of `a`. The same
-  goes for `-=`, `*=`, `/=` and `%=`.
-* The number types implement these traits with the built-in operators, which is what lets
-  `sum` above work for `i32` and `f64`. A bound is what gives a type parameter an operator:
-  `a + b` on a bare `T` is an error.
-* `a[i]` goes through `Index` only for a type that does not implement `AsSlice`. Writing to
-  the element, or borrowing it with `&mut`, calls `index_mut` of `IndexMut`.
-* The comparison operators are `Eq` and `Ord` (see above). The bit operators and shifts are
-  for integers and `bool` only.
+  works. A literal on the left takes the number type whose impl accepts the right operand.
+  For a float literal, `f32` is tried before `f64`.
+* An operator takes its operands by value: `a + b` moves `a` when `a` is not a copy type.
+* On such a type, `a += b` means `a = a + b`, so the `Add` impl must return the type of
+  `a`. The same applies to `-=`, `*=`, `/=` and `%=`.
+* The number types implement these traits with the built-in operators, so `sum` above
+  works for `i32` and `f64`. A type parameter gets an operator only from a bound: `a + b`
+  on a `T` without a bound is an error.
+* `a[i]` calls `Index` only for a type that does not implement `AsSlice`. Writing to the
+  element, or borrowing it with `&mut`, calls `index_mut` of `IndexMut`.
+* The comparison operators come from `Eq` and `Ord` (see
+  [*The traits the language knows*](#the-traits-the-language-knows)). The bit operators
+  and shifts work only on integers and `bool`.
 
-### Iterators
+## Iterators
 
-An iterator hands out a sequence one item at a time. It is any type that implements the
-trait `Iterator` of `core`, which asks for one method and gives the rest:
+An iterator yields a sequence of items, one at a time. It is any type that implements the
+trait `Iterator` from `core`. The trait requires one method, `next`, and provides all the
+others:
 
 ```ebe
 struct Countdown { from: i32 }
@@ -327,21 +394,87 @@ let total = items.iter().filter(|item| item.price > limit).map(|item| item.price
 let names: Vec<str> = items.iter().map(|item| item.name).collect();
 ```
 
-| Method | |
-|---|---|
-| `map(f)`, `filter(keep)`, `enumerate()` | Another iterator: over what `f` makes of each item, over the items `keep` says yes to, over each item with its position. |
-| `fold(start, f)`, `each(f)`, `collect()`, `count()` | Run the iterator to its end: combine the items, call `f` with each, gather them into a collection, count them. |
-| `filter_map(f)`, `map_while(f)`, `flatten()`, `skip_while(test)`, `scan(state, f)`, `inspect(f)`, `cycle()` | Another iterator: over the `Some`s that `f` makes, over them until the first `None`, over the items of iterators that are themselves the items, over the items after the first one `test` says no to, over what `f` makes with a state it changes as it goes (stopping at `None`), over the items while `f` looks at each, over the items again and again. |
-| `partition(test)`, `product()`, `core::unzip(pairs)` | Run it to its end: two `Vec`s of the items `test` says yes and no to, the items multiplied (starting from one), two `Vec`s of the halves of pairs. |
-| `find(test)`, `position(test)`, `any(test)`, `all(test)` | Run it as far as needed. |
-| `zip(other)`, `chain(other)`, `flat_map(f)` | Another iterator: over pairs of an item of each, over the items of one and then the other, over the items of the iterators `f` makes of each item. |
-| `take(n)`, `skip(n)`, `step_by(n)`, `take_while(test)`, `peekable()` | Another iterator over part of the items; a `Peekable` has `peek()`. |
-| `last()`, `nth(n)`, `min()`, `max()`, `min_by_key(key)`, `max_by_key(key)`, `min_by(before)`, `max_by(before)` | One item, or `None` when there is none. `min` and `max` compare with `<`. |
-| `sum()`, `sum_from(start)` | Add the items up with `+`. `sum` starts from zero, so its items are numbers. |
+* An iterator does nothing until code asks it for items. `map` and `filter` only wrap
+  it. A chain of methods builds no list in between, and it stops as soon as `find`, `any`
+  or a `break` has what it needs.
+* `for item in it` takes ownership of the iterator and drops it when the loop ends.
+  `for item in &mut it` advances the iterator in place, so it can be used again
+  afterwards.
+* `Vec` has `iter()` for its elements by reference, `iter_mut()` to change them in place,
+  and `into_iter()`, which consumes the vector and yields its elements by value. `Map` has
+  `iter()`, which yields pairs of a key and a value, both by reference.
+* `filter` and `find` receive a reference to the item, because the iterator keeps the
+  item. Over `v.iter()`, whose items are already references, that is a reference to a
+  reference.
+* `flatten` and `flat_map` take iterators, not collections. To flatten a list of lists, use
+  `lists.into_iter().flat_map(|list| list.into_iter())`.
+* An iterator over references stays valid only while the values it refers to stay where
+  they are, like the references themselves.
 
-`collect` gathers the items into any type that implements `FromIterator`: a `Vec`, a `Set`,
-a `Map` of pairs, a `Deque`, a `Heap`, or a `String` of `char`s or `str`s. The type is
-said by the variable, by a turbofish, or by where the result goes:
+### Methods that return another iterator
+
+These methods wrap the iterator in a new one. They do no work until the new iterator is
+run:
+
+| Method | Yields |
+|---|---|
+| `map(f)` | The value that `f` returns for each item. |
+| `filter(keep)` | The items for which `keep` returns `true`. |
+| `enumerate()` | Pairs of a position, counted from zero, and an item. |
+| `filter_map(f)` | The value inside each `Some` that `f` returns. Items for which `f` returns `None` are left out. |
+| `map_while(f)` | The value inside each `Some` that `f` returns, until `f` returns the first `None`. |
+| `flatten()` | The items of each item, when the items are iterators themselves. |
+| `skip_while(test)` | The items from the first one for which `test` returns `false`, that one included. |
+| `scan(start, f)` | The values inside the `Some`s that `f` returns. `f` receives a state, which starts as `start` and which `f` can change, and each item. The iterator stops when `f` returns `None`. |
+| `inspect(f)` | The same items, each passed to `f` first. |
+| `cloned()` | A copy of each item, for an iterator over references. `iter()` yields `&T`, while `sum`, `product` and `collect` into a `Vec<T>` need `T`: `prices.iter().cloned().sum()`. |
+| `cycle()` | The items over and over again, from the start each time they run out. |
+| `zip(other)` | Pairs of an item from each iterator, as long as both have items. |
+| `chain(other)` | The items of this iterator, then those of `other`. |
+| `flat_map(f)` | The items of the iterator that `f` returns for each item, one after another. |
+| `take(n)` | At most the first `n` items. |
+| `skip(n)` | The items after the first `n`. |
+| `step_by(n)` | The first item and then every `n`th item after it. |
+| `take_while(test)` | The items as long as `test` returns `true`. It stops at the first `false`. |
+| `peekable()` | The same items, as a `Peekable`, whose `peek()` returns the next item without taking it. |
+
+### Methods that run the iterator
+
+These methods take items from the iterator. Most run it to its end. `find`, `position`,
+`any` and `all` run it only as far as needed.
+
+| Method | Returns |
+|---|---|
+| `fold(start, f)` | One value made from all items. `f` receives the value so far, which starts as `start`, and each item in turn. |
+| `each(f)` | Nothing. It calls `f` with each item. |
+| `collect()` | A collection of the items (see [*Collecting items*](#collecting-items)). |
+| `count()` | The number of items. |
+| `partition(test)` | Two `Vec`s: the items for which `test` returns `true`, and the items for which it returns `false`. |
+| `product()` | The items multiplied together, or one when there are none. |
+| `find(test)` | The first item for which `test` returns `true`, or `None`. |
+| `position(test)` | The position of the first item for which `test` returns `true`, counted from zero, or `None`. |
+| `any(test)` | Whether `test` returns `true` for any item. It stops at the first `true`. |
+| `all(test)` | Whether `test` returns `true` for every item. It stops at the first `false`. |
+| `last()` | The last item, or `None`. |
+| `nth(n)` | The item at position `n`, counted from zero, or `None`. |
+| `min()` | The least item by `<`, or `None`. Of equal items, the first. |
+| `max()` | The greatest item by `<`, or `None`. Of equal items, the last. |
+| `min_by_key(key)` | The item for which `key` returns the least value, or `None`. Of equal items, the first. |
+| `max_by_key(key)` | The item for which `key` returns the greatest value, or `None`. Of equal items, the last. |
+| `min_by(compare)` | The least item by the `Ordering` that `compare` returns, or `None`. Of equal items, the first. |
+| `max_by(compare)` | The greatest item by the `Ordering` that `compare` returns, or `None`. Of equal items, the last. |
+| `sum()` | The items added up with `+`, starting from zero, so the items must be numbers. |
+| `sum_from(start)` | The items added up with `+`, starting from `start`. |
+
+The function `core::unzip(pairs)` runs an iterator of pairs to its end and returns two
+`Vec`s: the first halves of the pairs and the second halves.
+
+### Collecting items
+
+`collect` gathers the items into any type that implements `FromIterator`: a `Vec`, a
+`Set`, a `Map` (from pairs), a `Deque`, a `Heap`, or a `String` (from `char`s or `str`s).
+The type of the variable, a turbofish, or the place where the result is used determines
+the collection type:
 
 ```ebe
 let names: Vec<str> = items.iter().map(|item| item.name).collect();
@@ -350,8 +483,11 @@ let by_name: Map<str, i32> = items.iter().map(|item| (item.name, item.price)).co
 let text: String = chars.iter().map(|c| c.to_upper()).collect();
 ```
 
-A range is a value too: `0..n` and `a..=b` outside a `for` header and an index are a
-`core::Range` and a `core::RangeInclusive`, iterators over integers.
+### Ranges
+
+A range is a value too. Outside a `for` header and an index, `0..n` is a `core::Range`
+and `a..=b` is a `core::RangeInclusive`. Both are iterators over integers, and they have
+a `rev()` method that yields the integers in reverse order:
 
 ```ebe
 let squares: Vec<i32> = (1..=4).map(|x| x * x).collect();   // [1, 4, 9, 16]
@@ -360,25 +496,13 @@ for i in (0..10).rev().step_by(3) { .. }                  // 9 6 3 0
 let total = (1..=100).sum();
 ```
 
-* An iterator does nothing until it is asked. `map` and `filter` only wrap it; a chain makes
-  no list in between, and stops as soon as `find`, `any` or a `break` has what it needs.
-* `for item in it` takes the iterator and drops it when the loop is left. `for item in &mut it`
-  advances it where it is, so it can be used again afterwards.
-* `Vec` has `iter()` for its elements by reference, `iter_mut()` to change them in place and
-  `into_iter()`, which gives the vector up for its elements by value. `Map` has `iter()`
-  for pairs of a key and a value, both by reference.
-* `filter` and `find` are given a reference to the item, since the item is kept: over
-  `v.iter()`, whose items are references already, that is a reference to a reference.
-* An iterator over references is only good while what it refers to stays where it is, like
-  the references themselves.
+## Trait objects
 
-### Trait objects
-
-Generic code is compiled once for each type it is used with. A **trait object** is the other
-way to write code for many types: `dyn Shape` is the type of *some* value that implements
-`Shape`, whichever it is when the program runs. Such a value has no size of its own, so it
-is always behind a pointer: `&dyn Shape` and `&mut dyn Shape` borrow one, `Box<dyn Shape>`
-owns one.
+Generic code is compiled once for each type that it is used with. A **trait object** is
+the other way to write code for many types. `dyn Shape` is the type of *some* value that
+implements `Shape`, whichever type that value has when the program runs. The size of such
+a value is not known at compile time, so it is always behind a pointer: `&dyn Shape` and
+`&mut dyn Shape` borrow one, and `Box<dyn Shape>` owns one.
 
 ```ebe
 fn describe(shape: &dyn Shape) -> String {
@@ -399,28 +523,49 @@ owned.push(Box::new(Square { side: 1.0 }));
 ```
 
 * A reference to a value becomes a reference to a `dyn` value wherever one is expected: as
-  an argument, in a `let` with a type, as a result, as a field. The reference then carries
-  the table of its type's methods with it, and is two words. A `Box<Circle>` becomes a
-  `Box<dyn Shape>` the same way.
-* A method call on a `dyn` value looks its code up in that table. The value has the
-  methods of the trait and of its supertraits that take `&self` or `&mut self`, have no
-  type parameters of their own and do not speak of `Self` otherwise. A trait whose impls
-  have to give a method that is not of that kind cannot be used as a `dyn` type; a method
-  with a body that is not of that kind is just not there for a `dyn` value.
-* `dyn Iterator<Item = i32>` says what the associated types of the trait are: every one of
-  them has to be given.
-* A `dyn` value prints with `{}` as the value it is. It cannot be compared, hashed or
-  cloned, and neither can a value that holds one: nothing can be derived for a type that
-  is only known when the program runs.
-* Two branches do not meet in a `dyn` type by themselves: write
-  `let shape: &dyn Shape = if round { &circle } else { &square };` with the type, since
-  `if round { &circle } else { &square }` alone is an `if` with two types.
-* A reference to a `dyn` value is good for as long as the value is, like every reference.
+  an argument, in a `let` with a type, as a result, or as a field. The reference then
+  carries a table of its type's methods (a vtable), and is two words wide. A
+  `Box<Circle>` becomes a `Box<dyn Shape>` in the same way.
+* The conversion also applies inside constructors and literals: to the arguments of
+  `Some(..)`, `Ok(..)`, `Err(..)` and other variants, the fields of a struct literal, and
+  the elements of an array or a tuple. So
+  `let extra: Option<Box<dyn Shape>> = Some(Box::new(circle));` and
+  `let all: [&dyn Shape; 2] = [&circle, &square];` both compile.
+* It also applies to the result of a function, through the value of its body, its `if`s and
+  `match`es, and its `return`s:
+  `fn pick(round: bool) -> Box<dyn Shape> { if round { Box::new(circle()) } else { Box::new(square()) } }`.
+* It does not apply through a call of a generic function, such as `wrap(Box::new(circle))`
+  where an `Option<Box<dyn Shape>>` is expected. Give the argument its type there.
+* A method call on a `dyn` value looks up the method's code in that table.
+* A `dyn` value has the methods of the trait and of its supertraits that meet three
+  conditions: they take `&self` or `&mut self`, the method itself has no type parameters,
+  and they do not mention `Self` anywhere else.
+* A trait cannot be used as a `dyn` type when its impls must provide a method that does
+  not meet these conditions. A method with a body that does not meet them is simply not
+  available on a `dyn` value.
+* `dyn Iterator<Item = i32>` names the associated types of the trait. Every associated
+  type must be given.
+* A `dyn` value prints with `{}` as the value it holds. It cannot be compared, hashed or
+  cloned, and neither can a value that contains one, because nothing can be derived for a
+  type that is known only when the program runs.
+* Two branches of an `if` are not converted to a `dyn` type automatically. Write the type:
+  `let shape: &dyn Shape = if round { &circle } else { &square };`. Without the type,
+  `if round { &circle } else { &square }` is an `if` whose branches have two different
+  types.
+* A reference to a `dyn` value is valid only as long as the value is, like every
+  reference.
 
-### `Box`
+### Types without a known size: `?Sized`
 
-`Box<T>` is a value kept on the heap that the box owns: dropping the box drops the value and
-gives its memory back. It is one pointer wide whatever it holds.
+A type parameter normally stands for a type whose size is known at compile time.
+`T: ?Sized` removes that requirement, so that a `dyn` type can be used for `T`:
+`struct Box<T: ?Sized>`, `fn show<T: ?Sized + Shape>(shape: &T)`. Such a `T` can be used
+only behind a pointer.
+
+## `Box`
+
+A `Box<T>` holds a value on the heap and owns it. Dropping the box drops the value and
+frees its memory. A box is one pointer wide, whatever it holds.
 
 ```ebe
 enum List { End, Node(i32, Box<List>) }            // a type that holds a value of its own kind
@@ -431,32 +576,29 @@ println("{} {}", point.sum(), *point);
 let back: Point = point.into_inner();              // out of the box again
 ```
 
-* `Box::new(value)` moves a value to the heap and `into_inner()` takes it back out. The
-  methods and fields of what a box holds are reached through the box, after the box's own;
-  `*b` is the value itself, and `as_ref()` and `as_mut()` give references to it.
-* A box compares, orders, hashes, prints and clones as what it holds.
-* `Box<dyn Shape>` owns a value of a type that is only known when the program runs, and
-  drops it as that type. It is how a function gives back "some shape", and how a `Vec`
-  owns values of different types.
-* A box of an iterator is an iterator, so a function can give back some iterator without
+* `Box::new(value)` moves a value to the heap, and `into_inner()` moves it back out.
+* The methods and fields of the value in a box are reached through the box. The box's own
+  methods are found first.
+* `*b` is the value itself. `as_ref()` and `as_mut()` return references to it.
+* The value in a box can be changed only through a box that can itself be changed: a
+  `mut` variable or a `&mut Box<T>`, not a `&Box<T>`.
+* A box compares, orders, hashes, prints and clones like the value it holds.
+* A `Box<dyn Shape>` owns a value whose type is known only when the program runs, and
+  drops it as that type. It lets a function return "some shape", and lets a `Vec` own
+  values of different types.
+* A box of an iterator is an iterator, so a function can return an iterator without
   naming its type:
 
-  ```ebe
-  fn evens(limit: i32) -> Box<dyn Iterator<Item = i32>> {
-      Box::new(numbers(limit).filter(|n| *n % 2 == 0))
-  }
-  ```
+```ebe
+fn evens(limit: i32) -> Box<dyn Iterator<Item = i32>> {
+    Box::new(numbers(limit).filter(|n| *n % 2 == 0))
+}
+```
 
-A type parameter stands for a type with a size of its own. `T: ?Sized` lifts that, so that a
-`dyn` type can take its place: `struct Box<T: ?Sized>`, `fn show<T: ?Sized + Shape>(shape: &T)`.
-Such a `T` can only be used behind a pointer.
+## `Deref`: a value that stands for another
 
-What a box holds is changed through a box that can itself be changed: a `mut` variable or a
-`&mut Box<T>`, not a `&Box<T>`.
-
-### `Deref`: a value that stands for another
-
-`Box` reaches what it holds through two traits in `core`, which any type can implement:
+`Box` reaches the value it holds through two traits in `core`. Any type can
+implement them:
 
 ```ebe
 pub trait Deref {
@@ -482,18 +624,20 @@ println("{} {}", c.port, c.describe());            // a field and a method of th
 let config: &Config = &*c;
 ```
 
-* `*c` is the value `deref` gives a reference to. A method or a field that `c` does not have
-  itself is looked for there, and behind that value in turn (a `Box<Box<T>>` gives a `T`).
-  The type's own methods, those of the traits it implements, and its own fields that can be
-  named come first.
-* Writing to `*c`, to one of its fields, or calling a `&mut self` method through `c` uses
-  `deref_mut`. A type that implements only `Deref` gives its value to read and not to change.
-* `type Target: ?Sized;` says the type may be a `dyn` type: `type Target = dyn Shape;`. That
-  is the one thing a trait can say of an associated type, and without it an associated type
-  has a size of its own.
-* Indexing and slicing look behind the value as well when its type has no elements of its
-  own: a `Box<Vec<i32>>` is indexed as the `Vec`.
-* Generic code asks with a bound: `fn port<P: Deref<Target = Config>>(p: &P) -> u16 { p.port }`.
-* A struct that is nothing but one pointer to its one `?Sized` type parameter, as
-  `struct Own<T: ?Sized> { ptr: *T }`, becomes an `Own<dyn Shape>` from an `Own<Circle>`
-  wherever one is expected, as a `Box` does.
+* `*c` is the value that `deref` returns a reference to.
+* A method or a field that `c` does not have is looked up on that value, and then on the
+  value behind it in turn, so a `Box<Box<T>>` reaches a `T`. The type's own methods, the
+  methods of the traits it implements, and its own accessible fields are found first.
+* Writing to `*c` or to one of its fields, or calling a `&mut self` method through `c`,
+  calls `deref_mut`. Through a type that implements only `Deref`, the value can be read
+  but not changed.
+* `type Target: ?Sized;` allows the target to be a `dyn` type: `type Target = dyn Shape;`.
+  `?Sized` is the only bound that a trait can put on an associated type. Without it, an
+  associated type must have a known size.
+* Indexing and slicing also look behind the value when its type has no elements itself. A
+  `Box<Vec<i32>>` is indexed like the `Vec`.
+* Generic code asks for `Deref` with a bound:
+  `fn port<P: Deref<Target = Config>>(p: &P) -> u16 { p.port }`.
+* A struct whose only field is a pointer to its one `?Sized` type parameter, such as
+  `struct Own<T: ?Sized> { ptr: *T }`, converts from `Own<Circle>` to `Own<dyn Shape>`
+  wherever an `Own<dyn Shape>` is expected, as `Box` does.

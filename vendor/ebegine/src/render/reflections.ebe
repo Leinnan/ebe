@@ -1,57 +1,59 @@
-//! What a smooth surface mirrors of the picture itself: [Reflections].
+//! Screen-space reflections, in which smooth surfaces reflect other parts of the image:
+//! [Reflections].
 //!
-//! The image of everything around ([Environment]) is one picture for the whole scene: a
-//! polished floor mirrors the sky in it, and not the column that stands on the floor. But
-//! most of what a floor mirrors is on the screen already. On [Tier::High] a view drawn
-//! after a prepass knows how deep everything it sees is, so [Renderer::render_view]
-//! follows the mirrored ray of each texel through that depth to the texel it lands on,
-//! and takes what that texel showed a frame ago. Where a ray leaves the picture, or the
-//! surface is too rough, the environment is mirrored as before.
+//! The [Environment] is one image for the whole scene. A polished floor reflects the sky in it, but
+//! not the column that stands on the floor. Most of what a floor reflects is already visible on the
+//! screen.
 //!
-//! A rough surface's rays are spread around the mirror's own direction, another way at
-//! each texel and in each frame; what is found is joined to what the frames before found,
-//! which makes a blur of them.
+//! Screen-space reflections need [Tier::High] and a view drawn after a depth prepass. For each
+//! texel, [Renderer::render_view] follows the reflected ray through the view's depth buffer. Where
+//! the ray hits a surface, it uses that surface's color in the previous frame. If the ray leaves
+//! the image, or the surface is too rough, the surface reflects the environment.
+//!
+//! Rays from rough surfaces are spread randomly around the mirror direction, differently per texel
+//! and per frame. The results are accumulated over the previous frames, which produces a blurred
+//! reflection.
 
 use core::math3d::Vec4;
 use ebegine::gpu;
 use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Sampler, SamplerDesc, Texture, VertexLayout};
 use ebegine::shader::Library;
 
-/// How [Renderer::render_view] finds what smooth surfaces mirror of the picture itself
+/// The settings of screen-space reflections in [Renderer::render_view]
 /// ([SceneSettings::reflections]).
 #[copy]
 pub struct Reflections {
-    /// How far a mirrored ray is followed, in the world's units. 0 follows none.
+    /// The maximum length of a reflected ray, in world units. 0 turns the effect off.
     pub reach: f32,
-    /// How rough the roughest surface is that mirrors the picture, 0 to 1: rougher ones
-    /// mirror the environment alone.
+    /// The maximum roughness of surfaces with screen-space reflections, 0 to 1. Rougher surfaces
+    /// reflect only the environment.
     pub roughness: f32,
-    /// How many steps a ray takes at most, 8 to 128. A step crosses more of the picture
-    /// the longer the ray has met nothing.
+    /// The maximum number of steps per ray, 8 to 128. Steps get longer while the ray hits nothing.
     pub steps: u32,
-    /// How thick what a ray meets is taken to be, in the world's units: a ray that is
-    /// further behind something than this passes at the back of it.
+    /// The assumed thickness of the surfaces that rays hit, in world units. A ray that is farther
+    /// behind a surface than this passes behind it.
     pub thickness: f32,
-    /// How much of what is shown is the frame's own answer, 0 to 1: less is smoother, and
-    /// slower to follow what moves.
+    /// The weight of the current frame in the accumulated result, 0 to 1. A lower value is smoother
+    /// and follows motion more slowly.
     pub blend: f32,
-    /// The brightest a mirrored texel counts as, in linear light: a lamp's own glare in
-    /// a rough mirror would flicker.
+    /// The maximum brightness of a reflected texel, in linear light. The limit prevents flicker
+    /// from bright lamps in rough reflections.
     pub brightest: f32,
 }
 
 impl Reflections {
-    /// Nothing is followed.
+    /// Returns settings that turn the effect off.
     pub fn off() -> Reflections {
         Reflections { reach: 0.0, ..Reflections::new() }
     }
 
-    /// Rays of up to 30 units, 48 steps, on surfaces up to half rough.
+    /// Returns the default settings: rays of up to 30 units in 48 steps, on surfaces with a
+    /// roughness up to 0.5.
     pub fn new() -> Reflections {
         Reflections { reach: 30.0, roughness: 0.5, steps: 48, thickness: 0.25, blend: 0.15, brightest: 16.0 }
     }
 
-    /// Whether anything is followed.
+    /// Returns whether the effect is on.
     pub fn is_on(self) -> bool {
         self.reach > 0.0 && self.roughness > 0.0
     }
@@ -247,9 +249,9 @@ impl Mirrorer {
     }
 }
 
-/// The module `reflections`: what each texel of a view mirrors, found by following the
-/// mirrored ray through what the view saw (its depth as floats, with levels) to the texel
-/// it lands on, and taking that texel's light from the frame before.
+/// The shader module `reflections`. For each texel of a view it follows the reflected ray through
+/// the depth buffer (as floats, with mip levels) and returns the light of the texel it hits, taken
+/// from the previous frame.
 pub const REFLECTIONS_WGSL: str = "
 struct Reflections {
     // from the clip space of the view as it was drawn to its camera's space, and back

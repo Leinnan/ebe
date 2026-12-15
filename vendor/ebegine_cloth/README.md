@@ -7,8 +7,8 @@ frame. A port of [bevy_silk](https://github.com/ManevilleF/bevy_silk) that runs 
 
 ```toml
 [dependencies]
-ebegine = { path = "../../vendor/ebegine" }
-ebegine_cloth = { path = "../../vendor/ebegine_cloth" }
+ebegine = { vendor = true }
+ebegine_cloth = { vendor = true }
 ```
 
 ```rust
@@ -39,7 +39,7 @@ list.draw(mesh.mesh(), &material, at);
 * A `Pin` holds a vertex at an `Anchor`: the cloth's own transform, `Anchor::to_target(i)`
   (target `i` of the frame: a hand, a pole), or `Anchor::skinned()`, where the skin puts it,
   with an offset. A weight of 1 holds the point fast; less pulls it that far each step.
-  `pins_from_colors(colors, channel, anchor)` reads weights painted in the vertex colours.
+  `pins_from_colors(colors, channel, anchor)` reads weights painted in the vertex colors.
 * `cloth.update(dt, &config, &frame, colliders)` steps at `ClothConfig::time_step` (at most
   `max_steps` a frame), moving pins from last frame's places to the frame's across the steps.
   A pin that jumps further than `teleport` moves the whole cloth (`snap`) with no speed.

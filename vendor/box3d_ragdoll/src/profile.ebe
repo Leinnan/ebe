@@ -1,5 +1,5 @@
-//! What a ragdoll is made of, before it meets a skeleton: its bones, the capsules, spheres and
-//! boxes of each, their masses and how far each joint turns. A [RagdollProfile] is plain
+//! Profiles, which describe a ragdoll before it meets a skeleton: its bones, the capsules,
+//! spheres and boxes of each, their masses and how far each joint turns. A [RagdollProfile] is plain
 //! data, `#[reflect]` all through, so it is written by hand, read with `core::ron` or
 //! `core::json`, or made of a game's own file format.
 
@@ -194,8 +194,8 @@ pub fn closest_on_segment(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
 pub struct BoneShape {
     /// The geometry, in the bone's frame.
     pub geometry: ShapeGeometry,
-    /// Whether the shape is only for the ragdoll and not a hit volume (Warband's flag). The
-    /// ragdoll gives it a body all the same; the flag is for the game's own hit tests.
+    /// Whether the shape is used only by the ragdoll and not as a hit volume. The ragdoll ignores
+    /// this flag and always creates the shape. It is for the game's hit tests.
     #[default]
     pub ragdoll_only: bool,
 }
@@ -204,14 +204,18 @@ pub struct BoneShape {
 #[copy]
 #[reflect]
 pub enum JointKind {
-    /// A hinge when the twist and one of swing and tilt are narrow (5 degrees or less), else
-    /// a ball.
+    /// A hinge when the twist range and at least one of the swing and tilt ranges are narrow
+    /// ([HINGE_TOLERANCE], 5 degrees, or less). Otherwise a ball joint.
     Auto,
     /// A ball joint (Box3D's spherical joint): the swing and tilt ranges become a cone
     /// around their middle, and the twist range is kept.
     Ball,
-    /// A hinge (Box3D's revolute joint) about the axis of the wider of swing and tilt, whose
-    /// range is kept exactly; the other two are held at their middles.
+    /// A hinge (Box3D's revolute joint) that turns through the wider of the swing and tilt ranges,
+    /// with that range as its limits. The twist and the narrower range are fixed at the middle of
+    /// their ranges.
+    ///
+    /// For swing, the hinge axis is the joint frame's y axis, the direction of
+    /// [JointLimits::tilt_axis]. For tilt, it is the joint frame's z axis.
     Hinge,
 }
 
@@ -258,7 +262,8 @@ impl JointLimits {
         JointLimits { twist_axis: None, tilt_axis: None, twist, swing, tilt, kind: JointKind::Auto }
     }
 
-    /// A hinge that swings over `swing` and neither twists nor tilts.
+    /// Returns the limits of a hinge that turns through the range `swing` and neither twists nor
+    /// tilts. The hinge axis is the tilt axis.
     pub fn hinge(swing: AngleRange) -> JointLimits {
         JointLimits { twist_axis: None, tilt_axis: None, twist: AngleRange::LOCKED, swing, tilt: AngleRange::LOCKED, kind: JointKind::Hinge }
     }
@@ -294,10 +299,11 @@ pub struct BoneProfile {
     /// The mass of its body in kilograms; 0 for a bone without a body, which keeps its pose
     /// relative to its parent.
     pub mass: f32,
-    /// Its shapes; none for a bone without a body.
+    /// The shapes of the bone's body. Empty for a bone without a body.
     #[default]
     pub shapes: Vec<BoneShape>,
-    /// The limits of the joint to its parent's body; none for a root, or a free joint.
+    /// The limits of the joint to the parent's body. `None` leaves the joint at
+    /// [JointLimits::free]. A root bone has no joint, so its limits are ignored.
     #[default]
     pub joint: Option<JointLimits>,
     /// The bone whose body this one is jointed to, when not its nearest ancestor with a body
@@ -394,7 +400,7 @@ impl BoneProfile {
     }
 }
 
-/// What is wrong with a profile.
+/// The error returned when a profile is not valid.
 #[reflect]
 pub enum ProfileError {
     /// The profile has no bone with a body.
@@ -485,7 +491,7 @@ impl RagdollProfile {
         profile
     }
 
-    /// Check the profile: unique names, masses and sizes of 0 or more, ranges the right way
+    /// Checks the profile: unique names, masses and sizes of 0 or more, ranges the right way
     /// round, axes with length, and parents that are in it.
     pub fn validate(&self) -> Result<(), ProfileError> {
         let mut physical = false;

@@ -1,15 +1,16 @@
-//! 2D dynamic lighting, spot cones, and 2D shadow occluders (Godot `PointLight2D` /
-//! `LightOccluder2D` parity) running in a single portable WGSL pass (`Tier::Baseline`
-//! compatible), composited over a [Scene2d] color target.
+//! 2D lighting with point lights, spot lights and shadows, composited over the color target of a
+//! [Scene2d]. It runs in one portable WGSL pass that works on `Tier::Baseline`. The lights and
+//! shadow casters correspond to Godot's `PointLight2D` and `LightOccluder2D`.
 
 use core::math3d::{Vec2, Vec4};
 use ebegine::gpu;
 use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sampler, SamplerDesc, Texture, TextureDesc, TextureView};
 use gfx_core::Rect;
 
-/// Maximum lights evaluated per 2D lightmap pass (fits comfortably within Baseline 16 KB UBO).
+/// The maximum number of lights per lightmap pass, chosen to fit into the 16 KiB uniform buffer of
+/// the baseline profile.
 pub const MAX_LIGHTS_2D: usize = 32;
-/// Maximum shadow-casting line segments evaluated per 2D lightmap pass.
+/// The maximum number of shadow-casting line segments per lightmap pass.
 pub const MAX_OCCLUDER_SEGMENTS_2D: usize = 128;
 
 const LIGHT2D_WGSL: str = "
@@ -109,11 +110,32 @@ fn pixel_to_world(uv: vec2f) -> vec2f {
         }
         var vis = 1.0;
         if l.flags.x > 0.5 && n_segs > 0u {
-            for (var s: u32 = 0u; s < n_segs; s = s + 1u) {
-                let seg = u.segments[s];
-                if ray_blocked(lpos, world, seg.xy, seg.zw) {
-                    vis = 0.0;
-                    break;
+            let sr = max(l.flags.z, u.ambient_soft.a);
+            if sr > 0.01 && dist > 0.001 {
+                let perp = vec2f(-dvec.y, dvec.x) / dist;
+                var lit = 0.0;
+                for (var k: i32 = -1; k <= 1; k = k + 1) {
+                    let origin = lpos + perp * (f32(k) * sr * 0.6);
+                    var blocked = false;
+                    for (var s: u32 = 0u; s < n_segs; s = s + 1u) {
+                        let seg = u.segments[s];
+                        if ray_blocked(origin, world, seg.xy, seg.zw) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if !blocked {
+                        lit = lit + 1.0;
+                    }
+                }
+                vis = lit / 3.0;
+            } else {
+                for (var s: u32 = 0u; s < n_segs; s = s + 1u) {
+                    let seg = u.segments[s];
+                    if ray_blocked(lpos, world, seg.xy, seg.zw) {
+                        vis = 0.0;
+                        break;
+                    }
                 }
             }
         }
@@ -153,7 +175,8 @@ struct VsOut {
 #[copy]
 #[reflect]
 pub struct Light2dSettings {
-    /// Ambient light floor in linear RGB (`Vec4::new(0.1, 0.1, 0.15, 1.0)` for night).
+    /// The ambient light in linear color space, for example `Vec4::new(0.1, 0.1, 0.15, 1.0)` for
+    /// night.
     pub ambient: Vec4,
     /// Lightmap resolution scale relative to the scene target (`0.25..1.0`, default `1.0`).
     pub scale: f32,
@@ -162,7 +185,7 @@ pub struct Light2dSettings {
 }
 
 impl Light2dSettings {
-    /// Dim twilight ambient at full lightmap resolution.
+    /// Creates settings with dim ambient light and a lightmap at full resolution.
     pub fn new() -> Light2dSettings {
         Light2dSettings { ambient: Vec4::new(0.15, 0.15, 0.2, 1.0), scale: 1.0, softness: 0.0 }
     }
@@ -175,6 +198,22 @@ impl Light2dSettings {
     /// Sets lightmap scale factor (`0.25..1.0`).
     pub fn with_scale(self, scale: f32) -> Light2dSettings {
         Light2dSettings { scale: scale.clamp(0.25, 1.0), ..self }
+    }
+}
+
+/// Shadow budget slot for prioritizing which lights cast shadows when budgets are tight.
+#[copy]
+#[reflect]
+pub enum ShadowSlot {
+    /// Persistent world lights (lamps, torches, player lantern).
+    World,
+    /// Short-lived effect lights (flashes, projectiles, explosions).
+    Effect,
+}
+
+impl Default for ShadowSlot {
+    fn default() -> ShadowSlot {
+        ShadowSlot::World
     }
 }
 
@@ -202,6 +241,14 @@ pub struct PointLight2d {
     pub cast_shadows: bool,
     /// Virtual Z height above the 2D plane.
     pub height: f32,
+    /// Emitter radius in world units for soft penumbra shadows (`0.0` for hard shadows).
+    pub source_radius: f32,
+    /// Fraction of brightness that flickers (`0.0..1.0`).
+    pub flicker: f32,
+    /// Flicker rate in radians per second.
+    pub flicker_speed: f32,
+    /// Shadow budget slot (`World` or `Effect`).
+    pub slot: ShadowSlot,
 }
 
 impl PointLight2d {
@@ -218,6 +265,10 @@ impl PointLight2d {
             outer_cos: -2.0,
             cast_shadows: false,
             height: 24.0,
+            source_radius: 0.0,
+            flicker: 0.0,
+            flicker_speed: 7.0,
+            slot: ShadowSlot::World,
         }
     }
 
@@ -236,6 +287,10 @@ impl PointLight2d {
             outer_cos: outer_rad.cos(),
             cast_shadows: false,
             height: 24.0,
+            source_radius: 0.0,
+            flicker: 0.0,
+            flicker_speed: 7.0,
+            slot: ShadowSlot::World,
         }
     }
 
@@ -247,6 +302,31 @@ impl PointLight2d {
     /// Sets the distance falloff exponent.
     pub fn with_falloff(self, falloff: f32) -> PointLight2d {
         PointLight2d { falloff, ..self }
+    }
+
+    /// Sets the emitter source radius for soft shadow penumbras.
+    pub fn with_source_radius(self, source_radius: f32) -> PointLight2d {
+        PointLight2d { source_radius: source_radius.max(0.0), ..self }
+    }
+
+    /// Sets flicker amplitude (`0.0..1.0`) and speed in radians per second.
+    pub fn with_flicker(self, flicker: f32, speed: f32) -> PointLight2d {
+        PointLight2d { flicker: flicker.clamp(0.0, 1.0), flicker_speed: speed, ..self }
+    }
+
+    /// Sets the shadow budget slot.
+    pub fn with_slot(self, slot: ShadowSlot) -> PointLight2d {
+        PointLight2d { slot, ..self }
+    }
+
+    /// Evaluates the light's intensity at `time` seconds, applying flicker if enabled.
+    pub fn intensity_at(&self, time: f32) -> f32 {
+        if self.flicker <= 0.0 {
+            return self.intensity;
+        }
+        let phase = time * self.flicker_speed + self.position.x * 0.13 + self.position.y * 0.17;
+        let wave = 0.5 + 0.35 * phase.sin() + 0.15 * (phase * 2.3).sin();
+        self.intensity * (1.0 - self.flicker * (1.0 - wave))
     }
 }
 
@@ -284,6 +364,40 @@ impl Occluder2d {
         pts.push(a);
         pts.push(b);
         Occluder2d { points: pts, closed: false }
+    }
+
+    /// Circular shadow occluder approximated with `segments` vertices (at least 6).
+    pub fn circle(center: Vec2, radius: f32, segments: u32) -> Occluder2d {
+        let n = if segments < 6 { 6 } else { segments };
+        let mut pts: Vec<Vec2> = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let angle = (i as f32 / n as f32) * 6.2831855;
+            pts.push(Vec2::new(center.x + angle.cos() * radius, center.y + angle.sin() * radius));
+        }
+        Occluder2d { points: pts, closed: true }
+    }
+
+    /// Capsule shadow occluder from `a` to `b` with `radius` and `cap_segments` per semicircular end.
+    pub fn capsule(a: Vec2, b: Vec2, radius: f32, cap_segments: u32) -> Occluder2d {
+        let diff = b - a;
+        let len = diff.length();
+        if len < 0.0001 {
+            return Occluder2d::circle(a, radius, cap_segments * 2);
+        }
+        let n = if cap_segments < 3 { 3 } else { cap_segments };
+        let base_angle = diff.y.atan2(diff.x);
+        let mut pts: Vec<Vec2> = Vec::with_capacity(((n + 1) * 2) as usize);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let ang = base_angle - 1.5707964 + t * 3.1415927;
+            pts.push(Vec2::new(b.x + ang.cos() * radius, b.y + ang.sin() * radius));
+        }
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let ang = base_angle + 1.5707964 + t * 3.1415927;
+            pts.push(Vec2::new(a.x + ang.cos() * radius, a.y + ang.sin() * radius));
+        }
+        Occluder2d { points: pts, closed: true }
     }
 }
 
@@ -439,6 +553,7 @@ impl LightRenderer2d {
             words[base + 11] = l.outer_cos.to_bits();
             words[base + 12] = (if l.cast_shadows { 1.0f32 } else { 0.0f32 }).to_bits();
             words[base + 13] = l.height.to_bits();
+            words[base + 14] = l.source_radius.to_bits();
             base += 16;
         }
 

@@ -353,8 +353,13 @@ fn names_in_brackets_link_to_what_they_name() {
     assert!(point_page.contains("href=\"shapes/struct.Circle.html\""), "{point_page}");
     // from a page one package down, the way back up
     assert!(page("shapes/struct.Circle.html").contains("href=\"../struct.Point.html\""));
-    assert_eq!(warnings, ["the link `[Nowhere]` in the documentation of the root package names nothing that is documented"]);
+    // the warning names the comment the link is in
+    assert_eq!(warnings, ["the link `[Nowhere]` in the documentation of `size` names nothing that is documented"]);
     assert!(page("index.html").contains("[1, 2]"));
+    // the project's own name is a prefix `show` takes, as for a dependency
+    assert!(show(&docs, "geo::Point::norm").unwrap().starts_with("# method `Point::norm`"));
+    assert!(show(&docs, "geo::shapes::Circle").unwrap().starts_with("# Struct `shapes::Circle`"));
+    assert_eq!(show(&docs, "geo::Nowhere").unwrap_err(), "nothing documented is called `geo::Nowhere`");
 }
 
 /// A small library: a package with a trait, a type that implements it, a free function, and
@@ -432,7 +437,7 @@ fn the_json_description_names_things_by_id() {
     let (pages, warnings) = render_json(&library(), &options);
     let paths: Vec<&str> = pages.iter().map(|p| p.path.as_str()).collect();
     assert_eq!(paths, ["manifest.json", "pkg/geo/shapes.json", "symbols.json"]);
-    assert_eq!(warnings, ["the link `[Nowhere]` in the documentation of package `geo::shapes` names nothing that is documented"]);
+    assert_eq!(warnings, ["the link `[Nowhere]` in the documentation of `Circle` (geo/shapes/circle.ebe:2) names nothing that is documented"]);
 
     let manifest = json_page(&pages, "manifest.json");
     assert_eq!(manifest["schema"], 1);

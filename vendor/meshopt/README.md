@@ -6,7 +6,7 @@ their triangles and vertices put in the order the GPU reads fastest.
 
 ```toml
 [dependencies]
-meshopt = { path = "../../vendor/meshopt" }
+meshopt = { vendor = true }
 ```
 
 ```rust

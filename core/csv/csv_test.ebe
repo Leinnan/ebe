@@ -52,8 +52,39 @@ fn quotes_hold_delimiters_quotes_and_lines() {
     let text = "k,v\n\"a,b\",\"say \"\"hi\"\"\"\n\"two\nlines\",\"crlf\r\ninside\"\nłąka,\"\"\n";
     assert_eq(shown(&records(text).unwrap()), "2:a,b|say \"hi\";3:two\nlines|crlf\r\ninside;6:łąka|;");
     // as lenient as the `csv` crate
-    assert_eq(shown(&records("k,v\n\"a\"b,c\"d\"\n").unwrap()), "2:ab|cd;");
+    assert_eq(shown(&records("k,v\n\"a\"b,c\"d\"\n").unwrap()), "2:ab|c\"d\";");
     assert_eq(shown(&records("k\n\"never closed\nstill going").unwrap()), "2:never closed\nstill going;");
+}
+
+#[test]
+fn a_quote_inside_an_unquoted_field_is_data() {
+    // only a quote that starts a field opens a quoted part
+    let text = "id,size,qty\n1,5\" nail,3\n2,3\" nail,4\n3,plain,5\n";
+    assert_eq(shown(&records(text).unwrap()), "2:1|5\" nail|3;3:2|3\" nail|4;4:3|plain|5;");
+    assert_eq(shown(&records_with(text, Options::new().flexible()).unwrap()), "2:1|5\" nail|3;3:2|3\" nail|4;4:3|plain|5;");
+    // text after a closing quote joins the field, and a quote in it is data too
+    assert_eq(shown(&records("x,y,z\na,\"b\"c,d\n").unwrap()), "2:a|bc|d;");
+    assert_eq(shown(&records("x,y\n\"b\"c\"d,e\"\n").unwrap()), "2:bc\"d|e\";");
+    assert_eq(shown(&records("x,y\na\",b\"c\n").unwrap()), "2:a\"|b\"c;");
+    // a blank before the quote makes it data, unless the field is trimmed
+    assert_eq(outcome(records("x,y\n1, \"a,b\"\n")), "the record has 3 fields, but the first one has 2 at line 2");
+    assert_eq(shown(&records_with("x,y\n1, \"a,b\" \n", Options::new().trim(Trim::Fields)).unwrap()), "2:1|a,b;");
+    assert_eq(shown(&records_with("x,y\n1, 5\" nail \n", Options::new().trim(Trim::Fields)).unwrap()), "2:1|5\" nail;");
+    // other quote bytes follow the same rule
+    let single = Options::new().quote(b'\'').no_headers();
+    assert_eq(shown(&records_with("it's,'a,b'\n", single).unwrap()), "1:it's|a,b;");
+    // what the writer quotes comes back as it was
+    let fields = ["5\" nail", "\"quoted\"", "a\"b\"c", "end\"", "\""];
+    let mut writer = Writer::new();
+    writer.write_record(fields.as_slice());
+    let written = writer.finish();
+    assert_eq(written, "\"5\"\" nail\",\"\"\"quoted\"\"\",\"a\"\"b\"\"c\",\"end\"\"\",\"\"\"\"\n");
+    let back = records_with(written.as_str(), Options::new().no_headers()).unwrap();
+    assert_eq(back.len(), 1);
+    assert_eq(back[0].fields.len(), fields.len());
+    for i in 0..fields.len() {
+        assert_eq(back[0].fields[i].as_str(), fields[i]);
+    }
 }
 
 #[test]
@@ -162,6 +193,9 @@ fn records_read_into_structs_by_column_names() {
 #[test]
 fn what_does_not_fit_says_which_field_and_line() {
     assert_eq(outcome(from_str::<Line>("Id,Text,Weight,who\nx,y,heavy,k\n")), "field `Weight`: expected `f32`, found `heavy` at line 2");
+    assert_eq(outcome(from_str::<Line>("Id,Text,Weight,who\nx,y,1e39,k\n")), "field `Weight`: `1e39` does not fit in a `f32` at line 2");
+    assert_eq(outcome(from_str::<(f64, f64)>("a,b\n1e400,1\n")), "field `_0`: `1e400` does not fit in a `f64` at line 2");
+    assert_eq(from_str::<(f64, f32)>("a,b\n-inf,Infinity\n").unwrap()[0], (-f64::INFINITY, f32::INFINITY));
     assert_eq(outcome(from_str::<Line>("Id,who\nx,k\n")), "missing column `Text` at line 2");
     assert_eq(outcome(from_str::<Line>("Id,Text,who\nx,y,kk\n")), "field `who`: expected one character, found `kk` at line 2");
     assert_eq(outcome(from_str::<Line>("Id,Text,who,Mood\nx,y,k,Sad\n")), "field `Mood`: `Mood` has no variant `Sad` at line 2");

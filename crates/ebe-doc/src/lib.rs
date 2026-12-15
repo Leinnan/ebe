@@ -87,7 +87,7 @@ pub fn render_with_warnings(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     pages.push(Page { path: "search-index.js".to_string(), contents: format!("window.SEARCH_INDEX = {index};\n") });
     pages.push(Page { path: "search.js".to_string(), contents: SEARCH.to_string() });
     pages.push(Page { path: "style.css".to_string(), contents: STYLE.to_string() });
-    (pages, linker.take_warnings())
+    (pages, linker.take_warnings(docs))
 }
 
 /// Make the directory `out` hold exactly `pages`. A file that already has its contents is

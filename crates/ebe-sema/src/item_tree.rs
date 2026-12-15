@@ -110,6 +110,9 @@ fn assign_keys(tree: &mut ItemTree) {
             DefKind::Static(_) => "static",
             DefKind::Trait(_) => "trait",
             DefKind::TypeAlias(_) => "type",
+            DefKind::SchemaNewtype(_) => "schema",
+            DefKind::Api(_) => "api",
+            DefKind::OpenApiImport(_) => "openapi",
         };
         let container = match (def.parent_impl, def.parent_trait) {
             (Some(index), _) => format!("impl {}", impls.get(index as usize).map_or("", String::as_str)),
@@ -189,6 +192,110 @@ pub enum DefKind {
     Trait(TraitDecl),
     /// `type Name<T> = Type;`: another name for a type, replaced by it where it is used.
     TypeAlias(TypeRef),
+    /// `schema Name = Base where { ... };`: nominal constrained schema newtype.
+    SchemaNewtype(SchemaNewtypeDecl),
+    /// `api Name { ... }`: first-class OpenAPI 3.1 HTTP API contract.
+    Api(ApiDecl),
+    /// `openapi alias from "path.yaml";`: compile-time OpenAPI specification import.
+    OpenApiImport(OpenApiImportDecl),
+}
+
+/// One constraint inside `where { min: 1, max: 100, pattern: "^[a-z]+$" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SchemaConstraintRef {
+    pub name: String,
+    pub value: Option<ConstExpr>,
+    pub raw_text: String,
+    pub span: Span,
+}
+
+/// Wire tagging strategy on a `schema enum`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SchemaTagging {
+    #[default]
+    External,
+    Internal { tag: String },
+    Adjacent { tag: String, content: String },
+    Untagged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SchemaNewtypeDecl {
+    pub base: TypeRef,
+    pub constraints: Vec<SchemaConstraintRef>,
+    pub copy: bool,
+    pub attrs: Vec<MetaAttr>,
+    #[serde(default)]
+    pub must_use: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiInfoFieldDecl {
+    pub name: String,
+    pub value: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiSecurityDecl {
+    pub name: String,
+    pub kind: String,
+    pub options: Vec<(String, Option<String>)>,
+    pub doc: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiParamDecl {
+    /// `"path"`, `"query"`, `"header"`, `"cookie"`, or `"body"`.
+    pub kind: String,
+    pub name: String,
+    pub wire_name: Option<String>,
+    pub ty: TypeRef,
+    pub constraints: Vec<SchemaConstraintRef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiResponseDecl {
+    pub status: String,
+    pub status_span: Span,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiRouteDecl {
+    pub method: String,
+    pub method_span: Span,
+    pub path: String,
+    pub path_span: Span,
+    pub op_id: String,
+    pub op_span: Span,
+    pub params: Vec<ApiParamDecl>,
+    pub responses: Vec<ApiResponseDecl>,
+    pub auth: Vec<String>,
+    pub doc: Option<String>,
+    pub deprecated: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApiDecl {
+    pub info: Vec<ApiInfoFieldDecl>,
+    pub securities: Vec<ApiSecurityDecl>,
+    pub routes: Vec<ApiRouteDecl>,
+    /// `#[conforms_to(pkg::Api)]` or `#[conforms_to("Api")]`
+    #[serde(default)]
+    pub conforms_to: Option<String>,
+    #[serde(default)]
+    pub attrs: Vec<MetaAttr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OpenApiImportDecl {
+    pub path: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -222,6 +329,8 @@ pub struct FnDecl {
     pub params: Vec<ParamDecl>,
     pub ret: TypeRef,
     pub unchecked: bool,
+    #[serde(default)]
+    pub is_const: bool,
     pub has_body: bool,
     /// `Some(abi)` for functions declared in an `extern` block.
     pub extern_abi: Option<String>,
@@ -307,6 +416,22 @@ pub struct FieldDecl {
     pub span: Span,
     pub doc: Option<String>,
     pub attrs: Vec<MetaAttr>,
+    #[serde(default)]
+    pub constraints: Vec<SchemaConstraintRef>,
+    #[serde(default)]
+    pub deprecated: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub write_only: bool,
+    #[serde(default)]
+    pub flatten: bool,
+    #[serde(default)]
+    pub skip: bool,
+    #[serde(default)]
+    pub rename: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -321,9 +446,21 @@ pub struct StructDecl {
     /// `#[simd]`: four lanes of one 32-bit number type that the processor works on at once.
     #[serde(default)]
     pub simd: bool,
+    /// `#[keep_order]`: the fields are in this order on purpose.
+    #[serde(default)]
+    pub keep_order: bool,
     /// `#[must_use]`, with its reason: a value of the type left unused is warned about.
     #[serde(default)]
     pub must_use: Option<String>,
+    /// Declared with `schema struct`: implies `#[reflect]` and compile-time OpenAPI checking.
+    #[serde(default)]
+    pub is_schema: bool,
+    /// `#[strict]`: emits `additionalProperties: false` and rejects unknown keys in JSON.
+    #[serde(default)]
+    pub strict: bool,
+    /// `#[rename_all("camelCase")]` or `#[json(rename_all = "camelCase")]`.
+    #[serde(default)]
+    pub rename_all: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -344,6 +481,10 @@ pub struct VariantDecl {
     pub span: Span,
     pub doc: Option<String>,
     pub attrs: Vec<MetaAttr>,
+    #[serde(default)]
+    pub deprecated: Option<String>,
+    #[serde(default)]
+    pub rename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -355,6 +496,15 @@ pub struct EnumDecl {
     /// `#[must_use]`, with its reason, as for a struct.
     #[serde(default)]
     pub must_use: Option<String>,
+    /// Declared with `schema enum`: implies `#[reflect]` and compile-time OpenAPI checking.
+    #[serde(default)]
+    pub is_schema: bool,
+    /// Tagging clause (`by "kind"`, `by "type" content "data"`, or `untagged`).
+    #[serde(default)]
+    pub tagging: SchemaTagging,
+    /// `#[rename_all("...")]` or `#[json(rename_all = "...")]`.
+    #[serde(default)]
+    pub rename_all: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -416,6 +566,29 @@ fn replace_self_path(path: &mut Vec<String>, self_path: &[String]) {
     }
 }
 
+/// Whether a `static` initializer expression is purely compile-time constant (literals,
+/// operators, arrays, repeats, `include_str`/`include_bytes`) with no references to other
+/// statics or runtime functions.
+fn is_pure_static_const(expr: &ConstExpr) -> bool {
+    match expr {
+        ConstExpr::Lit(_) => true,
+        ConstExpr::Call { path, args } => {
+            matches!(path.as_slice(), [name] if name == "include_str" || name == "include_bytes")
+                && args.len() == 1
+                && matches!(&args[0], ConstExpr::Lit(crate::ty::Lit::Str(_)))
+        }
+        ConstExpr::Neg(e) | ConstExpr::Not(e) | ConstExpr::Cast(e, _) => is_pure_static_const(e),
+        ConstExpr::Binary(_, a, b) | ConstExpr::Logic { lhs: a, rhs: b, .. } | ConstExpr::Repeat(a, b) => {
+            is_pure_static_const(a) && is_pure_static_const(b)
+        }
+        ConstExpr::If { cond, then_br, else_br } => {
+            is_pure_static_const(cond) && is_pure_static_const(then_br) && is_pure_static_const(else_br)
+        }
+        ConstExpr::Array(items) | ConstExpr::Tuple(items) => items.iter().all(is_pure_static_const),
+        _ => false,
+    }
+}
+
 fn replace_self_in_const(expr: &mut ConstExpr, self_path: &[String]) {
     match expr {
         ConstExpr::Lit(_) => {}
@@ -429,10 +602,13 @@ fn replace_self_in_const(expr: &mut ConstExpr, self_path: &[String]) {
             replace_self_in_const(e, self_path);
             replace_self_in_type(ty, self_path);
         }
-        ConstExpr::Struct { path, fields } => {
+        ConstExpr::Struct { path, fields, base } => {
             replace_self_path(path, self_path);
             for (_, f) in fields {
                 replace_self_in_const(f, self_path);
+            }
+            if let Some(b) = base {
+                replace_self_in_const(b, self_path);
             }
         }
         ConstExpr::Call { path, args } => {
@@ -446,6 +622,17 @@ fn replace_self_in_const(expr: &mut ConstExpr, self_path: &[String]) {
                 replace_self_in_const(e, self_path);
             }
         }
+        ConstExpr::If { cond, then_br, else_br } => {
+            replace_self_in_const(cond, self_path);
+            replace_self_in_const(then_br, self_path);
+            replace_self_in_const(else_br, self_path);
+        }
+        ConstExpr::Field(e, _) => replace_self_in_const(e, self_path),
+        ConstExpr::Index(a, b) => {
+            replace_self_in_const(a, self_path);
+            replace_self_in_const(b, self_path);
+        }
+        ConstExpr::SizeOf(ty) | ConstExpr::AlignOf(ty) => replace_self_in_type(ty, self_path),
     }
 }
 
@@ -624,6 +811,10 @@ pub struct StaticDecl {
     pub thread_local: bool,
     /// Where the type is written, for messages about it.
     pub ty_span: Span,
+    /// True when the initializer is a pure constant / `include_str` / `include_bytes` expression
+    /// that can be promoted directly to read-only static data without lazy init.
+    #[serde(default)]
+    pub pure_const_init: bool,
 }
 
 /// What `#[deprecated]` or `#[deprecated("note")]` on an item says: the note, empty when
@@ -644,13 +835,14 @@ fn must_use_attr(node: &SyntaxNode) -> Option<String> {
 
 /// Every attribute the compiler understands, with the items it belongs on.
 const ATTRIBUTES: &[(&str, &str)] = &[
-    ("cfg", "items, fields and variants"),
+    ("cfg", "items, fields, variants, statements, match arms and fields of struct literals"),
     ("cold", "functions outside `extern` blocks"),
     ("copy", "structs and enums"),
     ("deprecated", "functions, structs, enums, traits, type aliases, constants and statics"),
     ("export", "functions outside `impl` blocks, traits and `extern` blocks"),
     ("link", "`extern` blocks"),
     ("inline", "functions outside `extern` blocks"),
+    ("keep_order", "structs"),
     ("link_name", "functions in `extern` blocks"),
     ("must_use", "functions, structs and enums"),
     ("optimize", "functions outside `extern` blocks"),
@@ -673,6 +865,9 @@ impl Ctx<'_> {
                 if let Err(message) = cfg::parse(&attr, self.features) {
                     self.tree.diagnostics.push(Diagnostic::error(span, message));
                 }
+                continue;
+            }
+            if name == "deprecated" {
                 continue;
             }
             if let Some((_, place)) = ATTRIBUTES.iter().find(|(known, _)| *known == name) {
@@ -742,13 +937,22 @@ impl Ctx<'_> {
                 continue;
             }
             let Some(name) = f.name() else { continue };
+            let constraints = lower_schema_where(f.schema_where());
             out.push(FieldDecl {
                 name: name.text(),
                 ty: lower_type(f.ty()),
                 is_pub: ast::is_pub(f.syntax()),
                 span: node_span(name.syntax()),
                 doc: ast::doc_comment(f.syntax()),
+                deprecated: deprecated_attr(f.syntax()),
+                read_only: has_meta_flag(&attrs, "read_only"),
+                write_only: has_meta_flag(&attrs, "write_only"),
+                flatten: has_meta_flag(&attrs, "flatten") || has_json_flag(&attrs, "flatten"),
+                skip: has_meta_flag(&attrs, "skip") || has_json_flag(&attrs, "skip"),
+                rename: meta_str_arg(&attrs, "rename").or_else(|| json_str_arg(&attrs, "rename")),
+                alias: meta_str_arg(&attrs, "alias").or_else(|| json_str_arg(&attrs, "alias")),
                 attrs,
+                constraints,
             });
         }
         out
@@ -935,6 +1139,7 @@ impl Ctx<'_> {
                 params,
                 ret,
                 unchecked: f.is_unchecked(),
+                is_const: f.is_const(),
                 has_body: f.body().is_some(),
                 extern_abi,
                 link_lib,
@@ -1012,7 +1217,9 @@ pub fn def_asts(file: &ast::SourceFile, features: &Features) -> Vec<DefAst> {
             }
             ast::Item::Impl(i) => {
                 // as `lower` orders them: the impl's constants, then its functions
-                if impl_const_self(&i).is_some() {
+                if i.trait_ref().is_none()
+                    && (impl_const_self(&i).is_some() || matches!(i.target(), Some(ast::Type::Path(_))))
+                {
                     for c in i.consts() {
                         if c.name().is_some() && cfg_enabled(c.syntax()) {
                             out.push(DefAst::Const(c));
@@ -1048,6 +1255,21 @@ pub fn def_asts(file: &ast::SourceFile, features: &Features) -> Vec<DefAst> {
                     out.push(DefAst::Other);
                 }
             }
+            ast::Item::SchemaNewtype(s) => {
+                if s.name().is_some() {
+                    out.push(DefAst::Other);
+                }
+            }
+            ast::Item::ApiDecl(a) => {
+                if a.name().is_some() {
+                    out.push(DefAst::Other);
+                }
+            }
+            ast::Item::OpenApiImport(o) => {
+                if o.name().is_some() {
+                    out.push(DefAst::Other);
+                }
+            }
             ast::Item::Use(_) => {}
         }
     }
@@ -1065,17 +1287,30 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
     for item in file.items() {
         if !cfg_enabled(item.syntax()) {
             // still say so when the attribute itself is malformed
-            cx.check_attrs(item.syntax(), &["cold", "copy", "deprecated", "inline", "link", "link_name", "must_use", "optimize", "reflect", "test", "thread_local"]);
+            cx.check_attrs(item.syntax(), &["cold", "copy", "deprecated", "inline", "keep_order", "link", "link_name", "must_use", "optimize", "reflect", "test", "thread_local"]);
             continue;
         }
         match item {
             ast::Item::Fn(f) => cx.push_fn(&f, None, None, None, None),
             ast::Item::Struct(s) => {
-                let reflect = ast::has_attr(s.syntax(), "reflect");
-                cx.check_attrs_keeping(s.syntax(), &["copy", "deprecated", "must_use", "reflect", "simd"], reflect);
+                let is_schema = s.is_schema();
+                let reflect = is_schema || ast::has_attr(s.syntax(), "reflect");
+                cx.check_attrs_keeping(s.syntax(), &["copy", "deprecated", "keep_order", "must_use", "reflect", "simd"], reflect);
                 let Some(name) = s.name() else { continue };
                 let attrs = if reflect { cx.type_meta_attrs(s.syntax()) } else { Vec::new() };
                 let fields = cx.lower_fields(s.fields(), reflect);
+                if !is_schema {
+                    for f in &fields {
+                        if !f.constraints.is_empty() {
+                            cx.tree.diagnostics.push(Diagnostic::error(
+                                f.constraints[0].span,
+                                "field `where { .. }` constraints require `schema struct`",
+                            ));
+                        }
+                    }
+                }
+                let strict = has_meta_flag(&attrs, "strict") || has_json_flag(&attrs, "deny_unknown_fields");
+                let rename_all = meta_str_arg(&attrs, "rename_all").or_else(|| json_str_arg(&attrs, "rename_all"));
                 cx.tree.defs.push(Def {
                     name: name.text(),
                     is_pub: ast::is_pub(s.syntax()),
@@ -1085,7 +1320,11 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                         reflect,
                         attrs,
                         simd: ast::has_attr(s.syntax(), "simd"),
+                        keep_order: ast::has_attr(s.syntax(), "keep_order"),
                         must_use: must_use_attr(s.syntax()),
+                        is_schema,
+                        strict,
+                        rename_all,
                     }),
                     generics: generics_of(s.generic_params()),
                     bounds: bounds_of(s.generic_params(), None),
@@ -1098,10 +1337,25 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                 });
             }
             ast::Item::Enum(e) => {
-                let reflect = ast::has_attr(e.syntax(), "reflect");
+                let is_schema = e.is_schema();
+                let reflect = is_schema || ast::has_attr(e.syntax(), "reflect");
                 cx.check_attrs_keeping(e.syntax(), &["copy", "deprecated", "must_use", "reflect"], reflect);
                 let Some(name) = e.name() else { continue };
                 let type_attrs = if reflect { cx.type_meta_attrs(e.syntax()) } else { Vec::new() };
+                let tagging = match e.tag_clause().and_then(|c| c.kind()) {
+                    Some(ast::TagClauseKind::Untagged) => SchemaTagging::Untagged,
+                    Some(ast::TagClauseKind::Internal { tag }) => SchemaTagging::Internal { tag },
+                    Some(ast::TagClauseKind::Adjacent { tag, content }) => SchemaTagging::Adjacent { tag, content },
+                    None => SchemaTagging::External,
+                };
+                if !is_schema && !matches!(tagging, SchemaTagging::External) {
+                    cx.tree.diagnostics.push(Diagnostic::error(
+                        node_span(name.syntax()),
+                        "enum tagging clauses (`by`, `untagged`) require `schema enum`",
+                    ));
+                }
+                let rename_all =
+                    meta_str_arg(&type_attrs, "rename_all").or_else(|| json_str_arg(&type_attrs, "rename_all"));
                 let mut variants = Vec::new();
                 for v in e.variants() {
                     let attrs = cx.meta_attrs(v.syntax(), reflect);
@@ -1120,6 +1374,14 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                                 is_pub: true,
                                 doc: None,
                                 attrs: Vec::new(),
+                                constraints: Vec::new(),
+                                deprecated: None,
+                                read_only: false,
+                                write_only: false,
+                                flatten: false,
+                                skip: false,
+                                rename: None,
+                                alias: None,
                             })
                             .collect();
                         (VariantKind::Tuple, fields)
@@ -1130,6 +1392,7 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                     } else {
                         (VariantKind::Unit, Vec::new())
                     };
+                    let rename = meta_str_arg(&attrs, "rename").or_else(|| json_str_arg(&attrs, "rename"));
                     variants.push(VariantDecl {
                         name: vname.text(),
                         kind,
@@ -1137,6 +1400,8 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                         discriminant: v.discriminant().map(|d| consteval::lower(Some(d))),
                         span: node_span(vname.syntax()),
                         doc: ast::doc_comment(v.syntax()),
+                        deprecated: deprecated_attr(v.syntax()),
+                        rename,
                         attrs,
                     });
                 }
@@ -1149,6 +1414,9 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                         reflect,
                         attrs: type_attrs,
                         must_use: must_use_attr(e.syntax()),
+                        is_schema,
+                        tagging,
+                        rename_all,
                     }),
                     generics: generics_of(e.generic_params()),
                     bounds: bounds_of(e.generic_params(), None),
@@ -1160,15 +1428,173 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                     deprecated: deprecated_attr(e.syntax()),
                 });
             }
+            ast::Item::SchemaNewtype(s) => {
+                cx.check_attrs_keeping(s.syntax(), &["copy", "deprecated", "must_use", "reflect"], true);
+                let Some(name) = s.name() else { continue };
+                let attrs = cx.type_meta_attrs(s.syntax());
+                let constraints = lower_schema_where(s.schema_where());
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(s.syntax()),
+                    kind: DefKind::SchemaNewtype(SchemaNewtypeDecl {
+                        base: lower_type(s.ty()),
+                        constraints,
+                        copy: ast::has_attr(s.syntax(), "copy"),
+                        attrs,
+                        must_use: must_use_attr(s.syntax()),
+                    }),
+                    generics: generics_of(s.generic_params()),
+                    bounds: bounds_of(s.generic_params(), None),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(s.syntax()),
+                    doc: ast::doc_comment(s.syntax()),
+                    deprecated: deprecated_attr(s.syntax()),
+                });
+            }
+            ast::Item::ApiDecl(a) => {
+                cx.check_attrs_keeping(a.syntax(), &["deprecated"], true);
+                let Some(name) = a.name() else { continue };
+                let attrs = cx.type_meta_attrs(a.syntax());
+                let conforms_to = meta_str_arg(&attrs, "conforms_to").or_else(|| {
+                    attrs
+                        .iter()
+                        .find(|at| at.name == "conforms_to")
+                        .and_then(|at| at.args.first())
+                        .map(|(k, v)| if v.is_empty() { k.clone() } else { v.clone() })
+                });
+                let info = a
+                    .info()
+                    .map(|inf| {
+                        inf.fields()
+                            .filter_map(|f| {
+                                let fname = f.name()?;
+                                let val = f.value().unwrap_or_default();
+                                Some(ApiInfoFieldDecl { name: fname.text(), value: val, span: node_span(f.syntax()) })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let securities = a
+                    .securities()
+                    .filter_map(|sec| {
+                        let sname = sec.name()?;
+                        let (kind, options) = sec.spec().unwrap_or_else(|| (String::new(), Vec::new()));
+                        Some(ApiSecurityDecl {
+                            name: sname.text(),
+                            kind,
+                            options,
+                            doc: ast::doc_comment(sec.syntax()),
+                            span: node_span(sec.syntax()),
+                        })
+                    })
+                    .collect();
+                let routes = a
+                    .routes()
+                    .filter_map(|r| {
+                        let (method, mrange) = r.method()?;
+                        let (path, prange) = r.path()?;
+                        let rname = r.name()?;
+                        let rattrs = cx.meta_attrs(r.syntax(), true);
+                        let mut auth = Vec::new();
+                        for at in &rattrs {
+                            if at.name == "auth" {
+                                for (k, v) in &at.args {
+                                    let s = if !v.is_empty() { v.clone() } else { k.clone() };
+                                    if !s.is_empty() {
+                                        auth.push(s);
+                                    }
+                                }
+                            }
+                        }
+                        let params = r
+                            .params()
+                            .filter_map(|p| {
+                                let kind = p.kind()?;
+                                let pname = if kind == "body" && p.name().is_none() {
+                                    "body".to_string()
+                                } else {
+                                    p.name()?.text()
+                                };
+                                Some(ApiParamDecl {
+                                    kind,
+                                    name: pname,
+                                    wire_name: p.wire_name(),
+                                    ty: lower_type(p.ty()),
+                                    constraints: lower_schema_where(p.schema_where()),
+                                    span: node_span(p.syntax()),
+                                })
+                            })
+                            .collect();
+                        let responses = r
+                            .responses()
+                            .filter_map(|resp| {
+                                let (status, srange) = resp.status()?;
+                                Some(ApiResponseDecl {
+                                    status,
+                                    status_span: span(srange),
+                                    ty: lower_type(resp.ty()),
+                                    span: node_span(resp.syntax()),
+                                })
+                            })
+                            .collect();
+                        Some(ApiRouteDecl {
+                            method,
+                            method_span: span(mrange),
+                            path,
+                            path_span: span(prange),
+                            op_id: rname.text(),
+                            op_span: node_span(rname.syntax()),
+                            params,
+                            responses,
+                            auth,
+                            doc: ast::doc_comment(r.syntax()),
+                            deprecated: deprecated_attr(r.syntax()),
+                            span: node_span(r.syntax()),
+                        })
+                    })
+                    .collect();
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(a.syntax()),
+                    kind: DefKind::Api(ApiDecl { info, securities, routes, conforms_to, attrs }),
+                    generics: Vec::new(),
+                    bounds: Vec::new(),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(a.syntax()),
+                    doc: ast::doc_comment(a.syntax()),
+                    deprecated: deprecated_attr(a.syntax()),
+                });
+            }
+            ast::Item::OpenApiImport(o) => {
+                cx.check_attrs(o.syntax(), &[]);
+                let Some(name) = o.name() else { continue };
+                let path = o.path().unwrap_or_default();
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(o.syntax()),
+                    kind: DefKind::OpenApiImport(OpenApiImportDecl { path, span: node_span(o.syntax()) }),
+                    generics: Vec::new(),
+                    bounds: Vec::new(),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(o.syntax()),
+                    doc: ast::doc_comment(o.syntax()),
+                    deprecated: None,
+                });
+            }
             ast::Item::Const(c) => {
                 cx.check_attrs(c.syntax(), &["deprecated"]);
                 let Some(name) = c.name() else { continue };
                 let value = consteval::lower(c.value());
-                if value.is_none() {
+                if c.value().is_none() {
                     cx.tree.diagnostics.push(Diagnostic::error(
                         node_span(name.syntax()),
-                        "a constant must be a constant expression: literals, other constants and \
-                         operators",
+                        "a constant must have a value",
                     ));
                 }
                 cx.tree.defs.push(Def {
@@ -1226,6 +1652,7 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                         ty: lower_type(s.ty()),
                         thread_local: ast::has_attr(s.syntax(), "thread_local"),
                         ty_span: s.ty().map_or(node_span(name.syntax()), |t| node_span(t.syntax())),
+                        pure_const_init: consteval::lower(s.value()).as_ref().is_some_and(is_pure_static_const),
                     }),
                     generics: Vec::new(),
                     bounds: Vec::new(),
@@ -1309,41 +1736,64 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                         ));
                         continue;
                     }
-                    let Some(self_path) = impl_const_self(&i) else {
+                    let impl_generics = generics_of(i.generic_params());
+                    let impl_bounds = bounds_of(i.generic_params(), i.where_clause());
+                    if let Some(self_path) = impl_const_self(&i) {
+                        let mut value = consteval::lower(c.value());
+                        if c.value().is_none() {
+                            cx.tree.diagnostics.push(Diagnostic::error(
+                                name_span,
+                                "a constant must have a value",
+                            ));
+                        }
+                        let mut ty = lower_type(c.ty());
+                        // `Self` is the type the impl is for, spelt as the impl spells it
+                        if let Some(v) = value.as_mut() {
+                            replace_self_in_const(v, &self_path);
+                        }
+                        replace_self_in_type(&mut ty, &self_path);
+                        cx.tree.defs.push(Def {
+                            name: name.text(),
+                            is_pub: ast::is_pub(c.syntax()),
+                            kind: DefKind::Const(ConstDecl { ty, value }),
+                            generics: Vec::new(),
+                            bounds: Vec::new(),
+                            parent_impl: Some(idx),
+                            parent_trait: None,
+                            name_span,
+                            span: node_span(c.syntax()),
+                            doc: ast::doc_comment(c.syntax()),
+                            deprecated: deprecated_attr(c.syntax()),
+                        });
+                    } else if matches!(i.target(), Some(ast::Type::Path(_))) {
+                        if c.value().is_none() {
+                            cx.tree.diagnostics.push(Diagnostic::error(
+                                name_span,
+                                "a constant must have a value",
+                            ));
+                        }
+                        let ty = lower_type(c.ty());
+                        cx.tree.defs.push(Def {
+                            name: name.text(),
+                            is_pub: ast::is_pub(c.syntax()),
+                            kind: DefKind::Const(ConstDecl { ty, value: None }),
+                            generics: impl_generics,
+                            bounds: impl_bounds,
+                            parent_impl: Some(idx),
+                            parent_trait: None,
+                            name_span,
+                            span: node_span(c.syntax()),
+                            doc: ast::doc_comment(c.syntax()),
+                            deprecated: deprecated_attr(c.syntax()),
+                        });
+                    } else {
                         cx.tree.diagnostics.push(Diagnostic::error(
                             name_span,
                             "a constant is one value, so it belongs in an impl of one type, without \
                              type parameters",
                         ));
                         continue;
-                    };
-                    let mut value = consteval::lower(c.value());
-                    if value.is_none() {
-                        cx.tree.diagnostics.push(Diagnostic::error(
-                            name_span,
-                            "a constant must be a constant expression: literals, other constants and \
-                             operators",
-                        ));
                     }
-                    let mut ty = lower_type(c.ty());
-                    // `Self` is the type the impl is for, spelt as the impl spells it
-                    if let Some(v) = value.as_mut() {
-                        replace_self_in_const(v, &self_path);
-                    }
-                    replace_self_in_type(&mut ty, &self_path);
-                    cx.tree.defs.push(Def {
-                        name: name.text(),
-                        is_pub: ast::is_pub(c.syntax()),
-                        kind: DefKind::Const(ConstDecl { ty, value }),
-                        generics: Vec::new(),
-                        bounds: Vec::new(),
-                        parent_impl: Some(idx),
-                        parent_trait: None,
-                        name_span,
-                        span: node_span(c.syntax()),
-                        doc: ast::doc_comment(c.syntax()),
-                        deprecated: deprecated_attr(c.syntax()),
-                    });
                 }
                 for f in i.fns() {
                     if is_trait_impl && ast::is_pub(f.syntax()) {
@@ -1530,4 +1980,50 @@ pub fn lit_value(kind: ast::LiteralKind) -> Lit {
         ast::LiteralKind::Byte(b) => Lit::Int(b as i128),
         ast::LiteralKind::Bool(b) => Lit::Bool(b),
     }
+}
+
+fn lower_schema_where(w: Option<ast::SchemaWhere>) -> Vec<SchemaConstraintRef> {
+    let Some(w) = w else { return Vec::new() };
+    w.constraints()
+        .filter_map(|c| {
+            let name = c.name()?;
+            let val_expr = c.value();
+            let raw_text = val_expr
+                .as_ref()
+                .map(|e| e.syntax().text().to_string().trim().to_string())
+                .unwrap_or_default();
+            Some(SchemaConstraintRef {
+                name: name.text(),
+                value: consteval::lower(val_expr),
+                raw_text,
+                span: node_span(c.syntax()),
+            })
+        })
+        .collect()
+}
+
+fn has_meta_flag(attrs: &[MetaAttr], name: &str) -> bool {
+    attrs.iter().any(|a| a.name == name)
+}
+
+fn has_json_flag(attrs: &[MetaAttr], key: &str) -> bool {
+    attrs.iter().any(|a| a.name == "json" && a.args.iter().any(|(k, _)| k == key))
+}
+
+fn meta_str_arg(attrs: &[MetaAttr], name: &str) -> Option<String> {
+    attrs
+        .iter()
+        .find(|a| a.name == name)
+        .and_then(|a| a.args.first())
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+}
+
+fn json_str_arg(attrs: &[MetaAttr], key: &str) -> Option<String> {
+    attrs
+        .iter()
+        .find(|a| a.name == "json")
+        .and_then(|a| a.args.iter().find(|(k, _)| k == key))
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
 }

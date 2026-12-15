@@ -31,6 +31,8 @@ pub(super) async fn completion(
                 .completions(&path, offset)
                 .into_iter()
                 .map(|c| CompletionItem {
+                    // the nearest first: variables, then items, the prelude, keywords
+                    sort_text: Some(format!("{}{}", c.rank, c.label)),
                     label: c.label,
                     kind: Some(completion_kind(c.kind)),
                     detail: c.detail,
@@ -118,23 +120,33 @@ pub(super) async fn signature_help(
 
 /// "Run test" and "Debug" above each `#[test]` function, "Run example" above an example's
 /// `main`, and "Run doc test" at each example of a doc comment: commands for the editor, with
-/// the project's root and the name `ebe test --exact` or `ebe run --example` takes.
+/// the project's root and the name `ebe test --exact` or `ebe run --example` takes. An
+/// editor gets the ones it said it runs (`clientCommands`), so none that it would show and
+/// could not run.
 pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Option<Vec<CodeLens>> {
+    use super::{DEBUG_TEST, RUN_DOC_TEST, RUN_EXAMPLE, RUN_TEST};
     let path = file_path(&params.text_document.uri)?;
     let utf8 = inner.utf8();
     let root = inner.shared.engine.root().to_string_lossy().into_owned();
+    let runs = [RUN_EXAMPLE, RUN_DOC_TEST, RUN_TEST, DEBUG_TEST].map(|command| inner.client_runs(command));
+    if !runs.contains(&true) {
+        return Some(Vec::new());
+    }
+    let [run_example, run_doc_test, run_test, debug_test] = runs;
+    let titles = inner.clone();
     inner
         .query(move |session| {
+            let titled = |icon: &str, title: &str| titles.titled(icon, title);
             let text = session.source(&path)?;
             let index = LineIndex::new(&text, utf8);
             let mut out = Vec::new();
             // "Run example" above the `main` of an example
-            if let Some((name, span)) = session.example_in(&path) {
+            if run_example && let Some((name, span)) = session.example_in(&path) {
                 out.push(CodeLens {
                     range: index.range(span),
                     command: Some(Command {
-                        title: "$(play) Run example".to_string(),
-                        command: "ebe.runExample".to_string(),
+                        title: titled("play", "Run example"),
+                        command: RUN_EXAMPLE.to_string(),
                         arguments: Some(vec![serde_json::json!(root), serde_json::json!(name)]),
                     }),
                     data: None,
@@ -142,7 +154,7 @@ pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Opt
             }
             // "Run doc test" at the opening fence of each example in a doc comment, as
             // `ebe test --doc --exact` names it
-            if let Some(logical) = session.logical(&path).filter(|l| l.starts_with("src/")) {
+            if run_doc_test && let Some(logical) = session.logical(&path).filter(|l| l.starts_with("src/")) {
                 let package = session.package_of(&logical);
                 let mut line_starts = vec![0usize];
                 line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
@@ -150,12 +162,12 @@ pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Opt
                     let function = ebe_doc_model::examples::test_function(&example);
                     let name = if package.is_empty() { function } else { format!("{}::{function}", package.replace('/', "::")) };
                     let at = line_starts.get(example.line - 1).copied().unwrap_or_default() as u32;
-                    let title = if example.no_run { "$(tools) Build doc test" } else { "$(play) Run doc test" };
+                    let title = if example.no_run { titled("tools", "Build doc test") } else { titled("play", "Run doc test") };
                     out.push(CodeLens {
                         range: index.range((at, at)),
                         command: Some(Command {
-                            title: title.to_string(),
-                            command: "ebe.runDocTest".to_string(),
+                            title,
+                            command: RUN_DOC_TEST.to_string(),
                             arguments: Some(vec![serde_json::json!(root), serde_json::json!(name)]),
                         }),
                         data: None,
@@ -165,17 +177,21 @@ pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Opt
             for test in session.tests_in(&path) {
                 let range = index.range(test.span);
                 let args = Some(vec![serde_json::json!(root), serde_json::json!(test.name)]);
-                let run = if test.ignored { "$(play) Run ignored test" } else { "$(play) Run test" };
-                out.push(CodeLens {
-                    range,
-                    command: Some(Command { title: run.to_string(), command: "ebe.runTest".to_string(), arguments: args.clone() }),
-                    data: None,
-                });
-                out.push(CodeLens {
-                    range,
-                    command: Some(Command { title: "$(debug-alt) Debug".to_string(), command: "ebe.debugTest".to_string(), arguments: args }),
-                    data: None,
-                });
+                let run = titled("play", if test.ignored { "Run ignored test" } else { "Run test" });
+                if run_test {
+                    out.push(CodeLens {
+                        range,
+                        command: Some(Command { title: run, command: RUN_TEST.to_string(), arguments: args.clone() }),
+                        data: None,
+                    });
+                }
+                if debug_test {
+                    out.push(CodeLens {
+                        range,
+                        command: Some(Command { title: titled("debug-alt", "Debug"), command: DEBUG_TEST.to_string(), arguments: args }),
+                        data: None,
+                    });
+                }
             }
             Some(out)
         })
@@ -195,7 +211,39 @@ fn symbol_kind(kind: ebe_ide::SymbolKind) -> SymbolKind {
         K::Constant => SymbolKind::CONSTANT,
         K::Trait => SymbolKind::INTERFACE,
         K::TypeAlias => SymbolKind::TYPE_PARAMETER,
+        // an `impl` block, which the protocol has no kind for
+        K::Impl => SymbolKind::OBJECT,
     }
+}
+
+/// The places as the editor counts them, in the order given; `None` for one in a file that
+/// has no text here. The lines of a file are found once for all the places in it: a
+/// thousand uses in a long file are not a thousand passes over it.
+fn locations<'p>(
+    session: &mut Session<'_>,
+    places: impl Iterator<Item = (&'p PathBuf, Span)>,
+    utf8: bool,
+) -> Vec<Option<Location>> {
+    let places: Vec<(&PathBuf, Span)> = places.collect();
+    // each file once: its address and text, then the starts of its lines
+    let mut paths: Vec<&PathBuf> = Vec::new();
+    let mut texts: Vec<Option<(Url, Arc<str>)>> = Vec::new();
+    for (path, _) in &places {
+        if !paths.contains(path) {
+            paths.push(path);
+            texts.push(session.source(path).and_then(|text| Some((Url::from_file_path(path).ok()?, text))));
+        }
+    }
+    let indexes: Vec<Option<LineIndex>> =
+        texts.iter().map(|file| file.as_ref().map(|(_, text)| LineIndex::new(text, utf8))).collect();
+    places
+        .iter()
+        .map(|(path, span)| {
+            let file = paths.iter().position(|seen| seen == path)?;
+            let (uri, _) = texts[file].as_ref()?;
+            Some(Location { uri: uri.clone(), range: indexes[file].as_ref()?.range(*span) })
+        })
+        .collect()
 }
 
 /// The project's symbols whose names match the query.
@@ -204,16 +252,17 @@ pub(super) async fn workspace_symbol(inner: &Arc<Inner>, params: WorkspaceSymbol
     let utf8 = inner.utf8();
     inner
         .query(move |session| {
+            let symbols = session.workspace_symbols(&params.query);
+            let places = locations(session, symbols.iter().map(|symbol| (&symbol.location.path, symbol.location.span)), utf8);
             let mut out = Vec::new();
-            for symbol in session.workspace_symbols(&params.query) {
-                let Some(text) = session.source(&symbol.location.path) else { continue };
-                let Ok(uri) = Url::from_file_path(&symbol.location.path) else { continue };
+            for (symbol, location) in symbols.into_iter().zip(places) {
+                let Some(location) = location else { continue };
                 out.push(SymbolInformation {
                     name: symbol.name,
                     kind: symbol_kind(symbol.kind),
                     tags: None,
                     deprecated: None,
-                    location: Location { uri, range: LineIndex::new(&text, utf8).range(symbol.location.span) },
+                    location,
                     container_name: (!symbol.container.is_empty()).then_some(symbol.container),
                 });
             }
@@ -329,21 +378,10 @@ pub(super) async fn selection_range(inner: &Arc<Inner>, params: SelectionRangePa
 
 #[allow(deprecated)] // `DocumentSymbol::deprecated` has to be given a value
 fn outline(index: &LineIndex, symbol: ebe_ide::DocumentSymbol) -> DocumentSymbol {
-    use ebe_ide::SymbolKind as K;
     DocumentSymbol {
         name: symbol.name,
         detail: None,
-        kind: match symbol.kind {
-            K::Function => SymbolKind::FUNCTION,
-            K::Method => SymbolKind::METHOD,
-            K::Struct => SymbolKind::STRUCT,
-            K::Enum => SymbolKind::ENUM,
-            K::EnumMember => SymbolKind::ENUM_MEMBER,
-            K::Field => SymbolKind::FIELD,
-            K::Constant => SymbolKind::CONSTANT,
-            K::Trait => SymbolKind::INTERFACE,
-            K::TypeAlias => SymbolKind::TYPE_PARAMETER,
-        },
+        kind: symbol_kind(symbol.kind),
         tags: None,
         deprecated: None,
         range: index.range(symbol.span),
@@ -379,13 +417,8 @@ pub(super) async fn references(inner: &Arc<Inner>, params: ReferenceParams) -> O
         .query(move |session| {
             let text = session.source(&path)?;
             let offset = LineIndex::new(&text, utf8).offset(pos.position);
-            let mut out = Vec::new();
-            for found in session.references(&path, offset, with_declaration) {
-                let Some(text) = session.source(&found.path) else { continue };
-                let Ok(uri) = Url::from_file_path(&found.path) else { continue };
-                out.push(Location { uri, range: LineIndex::new(&text, utf8).range(found.span) });
-            }
-            Some(out)
+            let found = session.references(&path, offset, with_declaration);
+            Some(locations(session, found.iter().map(|found| (&found.path, found.span)), utf8).into_iter().flatten().collect())
         })
         .await
         .flatten()
@@ -511,14 +544,23 @@ pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) ->
         })
     };
     let quick_fixes = requested(&CodeActionKind::QUICKFIX, true);
+    let refactors = requested(&CodeActionKind::REFACTOR_REWRITE, true);
     let organize = requested(&CodeActionKind::SOURCE_ORGANIZE_IMPORTS, false);
     let fixes = inner
         .query_with(snapshot.clone(), move |session| {
             let text = session.source(&path).unwrap_or_default();
-            let index = LineIndex::new(&text, utf8);
+            // a manifest is no source of the program: the places of its problems, which a
+            // fix is asked for at, are places in the file on disk
+            let on_disk = session.source(&path).is_none().then(|| std::fs::read_to_string(&path).ok()).flatten();
+            let index = LineIndex::new(on_disk.as_deref().unwrap_or(&text), utf8);
             let span = (index.offset(range.start), index.offset(range.end));
-            let mut fixes: Vec<_> = if quick_fixes {
-                session.code_actions(&path, span).into_iter().map(|fix| (CodeActionKind::QUICKFIX, fix)).collect()
+            let mut fixes: Vec<_> = if quick_fixes || refactors {
+                session
+                    .code_actions(&path, span)
+                    .into_iter()
+                    .filter(|fix| if fix.refactor { refactors } else { quick_fixes })
+                    .map(|fix| (if fix.refactor { CodeActionKind::REFACTOR_REWRITE } else { CodeActionKind::QUICKFIX }, fix))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -529,6 +571,7 @@ pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) ->
                     preferred: false,
                     diagnostic: None,
                     command: None,
+                    refactor: false,
                 }));
             }
             // the ranges of the edits, as the editor counts
@@ -561,7 +604,16 @@ pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) ->
         let diagnostics = diagnostic.map(|(range, message)| {
             vec![Diagnostic { range, message, source: Some("ebe".to_string()), ..Diagnostic::default() }]
         });
-        let command = fix.command.map(|name| Command { title: fix.title.clone(), command: name, arguments: None });
+        // the fetch is run by this server; an editor that has a server for each project
+        // takes it as a command of its own, with the project it is for
+        let command = fix.command.map(|name| {
+            if name == super::FETCH && inner.client_runs(super::CLIENT_FETCH) {
+                let root = inner.shared.engine.root().to_string_lossy().into_owned();
+                Command { title: fix.title.clone(), command: super::CLIENT_FETCH.to_string(), arguments: Some(vec![serde_json::json!(root)]) }
+            } else {
+                Command { title: fix.title.clone(), command: name, arguments: None }
+            }
+        });
         actions.push(CodeActionOrCommand::CodeAction(CodeAction {
             title: fix.title,
             kind: Some(kind),
@@ -804,6 +856,30 @@ fn find_symbol_at_cursor<'a>(
         .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
 }
 
+/// Whether an edge of the inspector's graph is shown in the call hierarchy: a call that is
+/// written, also one through a type parameter or a `dyn` value, which ends at the method
+/// the trait declares, and from there the methods of the impls, which such a call may run.
+/// What the graph has besides is no call and is left out, as the protocol has no way to
+/// say what else it is: a destructor that runs when a value is dropped, a function passed
+/// as a value, a static that is used.
+fn in_call_hierarchy(kind: ebe_inspect_model::CallKind) -> bool {
+    use ebe_inspect_model::CallKind as K;
+    match kind {
+        K::Direct | K::TraitDispatch | K::DynDispatch | K::ExternC | K::TraitImpl => true,
+        K::ClosureOrDyn | K::DerivedGlue | K::ImplicitDrop | K::FnValue | K::StaticUse => false,
+    }
+}
+
+/// Where in the calling function an edge is: the call, or for the step from a trait's
+/// method to the method of an impl, which is written nowhere, the name of the trait's
+/// method (the place the edge itself has is the impl's method, in another file).
+fn call_site(edge: &ebe_inspect_model::CallEdge, from: Option<&ebe_inspect_model::SymbolNode>) -> (u32, u32) {
+    match (edge.kind, from) {
+        (ebe_inspect_model::CallKind::TraitImpl, Some(from)) => from.identifier_span,
+        _ => edge.span,
+    }
+}
+
 pub(super) async fn prepare_call_hierarchy(
     inner: &Arc<Inner>,
     params: CallHierarchyPrepareParams,
@@ -842,15 +918,9 @@ pub(super) async fn incoming_calls(
                 graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
             let mut by_caller: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
             for edge in &graph.call_edges {
-                if edge.to == target_id
-                    && matches!(
-                        edge.kind,
-                        ebe_inspect_model::CallKind::Direct
-                            | ebe_inspect_model::CallKind::TraitDispatch
-                            | ebe_inspect_model::CallKind::ExternC
-                    )
-                {
-                    by_caller.entry(edge.from.as_str()).or_default().push(edge.span);
+                if edge.to == target_id && in_call_hierarchy(edge.kind) {
+                    let site = call_site(edge, sym_map.get(edge.from.as_str()).copied());
+                    by_caller.entry(edge.from.as_str()).or_default().push(site);
                 }
             }
             let mut out = Vec::new();
@@ -887,16 +957,10 @@ pub(super) async fn outgoing_calls(
             let sym_map: HashMap<&str, &ebe_inspect_model::SymbolNode> =
                 graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
             let mut by_callee: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
+            let source = sym_map.get(source_id.as_str()).copied();
             for edge in &graph.call_edges {
-                if edge.from == source_id
-                    && matches!(
-                        edge.kind,
-                        ebe_inspect_model::CallKind::Direct
-                            | ebe_inspect_model::CallKind::TraitDispatch
-                            | ebe_inspect_model::CallKind::ExternC
-                    )
-                {
-                    by_callee.entry(edge.to.as_str()).or_default().push(edge.span);
+                if edge.from == source_id && in_call_hierarchy(edge.kind) {
+                    by_callee.entry(edge.to.as_str()).or_default().push(call_site(edge, source));
                 }
             }
             let mut out = Vec::new();
@@ -1048,6 +1112,30 @@ pub(super) async fn ebe_slice(
                 move_ranges: to_ranges(&slice.move_spans),
                 drop_ranges: to_ranges(&slice.drop_spans),
             })
+        })
+        .await
+        .flatten();
+    if snapshot.same_document(&inner.snapshot(), &path) { result } else { None }
+}
+
+/// `ebe/typeLayout`: how the type at a place lies in memory, for an editor to draw. The
+/// place is a type's name, or anything that has a type: a variable, a field, an expression.
+/// The answer is what `ebe inspect layout --format json` gives for one type, with the same
+/// names, so one description serves the editor, the command line and the MCP tool.
+pub(super) async fn ebe_type_layout(
+    inner: &Arc<Inner>,
+    params: TextDocumentPositionParams,
+) -> Option<ebe_inspect_model::TypeLayout> {
+    let path = file_path(&params.text_document.uri)?;
+    let utf8 = inner.utf8();
+    let snapshot = inner.snapshot();
+    let request_path = path.clone();
+    let result = inner
+        .query_named("ebe/typeLayout", snapshot.clone(), move |session| {
+            let text = session.source(&request_path)?;
+            let offset = LineIndex::new(&text, utf8).offset(params.position);
+            let logical = session.logical(&request_path)?;
+            session.layout_at(&logical, offset)
         })
         .await
         .flatten();
