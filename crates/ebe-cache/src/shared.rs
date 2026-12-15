@@ -25,6 +25,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -531,20 +532,34 @@ pub fn write_read_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let partial = partial_of(path);
-    let written = std::fs::write(&partial, bytes).and_then(|()| {
+    // On Unix the partial file is read-only from the moment it exists. Its handle, opened
+    // for writing, still writes it, so rename leaves a finished read-only file without a
+    // second permission change.
+    let written = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o444);
+        }
+        let mut file = options.open(&partial)?;
+        file.write_all(bytes)?;
+        drop(file);
         retry_while_replaced(|| {
             // Windows does not put a file in the place of a read-only one
             #[cfg(windows)]
             make_writable(path);
             std::fs::rename(&partial, path)
         })
-    });
+    })();
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
         return written;
     }
     // after the rename: a file of this name is whole from the start, and Windows renames a
     // read-only file no more readily than it replaces one
+    #[cfg(not(unix))]
     let _ = set_read_only(path);
     Ok(())
 }

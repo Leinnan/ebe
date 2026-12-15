@@ -47,7 +47,7 @@ fn jump_consistent_hash(mut key: u64, num_buckets: u64) -> u64 {
 }
 
 /// The generated functions and data that share an object file.
-type Shard = (Vec<Item>, Vec<Arc<mono::MadeStatic>>);
+type Shard = (Vec<(String, Arc<mono::Made>)>, Vec<Arc<mono::MadeStatic>>);
 
 /// Bump to invalidate cached object code after a code generator change.
 const CODEGEN_VERSION: &str = "25";
@@ -1597,7 +1597,8 @@ impl Session<'_> {
         let mut bodies: HashMap<DefId, &Body> = HashMap::new();
         let mut fingerprints: HashMap<DefId, (Hash, Hash)> = HashMap::new();
         let mut whole: Vec<&Body> = Vec::new();
-        for (path, c, file_fp) in &checked {
+        let mut file_wholes: Vec<Vec<&Body>> = vec![Vec::new(); checked.len()];
+        for (which, (path, c, file_fp)) in checked.iter().enumerate() {
             // as a build has it, with the examples, which a build of them reaches from their `main`
             let own = match self.engine.scope {
                 TestScope::Project => path.starts_with("src/") || path.starts_with("examples/"),
@@ -1608,26 +1609,123 @@ impl Session<'_> {
                 fingerprints.insert(body.def, (c.mir_fingerprint(index), *file_fp));
                 if own && body.generics.is_empty() {
                     whole.push(body);
+                    file_wholes[which].push(body);
                 }
             }
         }
-        let collected = mono::collect(
-            &[],
-            &whole,
-            &|id| bodies.get(&id).copied(),
-            &|id| fingerprints.get(&id).copied(),
-            &env,
-            &lang,
-            &mono::AppInfo::default(),
-            &mut self.st.check_mono_cache,
-            packages.global,
-        );
+        // The generic side of the world: a changed generic body, impl, or declaration can
+        // change what another file fails to instantiate. Non-generic function bodies cannot.
+        let mut world = Fingerprint::new("check-instances-world");
+        world.hash(&packages.global);
+        for (path, c, _) in &checked {
+            if let Some(hash) = self.file_id(path).and_then(|id| env.file_interface_hash(id)) {
+                world.str(path).hash(&hash);
+            }
+            for (index, body) in c.mir.iter().enumerate() {
+                if !body.generics.is_empty() {
+                    world.hash(&c.mir_fingerprint(index));
+                }
+            }
+        }
+        let world = world.finish();
+
+        let baseline_valid = self.st.check_instance_world == Some(world) && !self.st.check_instance_baseline.is_empty();
+        if !baseline_valid {
+            let collected = mono::collect(
+                &[],
+                &whole,
+                &|id| bodies.get(&id).copied(),
+                &|id| fingerprints.get(&id).copied(),
+                &env,
+                &lang,
+                &mono::AppInfo::default(),
+                &mut self.st.check_mono_cache,
+                packages.global,
+            );
+            let mut found: BTreeMap<String, Vec<FileDiagnostic>> = BTreeMap::new();
+            if let Err(errors) = collected {
+                let (placed, _) = instantiation_diagnostics(errors);
+                for (path, d) in placed {
+                    found.entry(path).or_default().push(d);
+                }
+                self.st.check_instance_world = None;
+                self.st.check_instance_baseline.clear();
+                self.st.check_instance_files.clear();
+            } else {
+                // Everything was validated clean together; unchanged files need no further
+                // work until the generic world changes.
+                self.st.check_instance_world = Some(world);
+                self.st.check_instance_baseline = checked.iter().map(|(path, _, fp)| (path.clone(), *fp)).collect();
+                self.st.check_instance_files.clear();
+            }
+            self.st.check_instances = Some((key, found.clone()));
+            return found;
+        }
+
+        let mut file_keys: Vec<Option<Hash>> = vec![None; checked.len()];
+        let mut dirty = Vec::new();
+        for (which, (path, _, file_fp)) in checked.iter().enumerate() {
+            if self.st.check_instance_baseline.get(path) == Some(file_fp) {
+                // Back to what the whole-project check validated clean.
+                self.st.check_instance_files.remove(path);
+                continue;
+            }
+            let mut fp = Fingerprint::new("check-instances-file");
+            fp.str(path);
+            for body in &file_wholes[which] {
+                if body.const_asserts {
+                    let index = checked[which].1.mir.iter().position(|b| b.def == body.def).unwrap_or(0);
+                    fp.hash(&checked[which].1.mir_fingerprint(index));
+                }
+                for name in mono::instantiation_symbols(body, &env) {
+                    fp.str(&name);
+                }
+            }
+            let file_key = fp.finish();
+            let cached = self.st.check_instance_files.get(path).is_some_and(|(old, _)| *old == file_key);
+            if !cached {
+                dirty.push(which);
+            }
+            file_keys[which] = Some(file_key);
+        }
+        if dirty.len() > 8 {
+            // Many files changed while the declarations stayed: validate together once.
+            self.st.check_instance_world = None;
+            self.st.check_instance_baseline.clear();
+            self.st.check_instance_files.clear();
+            self.st.check_instances = None;
+            return self.instantiation_errors();
+        }
+
+        // A changed file asks for the same generic instances as before unless its calls and
+        // the types they name changed. Revalidate only those, and only when they did.
+        for &which in &dirty {
+            let (path, _, _) = &checked[which];
+            let collected = mono::collect(
+                &[],
+                &file_wholes[which],
+                &|id| bodies.get(&id).copied(),
+                &|id| fingerprints.get(&id).copied(),
+                &env,
+                &lang,
+                &mono::AppInfo::default(),
+                &mut self.st.check_mono_cache,
+                packages.global,
+            );
+            let mut own = Vec::new();
+            if let Err(errors) = collected {
+                let (placed, _) = instantiation_diagnostics(errors);
+                own.extend(placed);
+            }
+            let file_key = file_keys[which].expect("a dirty file has its key");
+            self.st.check_instance_files.insert(path.clone(), (file_key, own));
+        }
         let mut found: BTreeMap<String, Vec<FileDiagnostic>> = BTreeMap::new();
-        if let Err(errors) = collected {
-            // one with no place in a file is a build's to report
-            let (placed, _) = instantiation_diagnostics(errors);
-            for (path, d) in placed {
-                found.entry(path).or_default().push(d);
+        for (path, _, _) in &checked {
+            if let Some((_, diagnostics)) = self.st.check_instance_files.get(path) {
+                for (at, d) in diagnostics {
+                    found.entry(at.clone()).or_default().push(d.clone());
+                }
             }
         }
         self.st.check_instances = Some((key, found.clone()));
@@ -2094,16 +2192,20 @@ impl Session<'_> {
             &mut self.st.mono_cache,
             packages.global,
         )?;
-        let (mut items, mut statics, live) = (collected.fns, collected.statics, collected.live);
-        if let Some(main_body) = main_body {
-            items.insert(
-                "main".to_string(),
-                Item { instance: Instance::Main, symbol: "main".to_string(), made: Arc::new(mono::Made::new(main_body, &env)) },
-            );
-        }
+        let (items, statics, live) = (collected.fns, collected.statics, collected.live);
+        let main_item = main_body.map(|main_body| Item {
+            instance: Instance::Main,
+            symbol: "main".to_string(),
+            made: Arc::new(mono::Made::new(main_body, &env)),
+        });
         // what a hot build's patches are measured against: every generated function and static
         let item_fps: HashMap<String, Hash> = if options.hot {
-            items.iter().map(|(symbol, item)| (symbol.clone(), *item.made.code_hash.get_or_init(|| code_hash(&item.made.body))))
+            items
+                .iter()
+                .map(|(symbol, item)| (symbol.clone(), *item.made.code_hash.get_or_init(|| code_hash(&item.made.body))))
+                .chain(main_item.iter().map(|item| {
+                    (item.symbol.clone(), *item.made.code_hash.get_or_init(|| code_hash(&item.made.body)))
+                }))
                 .chain(statics.iter().map(|(symbol, data)| {
                     (symbol.clone(), *data.fingerprint.get_or_init(|| serialized_hash(&data.data)))
                 }))
@@ -2118,7 +2220,7 @@ impl Session<'_> {
         for (path, c, _) in &checked {
             let fns: Vec<_> = (0..c.mir.len())
                 .filter(|i| c.mir[*i].generics.is_empty() && live.contains(&c.mir[*i].def))
-                .map(|i| (Instance::Fn(c.mir[i].def, Vec::new()).symbol(&env), Code::InFile(c.clone(), i)))
+                .map(|i| (c.file_symbol(i, &env).to_string(), Code::InFile(c.clone(), i)))
                 .collect();
             if fns.is_empty() {
                 continue;
@@ -2161,6 +2263,8 @@ impl Session<'_> {
         // A patch holds the objects of the files that changed since the hot build, and the
         // generated functions and statics that build did not have; the rest is the program's.
         let mut patch_plan = None;
+        let mut hot_items: Option<BTreeMap<String, Item>> = None;
+        let mut hot_statics: Option<BTreeMap<String, Arc<mono::MadeStatic>>> = None;
         if let Some(base) = &base {
             if base.inputs != {
                 let mut fp = Fingerprint::new("inputs");
@@ -2211,21 +2315,31 @@ impl Session<'_> {
                 .flat_map(|u| u.fns.iter().map(|(symbol, _)| symbol.clone()))
                 .filter(|symbol| hot_fns.contains_key(symbol))
                 .collect();
-            items.retain(|symbol, _| symbol != "main" && !base.items.contains_key(symbol));
-            statics.retain(|symbol, _| !base.items.contains_key(symbol));
+            let kept_items: BTreeMap<String, Item> = items
+                .iter()
+                .filter(|(symbol, _)| !base.items.contains_key(*symbol))
+                .map(|(symbol, item)| (symbol.clone(), item.clone()))
+                .collect();
+            let kept_statics: BTreeMap<String, Arc<mono::MadeStatic>> = statics
+                .iter()
+                .filter(|(symbol, _)| !base.items.contains_key(*symbol))
+                .map(|(symbol, data)| (symbol.clone(), data.clone()))
+                .collect();
             let fingerprint = {
                 let mut fp = Fingerprint::new("patch");
                 for unit in &units {
                     fp.str(&unit.key).hash(&unit.fingerprint(&unit_codegen));
                 }
-                for symbol in items.keys().chain(statics.keys()) {
+                for symbol in kept_items.keys().chain(kept_statics.keys()) {
                     fp.str(symbol).hash(item_fps.get(symbol).unwrap_or(&[0; 32]));
                 }
                 fp.finish()
             };
-            if (units.is_empty() && items.is_empty() && statics.is_empty()) || fingerprint == base.latest_patch {
+            if (units.is_empty() && kept_items.is_empty() && kept_statics.is_empty()) || fingerprint == base.latest_patch {
                 return Err(BuildError::Unchanged);
             }
+            hot_items = Some(kept_items);
+            hot_statics = Some(kept_statics);
             let number = base.patches + 1;
             let library = objects.join("patch").join(format!("patch-{number}.{}", if ebe_sema::target::current().is_apple() { "bundle" } else { "so" }));
             inputs.kind = ebe_codegen::LinkKind::Patch { loader: base.program.clone() };
@@ -2239,9 +2353,12 @@ impl Session<'_> {
             });
         }
 
+        let items: &BTreeMap<String, Item> = hot_items.as_ref().unwrap_or(&items);
+        let statics: &BTreeMap<String, Arc<mono::MadeStatic>> = hot_statics.as_ref().unwrap_or(&statics);
+
         // Isolate `main` / test-runner `main` in its own tiny unit so adding or renaming a
         // test or changing `main` never dirties a 256-item generic shard.
-        if let Some(main_item) = items.remove("main") {
+        if let Some(main_item) = main_item {
             let key = match &own_bin {
                 Some(own) => cache_key(&format!("{}:{own}:main", target.key())),
                 None => cache_key(&format!("{}:main", target.key())),
@@ -2273,7 +2390,7 @@ impl Session<'_> {
                 }
             }
         }
-        for item in items.into_values() {
+        for item in items.values() {
             let key = match &item.instance {
                 Instance::Fn(def, _) | Instance::Closure { def, .. }
                     if env.scope_of(def.file).is_some_and(|s| s.owner != ebe_sema::scope::CORE) =>
@@ -2282,10 +2399,10 @@ impl Session<'_> {
                 }
                 _ => fnv(&item.symbol),
             };
-            shards.entry(jump_consistent_hash(key, count)).or_default().0.push(item);
+            shards.entry(jump_consistent_hash(key, count)).or_default().0.push((item.symbol.clone(), item.made.clone()));
         }
-        for data in statics.into_values() {
-            shards.entry(jump_consistent_hash(fnv(&data.data.symbol), count)).or_default().1.push(data);
+        for data in statics.values() {
+            shards.entry(jump_consistent_hash(fnv(&data.data.symbol), count)).or_default().1.push(data.clone());
         }
         for (shard, (members, data)) in shards {
             let key = match &own_bin {
@@ -2293,7 +2410,7 @@ impl Session<'_> {
                 Some(own) => cache_key(&format!("{}:{own}:shard-{shard}", target.key())),
                 None => cache_key(&format!("{}:shard-{shard}", target.key())),
             };
-            let fns = members.into_iter().map(|item| (item.symbol, Code::Made(item.made))).collect();
+            let fns = members.into_iter().map(|(symbol, made)| (symbol, Code::Made(made))).collect();
             units.push(Unit::new(Stage::Instances, key, fns, data));
         }
 
@@ -2322,6 +2439,7 @@ impl Session<'_> {
         // a traced function is shown by the name `ebe inspect` gives it inside its package:
         // `Circle::Shape::area`, where the bare `area` is the name of every impl's method
         let trace_names = (options.instrument == ebe_codegen::Instrument::Trace).then(|| crate::inspect::build_symbol_ids(&env));
+        let mut owners_by_file: HashMap<ebe_sema::FileId, &str> = HashMap::new();
         for unit in &mut units {
             unit.configs = unit
                 .fns
@@ -2329,11 +2447,13 @@ impl Session<'_> {
                 .chain(&unit.imports)
                 .map(|(_, code)| {
                     let def = code.body().def;
-                    let owner = env.scope_of(def.file).map_or("", |scope| scope.owner.as_str());
+                    let owner = *owners_by_file
+                        .entry(def.file)
+                        .or_insert_with(|| env.scope_of(def.file).map_or("", |scope| scope.owner.as_str()));
                     let mut config = *by_owner.entry(owner).or_insert_with(|| profile.config_for(owner));
                     // `#[optimize]` of the function, or of the one a closure is written in
                     let written_in = ebe_sema::hir::closure_owner(def).unwrap_or(def);
-                    if let Some(optimize) = env.fn_sig(written_in).and_then(|sig| sig.optimize) {
+                    if let Some(optimize) = code.optimize(&env) {
                         config.opt = match optimize {
                             ebe_sema::item_tree::Optimize::None => ebe_codegen::OptLevel::None,
                             ebe_sema::item_tree::Optimize::Speed => ebe_codegen::OptLevel::Speed,
@@ -2341,8 +2461,10 @@ impl Session<'_> {
                         };
                     }
                     // Include the test entry itself in call traces. Coverage measures the code
-                    // exercised by the tests.
-                    if owner.is_empty() && !code.body().lines.starts.is_empty()
+                    // exercised by the tests. With nothing recorded this makes no difference.
+                    if options.instrument != ebe_codegen::Instrument::None
+                        && owner.is_empty()
+                        && !code.body().lines.starts.is_empty()
                         && (options.instrument == ebe_codegen::Instrument::Trace || !env.is_test_code(written_in))
                     {
                         config.instrument = options.instrument;
@@ -2891,11 +3013,17 @@ impl Unit {
             // files its functions and the functions it takes in come from (whose logical
             // names the code's fingerprints have)
             let mut dirs = std::collections::BTreeSet::from([paths.package_dir(self.name())]);
+            // A unit holds many functions from the same few files; mapping each function's
+            // file to its package directory again is wasted work on every plan.
+            let mut files = std::collections::BTreeSet::new();
             for (_, code) in self.fns.iter().chain(&self.imports) {
                 let file = &code.body().lines.file;
                 if !file.is_empty() {
-                    dirs.insert(paths.package_dir(file));
+                    files.insert(file.as_str());
                 }
+            }
+            for file in files {
+                dirs.insert(paths.package_dir(file));
             }
             fp.str("debug");
             for dir in dirs {
@@ -2968,6 +3096,13 @@ impl Code {
         match self {
             Code::InFile(checked, index) => checked.mir_fingerprint(*index),
             Code::Made(made) => *made.fingerprint.get_or_init(|| serialized_hash(&made.body)),
+        }
+    }
+
+    fn optimize(&self, env: &ebe_sema::Env) -> Option<ebe_sema::item_tree::Optimize> {
+        match self {
+            Code::InFile(checked, index) => checked.body_optimize(*index, env),
+            Code::Made(made) => made.optimize(env),
         }
     }
 }

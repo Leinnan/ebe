@@ -63,6 +63,49 @@ fn an_error_found_at_instantiation_names_the_call_and_the_way_there() {
 }
 
 #[test]
+fn a_body_edit_keeps_an_instantiation_error_until_its_calls_change() {
+    let base = r#"struct Handle { fd: i32 }
+impl Drop for Handle { fn drop(&mut self) {} }
+
+fn dup<T>(t: &T) -> T { t.clone() }
+
+fn main() {
+    let h = Handle { fd: 3 };
+    let n = 0; // edit:body
+    println("{}", h.fd + n);
+}
+"#;
+    let ws = Workspace::single(base);
+    let engine = ws.engine();
+    let check = |ws: &Workspace, engine: &ebe_engine::Engine| {
+        engine.sync_disk();
+        let mut out = String::new();
+        for (path, diags) in engine.diagnostics(View::Disk) {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            for d in diags.iter().filter(|d| d.severity == Severity::Error) {
+                let line = text[..(d.span.0 as usize).min(text.len())].matches('\n').count() + 1;
+                let rel = path.strip_prefix(&ws.root).unwrap_or(&path).display().to_string().replace('\\', "/");
+                out.push_str(&format!("{rel}:{line}: {}\n", d.message));
+            }
+        }
+        out
+    };
+    assert_eq!(check(&ws, &engine), "");
+    // A call that cannot be made from this type is found when only this body changed.
+    let bad = base.replace("println(\"{}\", h.fd + n);", "let copy = dup(&h);\n    println(\"{}\", h.fd + copy.fd + n);");
+    ws.write("src/main.ebe", &bad);
+    let found = check(&ws, &engine);
+    assert_contains(&found, "cannot clone a value of type `Handle`");
+    // Arithmetic between calls does not change what is instantiated, so the same error
+    // stays without checking the generic body again.
+    ws.write("src/main.ebe", &bad.replace("// edit:body", "// edit:body\n    let other = 1;"));
+    assert_contains(&check(&ws, &engine), "cannot clone a value of type `Handle`");
+    // Removing the call clears it.
+    ws.write("src/main.ebe", &base);
+    assert_eq!(check(&ws, &engine), "");
+}
+
+#[test]
 fn every_error_found_at_instantiation_is_reported() {
     let out = errors(
         r#"struct Handle { fd: i32 }

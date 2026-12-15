@@ -229,8 +229,14 @@ fn an_edited_copy_of_the_core_library_is_written_anew() {
 
     // an edit that still compiles and changes what programs do
     let longer = |text: String| {
+        let crlf = text.contains("\r\n");
+        let text = text.replace("\r\n", "\n");
         assert!(text.contains("pub fn len(&self) -> usize {\n        self.len\n"), "vec.ebe changed: adapt this test");
-        text.replace("pub fn len(&self) -> usize {\n        self.len\n", "pub fn len(&self) -> usize {\n        self.len + 40\n")
+        let edited = text.replace(
+            "pub fn len(&self) -> usize {\n        self.len\n",
+            "pub fn len(&self) -> usize {\n        self.len + 40\n",
+        );
+        if crlf { edited.replace('\n', "\r\n") } else { edited }
     };
     edit(&vec, longer);
     let out = s.ebe(&one, true, &["run"]);

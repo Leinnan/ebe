@@ -1294,6 +1294,7 @@ mod tests {
             projections: false,
             lines: Lines { file: "src/main.ebe".into(), first_line: 1, starts: vec![0, 15, 30, 45, 55, 68, 80] },
             c_abi: false,
+            const_asserts: false,
         }
     }
 

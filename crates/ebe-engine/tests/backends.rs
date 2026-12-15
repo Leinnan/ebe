@@ -41,6 +41,30 @@ fn release_profile_preserves_the_default_artifacts() {
     assert!(release.is_file());
 }
 
+#[test]
+fn math_builtins_do_not_leave_math_library_calls_in_the_objects() {
+    use object::{Object, ObjectSymbol};
+
+    let ws = Workspace::single(
+        "fn main() {\n    let a = -2.0f32;\n    let b = 9.0f32;\n    let c = -2.0f64;\n    let d = 1.5f32;\n    println(\"{} {} {} {} {} {}\", a.abs(), b.sqrt(), c.abs(), d.floor(), d.ceil(), d.trunc());\n}\n",
+    );
+    let engine = ws.engine();
+    let result = engine.build();
+    assert!(result.output.is_some(), "{}", render(&ws.root, &result));
+    let objects = ebe_engine::state_dir(&ws.root, &ebe_engine::build_id(&ws.root)).join("obj").join("build");
+    let lowered = ["fabsf", "sqrtf", "floorf", "ceilf", "truncf", "fabs", "sqrt", "floor", "ceil", "trunc"];
+    for (name, bytes) in common::object_files(&objects) {
+        let file = object::File::parse(&*bytes).unwrap();
+        let leaked: Vec<&str> = file
+            .symbols()
+            .filter(|symbol| symbol.is_undefined())
+            .filter_map(|symbol| symbol.name().ok())
+            .filter(|name| lowered.contains(&name.trim_start_matches('_')))
+            .collect();
+        assert!(leaked.is_empty(), "{name} calls lowered math operations: {leaked:?}");
+    }
+}
+
 #[cfg(feature = "llvm")]
 const LLVM_RELEASE: BuildOptions = BuildOptions {
     backend: Backend::Llvm,

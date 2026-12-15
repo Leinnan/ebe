@@ -2092,7 +2092,44 @@ impl FnCx<'_, '_, '_> {
         Ok(self.b.ins().call_indirect(sigref, addr, &values))
     }
 
+    /// Lower a compiler-known scalar math operation to a machine instruction when the
+    /// Cranelift instruction has exactly the operation's meaning. Other math operations stay
+    /// C calls so their rounding and special-value behavior matches the C library.
+    fn try_math_instruction(&mut self, inst: &Instance, args: &[Operand], dest: Dest) -> Result<bool, String> {
+        let Instance::Fn(id, targs) = inst else { return Ok(false) };
+        if !targs.is_empty() {
+            return Ok(false);
+        }
+        let Some(sig) = self.unit.env.fn_sig(*id) else { return Ok(false) };
+        let Some(builtin) = sig.builtin.as_deref() else { return Ok(false) };
+        let Some((_, ty)) = sig.params.first() else { return Ok(false) };
+        if args.len() != 1
+            || !matches!(ty, Ty::Float(FloatTy::F32 | FloatTy::F64))
+            || sig.ret != *ty
+            || sig.params.len() != 1
+        {
+            return Ok(false);
+        }
+        if !matches!(builtin, "fabs" | "sqrt" | "floor" | "ceil" | "trunc") {
+            return Ok(false);
+        }
+        let arg = self.scalar(&args[0])?;
+        let result = match builtin {
+            "fabs" => self.b.ins().fabs(arg),
+            "sqrt" => self.b.ins().sqrt(arg),
+            "floor" => self.b.ins().floor(arg),
+            "ceil" => self.b.ins().ceil(arg),
+            "trunc" => self.b.ins().trunc(arg),
+            _ => unreachable!(),
+        };
+        self.store_dest(dest, result);
+        Ok(true)
+    }
+
     fn call_instance(&mut self, inst: &Instance, args: &[Operand], dest: Dest) -> Result<(), String> {
+        if self.try_math_instruction(inst, args, dest)? {
+            return Ok(());
+        }
         if self.unit.is_extern(inst) {
             return self.call_extern(inst, args, dest);
         }

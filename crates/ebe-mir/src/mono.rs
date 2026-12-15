@@ -154,6 +154,7 @@ fn check_const_asserts<'b>(
             span: block.term_span,
             lines: Lines::default(),
             c_abi: false,
+            const_asserts: false,
             projections: false,
         };
         mini.locals[RETURN as usize].ty = Ty::Bool;
@@ -916,12 +917,21 @@ pub struct Made {
     /// A fingerprint of the body without its positions in the source, which a hot build
     /// works out once.
     pub code_hash: OnceLock<[u8; 32]>,
+    /// `#[optimize]` of the function, or of the function a closure is written in.
+    optimize: OnceLock<Option<ebe_sema::item_tree::Optimize>>,
 }
 
 impl Made {
     pub fn new(body: Body, env: &Env) -> Self {
         let refs = references(&body, env);
-        Made { body, refs, fingerprint: OnceLock::new(), code_hash: OnceLock::new() }
+        Made { body, refs, fingerprint: OnceLock::new(), code_hash: OnceLock::new(), optimize: OnceLock::new() }
+    }
+
+    pub fn optimize(&self, env: &Env) -> Option<ebe_sema::item_tree::Optimize> {
+        *self.optimize.get_or_init(|| {
+            let written_in = ebe_sema::hir::closure_owner(self.body.def).unwrap_or(self.body.def);
+            env.fn_sig(written_in).and_then(|sig| sig.optimize)
+        })
     }
 }
 
@@ -1103,12 +1113,12 @@ fn check_instance(inst: &Instance, env: &Env) -> Result<(), String> {
 #[derive(Debug, Clone, Default)]
 pub struct Collected {
     /// Generated functions, by symbol.
-    pub fns: BTreeMap<String, Item>,
+    pub fns: Arc<BTreeMap<String, Item>>,
     /// Generated read-only data, by symbol.
-    pub statics: BTreeMap<String, Arc<MadeStatic>>,
+    pub statics: Arc<BTreeMap<String, Arc<MadeStatic>>>,
     /// The functions and closures that are not generic and belong to the program: the ones
     /// compiled whole and the ones something reaches. They are compiled with their files.
-    pub live: BTreeSet<DefId>,
+    pub live: Arc<BTreeSet<DefId>>,
 }
 
 /// Two instances must never share a symbol: for the description of a type the address is the
@@ -1233,6 +1243,17 @@ fn describe(inst: &Instance, env: &Env) -> String {
 /// not `#[reflect]`) does not stop the collection: every such instance is reported, each
 /// with the uses that lead to it.
 #[allow(clippy::too_many_arguments)]
+/// Names of the instances a non-generic body asks for: what instantiating its generic code
+/// depends on. Arithmetic and literals between those calls do not appear, so a cache of
+/// instantiation errors can keep them across edits that change only those.
+pub fn instantiation_symbols(body: &Body, env: &Env) -> Vec<String> {
+    let refs = references(body, env);
+    let mut names: Vec<String> = refs.iter().map(|inst| inst.symbol(env)).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn collect<'b>(
     roots: &[Instance],
     whole: &[&'b Body],
@@ -1265,7 +1286,7 @@ pub fn collect<'b>(
         if generics_unchanged {
             let mut updated_fps: Vec<(DefId, [u8; 32], [u8; 32])> = Vec::new();
             let mut refs_unchanged = true;
-            for &def in &last.collected.live {
+            for &def in last.collected.live.iter() {
                 let Some((body_fp, file_fp)) = fingerprint_of(def) else { continue };
                 if let Some((old_body_fp, _, old_refs)) = cache.refs.get(&def) {
                     if *old_body_fp == body_fp {
@@ -1383,7 +1404,9 @@ pub fn collect<'b>(
 
     for body in whole {
         live.insert(body.def);
-        if let Err((msg, span)) = check_const_asserts(body, env, &body_of) {
+        if body.const_asserts
+            && let Err((msg, span)) = check_const_asserts(body, env, &body_of)
+        {
             failed.push((msg, span, None));
         }
     }
@@ -1561,7 +1584,9 @@ pub fn collect<'b>(
 
         if !reach_bodies.is_empty() {
             for body in &reach_bodies {
-                if let Err((msg, span)) = check_const_asserts(body, env, &body_of) {
+                if body.const_asserts
+                    && let Err((msg, span)) = check_const_asserts(body, env, &body_of)
+                {
                     failed.push((msg, span, None));
                 }
             }
@@ -1847,7 +1872,7 @@ pub fn collect<'b>(
         drop_elsewhere((old_refs, old_made, old_statics, old_last));
         return Err(errors);
     }
-    let collected = Collected { fns: items, statics, live };
+    let collected = Collected { fns: Arc::new(items), statics: Arc::new(statics), live: Arc::new(live) };
     cache.last = Some(LastCollected {
         roots: roots.to_vec(),
         whole_defs: whole.iter().map(|b| b.def).collect(),

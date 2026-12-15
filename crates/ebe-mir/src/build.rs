@@ -148,6 +148,8 @@ struct Builder<'a> {
     /// Where the source assigns to one of them: the place in the body where the statements
     /// of the assignment begin, and the assignment's span.
     once_assigned: Vec<OnceAssign>,
+    /// Whether the body calls `const_assert`, checked once it is concrete.
+    const_asserts: bool,
 }
 
 pub fn lower_body(hir: &hir::Body, env: &Env, source: &Source) -> (Body, Vec<Diagnostic>) {
@@ -206,6 +208,7 @@ pub(crate) fn lower_body_with_moves(
         moves: Vec::new(),
         once: Vec::new(),
         once_assigned: Vec::new(),
+        const_asserts: false,
     };
     b.locals.push(LocalDecl { ty: hir.ret_ty.clone(), name: None, span: hir.span });
     for &param in &hir.params {
@@ -255,6 +258,7 @@ pub(crate) fn lower_body_with_moves(
         projections: hir.has_proj,
         lines: source.lines(hir.span),
         c_abi: false,
+        const_asserts: b.const_asserts,
     };
     (body, b.diags, b.moves, b.once_assigned)
 }
@@ -1637,6 +1641,7 @@ impl<'a> Builder<'a> {
         let konst = |c: Const| Rvalue::Use(Operand::Const(c));
         match builtin {
             Builtin::ConstAssert => {
+                self.const_asserts = true;
                 let mut ops = Vec::with_capacity(args.len());
                 for a in args {
                     ops.push(self.operand(*a));

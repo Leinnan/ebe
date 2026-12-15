@@ -237,6 +237,7 @@ impl G {
             projections: false,
             lines: Lines::default(),
             c_abi: false,
+            const_asserts: false,
         }
     }
 }

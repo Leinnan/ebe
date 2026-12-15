@@ -73,7 +73,6 @@ exactly one variant that holds the expression's error type:
 use core::fs;
 use core::io;
 
-enum ParseError { Empty }
 enum AppError { Parse(ParseError), Io(io::Error) }
 enum ParseError { Empty, BadDigit(u8) }
 

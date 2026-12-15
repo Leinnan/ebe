@@ -623,6 +623,12 @@ impl Env {
         defs.into_iter()
     }
 
+    /// Fingerprint of the declarations of a file, without the bodies of its functions:
+    /// whatever another file can observe when it instantiates generic code.
+    pub fn file_interface_hash(&self, file: FileId) -> Option<[u8; 32]> {
+        Some(self.file_scope(file)?.interface_hash)
+    }
+
     pub(crate) fn interface(&self, key: &Interface) -> Option<[u8; 32]> {
         match key {
             Interface::File(file) => Some(self.file_scope(*file)?.interface_hash),

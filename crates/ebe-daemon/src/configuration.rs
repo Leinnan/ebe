@@ -233,8 +233,26 @@ pub fn read_selection(root: &Path) -> Result<Configuration, String> {
 
 pub fn write_selection(root: &Path, config: &Configuration) -> Result<(), String> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let _guard = lifecycle_lock(root)?;
     let path = root.join(SELECTION);
+    let mut desired = serde_json::to_vec(&Selection {
+        version: 1,
+        configuration: config.clone(),
+    })
+    .map_err(|error| error.to_string())?;
+    desired.push(b'\n');
+    // A default configuration is what an absent selection says already. Builds must not
+    // rewrite the file they just read, and a terminal with no editor never needs it at all.
+    if config.is_default() && !path.exists() {
+        return Ok(());
+    }
+    if fs::read(&path).ok().as_deref() == Some(desired.as_slice()) {
+        return Ok(());
+    }
+    let _guard = lifecycle_lock(root)?;
+    // Another client may have written the same selection while this one waited.
+    if fs::read(&path).ok().as_deref() == Some(desired.as_slice()) {
+        return Ok(());
+    }
     let temporary = path.with_extension(format!(
         "tmp-{}-{}",
         std::process::id(),
@@ -247,14 +265,7 @@ pub fn write_selection(root: &Path, config: &Configuration) -> Result<(), String
             .create_new(true)
             .open(&temporary)?;
         let result = (|| {
-            serde_json::to_writer(
-                &mut file,
-                &Selection {
-                    version: 1,
-                    configuration: config.clone(),
-                },
-            )?;
-            file.write_all(b"\n")?;
+            file.write_all(&desired)?;
             file.sync_all()?;
             drop(file);
             fs::rename(&temporary, &path)

@@ -231,6 +231,13 @@ pub struct Checked {
     /// patches by; worked out once, when a hot build first asks.
     #[serde(skip)]
     code_hashes: OnceLock<Vec<Hash>>,
+    /// The symbol of each body compiled with its file, worked out once instead of on every
+    /// link plan.
+    #[serde(skip)]
+    file_symbols: OnceLock<Vec<String>>,
+    /// `#[optimize]` of each body, or of the function a closure is written in.
+    #[serde(skip)]
+    optimizes: OnceLock<Vec<Option<ebe_sema::item_tree::Optimize>>>,
 }
 
 /// On-demand IDE tables for one file (references and expression types for hover, goto,
@@ -262,6 +269,32 @@ impl Checked {
     /// A fingerprint of the MIR of the function at `index` of `mir`.
     pub(crate) fn mir_fingerprint(&self, index: usize) -> Hash {
         self.mir_fingerprints.get_or_init(|| self.mir.iter().map(build::serialized_hash).collect())[index]
+    }
+
+    /// The symbol of the body at `index` of `mir`, as compiled in its file.
+    pub(crate) fn file_symbol(&self, index: usize, env: &ebe_sema::Env) -> &str {
+        self.file_symbols
+            .get_or_init(|| {
+                self.mir
+                    .iter()
+                    .map(|body| ebe_mir::mono::Instance::Fn(body.def, Vec::new()).symbol(env))
+                    .collect()
+            })[index]
+            .as_str()
+    }
+
+    /// `#[optimize]` of the body at `index`, or of the function a closure is written in.
+    pub(crate) fn body_optimize(&self, index: usize, env: &ebe_sema::Env) -> Option<ebe_sema::item_tree::Optimize> {
+        self.optimizes
+            .get_or_init(|| {
+                self.mir
+                    .iter()
+                    .map(|body| {
+                        let written_in = ebe_sema::hir::closure_owner(body.def).unwrap_or(body.def);
+                        env.fn_sig(written_in).and_then(|sig| sig.optimize)
+                    })
+                    .collect()
+            })[index]
     }
 
     /// [build::code_hash] of the body at `index`.
@@ -418,6 +451,8 @@ fn check_one(file: CheckFile, parsed: &ParseResult, env: &Env) -> (Checked, Dura
             includes: Vec::new(),
             mir_fingerprints: OnceLock::new(),
             code_hashes: OnceLock::new(),
+            file_symbols: OnceLock::new(),
+            optimizes: OnceLock::new(),
         };
         (checked, Duration::ZERO)
     })
@@ -482,6 +517,8 @@ fn check_one_unguarded(file: CheckFile, parsed: &ParseResult, env: &Env) -> (Che
         diagnostics, mir: bodies, includes: included.into_inner(),
         mir_fingerprints: OnceLock::new(),
         code_hashes: OnceLock::new(),
+        file_symbols: OnceLock::new(),
+        optimizes: OnceLock::new(),
     }, lowering)
 }
 
@@ -638,6 +675,14 @@ pub(crate) struct State {
     /// it was worked out from.
     pub(crate) check_mono_cache: ebe_mir::mono::MonoCache,
     pub(crate) check_instances: Option<(Hash, BTreeMap<String, Vec<FileDiagnostic>>)>,
+    /// What checking instantiation found for each file's own functions, under a key made
+    /// from the instances its generic calls name. A body edit keeps that key, so the rest
+    /// of the project are not instantiated again.
+    pub(crate) check_instance_files: HashMap<String, (Hash, Vec<(String, FileDiagnostic)>)>,
+    pub(crate) check_instance_world: Option<Hash>,
+    /// Source fingerprints validated clean at that world. An unchanged file needs no
+    /// instantiation check; a file with its own cache entry uses that entry's key instead.
+    pub(crate) check_instance_baseline: HashMap<String, Hash>,
     /// Links of programs whose own code calls frameworks that a C package's dev shared
     /// library carries, which therefore link the frameworks too.
     pub(crate) framework_links: std::collections::HashSet<String>,
@@ -670,6 +715,9 @@ impl State {
         self.mono_cache = Default::default();
         self.check_mono_cache = Default::default();
         self.check_instances = None;
+        self.check_instance_files.clear();
+        self.check_instance_world = None;
+        self.check_instance_baseline.clear();
         self.memos.clear();
         self.pending.clear();
         self.links.clear();
@@ -1021,6 +1069,9 @@ impl Engine {
                 mono_cache: Default::default(),
                 check_mono_cache: Default::default(),
                 check_instances: None,
+                check_instance_files: HashMap::new(),
+                check_instance_world: None,
+                check_instance_baseline: HashMap::new(),
                 memos: HashMap::new(),
                 mem_tick: 0,
                 pending: Vec::new(),

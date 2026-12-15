@@ -1234,14 +1234,24 @@ pub fn materialise_core(target: &Path) -> Result<(), String> {
     }
     gather(&CORE, target, &mut dirs, &mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    let fresh = !target.exists();
     let sentinel = target.join(ebe_cache::shared::CORE_VERIFIED);
     if core_is_as_listed(target, &sentinel, &files) {
         return Ok(());
     }
     // from here on the marker says nothing: a start that is cut short compares again
     let _ = ebe_cache::shared::remove_file(&sentinel);
+    // The first directory takes the whole path with it; the others are made only when they
+    // do not already exist, rather than repeating the walk for every nested package.
+    let mut made: Option<&Path> = None;
     for dir in &dirs {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        if made.is_some_and(|parent| dir.starts_with(parent)) {
+            continue;
+        }
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        made = Some(dir);
     }
     let results = crate::par::map(&files, |(dest, contents)| {
         // how the file is before it is read: one that changes after that is not as listed
@@ -1267,18 +1277,21 @@ pub fn materialise_core(target: &Path) -> Result<(), String> {
             None => complete = false,
         }
     }
-    // sources that are not the library's: left by an older compiler, or put there
-    let expected: BTreeSet<&PathBuf> = files.iter().map(|(dest, _)| dest).collect();
-    let mut existing = Vec::new();
-    let mut errors = BTreeMap::new();
-    collect(target, &mut existing, &mut errors);
-    if let Some((path, error)) = errors.into_iter().next() {
-        return Err(format!("{}: {error}", path.display()));
-    }
-    for path in existing {
-        if !expected.contains(&path) {
-            ebe_cache::shared::remove_file(&path)
-                .map_err(|e| format!("cannot remove {}, which is not a file of the core library: {e}", path.display()))?;
+    // sources that are not the library's: left by an older compiler, or put there. A
+    // directory this call made holds only the files just written, so it needs no second walk.
+    if !fresh {
+        let expected: BTreeSet<&PathBuf> = files.iter().map(|(dest, _)| dest).collect();
+        let mut existing = Vec::new();
+        let mut errors = BTreeMap::new();
+        collect(target, &mut existing, &mut errors);
+        if let Some((path, error)) = errors.into_iter().next() {
+            return Err(format!("{}: {error}", path.display()));
+        }
+        for path in existing {
+            if !expected.contains(&path) {
+                ebe_cache::shared::remove_file(&path)
+                    .map_err(|e| format!("cannot remove {}, which is not a file of the core library: {e}", path.display()))?;
+            }
         }
     }
     if complete {

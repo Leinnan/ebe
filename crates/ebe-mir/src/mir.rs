@@ -35,6 +35,10 @@ pub struct Body {
     /// whose pointers C may call (see [crate::mono::Instance::CEntry]).
     #[serde(default)]
     pub c_abi: bool,
+    /// Calls `const_assert` in this body. Checking those is part of instantiation, but
+    /// most bodies have none, so the collector does not walk every block looking for one.
+    #[serde(default)]
+    pub const_asserts: bool,
 }
 
 /// Where a body is in its file: the file's logical name (`src/main.ebe`), and the offset at

@@ -498,7 +498,8 @@ mod tests {
         let info = DaemonInfo { pid: 42, endpoint: PathBuf::from("/tmp/ebe-1000/0123456789abcdef.sock") };
         let message = stop_timeout(root, "0.1.0-0123456789abcdef", Some(&info), true);
         assert!(message.contains("(pid 42)"), "{message}");
-        assert!(message.contains(".ebe/builds/0.1.0-0123456789abcdef/daemon.log"), "{message}");
+        let log = Path::new(".ebe").join("builds").join("0.1.0-0123456789abcdef").join("daemon.log");
+        assert!(message.contains(&log.display().to_string()), "{message}");
         assert!(message.contains("answers on neither"), "{message}");
 
         // a daemon that left no record is reported without a process
