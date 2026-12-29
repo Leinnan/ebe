@@ -746,6 +746,10 @@ vendored packages, by month, newest first.
 
 ### Fixed
 
+- ebegine: on macOS, a program started from a terminal requests focus instead of opening
+  behind it. On desktop platforms, the window appears once the GPU device exists.
+- imgui_sdl3: on macOS, a program started from a terminal requests focus instead of opening
+  behind it.
 - ebegine_bake: a `ktx2_*` rule reports a picture whose sides are not multiples of 4. It wrote a
   texture that failed to load.
 - ebegine: `TextureOptions::max_size` also limits a KTX2 texture, by leaving out its mip levels

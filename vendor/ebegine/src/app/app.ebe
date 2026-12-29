@@ -457,6 +457,51 @@ fn page_flags(_fill: bool) -> u64 {
     0
 }
 
+#[cfg(not(any(arch = "wasm32", os = "ios", os = "android")))]
+fn hidden_flags() -> u64 {
+    sdl3::WINDOW_HIDDEN
+}
+
+#[cfg(any(arch = "wasm32", os = "ios", os = "android"))]
+fn hidden_flags() -> u64 {
+    0
+}
+
+#[cfg(not(any(arch = "wasm32", os = "ios", os = "android")))]
+fn show_window(window: Window) {
+    window.show();
+    window.raise();
+    unchecked {
+        let _ = sdl3::sys::SDL_SyncWindow(window.raw());
+    }
+    sdl3::pump_events();
+    load_mark("window_shown");
+}
+
+#[cfg(any(arch = "wasm32", os = "ios", os = "android"))]
+fn show_window(_window: Window) {}
+
+#[cfg(not(any(arch = "wasm32", os = "ios", os = "android")))]
+fn initial_size(window: Window, screen: &Screen) -> (u32, u32) {
+    let (w, h) = window.size_in_pixels();
+    if w > 0 && h > 0 { (w as u32, h as u32) } else { screen.size() }
+}
+
+#[cfg(any(arch = "wasm32", os = "ios", os = "android"))]
+fn initial_size(_window: Window, screen: &Screen) -> (u32, u32) {
+    screen.size()
+}
+
+#[cfg(not(any(arch = "wasm32", os = "ios", os = "android")))]
+fn initial_focus(window: Window) -> bool {
+    window.flags() & sdl3::WINDOW_INPUT_FOCUS != 0
+}
+
+#[cfg(any(arch = "wasm32", os = "ios", os = "android"))]
+fn initial_focus(_window: Window) -> bool {
+    true
+}
+
 impl App {
     /// The runtime target of this app.
     pub fn platform(&self) -> Platform {
@@ -473,6 +518,10 @@ impl App {
     }
 
     /// Starts SDL, opens the window and creates the GPU device that draws to it.
+    ///
+    /// On desktop platforms, the window is created hidden, shown once the GPU device exists,
+    /// and raised to request focus. Set `SDL_WINDOW_ACTIVATE_WHEN_RAISED=0` in the environment
+    /// to turn off activation when the window is raised.
     pub fn new(desc: &AppDesc) -> Result<App, Error> {
         load_mark("app_new");
         let started = sdl3::ticks_ns();
@@ -532,7 +581,7 @@ impl App {
             Err(why) => return Err(Error::Window(why)),
         }
         sdl3::watch_lifecycle();
-        let mut flags = gpu::window_flags() | page_flags(desc.fill_page);
+        let mut flags = gpu::window_flags() | page_flags(desc.fill_page) | hidden_flags();
         if desc.resizable {
             flags = flags | sdl3::WINDOW_RESIZABLE;
         }
@@ -575,11 +624,13 @@ impl App {
         };
         load_mark("device_ready");
         screen.set_vsync(desc.vsync);
+        show_window(window);
         let format = screen.format();
         if let Some(color) = desc.splash {
             show_splash(&device, &mut screen, color, desc.srgb);
         }
-        let size = screen.size();
+        let size = initial_size(window, &screen);
+        let focused = initial_focus(window);
         let cache_saved = load_pipeline_cache(&device, desc.pipeline_cache);
         let (list_path, list_saved) = record_list(&device);
         Ok(App {
@@ -607,7 +658,7 @@ impl App {
             list_path,
             list_saved,
             suspended: false,
-            focused: true,
+            focused,
             inactive_sleep_ms: desc.inactive_sleep_ms,
             leaving: false,
             returned: false,
@@ -1436,13 +1487,21 @@ const FRAMES_AHEAD: usize = 2;
 
 const CACHE_FIRST_SAVE: u64 = 600;
 const CACHE_SAVE_EVERY: u64 = 18000;
+const SPLASH_WAIT_NS: u64 = 250000000;
 
 /// Loads the pipeline cache at `path` into the device, or an empty cache when the file does not
 /// exist. Returns the file's size in bytes. Does nothing for an empty path or a GPU without a
 /// pipeline cache.
 // one frame of one color, so that the window has content before the game's first frame
 fn show_splash(device: &Gpu, screen: &mut Screen, color: Color, srgb: bool) {
-    let Some(shown) = screen.acquire() else { return };
+    let mut frame = screen.acquire();
+    let deadline = sdl3::ticks_ns() + SPLASH_WAIT_NS;
+    while frame.is_none() && sdl3::ticks_ns() < deadline {
+        sdl3::pump_events();
+        sdl3::delay(10);
+        frame = screen.acquire();
+    }
+    let Some(shown) = frame else { return };
     let mut encoder = device.encoder("splash");
     // an sRGB target encodes what it is given, so it is given linear light
     let linear = color.linear();
