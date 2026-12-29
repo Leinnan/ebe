@@ -64,7 +64,9 @@ fn main() {
 
 #[test]
 fn bit_assignment_needs_an_integer_or_bool() {
-    let out = errors("fn main() {\n    let mut f = 1.5;\n    f &= 2.0;\n    let mut s = \"a\";\n    s <<= 1;\n}\n");
+    let out = errors(
+        "fn main() {\n    let mut f = 1.5;\n    f &= 2.0;\n    let mut s = \"a\";\n    s <<= 1;\n}\n",
+    );
     assert_contains(&out, ":3: Error: this operator needs an integer or `bool`, found `f64`");
     assert_contains(&out, ":5: Error: expected an integer, found `str`");
 }
@@ -112,8 +114,7 @@ fn main() {
     );
     assert_eq!(
         out,
-        "src/main.ebe:2: Error: `B` is not a usable constant\n\
-         src/main.ebe:3: Error: constant `A` depends on itself\n\
+        "src/main.ebe:3: Error: constant `A` depends on itself\n\
          src/main.ebe:4: Error: division by zero in a constant\n\
          src/main.ebe:5: Error: constant out of range for `u8`\n\
          src/main.ebe:6: Error: cannot find constant `missing`\n\
@@ -192,7 +193,9 @@ fn main() {
 
 #[test]
 fn every_type_has_an_order() {
-    let out = errors("fn f() {}\nfn main() {\n    let p: *i32 = null();\n    let a = p < p;\n    let b = f < f;\n}\n");
+    let out = errors(
+        "fn f() {}\nfn main() {\n    let p: *i32 = null();\n    let a = p < p;\n    let b = f < f;\n}\n",
+    );
     assert_contains(&out, ":4: Error: ordering comparison is not supported for type `*i32`");
     assert_contains(&out, ":5: Error: ordering comparison is not supported for type `fn()`");
 }
@@ -244,7 +247,10 @@ fn breaks_and_continues_must_name_a_loop_that_can_take_them() {
     assert_contains(&out, ":3: Error: only a `loop` can be left with a value");
     assert_contains(&out, ":6: Error: no loop around this is labelled `'nowhere`");
     assert_contains(&out, ":8: Error: `continue` outside of a loop");
-    assert_contains(&out, ":13: Error: this `break` leaves the loop without a value, where others give a `i32`");
+    assert_contains(
+        &out,
+        ":13: Error: this `break` leaves the loop without a value, where others give a `i32`",
+    );
     assert_contains(&out, ":19: Error: mismatched types");
     let out = errors("fn main() {\n    'a: {\n        let x = 1;\n    }\n}\n");
     assert_contains(&out, "a label goes before `loop`, `while` or `for`");
@@ -257,12 +263,18 @@ fn constants_of_structs_and_arrays_are_checked() {
     );
     assert_contains(&out, ":3: Error: field `y` is missing");
     assert_contains(&out, ":4: Error: 2 elements, where a `[i32; 3]` has 3");
-    assert_contains(&out, ":5: Error: a constant cannot be a `Vec<i32>`, which cleans up after itself");
+    assert_contains(
+        &out,
+        ":5: Error: a constant cannot be a `Vec<i32>`, which cleans up after itself",
+    );
     assert_contains(&out, ":6: Error: a constant cannot hold a `*u8`");
     assert_contains(&out, ":7: Error: `P` has no field `z`");
     assert_contains(&out, ":8: Error: 300 is out of range for `u8`");
     assert_contains(&out, ":11: Error: cannot assign to a constant");
-    assert_contains(&out, ":13: Error: a constant of a struct, enum, tuple or array type cannot be a pattern");
+    assert_contains(
+        &out,
+        ":13: Error: a constant of a struct, enum, tuple or array type cannot be a pattern",
+    );
 }
 
 #[test]
@@ -270,13 +282,19 @@ fn struct_update_takes_only_what_it_may() {
     let out = errors(
         "enum E { V { a: i32, b: i32 } }\nstruct S { a: i32, b: i32 }\nfn main() {\n    let e = E::V { a: 1, ..E::V { a: 2, b: 3 } };\n    let s = S { a: 1, b: 2 };\n    let t = S { a: 2, ..s, };\n}\nfn other() {\n    let u = S { a: 2, ..5 };\n}\n",
     );
-    assert_contains(&out, ":4: Error: `..` takes the other fields of a struct; an enum variant must name all of its fields");
+    assert_contains(
+        &out,
+        ":4: Error: `..` takes the other fields of a struct; an enum variant must name all of its fields",
+    );
     assert_contains(&out, ":6: Error: `..base` must come last, without a comma after it");
     assert_contains(&out, ":9: Error: mismatched types");
     let out = errors(
         "struct Name { text: String }\nimpl Drop for Name {\n    fn drop(&mut self) {}\n}\nstruct Holder { n: Name, k: i32 }\nstruct Outer { inner: Holder }\nfn main() {\n    let n = Name { text: String::new() };\n    let _m = Name { ..n };\n    let o = Outer { inner: Holder { n: Name { text: String::new() }, k: 1 } };\n    let _h = Holder { k: 2, ..o.inner };\n    let s = Holder { n: Name { text: String::new() }, k: 1 };\n    let _t = Holder { k: 3, ..s };\n    let _k = s.k;\n    let _n = Name { text: String::new(), ..n };\n}\n",
     );
-    assert_contains(&out, ":9: Error: `..` cannot move fields out of `Name` because it has a `drop` method");
+    assert_contains(
+        &out,
+        ":9: Error: `..` cannot move fields out of `Name` because it has a `drop` method",
+    );
     assert_contains(&out, ":11: Error: cannot move a field of type `Holder` out of its parent");
     assert_contains(&out, ":14: Error: use of moved value `s`");
     assert!(!out.contains(":15:"), "naming every field takes nothing from the base:\n{out}");
@@ -287,11 +305,13 @@ fn constants_of_an_impl_are_checked() {
     let out = errors(
         "trait Shape {\n    const SIDES: i32;\n}\nstruct M { a: i32 }\nimpl M {\n    const K: i32 = 2;\n    const K: i32 = 3;\n    const len: i32 = 1;\n    fn len(&self) -> i32 { 1 }\n}\nfn main() {\n    let m = M { a: 1 };\n    let n = m.K();\n    let x = M::NOPE;\n}\n",
     );
-    assert_contains(&out, ":2: Error: a trait cannot have constants yet");
     assert_contains(&out, ":7: Error: constant `K` is defined more than once");
     assert_contains(&out, ":8: Error: `len` is defined more than once");
     assert_contains(&out, ":13: Error: `K` is a constant, not a method; use it as `M::K`");
-    assert_contains(&out, ":14: Error: no variant or associated function named `NOPE` found for type `M`");
+    assert_contains(
+        &out,
+        ":14: Error: no variant or associated function named `NOPE` found for type `M`",
+    );
 }
 
 #[test]
@@ -302,8 +322,14 @@ fn type_aliases_are_checked() {
     assert_contains(&out, ":1: Error: type alias `A` stands for a type that names it again");
     assert_contains(&out, ":3: Error: a type alias cannot have bounds");
     assert_contains(&out, ":5: Error: `Clone` is a trait, not a type");
-    assert_contains(&out, ":6: Error: type alias `Two` takes 2 generic arguments but 1 was supplied");
-    assert_contains(&out, ":8: Error: type alias `Meters` stands for `f32`, which is not a struct or an enum");
+    assert_contains(
+        &out,
+        ":6: Error: type alias `Two` takes 2 generic arguments but 1 was supplied",
+    );
+    assert_contains(
+        &out,
+        ":8: Error: type alias `Meters` stands for `f32`, which is not a struct or an enum",
+    );
     assert_contains(&out, ":9: Error: type alias `Two` takes 2 generic argument(s), found 1");
 }
 
@@ -317,16 +343,31 @@ fn type_arguments_on_a_variant_are_checked() {
          \x20   let slot = Slot::<u8>::Full::<u8>(1);\n    let alias = Maybe::Some::<u8>(1);\n    let n = \"abc\".len::<u8>();\n\
          \x20   let copy = [1, 2].clone::<i32>();\n    let fine = Some::<i64>(5);\n    let none = None::<u64>;\n    let ok = Ok::<i16, str>(1);\n}\n",
     );
-    assert_contains(&out, ":5: Error: the type of variant `Empty` has its generic arguments already; remove those on the variant");
+    assert_contains(
+        &out,
+        ":5: Error: the type of variant `Empty` has its generic arguments already; remove those on the variant",
+    );
     assert_contains(&out, ":8: Error: literal out of range for `u8`");
-    assert_contains(&out, ":9: Error: mismatched types: expected `Option<i32>`, found `Option<i64>`");
-    assert_contains(&out, ":10: Error: the type of variant `Some` has its generic arguments already; remove those on the variant");
+    assert_contains(
+        &out,
+        ":9: Error: mismatched types: expected `Option<i32>`, found `Option<i64>`",
+    );
+    assert_contains(
+        &out,
+        ":10: Error: the type of variant `Some` has its generic arguments already; remove those on the variant",
+    );
     assert_contains(&out, ":11: Error: expected 1 generic argument(s), found 2");
     assert_contains(&out, ":12: Error: expected 2 generic argument(s), found 1");
     assert_contains(&out, ":13: Error: expected 0 generic argument(s), found 1");
     assert_contains(&out, ":14: Error: expected 0 generic argument(s), found 1");
-    assert_contains(&out, ":15: Error: the type of variant `Full` has its generic arguments already; remove those on the variant");
-    assert_contains(&out, ":16: Error: the type of variant `Some` has its generic arguments already; remove those on the variant");
+    assert_contains(
+        &out,
+        ":15: Error: the type of variant `Full` has its generic arguments already; remove those on the variant",
+    );
+    assert_contains(
+        &out,
+        ":16: Error: the type of variant `Some` has its generic arguments already; remove those on the variant",
+    );
     assert_contains(&out, ":17: Error: `len` takes 0 generic argument(s) but 1 were supplied");
     assert_contains(&out, ":18: Error: `clone` takes 0 generic argument(s) but 1 were supplied");
     // what is written right is not reported
@@ -347,7 +388,10 @@ fn cfg_predicates_are_checked() {
     assert_contains(&out, ":3: Error: unknown `os` `\"plan9\"`");
     assert_contains(&out, ":5: Error: `not(..)` takes one predicate");
     assert_contains(&out, ":7: Error: unknown `#[cfg]` combinator `maybe(..)`");
-    assert_contains(&out, ":9: Error: unknown feature `x`: this package's ebe.toml has no `[features]`");
+    assert_contains(
+        &out,
+        ":9: Error: unknown feature `x`: this package's ebe.toml has no `[features]`",
+    );
     assert_contains(&out, ":12: Error: tests live in `_test.ebe` files");
     assert_contains(&out, ":21: Error:");
     assert!(!out.contains(":19:"), "{out}");
@@ -367,9 +411,12 @@ fn cfg_inside_a_body_is_checked() {
     assert_contains(&out, ":4: Error: unknown `os` `\"plan9\"`");
     assert_contains(
         &out,
-        ":6: Error: `#[inline]` cannot be written on a statement: the only attribute allowed here is `#[cfg(..)]`",
+        ":6: Error: `#[inline]` cannot be written on a statement: the only attributes allowed here are `#[cfg(..)]` and `#[allow(..)]`",
     );
-    assert_contains(&out, ":9: Error: unknown feature `x`: this package's ebe.toml has no `[features]`");
+    assert_contains(
+        &out,
+        ":9: Error: unknown feature `x`: this package's ebe.toml has no `[features]`",
+    );
     assert_contains(&out, ":13: Error: unknown `#[cfg]` combinator `maybe(..)`");
     assert_contains(&out, ":15: Error: `#[reflect]` cannot be written on a match arm");
     // what is left out is missing, as if it had not been written
@@ -410,14 +457,20 @@ fn from_number_is_for_enums_whose_variants_hold_nothing() {
 #[test]
 fn an_underscore_type_cannot_be_left_in_a_signature() {
     let out = errors("fn f(x: _) -> i32 { 1 }\nfn main() {\n    let a: Vec<_> = Vec::new();\n}\n");
-    assert_contains(&out, ":1: Error: `_` is a type to be worked out, which a signature cannot leave open");
+    assert_contains(
+        &out,
+        ":1: Error: `_` is a type to be worked out, which a signature cannot leave open",
+    );
     assert_contains(&out, ":3: Error: cannot infer the type of `a`");
 }
 
 #[test]
 fn only_the_core_library_gives_views_methods() {
     let out = errors("impl<T> [T] {\n    fn second(self) -> T { self[1] }\n}\nfn main() {}\n");
-    assert_contains(&out, "impl blocks are only allowed for structs and enums defined in the same package");
+    assert_contains(
+        &out,
+        "impl blocks are only allowed for structs and enums defined in the same package",
+    );
 }
 
 #[test]
@@ -436,18 +489,35 @@ fn methods_that_change_a_view_need_something_that_can_change() {
          }\n\
          fn vec_of() -> Vec<i32> { Vec::new() }\n",
     );
-    assert_contains(&out, ":1: Error: `sort` changes the elements, which cannot be done through a `&` reference");
+    assert_contains(
+        &out,
+        ":1: Error: `sort` changes the elements, which cannot be done through a `&` reference",
+    );
     assert_contains(&out, ":4: Error: cannot borrow as mutable `v`: it is not declared `mut`");
     assert_contains(&out, ":6: Error: cannot borrow as mutable `a`: it is not declared `mut`");
-    assert_contains(&out, ":8: Error: `fill` changes the elements, which cannot be done through a `&` reference");
-    assert_contains(&out, ":10: Error: no method `swap` found for type `[i32]`; `swap` changes the elements, which needs a `[mut T]` view");
+    assert_contains(
+        &out,
+        ":8: Error: `fill` changes the elements, which cannot be done through a `&` reference",
+    );
+    assert_contains(
+        &out,
+        ":10: Error: no method `swap` found for type `[i32]`; `swap` changes the elements, which needs a `[mut T]` view",
+    );
 }
 
 #[test]
 fn a_vec_method_asked_of_an_iterator_says_how_to_keep_the_items() {
-    let out = errors("fn main() {\n    let n = \"a,b\".split(',').len();\n    let w = \"a b\".split_whitespace();\n    let first = w.first();\n}\n");
-    assert_contains(&out, ":2: Error: no method `len` found for type `Split<char>`; it is an iterator: `.count()`, or `.collect::<Vec<_>>()` keeps its items");
-    assert_contains(&out, ":4: Error: no method `first` found for type `SplitWhitespace`; it is an iterator: `.collect::<Vec<_>>()` keeps its items");
+    let out = errors(
+        "fn main() {\n    let n = \"a,b\".split(',').len();\n    let w = \"a b\".split_whitespace();\n    let first = w.first();\n}\n",
+    );
+    assert_contains(
+        &out,
+        ":2: Error: no method `len` found for type `Split<char>`; it is an iterator: `.count()`, or `.collect::<Vec<_>>()` keeps its items",
+    );
+    assert_contains(
+        &out,
+        ":4: Error: no method `first` found for type `SplitWhitespace`; it is an iterator: `.collect::<Vec<_>>()` keeps its items",
+    );
 }
 
 /// What is not declared `mut` is not changed: a `self` taken by value, a variable that
@@ -516,15 +586,13 @@ fn main() {
 /// value out, and names the first value that is left out when they do.
 #[test]
 fn ranges_that_cover_a_type_are_exhaustive() {
-    let out = run(
-        r#"
+    let out = run(r#"
 fn half(x: u8) -> i32 { match x { 0..=127 => 1, 128..=255 => 2 } }
 fn sign(x: i8) -> i32 { match x { -128..=-1 => -1, 0 => 0, 1..=127 => 1 } }
 fn all(x: i64) -> i32 { match x { -9223372036854775808..=9223372036854775807 => 1 } }
 fn wide(x: u64) -> i32 { match x { 0..10 => 1, 10 | 11 => 2, 12..=18446744073709551615 => 3 } }
 fn main() { println("{} {} {} {} {}", half(200), sign(-5), all(3), wide(11), wide(u64::MAX)); }
-"#,
-    );
+"#);
     assert_eq!(out.stdout, "2 -1 1 2 3\n");
     let out = diagnostics(
         r#"

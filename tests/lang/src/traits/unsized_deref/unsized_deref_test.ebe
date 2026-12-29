@@ -1,0 +1,144 @@
+//! `*p` of a pointer to a `dyn` value is used in place: the table goes with the address.
+
+use core::sync::{Arc, Mutex};
+
+trait Job: Fmt {
+    fn run(&self) -> i32;
+    fn bump(&mut self) {}
+}
+
+struct Count { n: i32 }
+
+impl Job for Count {
+    fn run(&self) -> i32 { self.n }
+    fn bump(&mut self) {
+        self.n += 1;
+    }
+}
+
+impl Fmt for Count {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "count {}", self.n);
+    }
+}
+
+// a type of its own that gives access to a `dyn` value
+struct Own { held: Box<dyn Job> }
+
+impl Deref for Own {
+    type Target = dyn Job;
+    fn deref(&self) -> &dyn Job { self.held.as_ref() }
+}
+
+impl DerefMut for Own {
+    fn deref_mut(&mut self) -> &mut dyn Job { self.held.as_mut() }
+}
+
+fn run(job: &dyn Job) -> i32 { job.run() }
+fn bump(job: &mut dyn Job) {
+    job.bump();
+}
+
+// calls between the conversion and the use leave other words on the stack
+#[inline(never)]
+fn noise(n: i32) -> i32 {
+    let words = [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7];
+    words.iter().sum()
+}
+
+fn shown<P: Deref>(pointer: &P) -> String
+    where P::Target: Fmt
+{
+    noise(3);
+    format("{}", **pointer)
+}
+
+#[test]
+fn an_arc_of_a_dyn_value() {
+    let job: Arc<dyn Job> = Arc::new(Count { n: 4 });
+    noise(1);
+    assert_eq(format("{}", *job), "count 4");
+    assert_eq(format("{}", job), "count 4");
+    assert_eq(format("{:?}", *job), format("{:?}", job));
+    assert_eq(format("[{:>9}]", *job), "[  count 4]");
+    assert_eq(format("[{:<9}]", job), "[count 4  ]");
+    assert_eq(run(&*job), 4);
+    assert_eq((*job).run(), 4);
+    assert_eq(job.run(), 4);
+    assert_eq(shown(&job), "count 4");
+    let inner: &dyn Job = &*job;
+    assert_eq(format("{}", *inner), "count 4");
+    let mut text = String::new();
+    format_into(&mut text, "{} {}", *job, *inner);
+    assert_eq(text.as_str(), "count 4 count 4");
+}
+
+#[test]
+fn a_box_of_a_dyn_value() {
+    let mut job: Box<dyn Job> = Box::new(Count { n: 4 });
+    noise(1);
+    assert_eq(format("{}", *job), "count 4");
+    assert_eq(format("[{:>9}]", *job), "[  count 4]");
+    bump(&mut *job);
+    (*job).bump();
+    assert_eq(run(&*job), 6);
+    assert_eq(shown(&job), "count 6");
+}
+
+#[test]
+fn references_to_a_dyn_value() {
+    let mut count = Count { n: 1 };
+    {
+        let job: &mut dyn Job = &mut count;
+        noise(1);
+        bump(&mut *job);
+        assert_eq(format("{}", *job), "count 2");
+    }
+    let job: &dyn Job = &count;
+    let twice: &&dyn Job = &job;
+    noise(1);
+    assert_eq(format("{} {}", *job, **twice), "count 2 count 2");
+    assert_eq(format("{:>9}", **twice), "  count 2");
+}
+
+#[test]
+fn a_type_that_derefs_to_a_dyn_value() {
+    let mut own = Own { held: Box::new(Count { n: 7 }) };
+    noise(1);
+    assert_eq(format("{}", *own), "count 7");
+    assert_eq(format("[{:>9}]", *own), "[  count 7]");
+    bump(&mut *own);
+    own.bump();
+    assert_eq(run(&*own), 9);
+    assert_eq(own.run(), 9);
+    assert_eq(shown(&own), "count 9");
+}
+
+#[test]
+fn a_mutex_that_holds_a_pointer_to_a_dyn_value() {
+    let job: Box<dyn Job> = Box::new(Count { n: 2 });
+    let shared = Mutex::new(job);
+    {
+        let mut guard = shared.lock();
+        noise(1);
+        guard.bump();
+        assert_eq(format("{}", *guard), "count 3");
+        assert_eq(format("{}", **guard), "count 3");
+        assert_eq(run(&**guard), 3);
+        bump(&mut **guard);
+    }
+    assert_eq(shared.lock().run(), 4);
+}
+
+// what an `Arc` of a slice or of text holds has a known size
+#[test]
+fn an_arc_of_a_view() {
+    let text: Arc<str> = Arc::new("tea");
+    let numbers = [1, 2, 3];
+    let view: Arc<[i32]> = Arc::new(numbers.as_slice());
+    noise(1);
+    assert_eq(format("{} {:>5}", *text, *text), "tea   tea");
+    assert_eq(format("{}", *view), "[1, 2, 3]");
+    assert_eq((*view).len(), 3);
+    assert(*text == "tea");
+}

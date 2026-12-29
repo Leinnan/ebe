@@ -1,0 +1,522 @@
+//! A match on the screen: it runs the rules, hands the player's controls and the bots' choices
+//! to them, and shows and sounds the outcome. A match on the local network is the host's, or a
+//! client's mirror of it.
+
+use bots::{Brain, Cast, muster};
+use chrome::{Align, Device};
+use chrome::{AMBER, MUTED, TEXT};
+use core::math3d::Vec2;
+use core::net::SocketAddr;
+use ebegine::app::Frame;
+use ebegine::game::{GameCtx, GameTime, Screen, ScreenAction};
+use ebegine::input;
+use ebegine::input::{ActionId, ActionMap, Binding, Devices, PlayerInput, TouchPad};
+use ebegine::render::Viewport;
+use ebegine::ui::Nav;
+use game::{DT, Event, Fall, Intent, Item, Level, Mode, Outcome, Rank, Sim, falls, ranks, yard};
+use gfx_core::Rect;
+use hud::{Hud, SHOP, Sight, draw_touch_controls, touch_controls};
+use netcode::local_addresses;
+use netplay::{GAME_PORT, Host, Joined};
+use view::{AIM_HEIGHT, View};
+use world::Entity;
+
+/// Who else is in a match.
+#[copy]
+pub enum Link {
+    /// Bots only, on this machine.
+    Alone,
+    /// Others on the network join this machine's match.
+    Host,
+    /// The match of the server at an address.
+    Join(SocketAddr),
+}
+
+/// What kind of match to play.
+#[copy]
+pub struct Setup {
+    pub mode: Mode,
+    /// The mission, when the match is one.
+    pub level: Option<Level>,
+    pub link: Link,
+}
+
+impl Setup {
+    /// A deathmatch or a match of teams, on the yard.
+    pub fn contest(mode: Mode) -> Setup {
+        Setup { mode, level: None, link: Link::Alone }
+    }
+
+    pub fn mission(level: Level) -> Setup {
+        Setup { mode: Mode::Mission, level: Some(level), link: Link::Alone }
+    }
+
+    pub fn hosting(mode: Mode) -> Setup {
+        Setup { mode, level: None, link: Link::Host }
+    }
+
+    /// The match at `address`, whose kind its server says.
+    pub fn joining(address: SocketAddr) -> Setup {
+        Setup { mode: Mode::TeamDeathmatch, level: None, link: Link::Join(address) }
+    }
+
+    /// Whether others are in the match, which then goes on behind a menu.
+    pub fn is_online(&self) -> bool {
+        match self.link {
+            Link::Alone => false,
+            Link::Host | Link::Join(_) => true,
+        }
+    }
+}
+
+struct Controls {
+    map: ActionMap,
+    walk: ActionId,
+    look: ActionId,
+    fire: ActionId,
+    reload: ActionId,
+    throw: ActionId,
+    input: PlayerInput,
+}
+
+impl Controls {
+    fn new() -> Controls {
+        let mut map = ActionMap::new();
+        let walk = map.axis2(
+            "walk",
+            [Binding::Keys(input::KEY_A, input::KEY_D), Binding::Keys(input::KEY_LEFT, input::KEY_RIGHT), Binding::Axis(input::PAD_AXIS_LEFT_X)].as_slice(),
+            [Binding::Keys(input::KEY_W, input::KEY_S), Binding::Keys(input::KEY_UP, input::KEY_DOWN), Binding::Axis(input::PAD_AXIS_LEFT_Y)].as_slice(),
+        );
+        let look = map.axis2("look", [Binding::Axis(input::PAD_AXIS_RIGHT_X)].as_slice(), [Binding::Axis(input::PAD_AXIS_RIGHT_Y)].as_slice());
+        let fire = map.button("fire", [Binding::Mouse(input::MOUSE_BUTTON_LEFT), Binding::Key(input::KEY_SPACE), Binding::Trigger(input::PAD_AXIS_RIGHT_TRIGGER)].as_slice());
+        let reload = map.button("reload", [Binding::Key(input::KEY_R), Binding::Button(input::PAD_BUTTON_RIGHT_FACE_LEFT)].as_slice());
+        let throw = map.button("throw", [Binding::Key(input::KEY_G), Binding::Trigger(input::PAD_AXIS_LEFT_TRIGGER)].as_slice());
+        Controls { map, walk, look, fire, reload, throw, input: PlayerInput::new(Devices::all()) }
+    }
+}
+
+/// The match itself: the rules, and who plays for whom.
+enum Round {
+    Alone { sim: Box<Sim>, player: Entity, brains: Vec<Brain> },
+    Hosting(Box<Host>),
+    Joined(Box<Joined>),
+}
+
+impl Round {
+    /// The round of `setup`, or why there is none.
+    fn new(setup: Setup, seed: u64, autopilot: bool) -> Result<Round, String> {
+        match setup.link {
+            Link::Alone => {
+                let map = setup.level.map_or_else(|| yard(), |level| level.map());
+                let mut sim = Sim::new(map, seed);
+                sim.mode = setup.mode;
+                sim.limit = setup.level.and_then(|level| level.limit());
+                let squad = setup.level.map_or(0, |level| level.squad());
+                let Cast { player, brains } = muster(&mut sim, squad, seed, autopilot);
+                Ok(Round::Alone { sim: Box::new(sim), player, brains })
+            }
+            Link::Host => {
+                // another game on this machine may have the usual port
+                let host = match Host::open(setup.mode, GAME_PORT, seed, autopilot) {
+                    Ok(host) => host,
+                    Err(_) => Host::open(setup.mode, 0, seed, autopilot)?,
+                };
+                Ok(Round::Hosting(Box::new(host)))
+            }
+            Link::Join(address) => {
+                let mut joined = Joined::open(address)?;
+                if autopilot {
+                    joined.set_autopilot(seed);
+                }
+                Ok(Round::Joined(Box::new(joined)))
+            }
+        }
+    }
+
+    fn sim(&self) -> &Sim {
+        match self {
+            Round::Alone { sim, .. } => &**sim,
+            Round::Hosting(host) => &host.sim,
+            Round::Joined(joined) => &joined.sim,
+        }
+    }
+
+    fn player(&self) -> Entity {
+        match self {
+            Round::Alone { player, .. } => *player,
+            Round::Hosting(host) => host.player,
+            Round::Joined(joined) => joined.player,
+        }
+    }
+
+    // the soldiers that fell on the last tick
+    fn falls(&self) -> Vec<Fall> {
+        match self {
+            Round::Alone { sim, .. } => falls(&**sim),
+            Round::Hosting(host) => falls(&host.sim),
+            Round::Joined(joined) => joined.falls.iter().map(|f| *f).collect(),
+        }
+    }
+
+    fn ranks(&self) -> Vec<Rank> {
+        match self {
+            Round::Alone { sim, .. } => ranks(&**sim),
+            Round::Hosting(host) => ranks(&host.sim),
+            Round::Joined(joined) => joined.ranks.iter().map(|r| *r).collect(),
+        }
+    }
+
+    // each soldier that there is, with its slot
+    fn slots(&self) -> Vec<(Entity, u8)> {
+        if let Round::Joined(joined) = self {
+            return joined.slots.iter().map(|s| *s).collect();
+        }
+        let soldiers = self.sim().soldiers();
+        let mut slots: Vec<(Entity, u8)> = Vec::new();
+        for i in 0..soldiers.len() {
+            slots.push((soldiers[i], i as u8));
+        }
+        slots
+    }
+
+    // the player's slot
+    fn me(&self) -> u8 {
+        if let Round::Joined(joined) = self {
+            return joined.slot.unwrap_or(0);
+        }
+        let player = self.player();
+        self.sim().soldiers().iter().position(|s| *s == player).map_or(0, |i| i as u8)
+    }
+
+    /// Runs one tick. `intent` is the player's, and `None` leaves the player to a bot.
+    fn step(&mut self, intent: Option<Intent>) {
+        match self {
+            Round::Alone { sim, player, brains } => {
+                if let Some(intent) = intent {
+                    sim.set_intent(*player, intent);
+                }
+                for brain in brains.iter_mut() {
+                    let chosen = brain.think(&mut **sim);
+                    sim.set_intent(brain.me, chosen);
+                }
+                sim.step();
+            }
+            Round::Hosting(host) => host.update(intent),
+            Round::Joined(joined) => joined.update(intent.unwrap_or(Intent::idle())),
+        }
+    }
+}
+
+/// What a host tells the others to type.
+pub fn join_line(port: u16) -> String {
+    match local_addresses().first() {
+        Some(address) if port == GAME_PORT => format("Others join at {}", address),
+        Some(address) => format("Others join at {}:{}", address, port),
+        None => String::from("No network to join over"),
+    }
+}
+
+/// Ticks between the end of a match and the screen that says how it went.
+const PAUSE: u32 = 90;
+
+pub struct Match {
+    setup: Setup,
+    round: Option<Round>,
+    view: Option<View>,
+    hud: Hud,
+    controls: Controls,
+    /// Where on the floor the mouse points.
+    pointer: Vec2,
+    /// What the player asked to buy, until a tick takes it.
+    buying: Option<Item>,
+    /// The player asked for the menu.
+    leave: bool,
+    over_for: u32,
+    /// Why there is no match, or why it ended early.
+    failed: Option<String>,
+    /// What a host tells the others to type.
+    address: String,
+    /// The mouse's cursor is hidden, the crosshair standing for it.
+    aiming: bool,
+}
+
+impl Match {
+    pub fn new(setup: Setup) -> Match {
+        Match { setup, round: None, view: None, hud: Hud::new(), controls: Controls::new(), pointer: Vec2::ZERO, buying: None, leave: false, over_for: 0, failed: None, address: String::new(), aiming: false }
+    }
+
+    fn touching(&self, shared: &Shared, ctx: &GameCtx) -> bool {
+        if shared.force_touch {
+            return true;
+        }
+        match shared.settings.touch {
+            TouchMode::On => true,
+            TouchMode::Off => false,
+            TouchMode::Auto => ctx.is_touch_device(),
+        }
+    }
+
+    fn player_intent(&self, pad: Option<&TouchPad>) -> Intent {
+        let Some(round) = &self.round else { return Intent::idle() };
+        let sim = round.sim();
+        let held = &self.controls.input;
+        let mut walk = held.vector(self.controls.walk);
+        let stick = held.vector(self.controls.look);
+        let mut fire = held.down(self.controls.fire);
+        let mut aim = if stick.length() > 0.3 {
+            stick
+        } else {
+            match sim.place(round.player()) {
+                Some(place) => self.pointer - place.at,
+                None => Vec2::ZERO,
+            }
+        };
+        if let Some(pad) = pad {
+            // a finger is a mouse too, so the sticks alone aim and fire
+            let thumbs = pad.sticks();
+            walk = walk + thumbs[0].value();
+            aim = if thumbs[1].value().length() > 0.2 { thumbs[1].value() } else { walk };
+            fire = thumbs[1].in_outer_zone();
+        } else if self.hud.is_buying() {
+            fire = false;
+        }
+        Intent { walk, aim, fire, reload: held.down(self.controls.reload), throw_grenade: held.down(self.controls.throw), buy: self.buying }
+    }
+
+    // the screen that says how the match went
+    fn results(&self, shared: &mut Shared, ctx: &mut GameCtx, outcome: Outcome) -> Option<Box<dyn Screen<Shared>>> {
+        let round = self.round.as_ref()?;
+        let sim = round.sim();
+        let player = round.player();
+        let tally = sim.tally(player);
+        let won = match outcome {
+            Outcome::Team(team) => team == sim.team(player),
+            Outcome::Soldier(who) => who == player,
+            Outcome::Draw => false,
+        };
+        let seconds = sim.tick as f32 * DT;
+        if !shared.autopilot {
+            shared.progress.record(sim.mode, self.setup.level, won, seconds);
+            save_progress(&mut ctx.store, &shared.progress);
+        }
+        let (title, tone) = match (self.setup.level, outcome) {
+            (Some(_), _) => if won { ("Mission complete", Tone::Won) } else { ("Mission failed", Tone::Lost) },
+            (None, Outcome::Draw) => ("A draw", Tone::Even),
+            (None, _) => if won { ("Victory", Tone::Won) } else { ("Defeat", Tone::Lost) },
+        };
+        let report = Report { title: String::from(title), tone, why: String::new(), kills: tally.kills, deaths: tally.deaths, seconds, played: true, mode: sim.mode, ranks: round.ranks(), me: round.me(), team: sim.team(player) };
+        Some(Box::new(Results::new(self.setup, report)))
+    }
+
+    // the cursor is hidden while the crosshair stands for it
+    fn aim(&mut self, ctx: &mut GameCtx, aiming: bool) {
+        if aiming != self.aiming {
+            self.aiming = aiming;
+            ctx.app.set_cursor_visible(!aiming);
+        }
+    }
+}
+
+impl Screen<Shared> for Match {
+    fn on_enter(&mut self, shared: &mut Shared, ctx: &mut GameCtx) {
+        // the fight behind the menus makes way for the real one
+        shared.scenery = None;
+        let seed = shared.seed + shared.rounds as u64 * 17;
+        shared.rounds += 1;
+        match Round::new(self.setup, seed, shared.autopilot) {
+            Ok(round) => {
+                match View::new(ctx.app.gpu(), ctx.assets.source(), round.sim()) {
+                    Ok(view) => self.view = Some(view),
+                    Err(why) => {
+                        eprintln("outpost: {}", why);
+                        shared.errors += 1;
+                    }
+                }
+                if let Round::Hosting(host) = &round {
+                    self.address = join_line(host.port());
+                    ctx.app.receive_broadcasts(true);
+                }
+                self.round = Some(round);
+            }
+            Err(why) => self.failed = Some(why),
+        }
+        shared.audio.fight_music(ctx);
+    }
+
+    fn on_exit(&mut self, _shared: &mut Shared, ctx: &mut GameCtx) {
+        ctx.set_touch_pad(None);
+        ctx.app.set_cursor_visible(true);
+        match &mut self.round {
+            Some(Round::Hosting(host)) => {
+                host.shutdown();
+                ctx.app.receive_broadcasts(false);
+            }
+            Some(Round::Joined(joined)) => joined.leave(),
+            _ => {}
+        }
+    }
+
+    fn update(&mut self, shared: &mut Shared, ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        if let Some(why) = &self.failed {
+            return ScreenAction::ClearTo(Box::new(Results::new(self.setup, Report::trouble("No match", why.clone()))));
+        }
+        if self.view.is_none() {
+            return ScreenAction::ClearTo(Box::new(Title::new()));
+        }
+        if self.leave {
+            self.leave = false;
+            let mut lines: Vec<String> = Vec::new();
+            if !self.address.is_empty() {
+                lines.push(self.address.clone());
+            }
+            return ScreenAction::Push(Box::new(Pause::new(self.setup, lines)));
+        }
+        self.controls.input.update(&self.controls.map, &ctx.input, ctx.pad_snapshots.as_slice());
+        // behind a menu a match on the network goes on, and its player stands still
+        let intent = if shared.autopilot {
+            None
+        } else if shared.covered > 0 {
+            Some(Intent::idle())
+        } else {
+            Some(self.player_intent(ctx.touch_pad.as_ref()))
+        };
+        let Some(round) = &mut self.round else { return ScreenAction::None };
+        round.step(intent);
+        self.buying = None;
+        if let Round::Joined(joined) = &*round {
+            if let Some(why) = joined.lost() {
+                if self.over_for < PAUSE {
+                    return ScreenAction::ClearTo(Box::new(Results::new(self.setup, Report::trouble("Connection lost", String::from(why)))));
+                }
+            }
+        }
+        let player = round.player();
+        let fallen = round.falls();
+        let me = round.me();
+        let sim = round.sim();
+        if let Some(view) = &mut self.view {
+            view.observe(sim, player, DT);
+        }
+        self.hud.observe(sim, player, fallen.as_slice(), me);
+        shared.audio.hear(ctx, sim, player);
+        for event in sim.events.iter() {
+            if let Event::Hit { victim, .. } = *event {
+                if victim == player {
+                    for pad in ctx.pad_snapshots.iter() {
+                        let _ = ctx.pads.rumble(pad.id, 0.5, 0.7, 150);
+                    }
+                }
+            }
+        }
+        if let Some(outcome) = sim.outcome() {
+            self.over_for += 1;
+            if self.over_for == PAUSE {
+                if let Some(screen) = self.results(shared, ctx, outcome) {
+                    return ScreenAction::Push(screen);
+                }
+            }
+        }
+        ScreenAction::None
+    }
+
+    fn draw(&mut self, shared: &mut Shared, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        let covered = shared.covered > 0;
+        if !covered {
+            shared.shown = String::from("match");
+        }
+        let touching = self.touching(shared, ctx) && !covered;
+        if touching && ctx.touch_pad.is_none() {
+            let (x, y, width, height) = ctx.app.safe_area();
+            let area = Rect::new(x as f32, y as f32, width as f32, height as f32);
+            ctx.set_touch_pad(Some(touch_controls(area, (frame.height() as f32 / 720.0).max(0.5))));
+        } else if !touching && ctx.touch_pad.is_some() {
+            ctx.set_touch_pad(None);
+        }
+        let Some(view) = &mut self.view else { return };
+        let Some(round) = &mut self.round else { return };
+        if let Round::Joined(joined) = round {
+            joined.before_draw();
+        }
+        let player = round.player();
+        let slots = round.slots();
+        let standing = round.ranks();
+        let me = round.me();
+        let sim = round.sim();
+        // a client has nothing to show of itself until the server has let it in
+        let playing = sim.place(player).is_some();
+        let gpu = ctx.app.gpu();
+        let viewport = Viewport::new(frame.width(), frame.height());
+        let ray = view.camera().ray_through(ctx.input.mouse(), viewport);
+        if ray.direction.y < -0.001 {
+            let at = ray.origin + ray.direction * ((AIM_HEIGHT - ray.origin.y) / ray.direction.y);
+            self.pointer = Vec2::new(at.x, at.z);
+        }
+        view.set_detail(shared.detail(ctx));
+        view.draw(gpu, frame.encoder(), frame.view(), frame.width(), frame.height(), sim, player, time.elapsed as f32);
+        shared.chrome.paint();
+        for error in view.errors().iter() {
+            eprintln("outpost: {}", error);
+            shared.errors += 1;
+        }
+
+        // a menu over the match has the interface to itself
+        if covered {
+            self.aim(ctx, false);
+            if let Some(Round::Joined(joined)) = &mut self.round {
+                joined.after_draw();
+            }
+            return;
+        }
+
+        // keys and buttons are read here, once a frame, so that none is lost between ticks
+        for i in 0..SHOP.len() {
+            if ctx.input.key_pressed(input::KEY_ONE + i as i32) {
+                self.buying = Some(SHOP[i]);
+            }
+        }
+        let mut toggle = ctx.input.key_pressed(input::KEY_B);
+        let mut board = ctx.input.key_down(input::KEY_TAB);
+        self.leave = self.leave || ctx.input.key_pressed(input::KEY_ESCAPE) || ctx.input.key_pressed(input::KEY_BACK);
+        for pad in ctx.pad_snapshots.iter() {
+            toggle = toggle || pad.pressed[input::PAD_BUTTON_RIGHT_FACE_UP as usize];
+            board = board || pad.down[input::PAD_BUTTON_MIDDLE_LEFT as usize];
+            self.leave = self.leave || pad.pressed[input::PAD_BUTTON_MIDDLE_RIGHT as usize];
+        }
+        if toggle {
+            self.hud.toggle_buy();
+        }
+        // the sticks walk, so only the pad's buttons move through the shop
+        let nav = Nav { stick: Vec2::ZERO, back: false, ..Nav::pads(ctx.pad_snapshots.as_slice()) };
+        self.hud.touch = touching;
+        self.hud.board = board;
+        shared.begin_ui(ctx, frame, time.real_dt);
+        let screen = shared.safe(ctx);
+        let unit = 1.0 / shared.chrome.ui.scale();
+        let mouse = match shared.chrome.device {
+            // a mouse that has not moved yet is nowhere to aim from
+            Device::Keys if !touching && !shared.autopilot && ctx.input.mouse() != Vec2::ZERO => Some(ctx.input.mouse() * unit),
+            _ => None,
+        };
+        let sight = Sight { camera: view.camera(), viewport, safe: screen, pointer: mouse, slots, ranks: standing, me };
+        if !playing {
+            let middle = Vec2::new(screen.x + screen.width * 0.5, screen.y + screen.height * 0.45);
+            let turn = shared.chrome.time() * 4.0;
+            shared.chrome.arc(middle, 30.0, turn, turn + 4.0, 5.0, AMBER);
+            shared.chrome.shout("Joining the match", Vec2::new(middle.x, middle.y + 48.0), 30.0, TEXT, 3.0);
+        } else if let Some(item) = self.hud.draw(&mut shared.chrome, sim, player, &sight, &nav, time.real_dt) {
+            self.buying = Some(item);
+        }
+        // the host reads it out at the start, and finds it again in the pause menu
+        if !self.address.is_empty() && sim.tick < 600 {
+            shared.chrome.label(self.address.as_str(), Vec2::new(screen.x + screen.width * 0.5, screen.y + 76.0), 20.0, MUTED, Align::Center);
+        }
+        if let Some(pad) = &ctx.touch_pad {
+            draw_touch_controls(&mut shared.chrome, pad);
+        }
+        let aiming = mouse.is_some() && playing && !self.hud.is_buying() && !sim.is_over() && sim.is_alive(player);
+        if let Some(Round::Joined(joined)) = &mut self.round {
+            joined.after_draw();
+        }
+        self.aim(ctx, aiming);
+    }
+}

@@ -206,6 +206,23 @@ Name benchmarks to run only those (`ebe run --release -- mesh push`); `--repeat 
 them N times, long enough for a profiler such as `sample` to watch. The results are in
 [docs/benchmarks.md](../docs/benchmarks.md#running-speed).
 
+## Debug allocator
+
+A development build allocates through the debug allocator, which
+[finds memory errors](../docs/language/debugging-memory.md). [`alloc/`](alloc/) holds three
+programs that do little but allocate. They format strings, make one box per loop round, and
+keep 300,000 strings.
+
+```bash
+cargo run --release -p ebe-bench -- --alloc
+```
+
+The command builds them with `target/release/ebe` as development builds, and runs each with
+`EBE_ALLOC` set to `system`, `debug` and `guard-sample`. The three take turns for each of the
+runs (`--runs`). It prints the median times, and two ratios that show a regression: `debug`
+against `system`, and `guard-sample` against `debug`. With `--name` or `--out` it also writes
+the table to a file.
+
 ## ECS runtime workloads
 
 The [ECS benchmark](ecs/README.md) measures queries, groups and slices, change filters,

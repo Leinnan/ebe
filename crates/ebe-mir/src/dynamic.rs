@@ -4,7 +4,9 @@
 //! and, where a view has its length, the address of the table for the value's type. The
 //! table is an array of addresses: the code that drops a value of the type (null when
 //! nothing has to be done), the code that prints one, then one entry per method that can be
-//! called on the `dyn` value, those of the supertraits first.
+//! called on the `dyn` value, those of the supertraits first. The addresses of the tables
+//! that the type has for the `dyn` types of the supertraits come last: a conversion to one of
+//! them takes its table from there.
 
 use ebe_sema::scope::{Env, LangTrait};
 use ebe_sema::traits::{self, Method};
@@ -33,6 +35,24 @@ pub fn slot(env: &Env, d: &DynTy, decl: DefId, targs: &[Ty]) -> Option<usize> {
         .map(|i| i + FIXED_SLOTS)
 }
 
+/// The entry of the table of a `source` value that holds the table for `target`. `None`
+/// when the two are one trait, and the table stays.
+pub fn supertrait_slot(env: &Env, source: &DynTy, target: &DynTy) -> Result<Option<usize>, String> {
+    if source.trait_ref == target.trait_ref {
+        return Ok(None);
+    }
+    let found =
+        traits::upcast_targets(env, source).iter().position(|t| t.trait_ref == target.trait_ref);
+    match found {
+        Some(i) => Ok(Some(FIXED_SLOTS + traits::object_methods(env, source).len() + i)),
+        None => Err(format!(
+            "`{}` is not a supertrait of `{}`",
+            env.display(&Ty::Dyn(Box::new(target.clone())), &[]),
+            env.display(&Ty::Dyn(Box::new(source.clone())), &[])
+        )),
+    }
+}
+
 /// The type a method of a `dyn` value is called through: the address of the value, then
 /// the method's own parameters.
 pub fn method_ty(env: &Env, decl: DefId, targs: &[Ty]) -> Option<Ty> {
@@ -57,10 +77,13 @@ pub fn callee(
     let entries_ty = Ty::ptr(byte_ptr.clone());
     let data = emit(byte_ptr.clone(), Rvalue::DataPtr(receiver.clone()));
     let table = emit(Ty::USIZE, Rvalue::Len(place.clone()));
-    let entries = emit(entries_ty.clone(), Rvalue::Cast(copy(table), Ty::USIZE, entries_ty.clone()));
+    let entries =
+        emit(entries_ty.clone(), Rvalue::Cast(copy(table), Ty::USIZE, entries_ty.clone()));
     let offset = Operand::Const(Const::Int(slot as i128, Ty::USIZE));
-    let entry = emit(entries_ty, Rvalue::PtrOffset { ptr: copy(entries), offset, elem: byte_ptr.clone() });
-    let code = emit(byte_ptr.clone(), Rvalue::Use(Operand::Copy(Place::local(entry).with(Proj::Deref))));
+    let entry =
+        emit(entries_ty, Rvalue::PtrOffset { ptr: copy(entries), offset, elem: byte_ptr.clone() });
+    let code =
+        emit(byte_ptr.clone(), Rvalue::Use(Operand::Copy(Place::local(entry).with(Proj::Deref))));
     let function = emit(fn_ty.clone(), Rvalue::Cast(copy(code), byte_ptr, fn_ty));
     Some((copy(function), copy(data)))
 }
@@ -87,7 +110,9 @@ pub fn called_method(body: &Body, block: &Block, function: &Operand, env: &Env) 
     let Rvalue::Cast(code, ..) = value_of(place.local)? else { return None };
     let Rvalue::Use(Operand::Copy(entry)) = value_of(local_of(code)?)? else { return None };
     let [Proj::Deref] = entry.proj[..] else { return None };
-    let Rvalue::PtrOffset { ptr, offset: Operand::Const(Const::Int(slot, _)), .. } = value_of(entry.local)? else {
+    let Rvalue::PtrOffset { ptr, offset: Operand::Const(Const::Int(slot, _)), .. } =
+        value_of(entry.local)?
+    else {
         return None;
     };
     let Rvalue::Cast(table, ..) = value_of(local_of(ptr)?)? else { return None };
@@ -119,7 +144,9 @@ pub fn vtable(concrete: &Ty, dyn_ty: &Ty, env: &Env) -> Result<Static, String> {
         let mut targs = vec![concrete.clone()];
         targs.extend(tr.args.iter().cloned());
         let entry = match traits::select_method(env, &[], None, sig, &targs) {
-            Method::Found(method, method_targs) => ConstValue::FnAddr(Instance::Fn(method, method_targs)),
+            Method::Found(method, method_targs) => {
+                ConstValue::FnAddr(Instance::Fn(method, method_targs))
+            }
             Method::Derived(lang) => match lang {
                 LangTrait::Eq => glue(Glue::Eq),
                 LangTrait::Ord => glue(Glue::Cmp),
@@ -138,6 +165,10 @@ pub fn vtable(concrete: &Ty, dyn_ty: &Ty, env: &Env) -> Result<Static, String> {
         };
         entries.push(entry);
     }
+    let supertraits = traits::upcast_targets(env, d).into_iter();
+    entries.extend(
+        supertraits.map(|sup| ConstValue::Vtable(concrete.clone(), Ty::Dyn(Box::new(sup)))),
+    );
     Ok(Static {
         symbol: Instance::Vtable(concrete.clone(), dyn_ty.clone()).symbol(env),
         ty: Ty::Array(Box::new(Ty::ptr(Ty::U8)), entries.len() as u64),

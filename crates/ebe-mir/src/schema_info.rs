@@ -28,7 +28,8 @@ pub struct SchemaLang {
 impl SchemaLang {
     pub fn find(env: &Env) -> Result<SchemaLang, String> {
         let ty = |name: &str| {
-            env.schema_type(name).ok_or_else(|| format!("the core library is missing `schema::{name}`"))
+            env.schema_type(name)
+                .ok_or_else(|| format!("the core library is missing `schema::{name}`"))
         };
         Ok(SchemaLang {
             schema_info: ty("SchemaInfo")?,
@@ -175,71 +176,83 @@ impl Cx<'_> {
 pub fn schema_info(ty: &Ty, env: &Env, lang: &SchemaLang) -> Result<Static, String> {
     let cx = Cx { env, lang };
     let default_c = ConstraintIr::default();
-    let (is_schema, is_newtype, strict, tagging, tag_name, content_name, constraints, fields, variants) =
-        if let Ty::Adt(id, targs) = ty
-            && let Some(adt) = env.adt(*id)
-            && env.core_type("String") != Some(*id)
-            && env.core_type("Option") != Some(*id)
-            && env.core_type("Vec") != Some(*id)
-            && env.core_type("Map") != Some(*id)
-            && env.core_type("Set") != Some(*id)
-            && env.core_type("SortedSet") != Some(*id)
-            && env.core_type("SortedMap") != Some(*id)
-            && env.core_type("Deque") != Some(*id)
-            && env.core_type("Heap") != Some(*id)
-            && env.core_type("Box") != Some(*id)
-        {
-            let meta = adt.schema.clone().unwrap_or_default();
-            let (tag_kind, tag_str, content_str) = match &meta.tagging {
-                SchemaTagging::External => ("External", "", ""),
-                SchemaTagging::Internal { tag } => ("Internal", tag.as_str(), ""),
-                SchemaTagging::Adjacent { tag, content } => ("Adjacent", tag.as_str(), content.as_str()),
-                SchemaTagging::Untagged => ("Untagged", "", ""),
-            };
-            let (fs, vs) = match &adt.kind {
-                AdtKind::Struct(fields) => (cx.fields(fields, targs)?, ConstValue::Slice(Vec::new())),
-                AdtKind::Enum(variants) => {
-                    let mut vout = Vec::new();
-                    for v in variants {
-                        let wire = if v.wire_name.is_empty() { v.name.as_str() } else { v.wire_name.as_str() };
-                        vout.push(cx.record(
-                            lang.variant_schema,
-                            vec![
-                                ("name", text(&v.name)),
-                                ("wire_name", text(wire)),
-                                ("fields", cx.fields(&v.fields, targs)?),
-                                ("deprecated", ConstValue::Bool(v.deprecated.is_some())),
-                                ("deprecated_note", text(v.deprecated.as_deref().unwrap_or(""))),
-                            ],
-                        )?);
-                    }
-                    (ConstValue::Slice(Vec::new()), ConstValue::Slice(vout))
-                }
-            };
-            (
-                meta.is_schema,
-                meta.is_newtype,
-                meta.strict,
-                cx.unit_variant(lang.tagging_kind, tag_kind)?,
-                tag_str.to_string(),
-                content_str.to_string(),
-                cx.constraints(&meta.constraints)?,
-                fs,
-                vs,
-            )
-        } else {
-            (
-                false,
-                false,
-                false,
-                cx.unit_variant(lang.tagging_kind, "External")?,
-                String::new(),
-                String::new(),
-                cx.constraints(&default_c)?,
-                ConstValue::Slice(Vec::new()),
-                ConstValue::Slice(Vec::new()),
-            )
+    let (
+        is_schema,
+        is_newtype,
+        strict,
+        tagging,
+        tag_name,
+        content_name,
+        constraints,
+        fields,
+        variants,
+    ) = if let Ty::Adt(id, targs) = ty
+        && let Some(adt) = env.adt(*id)
+        && env.core_type("String") != Some(*id)
+        && env.core_type("Option") != Some(*id)
+        && env.core_type("Vec") != Some(*id)
+        && env.core_type("Map") != Some(*id)
+        && env.core_type("Set") != Some(*id)
+        && env.core_type("SortedSet") != Some(*id)
+        && env.core_type("SortedMap") != Some(*id)
+        && env.core_type("Deque") != Some(*id)
+        && env.core_type("Heap") != Some(*id)
+        && env.core_type("Box") != Some(*id)
+    {
+        let meta = adt.schema.clone().unwrap_or_default();
+        let (tag_kind, tag_str, content_str) = match &meta.tagging {
+            SchemaTagging::External => ("External", "", ""),
+            SchemaTagging::Internal { tag } => ("Internal", tag.as_str(), ""),
+            SchemaTagging::Adjacent { tag, content } => {
+                ("Adjacent", tag.as_str(), content.as_str())
+            }
+            SchemaTagging::Untagged => ("Untagged", "", ""),
         };
+        let (fs, vs) = match &adt.kind {
+            AdtKind::Struct(fields) => (cx.fields(fields, targs)?, ConstValue::Slice(Vec::new())),
+            AdtKind::Enum(variants) => {
+                let mut vout = Vec::new();
+                for v in variants {
+                    let wire =
+                        if v.wire_name.is_empty() { v.name.as_str() } else { v.wire_name.as_str() };
+                    vout.push(cx.record(
+                        lang.variant_schema,
+                        vec![
+                            ("name", text(&v.name)),
+                            ("wire_name", text(wire)),
+                            ("fields", cx.fields(&v.fields, targs)?),
+                            ("deprecated", ConstValue::Bool(v.deprecated.is_some())),
+                            ("deprecated_note", text(v.deprecated.as_deref().unwrap_or(""))),
+                        ],
+                    )?);
+                }
+                (ConstValue::Slice(Vec::new()), ConstValue::Slice(vout))
+            }
+        };
+        (
+            meta.is_schema,
+            meta.is_newtype,
+            meta.strict,
+            cx.unit_variant(lang.tagging_kind, tag_kind)?,
+            tag_str.to_string(),
+            content_str.to_string(),
+            cx.constraints(&meta.constraints)?,
+            fs,
+            vs,
+        )
+    } else {
+        (
+            false,
+            false,
+            false,
+            cx.unit_variant(lang.tagging_kind, "External")?,
+            String::new(),
+            String::new(),
+            cx.constraints(&default_c)?,
+            ConstValue::Slice(Vec::new()),
+            ConstValue::Slice(Vec::new()),
+        )
+    };
 
     let value = cx.record(
         lang.schema_info,

@@ -57,8 +57,14 @@ impl Scratch {
 
     fn project(&self, dependency: &str) -> Project {
         let root = self.base.join("app");
-        write(&root.join("ebe.toml"), &format!("[package]\nname = \"app\"\n\n[dependencies]\ngreet = {dependency}\n"));
-        write(&root.join("src/main.ebe"), "use greet;\n\nfn main() {\n    println(\"{}\", greet::hello());\n}\n");
+        write(
+            &root.join("ebe.toml"),
+            &format!("[package]\nname = \"app\"\n\n[dependencies]\ngreet = {dependency}\n"),
+        );
+        write(
+            &root.join("src/main.ebe"),
+            "use greet;\n\nfn main() {\n    println(\"{}\", greet::hello());\n}\n",
+        );
         Project { root, home: self.home() }
     }
 }
@@ -67,7 +73,11 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let app = self.base.join("app");
         if app.is_dir() {
-            let _ = Command::new(EBE).args(["daemon", "stop", "--all"]).current_dir(&app).env("EBE_HOME", self.home()).output();
+            let _ = Command::new(EBE)
+                .args(["daemon", "stop", "--all"])
+                .current_dir(&app)
+                .env("EBE_HOME", self.home())
+                .output();
         }
         let _ = std::fs::remove_dir_all(&self.base);
     }
@@ -88,7 +98,10 @@ impl Repo {
     fn commit(&self, words: &str) -> String {
         let at = if self.dir.is_empty() { self.work.clone() } else { self.work.join(&self.dir) };
         write(&at.join("ebe.toml"), "[package]\nname = \"greet\"\n");
-        write(&at.join("src/greet.ebe"), &format!("pub fn hello() -> str {{\n    \"{words}\"\n}}\n"));
+        write(
+            &at.join("src/greet.ebe"),
+            &format!("pub fn hello() -> str {{\n    \"{words}\"\n}}\n"),
+        );
         git(&self.work, &["add", "-A"]);
         git(&self.work, &["commit", "--quiet", "-m", words]);
         git(&self.work, &["rev-parse", "HEAD"])
@@ -137,7 +150,11 @@ fn a_git_dependency_is_fetched_pinned_and_used() {
     // a new commit on the branch changes nothing while the lock file pins the old one
     repo.commit("hello from v2");
     let out = project.ebe(&["run"]);
-    assert!(text(&out).contains("hello from v1") && !text(&out).contains("Fetched"), "{}", text(&out));
+    assert!(
+        text(&out).contains("hello from v1") && !text(&out).contains("Fetched"),
+        "{}",
+        text(&out)
+    );
     let out = project.ebe(&["fetch"]);
     assert!(text(&out).contains("Every git dependency is fetched"), "{}", text(&out));
 
@@ -174,16 +191,29 @@ fn a_changed_checkout_is_restored_by_locked_and_fetch() {
     edit();
     let out = project.ebe(&["--locked", "run"]);
     assert!(out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("Restored greet ") && text(&out).contains("its files differed from ebe.lock"), "{}", text(&out));
+    assert!(
+        text(&out).contains("Restored greet ")
+            && text(&out).contains("its files differed from ebe.lock"),
+        "{}",
+        text(&out)
+    );
     assert!(text(&out).contains("hello from v1"), "{}", text(&out));
     // and so does `ebe fetch`
     edit();
     let out = project.ebe(&["fetch"]);
     assert!(text(&out).contains("Restored greet "), "{}", text(&out));
     let out = project.ebe(&["run"]);
-    assert!(text(&out).contains("hello from v1") && !text(&out).contains("Restored"), "{}", text(&out));
+    assert!(
+        text(&out).contains("hello from v1") && !text(&out).contains("Restored"),
+        "{}",
+        text(&out)
+    );
     let out = project.ebe(&["fetch"]);
-    assert!(!text(&out).contains("Restored") && text(&out).contains("Every git dependency is fetched"), "{}", text(&out));
+    assert!(
+        !text(&out).contains("Restored") && text(&out).contains("Every git dependency is fetched"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -192,16 +222,26 @@ fn tags_revisions_and_directories_inside_a_repository() {
     let repo = scratch.repo("mono", "packages/greet", "tagged");
     let tagged = git(&repo.work, &["rev-parse", "HEAD"]);
     let later = repo.commit("later");
-    let project = scratch.project(&format!("{{ git = \"{}\", tag = \"v1\", dir = \"packages/greet\" }}", repo.url()));
+    let project = scratch.project(&format!(
+        "{{ git = \"{}\", tag = \"v1\", dir = \"packages/greet\" }}",
+        repo.url()
+    ));
     let out = project.ebe(&["run"]);
     assert!(text(&out).contains("tagged"), "{}", text(&out));
     assert!(project.lock().contains(&tagged));
 
     // the same package at a commit named by its hash
-    let project = scratch.project(&format!("{{ git = \"{}\", rev = \"{}\", dir = \"packages/greet\" }}", repo.url(), &later[..10]));
+    let project = scratch.project(&format!(
+        "{{ git = \"{}\", rev = \"{}\", dir = \"packages/greet\" }}",
+        repo.url(),
+        &later[..10]
+    ));
     let out = project.ebe(&["run"]);
     assert!(text(&out).contains("later"), "{}", text(&out));
-    assert!(project.lock().contains(&later) && project.lock().contains(&format!("rev {}", &later[..10])));
+    assert!(
+        project.lock().contains(&later)
+            && project.lock().contains(&format!("rev {}", &later[..10]))
+    );
 }
 
 #[test]
@@ -233,13 +273,20 @@ fn a_git_dev_dependency_is_fetched_and_pinned_too() {
     let root = scratch.base.join("app");
     write(
         &root.join("ebe.toml"),
-        &format!("[package]\nname = \"app\"\n\n[dev-dependencies]\ngreet = {{ git = \"{}\", tag = \"v1\" }}\n", repo.url()),
+        &format!(
+            "[package]\nname = \"app\"\n\n[dev-dependencies]\ngreet = {{ git = \"{}\", tag = \"v1\" }}\n",
+            repo.url()
+        ),
     );
     write(&root.join("src/main.ebe"), "fn main() {\n    println(\"app\");\n}\n");
     let project = Project { root, home: scratch.home() };
     let out = project.ebe(&["fetch"]);
     assert!(out.status.success() && text(&out).contains("Fetched greet"), "{}", text(&out));
-    assert!(project.lock().contains(&git(&repo.work, &["rev-parse", "HEAD"])), "{}", project.lock());
+    assert!(
+        project.lock().contains(&git(&repo.work, &["rev-parse", "HEAD"])),
+        "{}",
+        project.lock()
+    );
     // found where the lock file says, with nothing to complain about
     let out = project.ebe(&["check"]);
     assert!(out.status.success(), "{}", text(&out));

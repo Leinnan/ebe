@@ -290,7 +290,7 @@ method (LANG-103) and bounds on impls of the language traits (LANG-106).
 ## Findings
 
 ### LANG-001: The move checker accepts the same variable moved twice in one statement (double drop / double free in safe code)
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: critical
 - Kind: bug
 - Feature: Moves and the move checker
@@ -411,7 +411,7 @@ aggregates. Add the forms above to `crates/ebe-engine/tests/errors.rs`.
 **Related**: none
 
 ### LANG-002: An aggregate constant whose array type uses a constant length is rejected with a wrong message
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. The reproduction passes. A length of `A.len()` or `N = M` still gives two errors instead of one.
 - Severity: medium
 - Kind: bug
 - Feature: Aggregate consts
@@ -476,7 +476,7 @@ cycle handling scalar constants already have.
 **Related**: none
 
 ### LANG-003: Panic backtraces name the wrong functions on the LLVM back end
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Both back ends were run, in development and release builds.
 - Severity: medium
 - Kind: bug
 - Feature: Panic messages and backtraces
@@ -557,7 +557,7 @@ are not listed") instead of unrelated names.
 **Related**: LANG-005
 
 ### LANG-004: One unsupported construct produces a cascade of unrelated syntax errors, and never says what is unsupported
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. The four reproductions pass. `-> impl Trait`, lifetimes, `&dyn Fn(..)` and `mod util;` still give a cascade (finding M1 of the polish plan).
 - Severity: medium
 - Kind: usability
 - Feature: Diagnostics: parser recovery
@@ -651,7 +651,7 @@ node that failed to parse.
 **Related**: none
 
 ### LANG-005: A stack overflow ends a development build with a bare SIGSEGV and loses the output printed before it
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. A spawned thread was run too.
 - Severity: medium
 - Kind: usability
 - Feature: Panic messages and backtraces
@@ -701,7 +701,7 @@ linked structures.
 **Related**: LANG-003
 
 ### LANG-006: Gaps in mutability and duplicate-name checks
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: `let`, `mut`, mutability checking
@@ -752,7 +752,7 @@ names when collecting the bindings of a parameter list or a pattern.
 **Related**: none
 
 ### LANG-007: Integer range patterns that cover the whole type are reported as non-exhaustive
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: missing capability
 - Feature: Exhaustiveness checking
@@ -794,7 +794,7 @@ the message when there is a real gap.
 **Related**: none
 
 ### LANG-008: A float literal too large for its type is silently infinity
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: Primitive types, integer/float literals
@@ -827,7 +827,7 @@ decide about literals that underflow to zero (`1e-400` prints `0.0`); a warning 
 **Related**: none
 
 ### LANG-009: A named function is not accepted as a closure inside an array literal
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: Fn items / variants as closures
@@ -875,7 +875,7 @@ When an array literal is checked against an expected `[T; N]`, check each elemen
 **Related**: none
 
 ### LANG-011: `<=` and `>=` are true for an aggregate compared with itself when it holds NaN
-- Status: open
+- Status: fixed. Checked on 2026-12-23. The reproduction prints `false false false false` then `false false` on both back ends. Tests in `tests/lang/src/basics/unordered_test.ebe` pass.
 - Severity: low
 - Kind: bug
 - Feature: Derived `==`, ordering, hashing
@@ -925,7 +925,7 @@ unspecified.
 
 ### LANG-012: The first program in `README.md` ("A quick taste") does not compile
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: docs mismatch
 - Feature: Documentation examples (README)
@@ -996,7 +996,7 @@ compiles.
 
 ### LANG-013: The error-handling example in `docs/language/errors.md` calls `io::read_file`, which does not exist
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `crates/ebe-engine/tests/docs.rs` passes. No page names `io::read_file`.
 - Severity: low
 - Kind: docs mismatch
 - Feature: Documentation examples (language reference)
@@ -1035,7 +1035,7 @@ documentation test compiles it.
 **Related**: LANG-012
 
 ### LANG-101: A type that holds itself with a larger type argument hangs the compiler and exhausts memory
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: critical
 - Kind: bug
 - Feature: Generic functions, structs, enums, impls; inference; monomorphisation
@@ -1097,7 +1097,7 @@ span of the field. Independently, give the daemon a memory or work ceiling per r
 **Related**: LANG-102
 
 ### LANG-102: Errors found at instantiation have no location, stop at the first one, and `ebe check` does not find them
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: high
 - Kind: usability
 - Feature: Errors found at instantiation
@@ -1166,7 +1166,7 @@ real bound would move these to definition sites.
 **Related**: LANG-104, LANG-106, LANG-101
 
 ### LANG-103: Type arguments on an enum variant are silently ignored: `Some::<i64>(5)` is an `Option<i32>`
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: high
 - Kind: bug
 - Feature: Turbofish
@@ -1223,7 +1223,7 @@ Reject generic arguments on built-in methods that take none.
 **Related**: none
 
 ### LANG-104: A trait method named through the trait (`Shape::sides`) used as a value passes the checker and fails the build without a location
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Both back ends were run.
 - Severity: medium
 - Kind: bug
 - Feature: `Trait::method` as a value
@@ -1279,7 +1279,7 @@ report "cannot tell which type's `sides` is meant" at the path.
 **Related**: LANG-102
 
 ### LANG-105: A value becomes a `dyn` only at the outermost expression: not inside `Some(..)`/`Ok(..)`, arrays, tuples, or an `if`/`match` that is a function's result
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Both back ends were run.
 - Severity: medium
 - Kind: usability
 - Feature: Trait objects
@@ -1390,7 +1390,7 @@ leaf; default pending integer variables before deciding that two branch types di
 **Related**: none
 
 ### LANG-106: An impl of `Eq`/`Fmt`/`Clone` with a bound is accepted, the bound is not enforced, and the build can end in "internal error"
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: bug
 - Feature: Language traits and user overrides
@@ -1449,7 +1449,7 @@ the impl.
 **Related**: LANG-102
 
 ### LANG-107: Reflection stops at `Vec`/`Map`/`Option`: `Box` cannot be described, and `Set`, `Deque`, `Heap` are described as their private fields
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: missing capability
 - Feature: Reflection: `#[reflect]`, `type_info`
@@ -1531,7 +1531,7 @@ explicit refusal instead of the generic struct path.
 **Related**: findings of the serializer reviewer on `core::json`
 
 ### LANG-108: `#[cfg]` works on fields and variants but not on the match arms, struct-literal fields or statements that have to name them
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. The reproduction passes. A `#[cfg]` on a call argument, a parameter or a tuple element still gives a cascade that does not name it.
 - Severity: medium
 - Kind: missing capability
 - Feature: `#[cfg]` on items, fields, variants; `[features]`
@@ -1620,7 +1620,7 @@ Parse attributes in `struct_expr_fields`, `match_expr` arms and `stmt`
 **Related**: none
 
 ### LANG-109: `core::sync::Arc<i32>` is a type inside a function body but "cannot find type" in a field, a static or a signature
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: Qualified paths to `core` subpackages in signatures
@@ -1668,7 +1668,7 @@ Resolve item-signature paths through the same package-path lookup the body check
 **Related**: the packages part of the language review (part A)
 
 ### LANG-110: The bound solver gives up after 32 nested impls and reports that a type "does not implement" a trait it implements
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: Trait type parameters and associated types; Iterators
@@ -1718,7 +1718,7 @@ error; raise the limit (the solver is memoisable per `(trait, type)`).
 **Related**: LANG-101
 
 ### LANG-111: Two `#[export]`s of one name end in an internal code-generation error (and a dump of LLVM IR)
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Both back ends were run.
 - Severity: low
 - Kind: usability
 - Feature: `#[export]`
@@ -1763,7 +1763,7 @@ duplicates there.
 **Related**: none
 
 ### LANG-112: A type parameter fixed only by `I: Iterator<Item = T>` on the impl is not inferred, and the error blames the wrong thing
-- Status: open
+- Status: fixed. Checked on 2026-12-23. The reproduction prints `[(0, 1), (1, 1), (1, 2), (2, 3), (3, 5)]`. A type that stays unknown is reported as not inferred, never shown as `()`. `<Type as Trait>::Name` is one error. Tests in `tests/lang/src/generics/bound_inference_test.ebe` and `crates/ebe-engine/tests/bound_inference.rs` pass.
 - Severity: low
 - Kind: usability
 - Feature: Trait type parameters and associated types
@@ -1823,7 +1823,7 @@ When selecting an impl for a receiver with unresolved type variables, unify the 
 **Related**: LANG-103
 
 ### LANG-113: An inherent impl cannot be for one instantiation (`impl Matrix<f64>`), and the limits list does not say so
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The limits list in `formatting-and-limits.md` names the rule, and the error says what to do.
 - Severity: low
 - Kind: missing capability
 - Feature: Inherent impls of generic types
@@ -1870,7 +1870,7 @@ impls already have.
 **Related**: none
 
 ### LANG-114: `reflect::Mut::set_f64` stores `inf` in an `f32` for a number that does not fit, where the docs say such numbers are refused
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: `core::reflect` values
@@ -1917,7 +1917,7 @@ In `set_f64`, for `size == 4`, refuse a finite value whose `as f32` is infinite.
 **Related**: none
 
 ### LANG-115: Docs and code disagree in two small places: floating-point variadic arguments, and `drop_it` in the channel example
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The page and the example agree with the compiler. Test `variadic_float_calls_promote_f32_to_f64` passes on arm64. x86-64 was not run.
 - Severity: low
 - Kind: docs mismatch
 - Feature: FFI variadics; Threads

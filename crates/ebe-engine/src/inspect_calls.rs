@@ -65,16 +65,25 @@ pub(crate) fn control_regions(root: &SyntaxNode, text: &str) -> Vec<Region> {
                 let Some(body) = e.body() else { continue };
                 let body = range(body.syntax());
                 regions.push(Region {
-                    kind: OutlineKind::Loop { loop_kind: LoopKind::For, header: snippet(text, start, body.0) },
+                    kind: OutlineKind::Loop {
+                        loop_kind: LoopKind::For,
+                        header: snippet(text, start, body.0),
+                    },
                     range: body,
                 });
             }
             SyntaxKind::WHILE_EXPR => {
                 let Some(e) = ast::WhileExpr::cast(node) else { continue };
-                let cond = e.let_cond().map(|c| range(c.syntax())).or_else(|| e.cond().map(|c| range(c.syntax())));
+                let cond = e
+                    .let_cond()
+                    .map(|c| range(c.syntax()))
+                    .or_else(|| e.cond().map(|c| range(c.syntax())));
                 let body = e.body().map_or((end, end), |b| range(b.syntax()));
                 regions.push(Region {
-                    kind: OutlineKind::Loop { loop_kind: LoopKind::While, header: snippet(text, start, body.0) },
+                    kind: OutlineKind::Loop {
+                        loop_kind: LoopKind::While,
+                        header: snippet(text, start, body.0),
+                    },
                     range: (cond.map_or(body.0, |c| c.0), end),
                 });
             }
@@ -83,7 +92,10 @@ pub(crate) fn control_regions(root: &SyntaxNode, text: &str) -> Vec<Region> {
                 let Some(body) = e.body() else { continue };
                 let body = range(body.syntax());
                 regions.push(Region {
-                    kind: OutlineKind::Loop { loop_kind: LoopKind::Loop, header: snippet(text, start, body.0) },
+                    kind: OutlineKind::Loop {
+                        loop_kind: LoopKind::Loop,
+                        header: snippet(text, start, body.0),
+                    },
                     range: body,
                 });
             }
@@ -91,15 +103,20 @@ pub(crate) fn control_regions(root: &SyntaxNode, text: &str) -> Vec<Region> {
                 let Some(e) = ast::IfExpr::cast(node) else { continue };
                 let Some(then) = e.then_branch() else { continue };
                 let then = range(then.syntax());
-                regions.push(Region { kind: OutlineKind::If { cond: snippet(text, start, then.0) }, range: then });
+                regions.push(Region {
+                    kind: OutlineKind::If { cond: snippet(text, start, then.0) },
+                    range: then,
+                });
                 match e.else_branch() {
                     Some(ElseBranch::Block(block)) => {
-                        regions.push(Region { kind: OutlineKind::Else, range: range(block.syntax()) });
+                        regions
+                            .push(Region { kind: OutlineKind::Else, range: range(block.syntax()) });
                     }
                     // `else if`: the inner `if` runs only when this one's condition is false,
                     // its condition included.
                     Some(ElseBranch::If(inner)) => {
-                        regions.push(Region { kind: OutlineKind::Else, range: range(inner.syntax()) });
+                        regions
+                            .push(Region { kind: OutlineKind::Else, range: range(inner.syntax()) });
                     }
                     None => {}
                 }
@@ -107,19 +124,26 @@ pub(crate) fn control_regions(root: &SyntaxNode, text: &str) -> Vec<Region> {
             SyntaxKind::MATCH_EXPR => {
                 let Some(e) = ast::MatchExpr::cast(node) else { continue };
                 let head_end = e.scrutinee().map_or(start, |s| range(s.syntax()).1);
-                regions.push(Region { kind: OutlineKind::Match { scrutinee: snippet(text, start, head_end) }, range: (start, end) });
+                regions.push(Region {
+                    kind: OutlineKind::Match { scrutinee: snippet(text, start, head_end) },
+                    range: (start, end),
+                });
             }
             SyntaxKind::MATCH_ARM => {
                 let Some(arm) = ast::MatchArm::cast(node) else { continue };
                 let head_end = arm.expr().map_or(end, |x| range(x.syntax()).0);
                 let pattern = snippet(text, start, head_end);
                 let pattern = pattern.trim_end_matches("=>").trim_end().to_string();
-                regions.push(Region { kind: OutlineKind::MatchArm { pattern }, range: (start, end) });
+                regions
+                    .push(Region { kind: OutlineKind::MatchArm { pattern }, range: (start, end) });
             }
             SyntaxKind::CLOSURE_EXPR => {
                 let Some(e) = ast::ClosureExpr::cast(node) else { continue };
                 let head_end = e.body().map_or(end, |b| range(b.syntax()).0);
-                regions.push(Region { kind: OutlineKind::Closure { params: snippet(text, start, head_end) }, range: (start, end) });
+                regions.push(Region {
+                    kind: OutlineKind::Closure { params: snippet(text, start, head_end) },
+                    range: (start, end),
+                });
             }
             _ => {}
         }
@@ -141,16 +165,28 @@ pub(crate) fn decision_points(root: &SyntaxNode) -> Vec<u32> {
     for node in root.descendants() {
         let start = range(&node).0;
         match node.kind() {
-            SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::FOR_EXPR | SyntaxKind::TRY_EXPR | SyntaxKind::MATCH_GUARD => {
+            SyntaxKind::IF_EXPR
+            | SyntaxKind::WHILE_EXPR
+            | SyntaxKind::FOR_EXPR
+            | SyntaxKind::TRY_EXPR
+            | SyntaxKind::MATCH_GUARD => {
                 out.push(start);
             }
             SyntaxKind::BIN_EXPR => {
-                if matches!(ast::BinExpr::cast(node).and_then(|e| e.op()), Some(ast::BinaryOp::And | ast::BinaryOp::Or)) {
+                if matches!(
+                    ast::BinExpr::cast(node).and_then(|e| e.op()),
+                    Some(ast::BinaryOp::And | ast::BinaryOp::Or)
+                ) {
                     out.push(start);
                 }
             }
             SyntaxKind::MATCH_ARM_LIST => {
-                out.extend(node.children().filter(|arm| arm.kind() == SyntaxKind::MATCH_ARM).skip(1).map(|arm| range(&arm).0));
+                out.extend(
+                    node.children()
+                        .filter(|arm| arm.kind() == SyntaxKind::MATCH_ARM)
+                        .skip(1)
+                        .map(|arm| range(&arm).0),
+                );
             }
             _ => {}
         }
@@ -176,7 +212,9 @@ pub(crate) fn site_context(regions: &[Region], offset: u32) -> (u8, bool) {
     for region in regions.iter().filter(|r| r.contains(offset)) {
         match region.kind {
             OutlineKind::Loop { .. } => loops = loops.saturating_add(1),
-            OutlineKind::If { .. } | OutlineKind::Else | OutlineKind::MatchArm { .. } => conditional = true,
+            OutlineKind::If { .. } | OutlineKind::Else | OutlineKind::MatchArm { .. } => {
+                conditional = true
+            }
             _ => {}
         }
     }
@@ -186,7 +224,11 @@ pub(crate) fn site_context(regions: &[Region], offset: u32) -> (u8, bool) {
 /// The call sites of `bodies` (a function and the closures written in it) nested in the
 /// `regions` of the function that contain them, in source order. Regions with no call
 /// inside are left out; an `else` holding only an `if` becomes that `if` as `else if …`.
-pub(crate) fn nest_calls(regions: &[Region], calls: Vec<OutlineNode>, line_of: impl Fn(u32) -> u32) -> Vec<OutlineNode> {
+pub(crate) fn nest_calls(
+    regions: &[Region],
+    calls: Vec<OutlineNode>,
+    line_of: impl Fn(u32) -> u32,
+) -> Vec<OutlineNode> {
     // Regions first (outer before inner at the same start), then calls by position.
     let mut items: Vec<(u32, u32, bool, usize)> = Vec::new();
     for (i, region) in regions.iter().enumerate() {
@@ -195,7 +237,12 @@ pub(crate) fn nest_calls(regions: &[Region], calls: Vec<OutlineNode>, line_of: i
     for (i, call) in calls.iter().enumerate() {
         items.push((call.span.0, call.span.0, false, i));
     }
-    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)).then_with(|| b.1.cmp(&a.1)).then_with(|| a.3.cmp(&b.3)));
+    items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
 
     struct Open {
         node: OutlineNode,
@@ -211,14 +258,22 @@ pub(crate) fn nest_calls(regions: &[Region], calls: Vec<OutlineNode>, line_of: i
     let mut stack: Vec<Open> = Vec::new();
     let mut calls: Vec<Option<OutlineNode>> = calls.into_iter().map(Some).collect();
     for (start, end, is_region, index) in items {
-        while stack.last().is_some_and(|open| !(start < open.end && (!is_region || end <= open.end))) {
+        while stack
+            .last()
+            .is_some_and(|open| !(start < open.end && (!is_region || end <= open.end)))
+        {
             let open = stack.pop().expect("an open region");
             attach(&mut stack, &mut root, open.node);
         }
         if is_region {
             let region = &regions[index];
             stack.push(Open {
-                node: OutlineNode { line: line_of(region.range.0), span: region.range, kind: region.kind.clone(), children: Vec::new() },
+                node: OutlineNode {
+                    line: line_of(region.range.0),
+                    span: region.range,
+                    kind: region.kind.clone(),
+                    children: Vec::new(),
+                },
                 end: region.range.1,
             });
         } else if let Some(call) = calls[index].take() {
@@ -247,7 +302,9 @@ fn prune(nodes: Vec<OutlineNode>) -> Vec<OutlineNode> {
             matches!(node.kind, OutlineKind::Call { .. })
                 || !node.children.is_empty()
                 || (matches!(node.kind, OutlineKind::If { .. })
-                    && nodes.get(i + 1).is_some_and(|next| next.kind == OutlineKind::Else && !next.children.is_empty()))
+                    && nodes.get(i + 1).is_some_and(|next| {
+                        next.kind == OutlineKind::Else && !next.children.is_empty()
+                    }))
         })
         .collect();
     nodes.into_iter().zip(keep).filter_map(|(node, keep)| keep.then_some(node)).collect()
@@ -279,7 +336,11 @@ pub(crate) fn body_calls(body: &Body, env: &Env) -> Vec<(CallTarget, (u32, u32))
         let Term::Call { callee, .. } = &block.term else { continue };
         let target = match callee {
             Callee::Fn(def, _) => {
-                let kind = if env.fn_sig(*def).is_some_and(|s| s.is_extern) { CallKind::ExternC } else { CallKind::Direct };
+                let kind = if env.fn_sig(*def).is_some_and(|s| s.is_extern) {
+                    CallKind::ExternC
+                } else {
+                    CallKind::Direct
+                };
                 CallTarget::Def(*def, kind)
             }
             Callee::TraitFn(def, _) => CallTarget::Def(*def, CallKind::TraitDispatch),
@@ -291,8 +352,13 @@ pub(crate) fn body_calls(body: &Body, env: &Env) -> Vec<(CallTarget, (u32, u32))
                     None => CallTarget::Indirect,
                 }
             }
-            Callee::Glue(g, ty) => CallTarget::Glue(format!("glue::{g:?}<{}>", env.display(ty, &body.generics))),
-            Callee::ConstAssert => continue,
+            Callee::Glue(g, ty) => {
+                CallTarget::Glue(format!("glue::{g:?}<{}>", env.display(ty, &body.generics)))
+            }
+            Callee::Order(_, ty) => {
+                CallTarget::Glue(format!("glue::Cmp<{}>", env.display(ty, &body.generics)))
+            }
+            Callee::ConstAssert(_) => continue,
         };
         out.push((target, block.term_span));
     }
@@ -304,9 +370,13 @@ pub(crate) fn body_calls(body: &Body, env: &Env) -> Vec<(CallTarget, (u32, u32))
 /// ([CallKind::FnValue]) and the statics it uses ([CallKind::StaticUse]).
 pub(crate) fn body_uses(body: &Body, env: &Env) -> Vec<(DefId, CallKind, (u32, u32))> {
     let mut out = Vec::new();
-    let operand = |operand: &Operand, span: (u32, u32), out: &mut Vec<(DefId, CallKind, (u32, u32))>| match operand {
+    let operand = |operand: &Operand,
+                   span: (u32, u32),
+                   out: &mut Vec<(DefId, CallKind, (u32, u32))>| match operand {
         // a static is read through its initializer, which is passed to the runtime by name
-        Operand::Const(Const::Fn(def, _)) if env.static_sig(*def).is_some() => out.push((*def, CallKind::StaticUse, span)),
+        Operand::Const(Const::Fn(def, _)) if env.static_sig(*def).is_some() => {
+            out.push((*def, CallKind::StaticUse, span))
+        }
         Operand::Const(Const::Fn(def, _)) => out.push((*def, CallKind::FnValue, span)),
         Operand::Const(Const::StaticBlock(def)) => out.push((*def, CallKind::StaticUse, span)),
         _ => {}
@@ -327,7 +397,9 @@ pub(crate) fn body_uses(body: &Body, env: &Env) -> Vec<(DefId, CallKind, (u32, u
             Term::Switch { value, .. } => operand(value, span, &mut out),
             Term::Call { callee, args, .. } => {
                 match callee {
-                    Callee::Ptr(function) | Callee::Value(function) => operand(function, span, &mut out),
+                    Callee::Ptr(function) | Callee::Value(function) => {
+                        operand(function, span, &mut out)
+                    }
                     Callee::Glue(Glue::Drop, ty) => dropped(ty, span, &mut out),
                     _ => {}
                 }
@@ -335,7 +407,9 @@ pub(crate) fn body_uses(body: &Body, env: &Env) -> Vec<(DefId, CallKind, (u32, u
                     operand(arg, span, &mut out);
                 }
             }
-            Term::Drop { place, .. } => dropped(&place_ty(&body.locals, place, env), span, &mut out),
+            Term::Drop { place, .. } => {
+                dropped(&place_ty(&body.locals, place, env), span, &mut out)
+            }
             Term::Goto(_) | Term::Return | Term::Unreachable => {}
         }
     }
@@ -345,7 +419,13 @@ pub(crate) fn body_uses(body: &Body, env: &Env) -> Vec<(DefId, CallKind, (u32, u
 /// The destructors that dropping a value of type `ty` runs or may run: its own, those of
 /// its fields, and those of its type arguments (a `Vec<Guard>` drops its `Guard`s, though
 /// no field of it is one).
-fn destructors(ty: &Ty, env: &Env, depth: usize, seen: &mut HashSet<Ty>, out: &mut BTreeSet<DefId>) {
+fn destructors(
+    ty: &Ty,
+    env: &Env,
+    depth: usize,
+    seen: &mut HashSet<Ty>,
+    out: &mut BTreeSet<DefId>,
+) {
     if depth > 32 || !seen.insert(ty.clone()) {
         return;
     }
@@ -379,12 +459,17 @@ impl Session<'_> {
     /// The calls of the function `symbol` in source order, nested in the loops, branches,
     /// `match` arms and closures they are written in. `scope` decides which targets count as
     /// in scope (have a node in the graph of that scope).
-    pub fn inspect_call_outline(&mut self, symbol: &str, scope: InspectScope) -> Result<CallOutline, String> {
+    pub fn inspect_call_outline(
+        &mut self,
+        symbol: &str,
+        scope: InspectScope,
+    ) -> Result<CallOutline, String> {
         let (def, stable_id, qualified, logical) = self.resolve_symbol(symbol)?;
         let packages = self.packages();
         let env = packages.env.clone();
         let symbol_ids = crate::inspect::build_symbol_ids(&env);
-        let (checked, _) = self.checked(&logical).ok_or_else(|| format!("cannot type-check `{logical}`"))?;
+        let (checked, _) =
+            self.checked(&logical).ok_or_else(|| format!("cannot type-check `{logical}`"))?;
         let body = checked
             .mir
             .iter()
@@ -415,9 +500,19 @@ impl Session<'_> {
                 let kind = match target {
                     CallTarget::Def(target_def, call_kind) => {
                         let Some((id, q)) = symbol_ids.get(&target_def) else { continue };
-                        let in_scope = self.logical_of(target_def.file).is_some_and(|file| scope.wants(&file));
-                        let call_kind = if passed && call_kind == CallKind::Direct { CallKind::FnValue } else { call_kind };
-                        OutlineKind::Call { target: id.clone(), target_qualified: q.clone(), call_kind, in_scope }
+                        let in_scope =
+                            self.logical_of(target_def.file).is_some_and(|file| scope.wants(&file));
+                        let call_kind = if passed && call_kind == CallKind::Direct {
+                            CallKind::FnValue
+                        } else {
+                            call_kind
+                        };
+                        OutlineKind::Call {
+                            target: id.clone(),
+                            target_qualified: q.clone(),
+                            call_kind,
+                            in_scope,
+                        }
                     }
                     CallTarget::Indirect => OutlineKind::Call {
                         target: "<indirect>".into(),
@@ -442,7 +537,12 @@ impl Session<'_> {
                 if call_kind == CallKind::ImplicitDrop && !in_scope {
                     continue;
                 }
-                let kind = OutlineKind::Call { target: id.clone(), target_qualified: q.clone(), call_kind, in_scope };
+                let kind = OutlineKind::Call {
+                    target: id.clone(),
+                    target_qualified: q.clone(),
+                    call_kind,
+                    in_scope,
+                };
                 calls.push(OutlineNode { line: line_of(span.0), span, kind, children: Vec::new() });
             }
         }

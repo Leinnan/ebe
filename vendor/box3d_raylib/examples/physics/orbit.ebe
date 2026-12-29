@@ -1,0 +1,74 @@
+//! A camera that orbits its target: Space locks the mouse to turn it, and the wheel zooms.
+
+use raylib;
+use raylib::{Camera3D, Vector3};
+
+/// Radians per pixel of mouse movement.
+const SENSITIVITY: f32 = 0.004;
+
+/// How quickly the camera catches up with its target.
+const SMOOTHING: f32 = 12.0;
+
+pub struct OrbitCamera {
+    /// The point the camera looks at. Set it to the position of what the camera follows.
+    pub target: Vector3,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    locked: bool,
+    focus: Vector3,
+}
+
+impl OrbitCamera {
+    /// A camera placed like one at `position` looking at `target`.
+    pub fn looking_from(position: Vector3, target: Vector3) -> OrbitCamera {
+        let d = position - target;
+        let distance = d.length();
+        OrbitCamera {
+            target,
+            min_distance: distance * 0.5,
+            max_distance: distance * 2.0,
+            yaw: d.x.atan2(d.z),
+            pitch: (d.y / distance).asin(),
+            distance,
+            locked: false,
+            focus: target,
+        }
+    }
+
+    /// Returns whether the cursor is locked, turning the camera with the mouse.
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Reads this frame's input and follows the target.
+    pub fn update(&mut self, dt: f32) {
+        if raylib::is_key_pressed(raylib::KEY_SPACE) {
+            self.locked = !self.locked;
+            if self.locked {
+                raylib::disable_cursor();
+            } else {
+                raylib::enable_cursor();
+            }
+        }
+        if self.locked {
+            let d = raylib::mouse_delta();
+            self.yaw -= d.x * SENSITIVITY;
+            self.pitch = (self.pitch + d.y * SENSITIVITY).clamp(0.1, 1.45);
+        }
+        let wheel = raylib::mouse_wheel_move();
+        if wheel != 0.0 {
+            self.distance = (self.distance - wheel * 0.5).clamp(self.min_distance, self.max_distance);
+        }
+        self.focus = self.focus.lerp(self.target, (SMOOTHING * dt).min(1.0));
+    }
+
+    /// The raylib camera for drawing this frame.
+    pub fn camera(&self) -> Camera3D {
+        let horizontal = self.distance * self.pitch.cos();
+        let offset = Vector3::new(horizontal * self.yaw.sin(), self.distance * self.pitch.sin(), horizontal * self.yaw.cos());
+        Camera3D::perspective(self.focus + offset, self.focus, 45.0)
+    }
+}

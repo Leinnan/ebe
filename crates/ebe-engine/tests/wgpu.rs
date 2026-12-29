@@ -7,8 +7,8 @@
 //! `EBE_CARGO_TARGET_DIR=target/iroh-cargo cargo test -p ebe-engine --test wgpu -- --ignored`.
 //! The browser's side is tested in `crates/ebe/tests/web.rs`.
 
-mod common;
 mod c_bindings;
+mod common;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -40,7 +40,10 @@ fn config() -> Config<'static> {
         screaming: true,
         also: "wgpu_web",
         typed_enums: true,
-        portable_enums: &[("WGPUPolygonMode", "Rasterization mode. WebGPU uses fill; line and point modes are native extensions.")],
+        portable_enums: &[(
+            "WGPUPolygonMode",
+            "Rasterization mode. WebGPU uses fill; line and point modes are native extensions.",
+        )],
         init: true,
         ..Default::default()
     }
@@ -48,7 +51,10 @@ fn config() -> Config<'static> {
 
 /// The two descriptions as one, and the names of what they declare differently.
 fn merged() -> (String, Vec<String>) {
-    c_bindings::merge(&read("vendor/wgpu/native/api/wgpu_api.json"), &read("vendor/wgpu/native/api/wgpu_web_api.json"))
+    c_bindings::merge(
+        &read("vendor/wgpu/native/api/wgpu_api.json"),
+        &read("vendor/wgpu/native/api/wgpu_web_api.json"),
+    )
 }
 
 fn bindings() -> c_bindings::Bindings {
@@ -62,14 +68,20 @@ fn bindings() -> c_bindings::Bindings {
 #[test]
 fn the_bindings_are_generated_from_the_api_descriptions() {
     let bindings = bindings();
-    for (path, text) in [("vendor/wgpu/src/sys/ffi.ebe", &bindings.ffi), ("vendor/wgpu/src/enums.ebe", &bindings.enums)] {
+    for (path, text) in [
+        ("vendor/wgpu/src/sys/ffi.ebe", &bindings.ffi),
+        ("vendor/wgpu/src/enums.ebe", &bindings.enums),
+    ] {
         if std::env::var_os("UPDATE_EXPECT").is_some() {
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
             continue;
         }
-        assert!(read(path) == *text, "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test wgpu`");
+        assert!(
+            read(path) == *text,
+            "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test wgpu`"
+        );
     }
 }
 
@@ -81,7 +93,10 @@ fn the_bindings_are_generated_from_the_api_descriptions() {
 fn the_two_sets_of_headers_differ_where_they_are_known_to() {
     let (_, differing) = merged();
     // wgpu-native's take a count; Dawn's a maximum and a buffer the count is read from
-    assert_eq!(differing, ["wgpuRenderPassEncoderMultiDrawIndirect", "wgpuRenderPassEncoderMultiDrawIndexedIndirect"]);
+    assert_eq!(
+        differing,
+        ["wgpuRenderPassEncoderMultiDrawIndirect", "wgpuRenderPassEncoderMultiDrawIndexedIndirect"]
+    );
 }
 
 /// The functions a header declares: `WGPU_EXPORT` before them in `webgpu.h`, and nothing
@@ -92,11 +107,21 @@ fn header_functions(path: &str) -> Vec<String> {
     for line in text.lines() {
         let rest = match line.strip_prefix("WGPU_EXPORT ") {
             Some(rest) => rest,
-            None if path.ends_with("wgpu.h") && line.starts_with("    ") && line.ends_with(");") => line,
+            None if path.ends_with("wgpu.h")
+                && line.starts_with("    ")
+                && line.ends_with(");") =>
+            {
+                line
+            }
             None => continue,
         };
         let Some(open) = rest.find('(') else { continue };
-        let name: String = rest[..open].trim_end().chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let name: String = rest[..open]
+            .trim_end()
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
         let name: String = name.chars().rev().collect();
         if name.starts_with("wgpu") {
             out.push(name);
@@ -119,9 +144,11 @@ fn the_bindings_declare_every_function_of_the_headers() {
         assert!(functions.len() >= least, "{path}: {}", functions.len());
         declared.extend(functions);
     }
-    let missing: Vec<&String> = declared.iter().filter(|name| !bindings.functions.contains(*name)).collect();
+    let missing: Vec<&String> =
+        declared.iter().filter(|name| !bindings.functions.contains(*name)).collect();
     assert!(missing.is_empty(), "declared in the headers but not bound: {missing:?}");
-    let extra: Vec<&String> = bindings.functions.iter().filter(|name| !declared.contains(*name)).collect();
+    let extra: Vec<&String> =
+        bindings.functions.iter().filter(|name| !declared.contains(*name)).collect();
     assert!(extra.is_empty(), "bound but not declared in a header: {extra:?}");
     assert!(bindings.skipped.is_empty(), "{:?}", bindings.skipped);
 }
@@ -176,7 +203,10 @@ fn dump_api() {
 
 /// A manifest for a program that depends on the wgpu package.
 fn manifest(name: &str) -> String {
-    format!("[package]\nname = \"{name}\"\n\n[dependencies]\nwgpu = {{ path = '{}' }}\n", repo("vendor/wgpu").display())
+    format!(
+        "[package]\nname = \"{name}\"\n\n[dependencies]\nwgpu = {{ path = '{}' }}\n",
+        repo("vendor/wgpu").display()
+    )
 }
 
 /// The C API as it is: an instance, an adapter and a device without a window, each request
@@ -185,7 +215,10 @@ fn manifest(name: &str) -> String {
 #[test]
 #[ignore = "builds wgpu with cargo"]
 fn the_c_api_makes_a_device_without_a_window() {
-    let ws = common::Workspace::with_manifest(&manifest("gpu"), &[("src/main.ebe", include_str!("fixtures/wgpu_c_api.ebe"))]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("gpu"),
+        &[("src/main.ebe", include_str!("fixtures/wgpu_c_api.ebe"))],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let lines: Vec<&str> = out.stdout.lines().collect();
@@ -201,12 +234,19 @@ fn the_c_api_makes_a_device_without_a_window() {
 /// This builds nothing: no cargo, no graphics.
 #[test]
 fn the_package_and_a_program_check_cleanly() {
-    let ws = common::Workspace::with_manifest(&manifest("offscreen"), &[("src/main.ebe", include_str!("fixtures/wgpu_offscreen.ebe"))]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("offscreen"),
+        &[("src/main.ebe", include_str!("fixtures/wgpu_offscreen.ebe"))],
+    );
     let engine = ws.engine();
     let problems: Vec<String> = engine
         .diagnostics(ebe_engine::View::Disk)
         .iter()
-        .flat_map(|(path, found)| found.iter().map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message)))
+        .flat_map(|(path, found)| {
+            found
+                .iter()
+                .map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
+        })
         .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
@@ -243,7 +283,11 @@ fn the_package_calls_nothing_wgpu_native_lacks() {
             files += 1;
             let text = std::fs::read_to_string(&path).unwrap();
             for name in &lacking {
-                assert!(!text.contains(&format!("sys::{name}(")), "{} calls {name}", path.display());
+                assert!(
+                    !text.contains(&format!("sys::{name}(")),
+                    "{} calls {name}",
+                    path.display()
+                );
             }
         }
     }
@@ -251,7 +295,10 @@ fn the_package_calls_nothing_wgpu_native_lacks() {
     // and what the package says of them names them all
     let said = read("vendor/wgpu/src/sys/sys.ebe");
     for name in &lacking {
-        assert!(said.contains(name.as_str()) || name.ends_with("SetLabel"), "sys.ebe does not name {name}");
+        assert!(
+            said.contains(name.as_str()) || name.ends_with("SetLabel"),
+            "sys.ebe does not name {name}"
+        );
     }
 }
 
@@ -263,23 +310,38 @@ fn the_package_calls_nothing_wgpu_native_lacks() {
 #[test]
 #[ignore = "builds wgpu with cargo"]
 fn a_program_draws_into_textures_and_reads_them_back() {
-    let ws = common::Workspace::with_manifest(&manifest("offscreen"), &[("src/main.ebe", include_str!("fixtures/wgpu_offscreen.ebe"))]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("offscreen"),
+        &[("src/main.ebe", include_str!("fixtures/wgpu_offscreen.ebe"))],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     // the fixture is checked out with CRLF where git converts line endings
-    assert_eq!(out.stdout.replace("\r\n", "\n"), include_str!("fixtures/wgpu_offscreen.txt").replace("\r\n", "\n"), "{}", out.stderr);
+    assert_eq!(
+        out.stdout.replace("\r\n", "\n"),
+        include_str!("fixtures/wgpu_offscreen.txt").replace("\r\n", "\n"),
+        "{}",
+        out.stderr
+    );
 }
 
 /// `vendor/wgpu_sdl3` and `vendor/wgpu_sdl3/examples/triangle` type-check for this system: the surface of
 /// an SDL window is made differently on each. This builds nothing.
 #[test]
 fn the_window_package_and_its_example_check_cleanly() {
-    let ws = common::Workspace::with_manifest(&window_manifest("triangle"), &[("src/main.ebe", &read("vendor/wgpu_sdl3/examples/triangle/main.ebe"))]);
+    let ws = common::Workspace::with_manifest(
+        &window_manifest("triangle"),
+        &[("src/main.ebe", &read("vendor/wgpu_sdl3/examples/triangle/main.ebe"))],
+    );
     let engine = ws.engine();
     let problems: Vec<String> = engine
         .diagnostics(ebe_engine::View::Disk)
         .iter()
-        .flat_map(|(path, found)| found.iter().map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message)))
+        .flat_map(|(path, found)| {
+            found
+                .iter()
+                .map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
+        })
         .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
@@ -301,13 +363,21 @@ fn window_manifest(name: &str) -> String {
 #[test]
 #[ignore = "builds wgpu and SDL, and opens a window"]
 fn the_triangle_example_opens_a_window() {
-    let ws = common::Workspace::with_manifest(&window_manifest("triangle"), &[("src/main.ebe", &read("vendor/wgpu_sdl3/examples/triangle/main.ebe"))]);
+    let ws = common::Workspace::with_manifest(
+        &window_manifest("triangle"),
+        &[("src/main.ebe", &read("vendor/wgpu_sdl3/examples/triangle/main.ebe"))],
+    );
     let out = common::run_workspace_with(&ws, &["--frames", "10"], "");
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{}{}", out.stdout, out.stderr);
     let drew = lines[0].starts_with("drawing ") && lines[0].ends_with(", 0 errors");
-    assert!(drew || lines[0] == "the window is not on the screen: nothing was drawn", "{}{}", out.stdout, out.stderr);
+    assert!(
+        drew || lines[0] == "the window is not on the screen: nothing was drawn",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
     assert_eq!(lines[1], "done");
 }
 
@@ -330,7 +400,8 @@ fn main() {
     }
 }
 "#;
-    let manifest = format!("{}iroh = {{ path = '{}' }}\n", manifest("both"), repo("vendor/iroh").display());
+    let manifest =
+        format!("{}iroh = {{ path = '{}' }}\n", manifest("both"), repo("vendor/iroh").display());
     let ws = common::Workspace::with_manifest(&manifest, &[("src/main.ebe", main)]);
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -345,11 +416,19 @@ fn desktop_structs(bindings: &c_bindings::Bindings) -> Vec<&c_bindings::StructIn
 /// A C program that prints the size and alignment of every struct the bindings lay out,
 /// the offset of every field, and the value the struct's initializer gives each number.
 fn layout_in_c(bindings: &c_bindings::Bindings) -> String {
-    let mut c = String::from("#include <stdio.h>\n#include <stddef.h>\n#include <wgpu.h>\nint main(void) {\n");
+    let mut c = String::from(
+        "#include <stdio.h>\n#include <stddef.h>\n#include <wgpu.h>\nint main(void) {\n",
+    );
     for s in desktop_structs(bindings) {
-        c.push_str(&format!("    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n", s.name));
+        c.push_str(&format!(
+            "    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n",
+            s.name
+        ));
         for (field, _, member) in &s.fields {
-            c.push_str(&format!("    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n", s.name));
+            c.push_str(&format!(
+                "    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n",
+                s.name
+            ));
         }
     }
     c.push_str("    return 0;\n}\n");
@@ -358,9 +437,13 @@ fn layout_in_c(bindings: &c_bindings::Bindings) -> String {
 
 /// The same, as Ebe sees the declarations in `sys/ffi.ebe`.
 fn layout_in_ebe(bindings: &c_bindings::Bindings) -> String {
-    let mut e = String::from("use core::{alloc, dealloc};\nuse sys;\n\nfn main() {\n    unchecked {\n");
+    let mut e =
+        String::from("use core::{alloc, dealloc};\nuse sys;\n\nfn main() {\n    unchecked {\n");
     for s in desktop_structs(bindings) {
-        e.push_str(&format!("        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n", s.name));
+        e.push_str(&format!(
+            "        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n",
+            s.name
+        ));
         if s.fields.is_empty() {
             continue;
         }
@@ -404,12 +487,20 @@ fn the_structs_are_laid_out_as_in_c() {
     let ws = common::Workspace::with_manifest(
         "[package]\nname = \"layout\"\n",
         // the enumerations and constants only have to compile
-        &[("src/main.ebe", &layout_in_ebe(&bindings)), ("src/sys/ffi.ebe", &bindings.ffi), ("src/enums.ebe", &bindings.enums)],
+        &[
+            ("src/main.ebe", &layout_in_ebe(&bindings)),
+            ("src/sys/ffi.ebe", &bindings.ffi),
+            ("src/enums.ebe", &bindings.enums),
+        ],
     );
     let ebe = common::run_workspace(&ws);
     assert_eq!(ebe.code, 0, "{}", ebe.stderr);
-    let mismatches: Vec<String> =
-        c.lines().zip(ebe.stdout.lines()).filter(|(a, b)| a != b).map(|(a, b)| format!("C: {a}   Ebe: {b}")).collect();
+    let mismatches: Vec<String> = c
+        .lines()
+        .zip(ebe.stdout.lines())
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| format!("C: {a}   Ebe: {b}"))
+        .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(c.lines().count(), ebe.stdout.lines().count());
 }

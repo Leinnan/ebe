@@ -53,13 +53,13 @@ struct TestScreen {
     log: *Vec<i32>,
 }
 
-impl Screen for TestScreen {
-    fn on_enter(&mut self, _ctx: &mut GameCtx) {
+impl Screen<()> for TestScreen {
+    fn on_enter(&mut self, _shared: &mut (), _ctx: &mut GameCtx) {
         unchecked {
             (*self.log).push(self.id * 10 + 1);
         }
     }
-    fn on_exit(&mut self, _ctx: &mut GameCtx) {
+    fn on_exit(&mut self, _shared: &mut (), _ctx: &mut GameCtx) {
         unchecked {
             (*self.log).push(self.id * 10 + 9);
         }
@@ -70,7 +70,7 @@ impl Screen for TestScreen {
     fn blocks_draw(&self) -> bool {
         self.block_d
     }
-    fn update(&mut self, _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction {
+    fn update(&mut self, _shared: &mut (), _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<()> {
         self.ticks += 1;
         unchecked {
             (*self.log).push(self.id * 10 + 2);
@@ -81,7 +81,7 @@ impl Screen for TestScreen {
             ScreenAction::None
         }
     }
-    fn draw(&mut self, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {
+    fn draw(&mut self, _shared: &mut (), _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {
         unchecked {
             (*self.log).push(self.id * 10 + 3);
         }
@@ -90,7 +90,7 @@ impl Screen for TestScreen {
 
 struct LifecycleGame {
     components: ComponentList,
-    screens: ScreenStack,
+    screens: ScreenStack<()>,
     unloaded: bool,
     comp_log: Vec<i32>,
     screen_log: Vec<i32>,
@@ -133,7 +133,7 @@ impl Game for LifecycleGame {
 fn game_lifecycle_components_and_screen_stack_order() {
     let mut game = LifecycleGame {
         components: ComponentList::new(),
-        screens: ScreenStack::new(),
+        screens: ScreenStack::new(()),
         unloaded: false,
         comp_log: Vec::new(),
         screen_log: Vec::new(),
@@ -168,8 +168,8 @@ struct PackScreen {
     saves: String,
 }
 
-impl Screen for PackScreen {
-    fn on_enter(&mut self, ctx: &mut GameCtx) {
+impl Screen<()> for PackScreen {
+    fn on_enter(&mut self, _shared: &mut (), ctx: &mut GameCtx) {
         ctx.store = Store::at(self.saves.as_str());
         ctx.assets.source_mut().add_pak_bytes(self.pack.clone()).unwrap();
         let sound = ctx.load_sound("tone.wav").unwrap();
@@ -180,15 +180,15 @@ impl Screen for PackScreen {
         assert(ctx.load_sound("missing.wav").is_err());
     }
 
-    fn on_exit(&mut self, ctx: &mut GameCtx) {
+    fn on_exit(&mut self, _shared: &mut (), ctx: &mut GameCtx) {
         assert(ctx.store.save("visits", &1).unwrap());
     }
 
-    fn update(&mut self, _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction {
+    fn update(&mut self, _shared: &mut (), _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<()> {
         ScreenAction::Pop
     }
 
-    fn draw(&mut self, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {}
+    fn draw(&mut self, _shared: &mut (), _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {}
 }
 
 #[test]
@@ -199,7 +199,50 @@ fn screen_runner_loads_packaged_audio_and_saves_on_exit() {
     zip.add("tone.wav", wav.as_slice(), zip::Method::Stored).unwrap();
     let screen = PackScreen { pack: zip.finish().unwrap(), saves: String::from(dir.path().as_str()) };
     let config = GameConfig { max_frames: Some(2), ..GameConfig::variable() };
-    run_screens(&AppDesc::headless(16, 16), &config, Box::new(screen)).unwrap();
+    run_screens(&AppDesc::headless(16, 16), &config, (), Box::new(screen)).unwrap();
     let mut saved = Store::at(dir.path().as_str());
     assert_eq(saved.load_or_default::<i32>("visits"), 1);
+}
+
+struct Shared {
+    visits: i32,
+    saves: String,
+}
+
+/// Writes to what the screens share and makes way for [Reader].
+struct Writer;
+
+/// Saves what it finds there as it leaves.
+struct Reader;
+
+impl Screen<Shared> for Writer {
+    fn update(&mut self, shared: &mut Shared, _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        shared.visits += 7;
+        ScreenAction::Replace(Box::new(Reader))
+    }
+
+    fn draw(&mut self, _shared: &mut Shared, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {}
+}
+
+impl Screen<Shared> for Reader {
+    fn on_exit(&mut self, shared: &mut Shared, ctx: &mut GameCtx) {
+        ctx.store = Store::at(shared.saves.as_str());
+        assert(ctx.store.save("visits", &shared.visits).unwrap());
+    }
+
+    fn update(&mut self, _shared: &mut Shared, _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        ScreenAction::Pop
+    }
+
+    fn draw(&mut self, _shared: &mut Shared, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {}
+}
+
+#[test]
+fn screens_share_one_value_of_the_game() {
+    let dir = fs::TempDir::new("ebegine-shared-").unwrap();
+    let shared = Shared { visits: 0, saves: String::from(dir.path().as_str()) };
+    let config = GameConfig { audio: false, max_frames: Some(4), ..GameConfig::variable() };
+    run_screens(&AppDesc::headless(16, 16), &config, shared, Box::new(Writer)).unwrap();
+    let mut saved = Store::at(dir.path().as_str());
+    assert_eq(saved.load_or_default::<i32>("visits"), 7);
 }

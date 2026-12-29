@@ -16,7 +16,12 @@ fn check(ws: &Workspace) -> String {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         for d in diags.iter().filter(|d| d.severity == Severity::Error) {
             let line = text[..(d.span.0 as usize).min(text.len())].matches('\n').count() + 1;
-            let rel = path.strip_prefix(&ws.root).unwrap_or(&path).display().to_string().replace('\\', "/");
+            let rel = path
+                .strip_prefix(&ws.root)
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+                .replace('\\', "/");
             out.push_str(&format!("{rel}:{line}: {}\n", d.message));
             for (span, note) in &d.notes {
                 let line = text[..(span.0 as usize).min(text.len())].matches('\n').count() + 1;
@@ -84,7 +89,12 @@ fn main() {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             for d in diags.iter().filter(|d| d.severity == Severity::Error) {
                 let line = text[..(d.span.0 as usize).min(text.len())].matches('\n').count() + 1;
-                let rel = path.strip_prefix(&ws.root).unwrap_or(&path).display().to_string().replace('\\', "/");
+                let rel = path
+                    .strip_prefix(&ws.root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string()
+                    .replace('\\', "/");
                 out.push_str(&format!("{rel}:{line}: {}\n", d.message));
             }
         }
@@ -92,7 +102,10 @@ fn main() {
     };
     assert_eq!(check(&ws, &engine), "");
     // A call that cannot be made from this type is found when only this body changed.
-    let bad = base.replace("println(\"{}\", h.fd + n);", "let copy = dup(&h);\n    println(\"{}\", h.fd + copy.fd + n);");
+    let bad = base.replace(
+        "println(\"{}\", h.fd + n);",
+        "let copy = dup(&h);\n    println(\"{}\", h.fd + copy.fd + n);",
+    );
     ws.write("src/main.ebe", &bad);
     let found = check(&ws, &engine);
     assert_contains(&found, "cannot clone a value of type `Handle`");
@@ -159,7 +172,10 @@ fn main() {
         &out,
         "src/main.ebe:28: Error: cannot hash a value of type `Option<Key>`: `Key` has an impl of `Eq` and none of `Hash`",
     );
-    assert_contains(&out, "\n  `main` needs `count<Key>` at src/main.ebe:28\n  `count<Key>` needs `Map<Option<Key>, i32>::insert` at src/main.ebe:17\n");
+    assert_contains(
+        &out,
+        "\n  `main` needs `count<Key>` at src/main.ebe:28\n  `count<Key>` needs `Map<Option<Key>, i32>::insert` at src/main.ebe:17\n",
+    );
     assert_contains(&out, " needs to hash a `Option<Key>` at core/map.ebe:");
     assert_contains(
         &out,
@@ -182,7 +198,10 @@ fn main() {
 #[test]
 fn a_check_finds_what_tests_and_other_packages_instantiate() {
     let ws = Workspace::new(&[
-        ("src/main.ebe", "use tools;\n\nfn main() {\n    println(\"{}\", tools::twice(&1).0);\n}\n"),
+        (
+            "src/main.ebe",
+            "use tools;\n\nfn main() {\n    println(\"{}\", tools::twice(&1).0);\n}\n",
+        ),
         (
             "src/tools/tools.ebe",
             "pub struct Handle { pub fd: i32 }\nimpl Drop for Handle { fn drop(&mut self) {} }\n\n\
@@ -206,8 +225,7 @@ fn a_check_finds_what_tests_and_other_packages_instantiate() {
 
 #[test]
 fn a_method_named_through_its_trait_is_a_value() {
-    let out = run(
-        r#"trait Shape {
+    let out = run(r#"trait Shape {
     fn sides(&self) -> i32;
     fn unit() -> Self;
 }
@@ -236,8 +254,7 @@ fn main() {
     squares.push(Shape::unit());
     println("{} {}", count(&squares), count(&circles));
 }
-"#,
-    );
+"#);
     assert_eq!(out.stderr, "");
     assert_eq!(out.stdout, "[0]\n4 1.0\n[4] [0]\n");
 
@@ -301,8 +318,7 @@ fn the_bounds_of_an_impl_of_a_language_trait_hold_where_it_is_used() {
 
 #[test]
 fn bounds_in_terms_of_the_language_traits_and_of_send_are_as_before() {
-    let out = run(
-        r#"use core::thread;
+    let out = run(r#"use core::thread;
 
 struct Pair<T> { a: T, b: T }
 impl<T: Eq> Eq for Pair<T> {
@@ -324,8 +340,7 @@ fn main() {
     let worker = thread::spawn_with(slot, |slot| unchecked { slot.value.read() } + 1);
     println("{}", worker.join());
 }
-"#,
-    );
+"#);
     assert_eq!(out.stderr, "");
     assert_eq!(out.stdout, "true x\n6\n");
 }
@@ -336,15 +351,28 @@ fn two_exports_of_one_name_are_an_error_where_they_are_written() {
         "#[export(\"dup\")] fn first() -> i32 { 1 }\n#[export(\"dup\")] fn second() -> i32 { 2 }\n\n\
          fn main() { println(\"{}\", first() + second()); }\n",
     );
-    assert_eq!(out, "src/main.ebe:2: Error: `dup` is exported twice\n  note at line 1: the other export of the name\n");
+    assert_eq!(
+        out,
+        "src/main.ebe:2: Error: `dup` is exported twice\n  note at line 1: the other export of the name\n"
+    );
     // in two files, and found by a check
     let ws = Workspace::new(&[
-        ("src/main.ebe", "use tools;\n\n#[export(\"dup\")] fn first() -> i32 { 1 }\n\nfn main() { println(\"{}\", first() + tools::second()); }\n"),
+        (
+            "src/main.ebe",
+            "use tools;\n\n#[export(\"dup\")] fn first() -> i32 { 1 }\n\nfn main() { println(\"{}\", first() + tools::second()); }\n",
+        ),
         ("src/tools/tools.ebe", "#[export(\"dup\")] pub fn second() -> i32 { 2 }\n"),
     ]);
-    assert_eq!(check(&ws), "src/tools/tools.ebe:1: `dup` is exported twice: the other export is in `src/main.ebe`\n");
+    assert_eq!(
+        check(&ws),
+        "src/tools/tools.ebe:1: `dup` is exported twice: the other export is in `src/main.ebe`\n"
+    );
     let result = ws.engine().build();
-    assert!(result.output.is_none() && result.error.is_none(), "{}", common::render(&ws.root, &result));
+    assert!(
+        result.output.is_none() && result.error.is_none(),
+        "{}",
+        common::render(&ws.root, &result)
+    );
 }
 
 /// Two programs of one project are never linked together.
@@ -354,13 +382,22 @@ fn two_programs_of_a_project_may_export_the_same_name() {
         "[package]\nname = \"game\"\n\n[bin.editor]\npackage = \"editor\"\n\n[bin.viewer]\npackage = \"viewer\"\n",
         &[
             ("src/main.ebe", "fn main() {}\n"),
-            ("src/editor/main.ebe", "#[export(\"entry\")] fn entry() -> i32 { 1 }\n\nfn main() { println(\"{}\", entry()); }\n"),
-            ("src/viewer/main.ebe", "#[export(\"entry\")] fn entry() -> i32 { 2 }\n\nfn main() { println(\"{}\", entry()); }\n"),
+            (
+                "src/editor/main.ebe",
+                "#[export(\"entry\")] fn entry() -> i32 { 1 }\n\nfn main() { println(\"{}\", entry()); }\n",
+            ),
+            (
+                "src/viewer/main.ebe",
+                "#[export(\"entry\")] fn entry() -> i32 { 2 }\n\nfn main() { println(\"{}\", entry()); }\n",
+            ),
         ],
     );
     assert_eq!(check(&ws), "");
     ws.write("src/shared/shared.ebe", "#[export(\"entry\")] pub fn entry() -> i32 { 3 }\n");
     ws.write("src/main.ebe", "use shared;\n\nfn main() { println(\"{}\", shared::entry()); }\n");
     let out = check(&ws);
-    assert_contains(&out, "`entry` is exported twice: the other export is in `src/editor/main.ebe`");
+    assert_contains(
+        &out,
+        "`entry` is exported twice: the other export is in `src/editor/main.ebe`",
+    );
 }

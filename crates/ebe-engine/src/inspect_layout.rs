@@ -4,11 +4,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use ebe_inspect_model::{InspectScope, RuleViolation};
 use ebe_inspect_model::layout::{
-    BestOrder, ElementLayout, FieldLayout, Hole, LayoutKind, LayoutQuery, LayoutSort, LayoutState, OrderFixed,
-    OtherPointer, PaddingSummary, TagLayout, TypeLayout, VariantLayout, sort_layouts,
+    BestOrder, ElementLayout, FieldLayout, Hole, LayoutKind, LayoutQuery, LayoutSort, LayoutState,
+    OrderFixed, OtherPointer, PaddingSummary, TagLayout, TypeLayout, VariantLayout, sort_layouts,
 };
+use ebe_inspect_model::{InspectScope, RuleViolation};
 use ebe_mir::mono::needs_drop;
 use ebe_sema::Symbol;
 use ebe_sema::layout::{Layout, LayoutStatus, Layouts, TAG_SIZE, layout_status, shared_with_c};
@@ -66,7 +66,9 @@ impl<'a> Describer<'a> {
                 Ty::Adt(id, _) if env.adt(*id).is_some_and(AdtDef::is_enum) => LayoutKind::Enum,
                 Ty::Adt(..) => LayoutKind::Struct,
                 Ty::Array(..) => LayoutKind::Array,
-                Ty::Ref(..) | Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Str | Ty::Slice(..) => LayoutKind::Pointer,
+                Ty::Ref(..) | Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Str | Ty::Slice(..) => {
+                    LayoutKind::Pointer
+                }
                 _ => LayoutKind::Primitive,
             },
             pointer_bytes: self.layouts.pointer_bytes(),
@@ -82,7 +84,8 @@ impl<'a> Describer<'a> {
         match layout_status(env, ty, unsized_params) {
             LayoutStatus::Known => {}
             LayoutStatus::DependsOn(params) => {
-                let name = |i: &u32| generics.get(*i as usize).cloned().unwrap_or_else(|| format!("T{i}"));
+                let name =
+                    |i: &u32| generics.get(*i as usize).cloned().unwrap_or_else(|| format!("T{i}"));
                 out.status = LayoutState::DependsOn { params: params.iter().map(name).collect() };
                 self.name_fields(&mut out, ty, generics);
                 return out;
@@ -135,7 +138,11 @@ impl<'a> Describer<'a> {
                             let mut fields = self.fields(&variant.fields, places, targs, generics);
                             let end = fields.last().map_or(TAG_SIZE, |f| f.offset + f.size);
                             close_gaps(&mut fields, end);
-                            out.variants.push(VariantLayout { name: variant.name.clone(), size: end, fields });
+                            out.variants.push(VariantLayout {
+                                name: variant.name.clone(),
+                                size: end,
+                                fields,
+                            });
                         }
                         // the padding of an enum is that of the variant that needs the most room
                         let largest = out.variants.iter().rev().max_by_key(|v| v.size).cloned();
@@ -155,7 +162,13 @@ impl<'a> Describer<'a> {
         out
     }
 
-    fn fields(&mut self, fields: &[FieldDef], offsets: &[u64], targs: &[Ty], generics: &[String]) -> Vec<FieldLayout> {
+    fn fields(
+        &mut self,
+        fields: &[FieldDef],
+        offsets: &[u64],
+        targs: &[Ty],
+        generics: &[String],
+    ) -> Vec<FieldLayout> {
         let env = self.env;
         fields
             .iter()
@@ -196,7 +209,11 @@ impl<'a> Describer<'a> {
             AdtKind::Enum(variants) => {
                 out.variants = variants
                     .iter()
-                    .map(|v| VariantLayout { name: v.name.clone(), size: 0, fields: named(&v.fields) })
+                    .map(|v| VariantLayout {
+                        name: v.name.clone(),
+                        size: 0,
+                        fields: named(&v.fields),
+                    })
                     .collect();
             }
         }
@@ -218,7 +235,10 @@ impl<'a> Describer<'a> {
         }
         let env = self.env;
         let scope = env.scope_of(def.id.file)?;
-        let shared = self.shared_with_c.entry(scope.path.clone()).or_insert_with(|| shared_with_c(env, scope));
+        let shared = self
+            .shared_with_c
+            .entry(scope.path.clone())
+            .or_insert_with(|| shared_with_c(env, scope));
         shared.contains(&def.id).then_some(OrderFixed::Extern)
     }
 }
@@ -252,7 +272,8 @@ fn padding_of(tag: Option<&TagLayout>, fields: &[FieldLayout]) -> PaddingSummary
 
 /// The order of fields that wastes the least, by name.
 fn best_order(fields: &[FieldLayout], align: u64) -> BestOrder {
-    let places: Vec<Layout> = fields.iter().map(|f| Layout { size: f.size, align: f.align }).collect();
+    let places: Vec<Layout> =
+        fields.iter().map(|f| Layout { size: f.size, align: f.align }).collect();
     let best = ebe_sema::layout::best_order(&places, align);
     BestOrder {
         fields: best.order.iter().map(|i| fields[*i as usize].name.clone()).collect(),
@@ -270,7 +291,8 @@ fn offset_of(text: &str, line: u32, column: u32) -> Option<u32> {
         return None;
     }
     let rest = text[start..].lines().next().unwrap_or("");
-    let within = rest.char_indices().nth(column.saturating_sub(1) as usize).map_or(rest.len(), |(at, _)| at);
+    let within =
+        rest.char_indices().nth(column.saturating_sub(1) as usize).map_or(rest.len(), |(at, _)| at);
     Some((start + within) as u32)
 }
 
@@ -299,18 +321,24 @@ impl Session<'_> {
         }
         if let Some(file) = query.file.as_deref() {
             let logical = self.normalize_logical(file);
-            let offset = match (query.offset, query.line) {
-                (Some(offset), _) => offset,
-                (None, Some(line)) => {
-                    let (text, _) = self.text(&logical).ok_or_else(|| format!("source file `{logical}` not found"))?;
-                    offset_of(&text, line, query.column.unwrap_or(1))
-                        .ok_or_else(|| format!("`{logical}` has no line {line}"))?
-                }
-                (None, None) => return Err("`file` needs a place: an `offset` in bytes, or a `line` and a `column`".to_string()),
-            };
-            let found = self
-                .type_at(&env, &logical, offset)
-                .ok_or_else(|| format!("nothing with a type at byte offset {offset} in `{logical}`"))?;
+            let offset =
+                match (query.offset, query.line) {
+                    (Some(offset), _) => offset,
+                    (None, Some(line)) => {
+                        let (text, _) = self
+                            .text(&logical)
+                            .ok_or_else(|| format!("source file `{logical}` not found"))?;
+                        offset_of(&text, line, query.column.unwrap_or(1))
+                            .ok_or_else(|| format!("`{logical}` has no line {line}"))?
+                    }
+                    (None, None) => return Err(
+                        "`file` needs a place: an `offset` in bytes, or a `line` and a `column`"
+                            .to_string(),
+                    ),
+                };
+            let found = self.type_at(&env, &logical, offset).ok_or_else(|| {
+                format!("nothing with a type at byte offset {offset} in `{logical}`")
+            })?;
             return Ok(vec![self.describe_found(&mut describer, found)]);
         }
         if query.scope == InspectScope::All {
@@ -327,8 +355,10 @@ impl Session<'_> {
                 }
             }
         }
-        let mut out: Vec<TypeLayout> =
-            ids.into_iter().map(|id| self.describe_found(&mut describer, Found::Definition(id))).collect();
+        let mut out: Vec<TypeLayout> = ids
+            .into_iter()
+            .map(|id| self.describe_found(&mut describer, Found::Definition(id)))
+            .collect();
         sort_layouts(&mut out, query.sort);
         if let Some(limit) = query.limit {
             out.truncate(limit);
@@ -338,7 +368,11 @@ impl Session<'_> {
 
     /// What the layouts of the types of `scope` have against the rules of `[inspect.rules]`:
     /// a type larger than its budget, a struct with more avoidable padding than allowed.
-    pub(crate) fn layout_violations(&mut self, rules: &InspectRules, scope: InspectScope) -> Vec<RuleViolation> {
+    pub(crate) fn layout_violations(
+        &mut self,
+        rules: &InspectRules,
+        scope: InspectScope,
+    ) -> Vec<RuleViolation> {
         if rules.max_avoidable_padding.is_none() && rules.size.is_empty() {
             return Vec::new();
         }
@@ -354,7 +388,10 @@ impl Session<'_> {
         };
         let mut out = Vec::new();
         if let Some(limit) = rules.max_avoidable_padding {
-            for layout in layouts.iter().filter(|l| l.is_known() && l.order_fixed.is_none() && l.padding.avoidable > limit) {
+            for layout in layouts
+                .iter()
+                .filter(|l| l.is_known() && l.order_fixed.is_none() && l.padding.avoidable > limit)
+            {
                 let Some(best) = &layout.best_order else { continue };
                 let message = format!(
                     "`{}` has {} bytes of padding that another field order avoids (limit {limit}): as `{}` it takes {} bytes instead of {}",
@@ -373,7 +410,8 @@ impl Session<'_> {
                 .iter()
                 .filter(|l| {
                     // a generic type is named without its parameters
-                    l.name.split('<').next() == Some(rule.ty.as_str()) || l.path.as_deref().is_some_and(|path| glob_match(&rule.ty, path))
+                    l.name.split('<').next() == Some(rule.ty.as_str())
+                        || l.path.as_deref().is_some_and(|path| glob_match(&rule.ty, path))
                 })
                 .cloned()
                 .collect();
@@ -386,7 +424,9 @@ impl Session<'_> {
                     Err(why) => {
                         out.push(RuleViolation {
                             rule: name.clone(),
-                            message: format!("`[[inspect.rules.size]]` names a type that was not found: {why}"),
+                            message: format!(
+                                "`[[inspect.rules.size]]` names a type that was not found: {why}"
+                            ),
                             from: rule.ty.clone(),
                             to: None,
                             file: None,
@@ -402,16 +442,27 @@ impl Session<'_> {
                 let message = match &layout.status {
                     LayoutState::Known if layout.size <= rule.max => continue,
                     LayoutState::Known => {
-                        let mut message = format!("`{shown}` takes {} bytes (limit {})", layout.size, rule.max);
-                        if layout.order_fixed.is_none() && let Some(best) = &layout.best_order {
-                            message.push_str(&format!("; with its fields as `{}` it takes {}", best.fields.join(", "), best.size));
+                        let mut message =
+                            format!("`{shown}` takes {} bytes (limit {})", layout.size, rule.max);
+                        if layout.order_fixed.is_none()
+                            && let Some(best) = &layout.best_order
+                        {
+                            message.push_str(&format!(
+                                "; with its fields as `{}` it takes {}",
+                                best.fields.join(", "),
+                                best.size
+                            ));
                         }
                         message
                     }
                     // a pattern takes in the generic types beside the others: only one
                     // that names such a type alone is told that it has no one size
                     LayoutState::DependsOn { .. } if matched.len() > 1 => continue,
-                    _ => format!("`{shown}` has no one size to hold to {} bytes: {}", rule.max, layout.summary()),
+                    _ => format!(
+                        "`{shown}` has no one size to hold to {} bytes: {}",
+                        rule.max,
+                        layout.summary()
+                    ),
                 };
                 let message = match &rule.reason {
                     Some(reason) => format!("{message}: {reason}"),
@@ -480,12 +531,19 @@ impl Session<'_> {
                     if let Some(alias) = env.alias(*id) {
                         return Some(Found::Type(alias.ty.clone(), alias.generics.clone()));
                     }
-                    let ty = env.const_sig(*id).map(|sig| &sig.ty).or_else(|| env.static_sig(*id).map(|sig| &sig.ty));
+                    let ty = env
+                        .const_sig(*id)
+                        .map(|sig| &sig.ty)
+                        .or_else(|| env.static_sig(*id).map(|sig| &sig.ty));
                     return ty.map(|ty| Found::Type(ty.clone(), Vec::new()));
                 }
                 Symbol::Variant(id, _) => return Some(Found::Definition(*id)),
                 Symbol::Local { decl, .. } => {
-                    let ty = info.local_types.iter().find(|(span, _)| span == decl).map(|(_, ty)| ty.clone())?;
+                    let ty = info
+                        .local_types
+                        .iter()
+                        .find(|(span, _)| span == decl)
+                        .map(|(_, ty)| ty.clone())?;
                     return Some(Found::Type(ty, generics_at(r.span)));
                 }
                 Symbol::Field(adt, variant, index) => {
@@ -509,9 +567,17 @@ impl Session<'_> {
 
     /// The types a name, a path or a written type stands for. A name that several types
     /// have gives them all, the project's own first.
-    fn find_type(&mut self, env: &Env, text: &str, file: Option<&str>) -> Result<Vec<Found>, String> {
+    fn find_type(
+        &mut self,
+        env: &Env,
+        text: &str,
+        file: Option<&str>,
+    ) -> Result<Vec<Found>, String> {
         if text.is_empty() {
-            return Err("give a type: a name, a path such as `game::Particle`, or `Option<Box<Node>>`".to_string());
+            return Err(
+                "give a type: a name, a path such as `game::Particle`, or `Option<Box<Node>>`"
+                    .to_string(),
+            );
         }
         let is_path = text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':');
         if is_path {
@@ -532,7 +598,8 @@ impl Session<'_> {
             let mut matches = if exact.is_empty() { suffix } else { exact };
             if !matches.is_empty() {
                 // the project's own types before those of dependencies and of `core`
-                let own: Vec<_> = matches.iter().filter(|m| m.0.starts_with("src/")).cloned().collect();
+                let own: Vec<_> =
+                    matches.iter().filter(|m| m.0.starts_with("src/")).cloned().collect();
                 if !own.is_empty() {
                     matches = own;
                 }
@@ -550,7 +617,8 @@ impl Session<'_> {
                 .min_by_key(|p| (p != "src/main.ebe", p != "src/lib.ebe", p.clone()))
                 .ok_or("the project has no source files")?,
         };
-        let file_id = self.file_id(&context).ok_or_else(|| format!("source file `{context}` not found"))?;
+        let file_id =
+            self.file_id(&context).ok_or_else(|| format!("source file `{context}` not found"))?;
         let scope = env.scope_of(file_id).ok_or_else(|| format!("`{context}` is in no package"))?;
         let parse = ebe_syntax::parse(&format!("type Asked = {text};"));
         let written = parse
@@ -562,7 +630,11 @@ impl Session<'_> {
             .ok_or_else(|| format!("`{text}` is not a type"))?;
         let type_ref = ebe_sema::item_tree::lower_type(Some(written));
         let mut problems = Vec::new();
-        let ty = Resolver::for_file(env, scope, file_id).resolve_type(&type_ref, &TyCx::new(&[], None), &mut problems);
+        let ty = Resolver::for_file(env, scope, file_id).resolve_type(
+            &type_ref,
+            &TyCx::new(&[], None),
+            &mut problems,
+        );
         if let Some(problem) = problems.first() {
             return Err(format!("`{text}`: {} (read as `{context}` reads it)", problem.message));
         }
@@ -591,7 +663,11 @@ fn generics_around(env: &Env, file: ebe_sema::ty::FileId, span: Span) -> Vec<Str
 }
 
 impl Engine {
-    pub fn inspect_layout(&self, view: View, query: &LayoutQuery) -> Result<Vec<TypeLayout>, String> {
+    pub fn inspect_layout(
+        &self,
+        view: View,
+        query: &LayoutQuery,
+    ) -> Result<Vec<TypeLayout>, String> {
         let mut s = self.session(view);
         let out = s.inspect_layout(query);
         s.flush();

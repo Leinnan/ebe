@@ -37,10 +37,13 @@ pub(crate) enum Read {
     FileImpls(FileId),
     /// The traits a file can call the methods of that declare a method of this name.
     MethodTraits(FileId, String),
+    ConstTraits(FileId, String),
     /// A type alias.
     Alias(DefId),
     /// Whether a definition is `#[deprecated]`, and its note.
     Deprecated(DefId),
+    /// Whether a definition is `pub`.
+    Visibility(DefId),
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -70,16 +73,19 @@ impl Read {
             | Self::Method(id, _)
             | Self::Trait(id)
             | Self::Alias(id)
-            | Self::Deprecated(id) => Some(Interface::File(id.file)),
+            | Self::Deprecated(id)
+            | Self::Visibility(id) => Some(Interface::File(id.file)),
             Self::Impl(id) => Some(Interface::File(id.file)),
             Self::FileImpls(file) => Some(Interface::File(*file)),
             Self::PrimitiveMethod(..) => Some(Interface::Package(crate::scope::CORE.to_string())),
-            Self::FilePackage(file)
-            | Self::Definitions(file)
-            | Self::Import(file, _) => Some(Interface::FileMeta(*file)),
+            Self::FilePackage(file) | Self::Definitions(file) | Self::Import(file, _) => {
+                Some(Interface::FileMeta(*file))
+            }
             Self::PackageExists(_) | Self::SelfName => Some(Interface::PackageList),
             Self::Impls(..) => Some(Interface::GlobalImpls),
-            Self::MethodTraits(file, _) => Some(Interface::FileTraits(*file)),
+            Self::MethodTraits(file, _) | Self::ConstTraits(file, _) => {
+                Some(Interface::FileTraits(*file))
+            }
             Self::Scope(_) | Self::Scopes => None,
         }
     }
@@ -96,6 +102,30 @@ pub(crate) fn read(key: impl FnOnce() -> Read) {
             reads.insert(key());
         }
     });
+}
+
+/// What a part of the work asked of the environment, to be said again when its result is
+/// taken from [Env::memo] instead.
+pub struct Reads(Vec<Read>);
+
+impl Reads {
+    /// Does `work`, noting what it asks. A recording around it hears of it too.
+    pub fn noted<T>(work: impl FnOnce() -> T) -> (T, Reads) {
+        let outer = READS.replace(Some(HashSet::new()));
+        let output = work();
+        let mine: Vec<Read> = READS.replace(outer).unwrap_or_default().into_iter().collect();
+        let reads = Reads(mine);
+        reads.again();
+        (output, reads)
+    }
+
+    pub fn again(&self) {
+        READS.with_borrow_mut(|reads| {
+            if let Some(reads) = reads {
+                reads.extend(self.0.iter().cloned());
+            }
+        });
+    }
 }
 
 /// A recorded set of queries and the digest of their results, including absent entries.
@@ -118,9 +148,7 @@ struct Group {
 
 impl Group {
     fn matches(&self, env: &Env) -> bool {
-        self.interface
-            .as_ref()
-            .is_some_and(|(key, expected)| env.interface(key) == *expected)
+        self.interface.as_ref().is_some_and(|(key, expected)| env.interface(key) == *expected)
             || Self::evaluate(&self.reads, env) == self.digest
     }
 
@@ -184,11 +212,7 @@ impl Dependencies {
                     let value = env.interface(&key);
                     (key, value)
                 });
-                Group {
-                    interface,
-                    reads,
-                    digest,
-                }
+                Group { interface, reads, digest }
             })
             .collect();
         let deps = Self {

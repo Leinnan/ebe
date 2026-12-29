@@ -95,10 +95,20 @@ impl ExitCode {
 /// written out, and so are the counts of a coverage build. Nothing else is cleaned up.
 /// Values that are still alive are not dropped, so a `BufWriter` that was not flushed loses
 /// its contents.
+///
+/// A development build runs the same checks as a return from `main`. It looks for writes to
+/// freed blocks and then reports leaked blocks, on whichever thread calls `exit`.
+/// `EBE_LEAKS` chooses what this comes to, as at a return from `main`: `fail` ends the
+/// program with status 1 in place of 0, and `off` or `0` turns the check off.
 pub fn exit(code: i32) -> ! {
     core::coverage_write();
     core::trace_write();
-    unchecked { c_exit(core::exit_status(code)) }
+    let passed = core::check_at_exit(code);
+    let mut status = core::exit_status(code);
+    if status == 0 && !passed {
+        status = 1;
+    }
+    unchecked { c_exit(status) }
 }
 
 /// Ends the program at once, as a crash does: nothing is written out or cleaned up.

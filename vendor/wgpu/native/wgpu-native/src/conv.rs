@@ -492,12 +492,15 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 None => base_limits,
             },
             // TODO(wgpu.h)
-            // On Android, use smaller initial Vulkan allocation blocks to reduce the
-            // startup and resident-memory cost on phones.
+            // Ebe: smaller blocks than wgpu's 128 to 256 MiB, on Android smaller still.
+            // An integrated GPU's driver allocates and zeroes all of a block at the first
+            // submit that uses it, about 0.3 ms a MiB.
             memory_hints: if cfg!(target_os = "android") {
                 wgt::MemoryHints::MemoryUsage
             } else {
-                wgt::MemoryHints::default()
+                wgt::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: (32 << 20)..(128 << 20),
+                }
             },
             trace: Default::default(),
             experimental_features: wgt::ExperimentalFeatures::disabled(),

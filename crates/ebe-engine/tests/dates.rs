@@ -7,8 +7,7 @@ use common::run;
 
 #[test]
 fn dates_and_times() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::env;
 use core::io;
 use core::process::Command;
@@ -73,10 +72,10 @@ fn system_checks() -> Result<(), io::Error> {
 fn system_checks() -> Result<(), io::Error> {
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    let expected = if cfg!(windows) { &EXPECTED[..EXPECTED.find("clock agrees").unwrap()] } else { EXPECTED };
+    let expected =
+        if cfg!(windows) { &EXPECTED[..EXPECTED.find("clock agrees").unwrap()] } else { EXPECTED };
     assert_eq!(out.stdout, expected);
 }
 

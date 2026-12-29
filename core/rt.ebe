@@ -318,6 +318,11 @@ struct PanicHook {
 
 static PANIC_HOOK: PanicHook = PanicHook { hook: 0, entered: 0 };
 
+/// Whether a panic has called the hook, which then must not get the checks of a normal exit.
+fn panic_hook_running() -> bool {
+    unchecked { atomic_load(&PANIC_HOOK.entered as *usize) != 0 }
+}
+
 /// Registers `hook`, which a panic calls with its message and its source location (`file:line`).
 /// The call happens after both are written to standard error and before the program aborts. Use it
 /// to keep a record of the panic, such as a crash report on disk or a line in a log file.
@@ -346,14 +351,10 @@ fn run_panic_hook(message: str, location: str) {
     }
 }
 
-// Backtraces: a panic lists the functions it happened in, innermost first, from the frames
-// on the stack and the names the system's loader knows. On by default in development
-// builds; `EBE_BACKTRACE=0` turns it off and `EBE_BACKTRACE=1` on in `--release` builds.
-
-#[cfg(family = "unix")]
-extern "C" {
-    fn dladdr(address: *u8, info: *usize) -> i32;
-}
+// Backtraces: a panic lists the calls that led to it, innermost first, from the frames on the
+// stack (`backtrace.ebe` finds their names, files and lines). On by default in development
+// builds; `EBE_BACKTRACE=0` turns it off, `EBE_BACKTRACE=1` on in `--release` builds, and
+// `EBE_BACKTRACE=full` shows the runtime's own frames too.
 
 #[cfg(family = "unix", not(os = "android"))]
 extern "C" {
@@ -366,9 +367,9 @@ fn frames_on_the_stack(frames: [mut usize]) -> usize {
     unchecked { backtrace(frames.ptr() as **u8, frames.len() as i32) as usize }
 }
 
-/// Android's C library has `backtrace` from Android 13 only: the chain of frame pointers
-/// is followed instead, as the debug allocator does.
-#[cfg(os = "android")]
+/// Android's C library has `backtrace` from Android 13 only, and Windows has none: the stack
+/// is walked as the debug allocator walks it.
+#[cfg(any(os = "android", all(os = "windows", arch = "x86_64")))]
 fn frames_on_the_stack(frames: [mut usize]) -> usize {
     capture_stack(frames, 0)
 }
@@ -404,110 +405,23 @@ fn print_backtrace() {
     write_whole(2, "(no backtrace in the browser; its developer tools show the stack)\n".bytes());
 }
 
-#[cfg(os = "windows")]
+#[cfg(os = "windows", arch = "x86_64")]
 fn print_backtrace() {
-    write_whole(2, "(no backtrace on Windows yet; a debugger shows the stack)\n".bytes());
+    walk_stack();
+}
+
+#[cfg(os = "windows", not(arch = "x86_64"))]
+fn print_backtrace() {
+    write_whole(2, "(no backtrace on Windows for ARM yet; a debugger shows the stack)\n".bytes());
 }
 
 /// Writes the functions on the stack, from the one that panicked outwards.
-#[cfg(family = "unix")]
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")))]
 fn walk_stack() {
     let mut frames: [usize; 64] = [0; 64];
     let count = frames_on_the_stack(frames.as_mut_slice());
-    let mut names: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < count {
-        names.push(frame_name(frames[i]));
-        i += 1;
-    }
-    // what the runtime itself did to get here is left out
-    let mut start = 0;
-    let mut k = 0;
-    while k < names.len() {
-        let name = names[k].as_str();
-        if name == "panic_str" || name == "panic_bounds" || name == "panic_range" {
-            start = k + 1;
-        }
-        k += 1;
-    }
-    let mut out = String::from("stack backtrace:\n");
-    let mut shown = 0;
-    let mut n = start;
-    while n < names.len() {
-        out.push_str(format("{:>4}: {}\n", shown, names[n]).as_str());
-        shown += 1;
-        // the C `main` and what the system called it from
-        if names[n].as_str() == "main" {
-            break;
-        }
-        n += 1;
-    }
-    write_whole(2, out.as_str().bytes());
-}
-
-/// Returns the name, as written in the source, of the function that contains an address. The
-/// symbols `_E3_7_area` and `_E3_7_area_0123456789abcdef` (an instance of a generic function) both
-/// become `area`.
-#[cfg(family = "unix")]
-fn frame_name(address: usize) -> String {
-    let mut info: [usize; 4] = [0; 4];
-    // The address is where a call returns to, the instruction after the call. A call that
-    // never returns, as the one a panic makes, can be the last instruction of its function,
-    // and the address is then the start of whichever function comes next: the byte before
-    // it is inside the call, in the function that made it.
-    let inside = if address > 0 { address - 1 } else { address };
-    let found = unchecked { dladdr(inside as *u8, info.as_mut_slice().ptr()) } != 0;
-    let symbol = info[2] as *u8;
-    if !found || symbol.is_null() {
-        return format("{:#x}", address);
-    }
-    let name = unchecked { str_from_raw(symbol, strlen(symbol)) };
-    String::from(source_name(name))
-}
-
-/// Returns the source name for a symbol. `_E<file>_<index>_<name>`, with a hash at the end for an
-/// instance of a generic function, becomes `<name>`. The compiler's `_Eglue_<what>_<hash>` becomes
-/// `<what>`. The suffix `$hot`, which marks the code of a function in a hot-reload build, is
-/// removed. Other symbols do not change.
-fn source_name(symbol: str) -> str {
-    let symbol = match symbol.strip_suffix("$hot") {
-        Some(code) => code,
-        None => symbol,
-    };
-    let bytes = symbol.bytes();
-    let glue = symbol.starts_with("_Eglue_");
-    if !glue && (bytes.len() < 3 || bytes[0] != b'_' || bytes[1] != b'E' || bytes[2] < b'0' || bytes[2] > b'9') {
-        return symbol;
-    }
-    // past the two numbers
-    let mut i = if glue { 7 } else { 2 };
-    let mut numbers = if glue { 2 } else { 0 };
-    while i < bytes.len() && numbers < 2 {
-        while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'_' {
-            i += 1;
-            numbers += 1;
-        } else {
-            return symbol;
-        }
-    }
-    let mut end = bytes.len();
-    // `_` and sixteen hexadecimal digits at the end: the hash of an instance
-    if end >= i + 17 && bytes[end - 17] == b'_' {
-        let mut hex = true;
-        let mut j = end - 16;
-        while j < end {
-            let b = bytes[j];
-            hex = hex && ((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f'));
-            j += 1;
-        }
-        if hex {
-            end = end - 17;
-        }
-    }
-    symbol.slice(i, end)
+    write_whole(2, "stack backtrace:\n".bytes());
+    write_stack(frames.as_slice()[0..count], true);
 }
 
 /// Copies as much of `text` as fits into `buffer` at `at`, and returns the position for the next
@@ -534,6 +448,12 @@ pub fn panic_bounds(index: usize, len: usize, location: str) -> ! {
 pub fn panic_range(start: usize, end: usize, len: usize, location: str) -> ! {
     let message = format("range {}..{} is out of bounds for a length of {}", start, end, len);
     panic_str(message.as_str(), location)
+}
+
+/// Panics because the result of `+`, `-`, `*` or negation does not fit its type. Code built with
+/// `overflow_checks` calls this.
+pub fn panic_overflow(location: str) -> ! {
+    panic_str("integer overflow", location)
 }
 
 /// Panics because an integer is divided by zero. Compiled code calls this.
@@ -614,6 +534,18 @@ extern "C" {
     fn pthread_key_create(key: *usize, destroy: fn(*u8)) -> i32;
     fn pthread_getspecific(key: usize) -> *u8;
     fn pthread_setspecific(key: usize, value: *u8) -> i32;
+}
+
+/// An identifier of the calling thread, never 0.
+fn this_thread() -> usize {
+    unchecked { pthread_self() }
+}
+
+/// Lets another thread run.
+fn give_way() {
+    unchecked {
+        sched_yield();
+    }
 }
 
 const STATIC_NEW: usize = 0;

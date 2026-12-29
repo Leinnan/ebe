@@ -29,7 +29,7 @@ and the packages of its `src/` directory as paths below that name.
    vendor and Git dependencies, `ebe.lock`, dev-dependencies, features (`[features]`) and
    profiles (`[profile]`).
 3. [Shipping a program](packages-and-native/shipping.md): application metadata
-   (`[metadata]`), icons, `ebe bundle`, signing for an iPhone, Android packages, Xcode and
+   (`[metadata]`), icons, cooking assets (`[assets]`), `ebe bundle`, signing for an iPhone, Android packages, Xcode and
    Gradle projects, and building for the browser.
 4. [Native code](packages-and-native/native.md): `[native]` for C, C++ and Objective-C,
    system libraries through `pkg-config`, Rust libraries through `[native.cargo]`, link

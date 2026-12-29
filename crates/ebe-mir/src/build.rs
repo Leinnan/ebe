@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use ebe_sema::hir::{
-    self, Align, Arm, BinOp, Builtin, ExprId, ExprKind, FormatKind, FormatSpec, PatId, PatKind, UnOp,
+    self, Align, Arm, BinOp, Builtin, ExprId, ExprKind, FormatKind, FormatSpec, IntOp, PatId,
+    PatKind, UnOp,
 };
 use ebe_sema::scope::Env;
 use ebe_sema::ty::{DefId, Diagnostic, IntTy, Lit, Span, Ty};
@@ -35,6 +36,8 @@ pub struct LangItems {
     pub fmt_float_exp: DefId,
     pub closure_env: DefId,
     pub closure_release: DefId,
+    pub closure_take: DefId,
+    pub box_take: DefId,
     pub static_get: DefId,
     pub thread_local_get: DefId,
     pub assert_failed: DefId,
@@ -59,11 +62,19 @@ impl Source {
         Source { label: label.to_string(), line_starts }
     }
 
+    /// Whether the file is one of the project's own.
+    pub(crate) fn is_project(&self) -> bool {
+        self.label.starts_with("src/")
+    }
+
     /// The lines of the file that `span` covers, for the debug information of a body.
     fn lines(&self, span: Span) -> Lines {
         let first = self.line_starts.partition_point(|start| *start <= span.0).max(1) - 1;
-        let starts: Vec<u32> =
-            self.line_starts[first..].iter().copied().take_while(|start| *start < span.1.max(span.0 + 1)).collect();
+        let starts: Vec<u32> = self.line_starts[first..]
+            .iter()
+            .copied()
+            .take_while(|start| *start < span.1.max(span.0 + 1))
+            .collect();
         Lines { file: self.label.clone(), first_line: first as u32 + 1, starts }
     }
 
@@ -95,6 +106,8 @@ impl LangItems {
             fmt_float_exp: env.core_fn("fmt_float_exp")?,
             closure_env: env.core_fn("closure_env")?,
             closure_release: env.core_fn("closure_release")?,
+            closure_take: env.core_fn("closure_take")?,
+            box_take: env.core_fn("box_take")?,
             static_get: env.core_fn("static_get")?,
             thread_local_get: env.core_fn("thread_local_get")?,
             assert_failed: env.core_fn("assert_failed")?,
@@ -105,6 +118,8 @@ impl LangItems {
 #[derive(Clone)]
 enum ScopeEntry {
     Local(LocalIdx),
+    /// A local of the source with nothing to drop.
+    Storage(LocalIdx),
     Defer(ExprId),
 }
 
@@ -122,6 +137,8 @@ struct Builder<'a> {
     /// The locals that hold the address of a constant's data: what is read through them is
     /// copied, never moved.
     const_data: std::collections::HashSet<LocalIdx>,
+    /// The locals whose address a statement so far takes.
+    borrowed: std::collections::HashSet<LocalIdx>,
     env: &'a Env,
     hir: &'a hir::Body,
     source: &'a Source,
@@ -143,6 +160,8 @@ struct Builder<'a> {
     /// Where the source moves each local: the expression that names it. The move checker
     /// uses it to point at the operands of one statement that move the same local twice.
     moves: Vec<(LocalIdx, Span)>,
+    /// The calls of `once` closures, which move what they call.
+    used_up: Vec<Span>,
     /// The variables of a `let` without a value that are not `mut`: assigned once.
     once: Vec<LocalIdx>,
     /// Where the source assigns to one of them: the place in the body where the statements
@@ -150,6 +169,61 @@ struct Builder<'a> {
     once_assigned: Vec<OnceAssign>,
     /// Whether the body calls `const_assert`, checked once it is concrete.
     const_asserts: bool,
+}
+
+/// How a relational operator reads the order of two values that are not numbers: a call
+/// that compares references to them, and the statements after it.
+pub(crate) struct OrderTest {
+    pub callee: Callee,
+    /// The local the call's result goes into.
+    pub answer: LocalIdx,
+    /// Set `dest`, a `bool`, from the answer.
+    pub stmts: Vec<Stmt>,
+}
+
+/// `op` on two values of type `ty`, which have no order in some cases when `unordered`.
+/// `local` makes a new local of the body.
+pub(crate) fn order_test(
+    op: BinOp,
+    ty: &Ty,
+    unordered: bool,
+    ordering: DefId,
+    dest: &Place,
+    local: &mut dyn FnMut(Ty) -> LocalIdx,
+) -> OrderTest {
+    let mut stmts = Vec::new();
+    // `Less`, `Equal` and `Greater` are the variants 0, 1 and 2, and 3 says that there is no
+    // order
+    let (callee, answer, which) = if unordered {
+        let code = local(DISCR_TY);
+        (Callee::Glue(Glue::PartialCmp, ty.clone()), code, code)
+    } else {
+        let order = local(Ty::Adt(ordering, Vec::new()));
+        let which = local(DISCR_TY);
+        stmts.push(Stmt::Assign(Place::local(which), Rvalue::Discriminant(Place::local(order))));
+        (Callee::Glue(Glue::Cmp, ty.clone()), order, which)
+    };
+    let konst = |v: i128| Operand::Const(Const::Int(v, DISCR_TY));
+    let mut tested = Operand::Copy(Place::local(which));
+    let (test, against) = match (op, unordered) {
+        (BinOp::Lt, _) => (BinOp::Eq, 0),
+        (BinOp::Gt, _) => (BinOp::Eq, 2),
+        (BinOp::Le, false) => (BinOp::Ne, 2),
+        (BinOp::Le, true) => (BinOp::Lt, 2),
+        (_, false) => (BinOp::Ne, 0),
+        // `Equal` or `Greater`: 0 wraps around to the largest number
+        (_, true) => {
+            let shifted = local(DISCR_TY);
+            stmts.push(Stmt::Assign(
+                Place::local(shifted),
+                Rvalue::wrapping(IntOp::WrappingSub, DISCR_TY, tested, konst(1)),
+            ));
+            tested = Operand::Copy(Place::local(shifted));
+            (BinOp::Lt, 2)
+        }
+    };
+    stmts.push(Stmt::Assign(dest.clone(), Rvalue::BinOp(test, tested, konst(against))));
+    OrderTest { callee, answer, stmts }
 }
 
 pub fn lower_body(hir: &hir::Body, env: &Env, source: &Source) -> (Body, Vec<Diagnostic>) {
@@ -163,7 +237,7 @@ pub fn lower_body_with_lang(
     source: &Source,
     lang: Option<&LangItems>,
 ) -> (Body, Vec<Diagnostic>) {
-    let (body, diags, _, _) = lower_body_with_moves(hir, env, source, lang);
+    let (body, diags, ..) = lower_body_with_moves(hir, env, source, lang);
     (body, diags)
 }
 
@@ -178,8 +252,10 @@ pub(crate) struct OnceAssign {
 }
 
 /// What [lower_body_with_moves] gives: the body, what was found wrong, where the source
-/// moves each local, and the assignments to locals that may be assigned once.
-pub(crate) type LoweredWithMoves = (Body, Vec<Diagnostic>, Vec<(LocalIdx, Span)>, Vec<OnceAssign>);
+/// moves each local, the assignments to locals that may be assigned once, and the calls of
+/// `once` closures.
+pub(crate) type LoweredWithMoves =
+    (Body, Vec<Diagnostic>, Vec<(LocalIdx, Span)>, Vec<OnceAssign>, Vec<Span>);
 
 /// As [lower_body_with_lang], and also where the source moves each local (see
 /// [crate::analysis::analyze_with_moves]).
@@ -191,6 +267,7 @@ pub(crate) fn lower_body_with_moves(
 ) -> LoweredWithMoves {
     let mut b = Builder {
         const_data: std::collections::HashSet::new(),
+        borrowed: std::collections::HashSet::new(),
         env,
         hir,
         source,
@@ -206,6 +283,7 @@ pub(crate) fn lower_body_with_moves(
         span: hir.span,
         caller: None,
         moves: Vec::new(),
+        used_up: Vec::new(),
         once: Vec::new(),
         once_assigned: Vec::new(),
         const_asserts: false,
@@ -220,34 +298,41 @@ pub(crate) fn lower_body_with_moves(
         });
         let idx = b.locals.len() as LocalIdx - 1;
         b.map.insert(param, idx);
-        if b.droppable(&local.ty) {
-            b.scopes[0].push(ScopeEntry::Local(idx));
-        }
+        b.register_named(idx);
     }
     // the place it was called from comes last, after the parameters that are written
     if hir.closure.is_none() && env.fn_sig(hir.def).is_some_and(|sig| sig.track_caller) {
         b.locals.push(LocalDecl { ty: Ty::Str, name: None, span: hir.span });
         b.caller = Some(b.locals.len() as LocalIdx - 1);
     }
+    let entry = b.new_block();
+    b.start(entry);
     if let Some(closure) = &hir.closure
         && let Some(env) = b.map.get(&closure.env).copied()
     {
-        let count = closure.captures.len();
-        for (i, captured) in closure.captures.iter().enumerate() {
-            let mut place = Place::local(env).with(Proj::Deref);
-            for field in hir::capture_path(i, count) {
-                place = place.with(Proj::Field(field));
+        if closure.once {
+            b.take_captures(env, &closure.captures);
+        } else {
+            let count = closure.captures.len();
+            for (i, captured) in closure.captures.iter().enumerate() {
+                let mut place = Place::local(env).with(Proj::Deref);
+                for field in hir::capture_path(i, count) {
+                    place = place.with(Proj::Field(field));
+                }
+                b.captured.insert(*captured, place);
             }
-            b.captured.insert(*captured, place);
         }
     }
-    let entry = b.new_block();
-    b.start(entry);
     b.expr_into(hir.root, &Place::local(RETURN));
     b.span = (hir.span.1.saturating_sub(1), hir.span.1);
     b.pop_scope();
     b.terminate(Term::Return);
+    let refs_may_leave = ebe_sema::traits::may_borrow(env, &hir.ret_ty)
+        || hir.params.iter().any(|&param| {
+            matches!(&hir.local(param).ty, Ty::Ref(to, true) if ebe_sema::traits::may_borrow(env, to))
+        });
     let body = Body {
+        refs_may_leave,
         def: hir.def,
         name: hir.name.clone(),
         generics: hir.generics.clone(),
@@ -260,11 +345,41 @@ pub(crate) fn lower_body_with_moves(
         c_abi: false,
         const_asserts: b.const_asserts,
     };
-    (body, b.diags, b.moves, b.once_assigned)
+    (body, b.diags, b.moves, b.once_assigned, b.used_up)
 }
 
 impl<'a> Builder<'a> {
     // --- basic plumbing ---------------------------------------------------------------------
+
+    /// The start of the body of a `once` closure: the captured variables move out of the
+    /// heap, which is freed, into locals that the body owns like any others. What it gives
+    /// away is gone, and the rest is dropped when it ends.
+    fn take_captures(&mut self, env: LocalIdx, captures: &[hir::LocalId]) {
+        let Some(lang) = self.lang else { return };
+        let Ty::Ptr(stored) = self.locals[env as usize].ty.clone() else { return };
+        if captures.is_empty() {
+            return;
+        }
+        // nothing here is written in the source, which is what the empty span says
+        let span = std::mem::take(&mut self.span);
+        let tuple = self.raw_local((*stored).clone());
+        let callee = Callee::Fn(lang.closure_take, vec![*stored]);
+        self.call(callee, vec![Operand::Copy(Place::local(env))], Place::local(tuple), false);
+        // dropped after the parameters, the first captured variable first
+        let params = std::mem::take(self.scopes.last_mut().expect("scope"));
+        for (i, captured) in captures.iter().enumerate().rev() {
+            let mut place = Place::local(tuple);
+            for field in hir::capture_path(i, captures.len()) {
+                place = place.with(Proj::Field(field));
+            }
+            let local = self.declare_local(*captured);
+            self.assign(Place::local(local), Rvalue::Use(Operand::Copy(place)));
+            self.register_named(local);
+        }
+        self.scopes.last_mut().expect("scope").extend(params);
+        self.push(Stmt::Forget(tuple));
+        self.span = span;
+    }
 
     fn new_block(&mut self) -> BlockIdx {
         self.blocks.push(Block {
@@ -281,6 +396,14 @@ impl<'a> Builder<'a> {
     }
 
     fn push(&mut self, stmt: Stmt) {
+        if let Stmt::Assign(
+            _,
+            Rvalue::Ref(place) | Rvalue::DataPtr(Operand::Copy(place) | Operand::Move(place)),
+        ) = &stmt
+            && !matches!(place.proj.first(), Some(Proj::Deref))
+        {
+            self.borrowed.insert(place.local);
+        }
         let span = self.span;
         let block = &mut self.blocks[self.cur as usize];
         block.stmts.push(stmt);
@@ -319,6 +442,24 @@ impl<'a> Builder<'a> {
 
     fn register(&mut self, local: LocalIdx) {
         self.scopes.last_mut().expect("scope").push(ScopeEntry::Local(local));
+    }
+
+    /// Ends a local of the source with the current scope: its value is dropped, and its storage
+    /// is dead.
+    fn register_named(&mut self, local: LocalIdx) {
+        if self.droppable(&self.locals[local as usize].ty) {
+            self.register(local);
+        } else {
+            self.scopes.last_mut().expect("scope").push(ScopeEntry::Storage(local));
+        }
+    }
+
+    /// Marks the storage of a local dead, if a reference to it can exist. Temporaries are left
+    /// alone: `{ &1 }` hands out a reference to one.
+    fn storage_dead(&mut self, local: LocalIdx) {
+        if self.locals[local as usize].name.is_some() && self.borrowed.contains(&local) {
+            self.push(Stmt::StorageDead(local));
+        }
     }
 
     /// A temporary that is dropped at the end of the current scope unless moved out.
@@ -386,7 +527,11 @@ impl<'a> Builder<'a> {
     fn run_exit(&mut self, entries: &[ScopeEntry]) {
         for entry in entries.iter().rev() {
             match entry {
-                ScopeEntry::Local(l) => self.emit_drop(Place::local(*l)),
+                ScopeEntry::Local(l) => {
+                    self.emit_drop(Place::local(*l));
+                    self.storage_dead(*l);
+                }
+                ScopeEntry::Storage(l) => self.storage_dead(*l),
                 ScopeEntry::Defer(e) => {
                     let saved = self.span;
                     self.scopes.push(Vec::new());
@@ -420,7 +565,9 @@ impl<'a> Builder<'a> {
             (Lit::Char(c), _) => Const::Char(*c),
             (Lit::Str(s), _) => Const::Str(s.clone()),
             (Lit::CStr(s), _) => Const::CStr(s.clone()),
-            (Lit::Include { hash, len, text }, _) => Const::Include { hash: *hash, len: *len, text: *text },
+            (Lit::Include { hash, len, text }, _) => {
+                Const::Include { hash: *hash, len: *len, text: *text }
+            }
             (Lit::Unit, _) => Const::Unit,
         }
     }
@@ -435,7 +582,13 @@ impl<'a> Builder<'a> {
             self.moves.push((place.local, span));
             return Operand::Move(place);
         }
-        let msg = if place.proj.iter().any(|p| matches!(p, Proj::Deref | Proj::Index(_))) {
+        let msg = if let Some((name, whole)) = self.captured_root(&place) {
+            let what = match whole {
+                true => format!("`{name}`"),
+                false => format!("a value of type `{}` out of `{name}`", self.show(ty)),
+            };
+            format!("a closure cannot give away {what}: {}", self.why_kept())
+        } else if place.proj.iter().any(|p| matches!(p, Proj::Deref | Proj::Index(_))) {
             format!(
                 "cannot move a value of type `{}` out of borrowed content; \
                  use `.clone()` or take a reference with `&`",
@@ -450,6 +603,34 @@ impl<'a> Builder<'a> {
         };
         self.error(span, msg);
         Operand::Copy(place)
+    }
+
+    /// Why the closure whose body this is keeps what it captured, and what to write instead.
+    fn why_kept(&self) -> String {
+        let other = "use `.clone()`, pass the value to the closure as an argument, or keep it in an `Option` \
+                     and call `take()`";
+        match self.hir.closure.as_ref().and_then(|c| c.asked.as_deref()) {
+            Some(asked) => format!(
+                "{asked}, so it may call the closure more than once; if it calls it at most once, declare \
+                 it as a `once` closure; otherwise {other}"
+            ),
+            None => format!(
+                "it owns what it captured and may be called more than once; if it is called at most once, \
+                 give it a `once` type, as in `let f: once || = ..`; otherwise {other}"
+            ),
+        }
+    }
+
+    /// The captured variable that `place` is (`true`) or is a part of (`false`). There is none
+    /// when the way from the variable to the place goes through a reference or an index: that
+    /// move would fail outside a closure too.
+    fn captured_root(&self, place: &Place) -> Option<(String, bool)> {
+        self.captured.iter().find_map(|(local, root)| {
+            let rest = place.proj.strip_prefix(root.proj.as_slice())?;
+            let owned = !rest.iter().any(|p| matches!(p, Proj::Deref | Proj::Index(_)));
+            (place.local == root.local && owned)
+                .then(|| (self.hir.local(*local).name.clone(), rest.is_empty()))
+        })
     }
 
     fn operand(&mut self, e: ExprId) -> Operand {
@@ -542,7 +723,10 @@ impl<'a> Builder<'a> {
             let inner = self.nested_captures(rest_ty, rest);
             fields.push(Operand::Move(Place::local(inner)));
         }
-        self.temp_op(Rvalue::Aggregate { ty: stored.clone(), variant: None, fields }, stored.clone())
+        self.temp_op(
+            Rvalue::Aggregate { ty: stored.clone(), variant: None, fields },
+            stored.clone(),
+        )
     }
 
     /// Build a closure value: its code, and the variables it captures moved to the heap.
@@ -562,7 +746,8 @@ impl<'a> Builder<'a> {
         let null = || Operand::Const(Const::Null(Ty::ptr(Ty::U8)));
         let copy = |l: LocalIdx| Operand::Copy(Place::local(l));
         // the captured variables, as a tuple on the heap
-        let captured_tys: Vec<Ty> = captures.iter().map(|l| self.hir.local(*l).ty.clone()).collect();
+        let captured_tys: Vec<Ty> =
+            captures.iter().map(|l| self.hir.local(*l).ty.clone()).collect();
         let env_ref = &self.env;
         let tuple = hir::captures_ty(&captured_tys, &|name| env_ref.core_type(name));
         let (env, release, stored) = match tuple {
@@ -584,7 +769,8 @@ impl<'a> Builder<'a> {
                             self.span,
                             format!(
                                 "a closure inside a closure cannot take `{name}` with it: the outer \
-                                 closure owns it. Capture a reference or a clone instead"
+                                 closure owns it and may be called more than once. Capture a reference \
+                                 or a clone instead, or give the outer closure a `once` type"
                             ),
                         );
                         // the body is not compiled; keep going so nothing else is reported
@@ -622,14 +808,128 @@ impl<'a> Builder<'a> {
             ret: ret.clone(),
         };
         let code_ty = Ty::FnPtr(code_params, Box::new(ret));
-        let code = self.temp_op(
-            Rvalue::Cast(Operand::Const(code), code_ty, byte_ptr.clone()),
-            byte_ptr,
-        );
-        self.assign(
-            dest.clone(),
-            Rvalue::Aggregate { ty: ty.clone(), variant: None, fields: vec![copy(code), env, release] },
-        );
+        let code =
+            self.temp_op(Rvalue::Cast(Operand::Const(code), code_ty, byte_ptr.clone()), byte_ptr);
+        let mut fields = vec![copy(code), env, release];
+        // the body of a `once` closure that was written as one frees what it captured
+        if self.once_closure(ty) {
+            fields.push(null());
+        }
+        self.assign(dest.clone(), Rvalue::Aggregate { ty: ty.clone(), variant: None, fields });
+    }
+
+    /// Whether `ty` is the type of a closure that can be called one time only.
+    fn once_closure(&self, ty: &Ty) -> bool {
+        self.env.closure_kind(ty).is_some_and(|kind| kind.is_once())
+    }
+
+    /// Where the `once` closure that is being called moves to: it is used up. A field of a
+    /// local takes the whole local with it, and the other fields are returned, to be dropped
+    /// when the call is over.
+    fn take_callee(
+        &mut self,
+        place: Place,
+        ty: &Ty,
+        span: Span,
+    ) -> (LocalIdx, Option<(LocalIdx, Vec<Place>)>) {
+        let callee = self.raw_local(ty.clone());
+        self.span = span;
+        self.used_up.push(span);
+        if let Some(others) = self.fields_beside(&place) {
+            let whole = place.local;
+            self.moves.push((whole, span));
+            self.assign(Place::local(callee), Rvalue::Use(Operand::Copy(place)));
+            return (callee, Some((whole, others)));
+        }
+        let through = place.proj.iter().any(|p| matches!(p, Proj::Deref | Proj::Index(_)));
+        let value = if through && self.captured_root(&place).is_none() {
+            self.error(
+                span,
+                "calling a `once` closure uses it up, which needs the closure itself and not a \
+                 reference to it or an element of a collection; keep it in an `Option` and call \
+                 `take()`, or remove it from the collection",
+            );
+            Operand::Copy(place)
+        } else {
+            self.consume(place, ty, span)
+        };
+        self.assign(Place::local(callee), Rvalue::Use(value));
+        (callee, None)
+    }
+
+    /// The box, if `e` is `*boxed`: the checker writes that as the box's pointer followed.
+    fn boxed_by(&self, e: ExprId) -> Option<ExprId> {
+        let ExprKind::Deref(pointer) = self.hir.expr(e).kind else { return None };
+        let ExprKind::Field { base, index: 0 } = self.hir.expr(pointer).kind else { return None };
+        let is_box =
+            matches!(self.ety(base), Ty::Adt(id, _) if self.env.core_type("Box") == Some(id));
+        is_box.then_some(base)
+    }
+
+    /// As [Self::take_callee] for a closure in a `Box`, which `boxed` at `place` is: the box
+    /// is used up and freed, and its closure is what is called.
+    fn take_boxed_callee(
+        &mut self,
+        place: Place,
+        boxed: ExprId,
+        ty: &Ty,
+        span: Span,
+    ) -> (LocalIdx, Option<(LocalIdx, Vec<Place>)>) {
+        let box_ty = self.ety(boxed);
+        let (taken, apart) = self.take_callee(place, &box_ty, span);
+        let callee = self.raw_local(ty.clone());
+        if let Some(lang) = self.lang {
+            let take = Callee::Fn(lang.box_take, vec![ty.clone()]);
+            self.call(take, vec![Operand::Move(Place::local(taken))], Place::local(callee), false);
+        }
+        (callee, apart)
+    }
+
+    /// After the call of a `once` closure: do with its captured variables what is left to do.
+    fn free_captures(&mut self, callee: LocalIdx, env: LocalIdx) {
+        let byte_ptr = Ty::ptr(Ty::U8);
+        let after = Place::local(callee).with(Proj::Field(3));
+        let address = Rvalue::Cast(Operand::Copy(after.clone()), byte_ptr.clone(), Ty::USIZE);
+        let address = self.temp_op(address, Ty::USIZE);
+        let free = self.new_block();
+        let done = self.new_block();
+        let value = Operand::Copy(Place::local(address));
+        self.terminate(Term::Switch { value, cases: vec![(0, done)], default: free });
+        self.start(free);
+        let code_ty = Ty::FnPtr(vec![byte_ptr.clone()], Box::new(Ty::Unit));
+        let code =
+            self.temp_op(Rvalue::Cast(Operand::Copy(after), byte_ptr, code_ty.clone()), code_ty);
+        let unit = self.raw_local(Ty::Unit);
+        let args = vec![Operand::Copy(Place::local(env))];
+        self.call(Callee::Ptr(Operand::Copy(Place::local(code))), args, Place::local(unit), false);
+        self.goto(done);
+        self.start(done);
+    }
+
+    /// For a field of a local, or a field of a field, the other fields that need dropping,
+    /// if the local can be taken apart: nothing is behind a reference and no struct on the
+    /// way has a `drop` method.
+    fn fields_beside(&self, place: &Place) -> Option<Vec<Place>> {
+        if place.proj.is_empty() || self.const_data.contains(&place.local) {
+            return None;
+        }
+        let mut ty = self.locals[place.local as usize].ty.clone();
+        let mut at = Place::local(place.local);
+        let mut rest = Vec::new();
+        for proj in &place.proj {
+            let (Proj::Field(taken), Ty::Adt(id, targs)) = (proj, &ty) else { return None };
+            let def = self.env.adt(*id).filter(|def| def.drop_fn.is_none())?;
+            let ebe_sema::scope::AdtKind::Struct(fields) = &def.kind else { return None };
+            for (i, field) in fields.iter().enumerate() {
+                if i as u32 != *taken && self.droppable(&field.ty.subst(targs)) {
+                    rest.push(at.with(Proj::Field(i as u32)));
+                }
+            }
+            let next = fields.get(*taken as usize)?.ty.subst(targs);
+            ty = next;
+            at = at.with(proj.clone());
+        }
+        Some(rest)
     }
 
     /// A fresh local holding `value`.
@@ -641,8 +941,10 @@ impl<'a> Builder<'a> {
 
     /// `value as int` for a plain enum: the number of the variant `value` holds.
     fn enum_number(&mut self, adt: DefId, value: ExprId, dest: &Place, to: &Ty, span: Span) {
-        let numbers: Vec<i128> =
-            self.env.adt(adt).map_or(Vec::new(), |a| a.variants().iter().map(|v| v.value).collect());
+        let numbers: Vec<i128> = self
+            .env
+            .adt(adt)
+            .map_or(Vec::new(), |a| a.variants().iter().map(|v| v.value).collect());
         let place = self.place(value);
         self.span = span;
         let konst = |n: i128| Rvalue::Use(Operand::Const(Const::Int(n, to.clone())));
@@ -710,7 +1012,12 @@ impl<'a> Builder<'a> {
             Some(lang) => {
                 let never = self.raw_local(Ty::Never);
                 let at = self.here();
-                self.call(Callee::Fn(lang.panic_div_zero, Vec::new()), vec![at], Place::local(never), true);
+                self.call(
+                    Callee::Fn(lang.panic_div_zero, Vec::new()),
+                    vec![at],
+                    Place::local(never),
+                    true,
+                );
             }
             None => self.terminate(Term::Unreachable),
         }
@@ -755,7 +1062,10 @@ impl<'a> Builder<'a> {
             ExprKind::ConstData(id) => {
                 let address = self.raw_local(Ty::ptr(ty.clone()));
                 self.span = span;
-                self.assign(Place::local(address), Rvalue::Use(Operand::Const(Const::ConstData(*id))));
+                self.assign(
+                    Place::local(address),
+                    Rvalue::Use(Operand::Const(Const::ConstData(*id))),
+                );
                 self.const_data.insert(address);
                 Place::local(address).with(Proj::Deref)
             }
@@ -826,7 +1136,13 @@ impl<'a> Builder<'a> {
                 let op = self.operand(e);
                 self.assign(dest.clone(), Rvalue::Use(op));
             }
-            ExprKind::Local(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) | ExprKind::ConstData(_) | ExprKind::ConstBlockRef(_) | ExprKind::GenericConst(..) => {
+            ExprKind::Local(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Deref(_)
+            | ExprKind::ConstData(_)
+            | ExprKind::ConstBlockRef(_)
+            | ExprKind::GenericConst(..) => {
                 let p = self.place(e);
                 self.span = span;
                 let op = self.consume(p, &ty, span);
@@ -843,7 +1159,8 @@ impl<'a> Builder<'a> {
             ExprKind::AdtUpdate { adt, fields, base, .. } => {
                 let (adt, fields, base) = (*adt, fields.clone(), *base);
                 // the fields that are named are made first, then the value the rest come from
-                let given: Vec<Option<Operand>> = fields.iter().map(|f| f.map(|f| self.operand(f))).collect();
+                let given: Vec<Option<Operand>> =
+                    fields.iter().map(|f| f.map(|f| self.operand(f))).collect();
                 let Some(def) = self.env.adt(adt) else { return };
                 let targs = match &ty {
                     Ty::Adt(_, targs) => targs.clone(),
@@ -877,7 +1194,9 @@ impl<'a> Builder<'a> {
                 let ops: Vec<Operand> = given
                     .into_iter()
                     .enumerate()
-                    .map(|(i, g)| g.unwrap_or_else(|| Operand::Copy(Self::field_place(&src, None, i as u32))))
+                    .map(|(i, g)| {
+                        g.unwrap_or_else(|| Operand::Copy(Self::field_place(&src, None, i as u32)))
+                    })
                     .collect();
                 self.span = span;
                 self.assign(dest.clone(), Rvalue::Aggregate { ty, variant: None, fields: ops });
@@ -1029,8 +1348,9 @@ impl<'a> Builder<'a> {
                 }
                 self.assign(
                     Place::local(counter),
-                    Rvalue::BinOp(
-                        BinOp::Add,
+                    Rvalue::wrapping(
+                        IntOp::WrappingAdd,
+                        ity.clone(),
                         Operand::Copy(Place::local(counter)),
                         Operand::Const(Const::Int(1, ity)),
                     ),
@@ -1084,8 +1404,9 @@ impl<'a> Builder<'a> {
                 self.span = span;
                 self.assign(
                     Place::local(idx),
-                    Rvalue::BinOp(
-                        BinOp::Add,
+                    Rvalue::wrapping(
+                        IntOp::WrappingAdd,
+                        Ty::USIZE,
                         Operand::Copy(Place::local(idx)),
                         Operand::Const(Const::Int(1, Ty::USIZE)),
                     ),
@@ -1155,7 +1476,12 @@ impl<'a> Builder<'a> {
                 self.span = span;
                 if p.proj.is_empty() && self.once.contains(&p.local) {
                     let at = self.blocks[self.cur as usize].stmts.len();
-                    self.once_assigned.push(OnceAssign { local: p.local, block: self.cur, stmt: at, span });
+                    self.once_assigned.push(OnceAssign {
+                        local: p.local,
+                        block: self.cur,
+                        stmt: at,
+                        span,
+                    });
                 }
                 if self.droppable(&vty) {
                     self.emit_drop(p.clone());
@@ -1222,7 +1548,10 @@ impl<'a> Builder<'a> {
             ExprKind::CallClosure { f, args } => {
                 // the closure stays where it is: its code and captured variables are read
                 // out of it and called
-                let closure = self.place(*f);
+                // `(*boxed)()` of a `once` closure: the box itself is what is used up
+                let fty = self.ety(*f);
+                let boxed = self.once_closure(&fty).then(|| self.boxed_by(*f)).flatten();
+                let closure = self.place(boxed.unwrap_or(*f));
                 let (params, ret) = match self.ety(*f) {
                     Ty::Adt(_, sig) => match sig.into_iter().next() {
                         Some(Ty::FnPtr(params, ret)) => (params, *ret),
@@ -1233,6 +1562,14 @@ impl<'a> Builder<'a> {
                 let byte_ptr = Ty::ptr(Ty::U8);
                 let mut ops: Vec<Operand> = args.iter().map(|a| self.operand(*a)).collect();
                 self.span = span;
+                let used_up = self.once_closure(&fty).then(|| match boxed {
+                    Some(inner) => self.take_boxed_callee(closure.clone(), inner, &fty, span),
+                    None => self.take_callee(closure.clone(), &fty, span),
+                });
+                let closure = match &used_up {
+                    Some((taken, _)) => Place::local(*taken),
+                    None => closure,
+                };
                 let code = self.temp_op(
                     Rvalue::Use(Operand::Copy(closure.with(Proj::Field(0)))),
                     byte_ptr.clone(),
@@ -1250,7 +1587,24 @@ impl<'a> Builder<'a> {
                 );
                 ops.insert(0, Operand::Copy(Place::local(env)));
                 let diverges = ty == Ty::Never;
-                self.call(Callee::Ptr(Operand::Copy(Place::local(callee))), ops, dest.clone(), diverges);
+                self.call(
+                    Callee::Ptr(Operand::Copy(Place::local(callee))),
+                    ops,
+                    dest.clone(),
+                    diverges,
+                );
+                if let Some((taken, apart)) = used_up
+                    && !diverges
+                {
+                    // the other fields outlive the call, which may refer to them
+                    if let Some((whole, others)) = apart {
+                        for field in others {
+                            self.emit_drop(field);
+                        }
+                        self.push(Stmt::Forget(whole));
+                    }
+                    self.free_captures(taken, env);
+                }
             }
             ExprKind::SubSlice { base, start, end, inclusive } => {
                 let elem = match self.ety(*base) {
@@ -1270,7 +1624,8 @@ impl<'a> Builder<'a> {
                 let high = match stated_end {
                     Some(e) if *inclusive => {
                         let one = Operand::Const(Const::Int(1, Ty::USIZE));
-                        self.temp_op(Rvalue::BinOp(BinOp::Add, copy(e), one), Ty::USIZE)
+                        let sum = Rvalue::wrapping(IntOp::WrappingAdd, Ty::USIZE, copy(e), one);
+                        self.temp_op(sum, Ty::USIZE)
                     }
                     Some(e) => e,
                     None => len,
@@ -1286,7 +1641,11 @@ impl<'a> Builder<'a> {
                     let ordered =
                         self.temp_op(Rvalue::BinOp(op, copy(smaller), copy(larger)), Ty::Bool);
                     let ok = self.new_block();
-                    self.terminate(Term::Switch { value: copy(ordered), cases: vec![(0, fail)], default: ok });
+                    self.terminate(Term::Switch {
+                        value: copy(ordered),
+                        cases: vec![(0, fail)],
+                        default: ok,
+                    });
                     self.start(ok);
                 }
                 let resume = self.cur;
@@ -1305,7 +1664,9 @@ impl<'a> Builder<'a> {
                     None => self.terminate(Term::Unreachable),
                 }
                 self.start(resume);
-                if ty == Ty::Str && let Some(lang) = &self.lang {
+                if ty == Ty::Str
+                    && let Some(lang) = &self.lang
+                {
                     let check = lang.check_str_range;
                     let unit = self.raw_local(Ty::Unit);
                     self.call(
@@ -1317,9 +1678,14 @@ impl<'a> Builder<'a> {
                 }
                 let ptr_ty = Ty::ptr(elem.clone());
                 let data = self.temp_op(Rvalue::DataPtr(copy(whole)), ptr_ty.clone());
-                let first =
-                    self.temp_op(Rvalue::PtrOffset { ptr: copy(data), offset: copy(low), elem }, ptr_ty);
-                let count = self.temp_op(Rvalue::BinOp(BinOp::Sub, copy(high), copy(low)), Ty::USIZE);
+                let first = self.temp_op(
+                    Rvalue::PtrOffset { ptr: copy(data), offset: copy(low), elem },
+                    ptr_ty,
+                );
+                // wraps only where `bounds_checks` is off and the range is backwards
+                let difference =
+                    Rvalue::wrapping(IntOp::WrappingSub, Ty::USIZE, copy(high), copy(low));
+                let count = self.temp_op(difference, Ty::USIZE);
                 self.assign(dest.clone(), Rvalue::MakeSlice { ptr: copy(first), len: copy(count) });
             }
             ExprKind::Cast(inner) => {
@@ -1343,7 +1709,10 @@ impl<'a> Builder<'a> {
             ExprKind::Static(id) => {
                 // where the value is: the core library makes it on the first use
                 let (Some(sig), Some(lang)) = (self.env.static_sig(*id), self.lang) else {
-                    self.diags.push(Diagnostic::error(span, "internal error: a static without the core library"));
+                    self.diags.push(Diagnostic::error(
+                        span,
+                        "internal error: a static without the core library",
+                    ));
                     return;
                 };
                 if sig.const_promoted {
@@ -1365,48 +1734,79 @@ impl<'a> Builder<'a> {
                 );
             }
             ExprKind::Retag { expr: inner } => {
-                // the value moves into its new type as it is
+                let from = self.ety(*inner);
                 let value = self.operand(*inner);
                 self.span = span;
-                self.assign(dest.clone(), Rvalue::Use(value));
+                if self.once_closure(&ty) && !self.once_closure(&from) {
+                    // a `once` closure also holds what to do with the captured variables
+                    // after its call: here, what dropping the closure does
+                    let old = self.temp_op(Rvalue::Use(value), from);
+                    let field = |i| Place::local(old).with(Proj::Field(i));
+                    let fields = vec![
+                        Operand::Copy(field(0)),
+                        Operand::Copy(field(1)),
+                        Operand::Copy(field(2)),
+                        Operand::Move(field(2)),
+                    ];
+                    self.assign(
+                        dest.clone(),
+                        Rvalue::Aggregate { ty: ty.clone(), variant: None, fields },
+                    );
+                } else {
+                    // the value moves into its new type as it is
+                    self.assign(dest.clone(), Rvalue::Use(value));
+                }
             }
             ExprKind::Unsize { expr: inner } => {
                 let from = self.ety(*inner);
                 let byte_ptr = Ty::ptr(Ty::U8);
                 // the table of the type behind the pointer goes where a view has its length
-                let table = |this: &mut Self, concrete: &Ty, dynamic: &Ty| {
+                let widen = |this: &mut Self, pointer: Operand, concrete: &Ty, dynamic: &Ty| {
+                    // a `dyn` value has its table already, which names that of the supertrait
+                    if matches!(concrete, Ty::Dyn(_) | Ty::Param(_) | Ty::Proj(_)) {
+                        return Rvalue::Unsize(pointer, concrete.clone(), dynamic.clone());
+                    }
                     let address = Operand::Const(Const::Vtable(concrete.clone(), dynamic.clone()));
-                    this.temp_op(Rvalue::Cast(address, byte_ptr.clone(), Ty::USIZE), Ty::USIZE)
+                    let table =
+                        this.temp_op(Rvalue::Cast(address, byte_ptr.clone(), Ty::USIZE), Ty::USIZE);
+                    Rvalue::MakeSlice { ptr: pointer, len: Operand::Copy(Place::local(table)) }
                 };
                 match (&from, &ty) {
-                    (Ty::Ref(source, _) | Ty::Ptr(source), Ty::Ref(target, _) | Ty::Ptr(target)) => {
+                    (
+                        Ty::Ref(source, _) | Ty::Ptr(source),
+                        Ty::Ref(target, _) | Ty::Ptr(target),
+                    ) => {
                         let pointer = self.operand(*inner);
                         self.span = span;
-                        let table = table(self, source, target);
-                        let len = Operand::Copy(Place::local(table));
-                        self.assign(dest.clone(), Rvalue::MakeSlice { ptr: pointer, len });
+                        let wide = widen(self, pointer, source, target);
+                        self.assign(dest.clone(), wide);
                     }
                     // a `Box`: the pointer it holds is widened, and the box as it was is no more
-                    (Ty::Adt(_, source), Ty::Adt(_, target)) if source.len() == 1 && target.len() == 1 => {
+                    (Ty::Adt(_, source), Ty::Adt(_, target))
+                        if source.len() == 1 && target.len() == 1 =>
+                    {
                         let held = self.operand_local(*inner);
                         self.span = span;
-                        let thin = Operand::Copy(Place::local(held).with(Proj::Field(0)));
-                        let table = table(self, &source[0], &target[0]);
-                        let len = Operand::Copy(Place::local(table));
-                        let wide = self.temp_op(
-                            Rvalue::MakeSlice { ptr: thin, len },
-                            Ty::ptr(target[0].clone()),
-                        );
+                        // each step is a move, so that the analyses see the new box own
+                        // what the old one did
+                        let thin = Operand::Move(Place::local(held).with(Proj::Field(0)));
+                        let thin = self.temp_op(Rvalue::Use(thin), Ty::ptr(source[0].clone()));
+                        let thin = Operand::Move(Place::local(thin));
+                        let wide = widen(self, thin, &source[0], &target[0]);
+                        let wide = self.temp_op(wide, Ty::ptr(target[0].clone()));
                         self.assign(
                             dest.clone(),
                             Rvalue::Aggregate {
                                 ty: ty.clone(),
                                 variant: None,
-                                fields: vec![Operand::Copy(Place::local(wide))],
+                                fields: vec![Operand::Move(Place::local(wide))],
                             },
                         );
                     }
-                    _ => self.error(span, "internal error: a `dyn` value made of something that is not a pointer"),
+                    _ => self.error(
+                        span,
+                        "internal error: a `dyn` value made of something that is not a pointer",
+                    ),
                 }
             }
             ExprKind::Try { expr: inner, is_option, wrap } => {
@@ -1432,7 +1832,13 @@ impl<'a> Builder<'a> {
         self.loop_body_into(body, break_to, continue_to, None);
     }
 
-    fn loop_body_into(&mut self, body: ExprId, break_to: BlockIdx, continue_to: BlockIdx, dest: Option<Place>) {
+    fn loop_body_into(
+        &mut self,
+        body: ExprId,
+        break_to: BlockIdx,
+        continue_to: BlockIdx,
+        dest: Option<Place>,
+    ) {
         self.loops.push(LoopCtx { break_to, continue_to, depth: self.scopes.len(), dest });
         // each round has a scope of its own: what it made (the value `while let` looks at, say)
         // goes at the end of the round, and `break` and `continue` let it go too
@@ -1469,9 +1875,7 @@ impl<'a> Builder<'a> {
                                 self.pop_scope();
                             }
                         }
-                        if self.droppable(&pty) {
-                            self.register(l);
-                        }
+                        self.register_named(l);
                     }
                     (_, Some(init)) => {
                         let ity = self.ety(*init);
@@ -1503,12 +1907,63 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn in_core(&self) -> bool {
+        let owner = ebe_sema::hir::closure_owner(self.hir.def).unwrap_or(self.hir.def);
+        self.env.fn_sig(owner).is_some_and(|sig| ebe_sema::scope::is_core_package(&sig.package))
+    }
+
     fn is_primitive(ty: &Ty) -> bool {
-        matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Never | Ty::Error)
+        matches!(
+            ty,
+            Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Bool
+                | Ty::Char
+                | Ty::Ptr(_)
+                | Ty::FnPtr(..)
+                | Ty::Never
+                | Ty::Error
+        )
+    }
+
+    /// References to the two sides of a comparison of values of type `ty`. A `String`
+    /// compared with a `str` is viewed as one here, after both sides have run, so that the
+    /// view cannot be left behind by a right side that grows the `String`.
+    fn compared(&mut self, lhs: ExprId, rhs: ExprId, ty: &Ty) -> (Operand, Operand) {
+        let mut sides = [lhs, rhs].map(|side| {
+            let sty = self.ety(side);
+            let place = self.place(side);
+            (self.ref_of(place, sty.clone(), false), sty)
+        });
+        for (side, sty) in &mut sides {
+            if *ty == Ty::Str
+                && let Some(lang) = self.lang
+                && matches!(sty, Ty::Adt(id, _) if *id == lang.string)
+            {
+                let view = self.raw_local(Ty::Str);
+                self.call(
+                    Callee::Fn(lang.string_as_str, Vec::new()),
+                    vec![side.clone()],
+                    Place::local(view),
+                    false,
+                );
+                *side = self.ref_of(Place::local(view), Ty::Str, false);
+            }
+        }
+        let [(a, _), (b, _)] = sides;
+        (a, b)
     }
 
     fn binary(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, dest: &Place, span: Span) {
-        let lty = self.ety(lhs);
+        let mut lty = self.ety(lhs);
+        // the one comparison of two types is between a `String` and a `str`
+        if op.is_comparison()
+            && lty != Ty::Str
+            && self.ety(rhs) == Ty::Str
+            && matches!(lty, Ty::Adt(..))
+        {
+            lty = Ty::Str;
+        }
         if matches!(op, BinOp::Div | BinOp::Rem) && matches!(lty, Ty::Int(_)) {
             let l = self.operand_local(lhs);
             let r = self.operand_local(rhs);
@@ -1527,28 +1982,31 @@ impl<'a> Builder<'a> {
                 self.assign(dest.clone(), Rvalue::Use(Operand::Const(Const::Bool(holds))));
                 return;
             }
-            let pa = self.place(lhs);
-            let ra = self.ref_of(pa, lty.clone(), false);
-            let pb = self.place(rhs);
-            let rb = self.ref_of(pb, lty.clone(), false);
+            let (ra, rb) = self.compared(lhs, rhs, &lty);
             self.span = span;
+            let known = self.env.reveal(&lty).into_owned();
+            // Code of `core` that is generic orders values to sort, search and pick them,
+            // which takes a total order, so there the operators are `cmp`. Everywhere else a
+            // NaN has no order, and a type that is not known yet may hold one.
+            let unknown = known.has_param() || known.has_proj();
+            let in_core = unknown && self.in_core();
+            if unknown && !in_core {
+                self.call(Callee::Order(op, lty), vec![ra, rb], dest.clone(), false);
+                return;
+            }
             let Some(ordering) = self.env.core_type("Ordering") else {
                 self.error(span, "the core library has no `Ordering`");
                 return;
             };
-            let order = self.raw_local(Ty::Adt(ordering, Vec::new()));
-            self.call(Callee::Glue(Glue::Cmp, lty), vec![ra, rb], Place::local(order), false);
-            // `Less`, `Equal` and `Greater` are the variants 0, 1 and 2
-            let which = self.raw_local(DISCR_TY);
-            self.assign(Place::local(which), Rvalue::Discriminant(Place::local(order)));
-            let (test, variant) = match op {
-                BinOp::Lt => (BinOp::Eq, 0),
-                BinOp::Le => (BinOp::Ne, 2),
-                BinOp::Gt => (BinOp::Eq, 2),
-                _ => (BinOp::Ne, 0),
-            };
-            let variant = Operand::Const(Const::Int(variant, DISCR_TY));
-            self.assign(dest.clone(), Rvalue::BinOp(test, Operand::Copy(Place::local(which)), variant));
+            let unordered = !in_core && crate::glue::may_be_unordered(&known, self.env);
+            let test =
+                order_test(op, &lty, unordered, ordering, dest, &mut |ty| self.raw_local(ty));
+            self.call(test.callee, vec![ra, rb], Place::local(test.answer), false);
+            for stmt in test.stmts {
+                if let Stmt::Assign(place, value) = stmt {
+                    self.assign(place, value);
+                }
+            }
             return;
         }
         if Self::is_primitive(&lty) || !matches!(op, BinOp::Eq | BinOp::Ne) {
@@ -1562,16 +2020,10 @@ impl<'a> Builder<'a> {
             self.operand(lhs);
             self.operand(rhs);
             self.span = span;
-            self.assign(
-                dest.clone(),
-                Rvalue::Use(Operand::Const(Const::Bool(op == BinOp::Eq))),
-            );
+            self.assign(dest.clone(), Rvalue::Use(Operand::Const(Const::Bool(op == BinOp::Eq))));
             return;
         }
-        let pa = self.place(lhs);
-        let ra = self.ref_of(pa, lty.clone(), false);
-        let pb = self.place(rhs);
-        let rb = self.ref_of(pb, lty.clone(), false);
+        let (ra, rb) = self.compared(lhs, rhs, &lty);
         self.span = span;
         self.call(Callee::Glue(Glue::Eq, lty), vec![ra, rb], dest.clone(), false);
         if op == BinOp::Ne {
@@ -1590,7 +2042,14 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn lower_call(&mut self, callee: &hir::Callee, args: &[ExprId], dest: &Place, ty: &Ty, span: Span) {
+    fn lower_call(
+        &mut self,
+        callee: &hir::Callee,
+        args: &[ExprId],
+        dest: &Place,
+        ty: &Ty,
+        span: Span,
+    ) {
         let diverges = *ty == Ty::Never;
         match callee {
             hir::Callee::Fn(id, targs) => {
@@ -1610,7 +2069,9 @@ impl<'a> Builder<'a> {
                     && let Some(receiver) = ops.first().cloned()
                 {
                     let mut emit = |ty: Ty, rv: Rvalue| self.temp_op(rv, ty);
-                    if let Some((function, data)) = crate::dynamic::callee(&receiver, slot, fn_ty, &mut emit) {
+                    if let Some((function, data)) =
+                        crate::dynamic::callee(&receiver, slot, fn_ty, &mut emit)
+                    {
                         ops[0] = data;
                         self.call(Callee::Ptr(function), ops, dest.clone(), diverges);
                         return;
@@ -1642,12 +2103,16 @@ impl<'a> Builder<'a> {
         match builtin {
             Builtin::ConstAssert => {
                 self.const_asserts = true;
+                // the condition starts a block of its own, where evaluating it begins
+                let start = self.new_block();
+                self.goto(start);
+                self.start(start);
                 let mut ops = Vec::with_capacity(args.len());
                 for a in args {
                     ops.push(self.operand(*a));
                 }
                 self.span = span;
-                self.call(Callee::ConstAssert, ops, dest.clone(), false);
+                self.call(Callee::ConstAssert(start), ops, dest.clone(), false);
             }
             Builtin::SizeOf => self.assign(dest.clone(), konst(Const::SizeOf(targ))),
             Builtin::DebugAssertions => self.assign(dest.clone(), konst(Const::DebugAssertions)),
@@ -1703,7 +2168,12 @@ impl<'a> Builder<'a> {
                     if let Some(str_adt) = self.env.core_type("String")
                         && let Some(from_fn) = self.env.method(str_adt, "from")
                     {
-                        self.call(Callee::Fn(from_fn, Vec::new()), vec![s_op], Place::local(val_local), false);
+                        self.call(
+                            Callee::Fn(from_fn, Vec::new()),
+                            vec![s_op],
+                            Place::local(val_local),
+                            false,
+                        );
                     }
                 } else {
                     self.expr_into(args[0], &Place::local(val_local));
@@ -1763,7 +2233,11 @@ impl<'a> Builder<'a> {
                 };
                 self.assign(
                     dest.clone(),
-                    Rvalue::Aggregate { ty: res_ty.clone(), variant: Some(0), fields: vec![wrap_op] },
+                    Rvalue::Aggregate {
+                        ty: res_ty.clone(),
+                        variant: Some(0),
+                        fields: vec![wrap_op],
+                    },
                 );
                 self.terminate(Term::Goto(join_bb));
                 // Err branch: drop rejected `val_local`, extract err from Option::Some (variant 0, field 0), wrap in Result::Err (variant 1)
@@ -1791,7 +2265,10 @@ impl<'a> Builder<'a> {
                 let address = self.raw_local(Ty::ptr(field.ty()));
                 self.span = span;
                 self.assign(Place::local(address), konst(Const::AppInfo(field)));
-                self.assign(dest.clone(), Rvalue::Use(Operand::Copy(Place::local(address).with(Proj::Deref))));
+                self.assign(
+                    dest.clone(),
+                    Rvalue::Use(Operand::Copy(Place::local(address).with(Proj::Deref))),
+                );
             }
             Builtin::SliceFromRaw | Builtin::StrFromRaw => {
                 let ptr = self.operand_local(args[0]);
@@ -1829,8 +2306,10 @@ impl<'a> Builder<'a> {
             }
             Builtin::EnumFromNumber => {
                 let Ty::Adt(adt, _) = &targ else { return };
-                let numbers: Vec<i128> =
-                    self.env.adt(*adt).map_or(Vec::new(), |a| a.variants().iter().map(|v| v.value).collect());
+                let numbers: Vec<i128> = self
+                    .env
+                    .adt(*adt)
+                    .map_or(Vec::new(), |a| a.variants().iter().map(|v| v.value).collect());
                 let from = self.ety(args[0]);
                 let value = self.operand(args[0]);
                 self.span = span;
@@ -1843,7 +2322,11 @@ impl<'a> Builder<'a> {
                 let blocks: Vec<BlockIdx> = numbers.iter().map(|_| self.new_block()).collect();
                 self.terminate(Term::Switch {
                     value: Operand::Copy(Place::local(number)),
-                    cases: numbers.iter().zip(&blocks).map(|(n, b)| (*n as i64 as u64, *b)).collect(),
+                    cases: numbers
+                        .iter()
+                        .zip(&blocks)
+                        .map(|(n, b)| (*n as i64 as u64, *b))
+                        .collect(),
                     default: none,
                 });
                 for (index, block) in blocks.iter().enumerate() {
@@ -1851,16 +2334,27 @@ impl<'a> Builder<'a> {
                     let variant = self.raw_local(targ.clone());
                     self.assign(
                         Place::local(variant),
-                        Rvalue::Aggregate { ty: targ.clone(), variant: Some(index as u32), fields: Vec::new() },
+                        Rvalue::Aggregate {
+                            ty: targ.clone(),
+                            variant: Some(index as u32),
+                            fields: Vec::new(),
+                        },
                     );
                     self.assign(
                         dest.clone(),
-                        Rvalue::Aggregate { ty: option.clone(), variant: Some(0), fields: vec![Operand::Copy(Place::local(variant))] },
+                        Rvalue::Aggregate {
+                            ty: option.clone(),
+                            variant: Some(0),
+                            fields: vec![Operand::Copy(Place::local(variant))],
+                        },
                     );
                     self.goto(done);
                 }
                 self.start(none);
-                self.assign(dest.clone(), Rvalue::Aggregate { ty: option.clone(), variant: Some(1), fields: Vec::new() });
+                self.assign(
+                    dest.clone(),
+                    Rvalue::Aggregate { ty: option.clone(), variant: Some(1), fields: Vec::new() },
+                );
                 self.goto(done);
                 self.start(done);
             }
@@ -1932,7 +2426,11 @@ impl<'a> Builder<'a> {
                 self.span = span;
                 self.assign(
                     dest.clone(),
-                    Rvalue::PtrOffset { ptr: Operand::Copy(Place::local(p)), offset: off, elem: targ },
+                    Rvalue::PtrOffset {
+                        ptr: Operand::Copy(Place::local(p)),
+                        offset: off,
+                        elem: targ,
+                    },
                 );
             }
             Builtin::PtrRead => {
@@ -2016,7 +2514,11 @@ impl<'a> Builder<'a> {
                     let w = self.raw_local(wrapped_ty.clone());
                     self.assign(
                         Place::local(w),
-                        Rvalue::Aggregate { ty: wrapped_ty, variant: Some(*variant), fields: vec![payload] },
+                        Rvalue::Aggregate {
+                            ty: wrapped_ty,
+                            variant: Some(*variant),
+                            fields: vec![payload],
+                        },
                     );
                     Operand::Move(Place::local(w))
                 }
@@ -2108,7 +2610,8 @@ impl<'a> Builder<'a> {
                     self.format_with_spec(spec, *arg, sref, lang, span);
                     continue;
                 }
-                let glue = if specs.get(i).is_some_and(|s| s.debug) { Glue::Debug } else { Glue::Fmt };
+                let glue =
+                    if specs.get(i).is_some_and(|s| s.debug) { Glue::Debug } else { Glue::Fmt };
                 let aty = self.ety(*arg);
                 let p = self.place(*arg);
                 let r = self.ref_of(p, aty.clone(), false);
@@ -2138,18 +2641,33 @@ impl<'a> Builder<'a> {
         match kind {
             FormatKind::Print | FormatKind::Println => {
                 let u = self.raw_local(Ty::Unit);
-                self.call(Callee::Fn(lang.print_str, Vec::new()), vec![view], Place::local(u), false);
+                self.call(
+                    Callee::Fn(lang.print_str, Vec::new()),
+                    vec![view],
+                    Place::local(u),
+                    false,
+                );
                 self.unit(dest);
             }
             FormatKind::Eprint | FormatKind::Eprintln => {
                 let u = self.raw_local(Ty::Unit);
-                self.call(Callee::Fn(lang.eprint_str, Vec::new()), vec![view], Place::local(u), false);
+                self.call(
+                    Callee::Fn(lang.eprint_str, Vec::new()),
+                    vec![view],
+                    Place::local(u),
+                    false,
+                );
                 self.unit(dest);
             }
             _ => {
                 let never = self.raw_local(Ty::Never);
                 let at = self.location();
-                self.call(Callee::Fn(lang.panic_str, Vec::new()), vec![view, at], Place::local(never), true);
+                self.call(
+                    Callee::Fn(lang.panic_str, Vec::new()),
+                    vec![view, at],
+                    Place::local(never),
+                    true,
+                );
                 if let Some(ok) = after_assert {
                     self.start(ok);
                     self.span = span;
@@ -2176,7 +2694,8 @@ impl<'a> Builder<'a> {
         let text = self.temp(&string_ty);
         self.span = span;
         self.call(Callee::Fn(lang.string_new, Vec::new()), Vec::new(), Place::local(text), false);
-        let text_ref = self.temp_op(Rvalue::Ref(Place::local(text)), Ty::reference(string_ty.clone(), true));
+        let text_ref =
+            self.temp_op(Rvalue::Ref(Place::local(text)), Ty::reference(string_ty.clone(), true));
         let unit = self.raw_local(Ty::Unit);
         if let Some((radix, upper)) = spec.radix {
             // the bits of the value, widened; `fmt_radix` keeps as many as the type has
@@ -2236,7 +2755,12 @@ impl<'a> Builder<'a> {
             let r = self.ref_of(place, aty.clone(), false);
             self.span = span;
             let glue = if spec.debug { Glue::Debug } else { Glue::Fmt };
-            self.call(Callee::Glue(glue, aty.clone()), vec![r, copy(text_ref)], Place::local(unit), false);
+            self.call(
+                Callee::Glue(glue, aty.clone()),
+                vec![r, copy(text_ref)],
+                Place::local(unit),
+                false,
+            );
         }
         let r = self.ref_of(Place::local(text), string_ty, false);
         let view = self.raw_local(Ty::Str);
@@ -2264,6 +2788,21 @@ impl<'a> Builder<'a> {
         );
     }
 
+    /// The call and its argument when `id` is a view the checker put around a value: it has the
+    /// span of what it views, which a call written in the source does not.
+    fn inserted_view(&self, id: ExprId) -> Option<(Callee, ExprId)> {
+        let ExprKind::Call { callee: hir::Callee::Fn(func, targs), args } = &self.hir.expr(id).kind
+        else {
+            return None;
+        };
+        match args.as_slice() {
+            [viewed] if self.hir.expr(*viewed).span == self.hir.expr(id).span => {
+                Some((Callee::Fn(*func, targs.clone()), *viewed))
+            }
+            _ => None,
+        }
+    }
+
     /// `assert_eq(a, b)` / `assert_ne(a, b)`, with a message as a third argument when one was
     /// given: compare, and on failure let `core::assert_failed` report both values.
     fn lower_assert_cmp(
@@ -2275,8 +2814,19 @@ impl<'a> Builder<'a> {
         lang: &LangItems,
     ) {
         let ty = self.ety(args[0]);
-        let left = self.place(args[0]);
-        let right = self.place(args[1]);
+        // A `String` on the left that is compared as text is viewed only after the right side
+        // has run, as in `compared`.
+        let (left, right) = match self.inserted_view(args[0]) {
+            Some((as_str, string)) => {
+                let string = self.operand(string);
+                let right = self.place(args[1]);
+                self.span = span;
+                let view = self.raw_local(Ty::Str);
+                self.call(as_str, vec![string], Place::local(view), false);
+                (Place::local(view), right)
+            }
+            None => (self.place(args[0]), self.place(args[1])),
+        };
         self.span = span;
         let equal = self.raw_local(Ty::Bool);
         if ty == Ty::Unit {
@@ -2306,7 +2856,12 @@ impl<'a> Builder<'a> {
                 self.span = span;
                 let r = self.ref_of(Place::local(owned), string_ty, false);
                 let view = self.raw_local(Ty::Str);
-                self.call(Callee::Fn(lang.string_as_str, Vec::new()), vec![r], Place::local(view), false);
+                self.call(
+                    Callee::Fn(lang.string_as_str, Vec::new()),
+                    vec![r],
+                    Place::local(view),
+                    false,
+                );
                 Operand::Copy(Place::local(view))
             }
             None => Operand::Const(Const::Str(String::new())),
@@ -2413,7 +2968,11 @@ impl<'a> Builder<'a> {
                     let inside = self.raw_local(Ty::Bool);
                     self.assign(
                         Place::local(inside),
-                        Rvalue::BinOp(op, Operand::Copy(place.clone()), Operand::Const(konst(bound))),
+                        Rvalue::BinOp(
+                            op,
+                            Operand::Copy(place.clone()),
+                            Operand::Const(konst(bound)),
+                        ),
                     );
                     let ok = self.new_block();
                     self.terminate(Term::Switch {
@@ -2453,7 +3012,12 @@ impl<'a> Builder<'a> {
                         let a = self.ref_of(place.clone(), Ty::Str, false);
                         let b = self.ref_of(Place::local(lit_local), Ty::Str, false);
                         let cmp = self.raw_local(Ty::Bool);
-                        self.call(Callee::Glue(Glue::Eq, Ty::Str), vec![a, b], Place::local(cmp), false);
+                        self.call(
+                            Callee::Glue(Glue::Eq, Ty::Str),
+                            vec![a, b],
+                            Place::local(cmp),
+                            false,
+                        );
                         self.terminate(Term::Switch {
                             value: Operand::Copy(Place::local(cmp)),
                             cases: vec![(0, fail)],
@@ -2520,12 +3084,19 @@ impl<'a> Builder<'a> {
         let moves = self.pat_moves(pat);
         let span = self.hir.pat(pat).span;
         if moves && !place.proj.is_empty() {
-            let msg = if place.proj.iter().any(|p| matches!(p, Proj::Deref | Proj::Index(_))) {
+            let msg = if let Some((name, _)) = self.captured_root(place) {
+                format!(
+                    "a closure cannot give away a value out of `{name}`: {}, or match on `&{name}`",
+                    self.why_kept()
+                )
+            } else if place.proj.iter().any(|p| matches!(p, Proj::Deref | Proj::Index(_))) {
                 "this pattern moves a value out of borrowed content; match on a reference instead \
                  (for example `match &value`)"
+                    .to_string()
             } else {
                 "this pattern moves a value out of a field; match on a reference to the field \
                  instead (for example `match &value.field`)"
+                    .to_string()
             };
             self.error(span, msg);
         }
@@ -2538,19 +3109,17 @@ impl<'a> Builder<'a> {
 
     fn bind_rec(&mut self, pat: PatId, place: &Place) {
         let p = self.hir.pat(pat);
-        let pty = p.ty.clone();
         self.span = p.span;
         match &p.kind {
             PatKind::Bind { local, by_ref: Some(_) } => {
                 let l = self.declare_local(*local);
                 self.assign(Place::local(l), Rvalue::Ref(place.clone()));
+                self.register_named(l);
             }
             PatKind::Bind { local, by_ref: None } => {
                 let l = self.declare_local(*local);
                 self.assign(Place::local(l), Rvalue::Use(Operand::Copy(place.clone())));
-                if self.droppable(&pty) {
-                    self.register(l);
-                }
+                self.register_named(l);
             }
             PatKind::Adt { variant, fields, .. } => {
                 for (index, sub) in fields {

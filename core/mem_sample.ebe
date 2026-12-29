@@ -1,0 +1,356 @@
+// The sampled mode of the debug allocator, `EBE_ALLOC=guard-sample`: one block in N is laid
+// out with guard pages (`mem_guard.ebe`), and the others as in `debug` mode. It costs little
+// enough to leave on, and a mistake is found when it happens to a sampled block.
+//
+// Two rules choose the blocks. The first block of each stack of calls is sampled, so a
+// mistake that happens at every place is found in the first run. Then one block in N on
+// average, with random gaps from a seed, so that no pattern of the program escapes for ever.
+// `EBE_ALLOC_SEED` repeats the choice of a run, and `EBE_ALLOC_SAMPLE` sets N.
+//
+// The sampled blocks come from one range of addresses, reserved when the program starts to
+// allocate. So one comparison says which kind a block is. A freed block stays closed until
+// the search for free pages comes round to it again, which is after about a gigabyte of
+// other sampled blocks. The record of the newest [SAMPLED_QUARANTINE_BLOCKS] freed blocks is
+// kept, for the report. A block that does not fit, or for which the system has no mapping
+// left, is laid out as in `debug` mode: nothing here stops the program.
+
+/// How many allocations there are to a sampled one, on average.
+const SAMPLE_RATE: usize = 1000;
+/// The sizes of the range to try to reserve, the largest first.
+const POOL_BYTES: [usize; 3] = [1 << 30, 1 << 28, 1 << 26];
+/// How many sampled blocks can be in use. Each takes two of Linux's mappings.
+const SAMPLED_LIVE_LIMIT: usize = 8192;
+/// How many freed sampled blocks keep their record.
+const SAMPLED_QUARANTINE_BLOCKS: usize = 1024;
+/// The words of the set of stacks that a block was sampled from.
+const SAMPLE_SITE_WORDS: usize = 1024;
+/// How many stacks get their first block sampled.
+const SAMPLE_FIRST_SITES: usize = 1024;
+/// The bits of a word.
+const WORD_BITS: usize = size_of::<usize>() * 8;
+/// The shift that brings the bits a hash drops at the top back in at the bottom.
+const HASH_CARRY: usize = WORD_BITS - 5;
+
+struct Sampler {
+    /// The range of the sampled blocks: empty without this mode.
+    low: usize,
+    len: usize,
+    rate: usize,
+    seed: usize,
+    /// The serial number from which the next sample is due.
+    due: usize,
+    /// The pages of the range, as a set of bits of those in use, and the next to look at.
+    page_bits: usize,
+    pages: usize,
+    cursor: usize,
+    /// How many sampled blocks are in use.
+    live: usize,
+    /// The headers of the first and last freed block that keeps its record, and how many do.
+    oldest: usize,
+    newest: usize,
+    waiting: usize,
+    /// The set of stacks a block was sampled from, and how many more may join it.
+    site_bits: usize,
+    first_left: usize,
+}
+
+static SAMPLER: Sampler = Sampler {
+    low: 0,
+    len: 0,
+    rate: SAMPLE_RATE,
+    seed: 0,
+    due: 0,
+    page_bits: 0,
+    pages: 0,
+    cursor: 0,
+    live: 0,
+    oldest: 0,
+    newest: 0,
+    waiting: 0,
+    site_bits: 0,
+    first_left: 0,
+};
+
+/// Whether the address is in the range of the sampled blocks. Never without this mode.
+fn in_sample_pool(address: usize) -> bool {
+    let low = SAMPLER.low;
+    address >= low && address < low + SAMPLER.len
+}
+
+/// Whether the block with this header, or this start, has guard pages.
+fn guarded(address: usize) -> bool {
+    guard_heap() || in_sample_pool(address)
+}
+
+/// Whether blocks are sampled.
+fn sampling() -> bool {
+    unchecked { atomic_load(&DEBUG_HEAP.mode as *usize) == HEAP_SAMPLE }
+}
+
+/// Scrambles the bits of a number, as `splitmix64` does.
+fn mix(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The distance to the next sample after the block with this serial number: from 1 to twice
+/// the rate, so the rate on average.
+unchecked fn sample_gap(sampler: *Sampler, serial: usize) -> usize {
+    1 + (mix(((*sampler).seed ^ serial) as u64) % (2 * (*sampler).rate - 1) as u64) as usize
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+extern "C" {
+    #[link_name("time")]
+    fn wall_seconds(out: *u8) -> i64;
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+extern "C" {
+    #[link_name("_time64")]
+    fn wall_seconds(out: *u8) -> i64;
+}
+
+/// Reserves the range and reads the rate and the seed. Returns false when there is no room
+/// for the range, and the blocks are then not sampled.
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+unchecked fn setup_sampler() -> bool {
+    let page = page_bytes();
+    let sampler = &SAMPLER as *Sampler;
+    let rate = env_number("EBE_ALLOC_SAMPLE\0");
+    if let Some(rate) = rate {
+        if rate > 0 && rate < 1 << 40 {
+            (*sampler).rate = rate;
+        }
+    }
+    (*sampler).seed = match env_number("EBE_ALLOC_SEED\0") {
+        Some(seed) => seed,
+        // where the system put the stack and the program, and the time
+        None => {
+            let here = frame_address() as usize ^ sampler as usize;
+            (mix(here as u64 ^ (wall_seconds(null::<u8>()) as u64) << 32) % 1_000_000_000) as usize
+        }
+    };
+    for bytes in POOL_BYTES {
+        let pages = bytes / page;
+        let page_words = pages / WORD_BITS + 1;
+        let kept = round_up((page_words + SAMPLE_SITE_WORDS) * size_of::<usize>(), page);
+        let base = reserve_pages(kept + bytes);
+        if base.is_null() {
+            continue;
+        }
+        if !open_pages(base, kept) {
+            release_pages(base, kept + bytes);
+            continue;
+        }
+        (*sampler).page_bits = base as usize;
+        (*sampler).site_bits = base as usize + page_words * size_of::<usize>();
+        (*sampler).pages = pages;
+        (*sampler).first_left = SAMPLE_FIRST_SITES;
+        (*sampler).due = sample_gap(sampler, 0);
+        (*sampler).low = base as usize + kept;
+        (*sampler).len = bytes;
+        return true;
+    }
+    false
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn setup_sampler() -> bool {
+    false
+}
+
+/// Whether the block with this serial number is one of the random samples.
+unchecked fn sample_due(serial: usize) -> bool {
+    let sampler = &SAMPLER as *Sampler;
+    let due = atomic_load(&(*sampler).due as *usize);
+    serial >= due && atomic_cas(&(*sampler).due as *usize, due, serial + sample_gap(sampler, serial)) == due
+}
+
+/// Whether the block of `header` is the first that its stack of calls allocated, which is
+/// sampled too. Two stacks can look alike, and then only one of them counts.
+unchecked fn first_of_site(header: *usize) -> bool {
+    let sampler = &SAMPLER as *Sampler;
+    if atomic_load(&(*sampler).first_left as *usize) == 0 {
+        return false;
+    }
+    // every allocation comes through here, so the hash is a plain loop of shifts
+    let frames = header.add(AT_ALLOCATED);
+    let mut hash = 0usize;
+    let mut i = 0;
+    while i < ALLOCATED_FRAMES {
+        hash = (hash << 5 | hash >> HASH_CARRY) ^ frames.add(i).read();
+        i += 1;
+    }
+    // the upper bits of the product, which every bit of the hash reaches
+    let bit = ((hash as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize % (SAMPLE_SITE_WORDS * WORD_BITS);
+    let word = ((*sampler).site_bits as *usize).add(bit / WORD_BITS);
+    let mask = 1usize << (bit % WORD_BITS);
+    loop {
+        let old = atomic_load(word);
+        if old & mask != 0 {
+            return false;
+        }
+        if atomic_cas(word, old, old | mask) == old {
+            break;
+        }
+    }
+    loop {
+        let left = atomic_load(&(*sampler).first_left as *usize);
+        if left == 0 {
+            return false;
+        }
+        if atomic_cas(&(*sampler).first_left as *usize, left, left - 1) == left {
+            return true;
+        }
+    }
+}
+
+/// Finds `count` free pages in a row, marks them used and returns the first. The search goes
+/// on from where the last one ended, so that freed pages are used again as late as possible.
+/// The heap is locked.
+unchecked fn take_pages(count: usize) -> Option<usize> {
+    let sampler = &SAMPLER as *Sampler;
+    let bits = (*sampler).page_bits as *usize;
+    let pages = (*sampler).pages;
+    let mut at = (*sampler).cursor;
+    let mut run = 0;
+    let mut looked = 0;
+    while looked < pages + count {
+        if at == pages {
+            at = 0;
+            run = 0;
+        }
+        if at % WORD_BITS == 0 && at + WORD_BITS <= pages && bits.add(at / WORD_BITS).read() == usize::MAX {
+            run = 0;
+            at += WORD_BITS;
+            looked += WORD_BITS;
+            continue;
+        }
+        run = if bits.add(at / WORD_BITS).read() & (1usize << (at % WORD_BITS)) == 0 { run + 1 } else { 0 };
+        at += 1;
+        looked += 1;
+        if run == count {
+            mark_pages(at - count, count, true);
+            (*sampler).cursor = at;
+            return Some(at - count);
+        }
+    }
+    None
+}
+
+/// Marks pages of the range used or free. The heap is locked.
+unchecked fn mark_pages(first: usize, count: usize, used: bool) {
+    let bits = SAMPLER.page_bits as *usize;
+    for page in first..first + count {
+        let word = bits.add(page / WORD_BITS);
+        let mask = 1usize << (page % WORD_BITS);
+        word.write(if used { word.read() | mask } else { word.read() & !mask });
+    }
+}
+
+/// A sampled block, or null when it cannot be one. [guard_fill] describes the arguments.
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+unchecked fn sample_alloc(size: usize, align: usize, zeroed: bool, kind: usize, serial: usize, skip: usize) -> *u8 {
+    let page = page_bytes();
+    let sampler = &SAMPLER as *Sampler;
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    if align > page || size > SAMPLER.len / 8 {
+        return null();
+    }
+    let data = round_up(round_up(size, align), page);
+    // a page for the header, the block's own, and the closed one
+    let count = data / page + 2;
+    heap_lock(heap);
+    let taken = if (*sampler).live < SAMPLED_LIVE_LIMIT { take_pages(count) } else { None };
+    if taken.is_some() {
+        (*sampler).live += 1;
+    }
+    heap_unlock(heap);
+    let first = match taken {
+        Some(first) => first,
+        None => return null(),
+    };
+    let base = ((*sampler).low + first * page) as *u8;
+    if !open_pages(base, page + data) {
+        heap_lock(heap);
+        mark_pages(first, count, false);
+        (*sampler).live -= 1;
+        heap_unlock(heap);
+        return null();
+    }
+    guard_fill(base, data, size, align, zeroed, kind, serial, skip + 1)
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn sample_alloc(size: usize, align: usize, zeroed: bool, kind: usize, serial: usize, skip: usize) -> *u8 {
+    null()
+}
+
+/// Replaces pages of the range by fresh ones that are closed: their memory goes back to the
+/// system, and they read as zeros when they are opened again.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn renew_pages(first: usize, length: usize) -> bool {
+    mmap(first as *u8, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) as usize == first
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn renew_pages(first: usize, length: usize) -> bool {
+    VirtualFree(first as *u8, length, 0x4000) != 0
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn renew_pages(first: usize, length: usize) -> bool {
+    false
+}
+
+/// Closes a freed sampled block, which is out of the list of blocks in use, and keeps its
+/// record. The oldest record beyond the limit is dropped, and its pages become free.
+unchecked fn quarantine_sampled(header: *usize) {
+    let page = page_bytes();
+    let sampler = &SAMPLER as *Sampler;
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    let first = header as usize + page;
+    let length = guard_end(header) - first;
+    if !renew_pages(first, length) {
+        close_block(header);
+    }
+    heap_lock(heap);
+    if (*sampler).newest != 0 {
+        ((*sampler).newest as *usize).add(AT_NEXT).write(header as usize);
+    } else {
+        (*sampler).oldest = header as usize;
+    }
+    (*sampler).newest = header as usize;
+    (*sampler).waiting += 1;
+    (*sampler).live -= 1;
+    let mut leaving: usize = 0;
+    if (*sampler).waiting > SAMPLED_QUARANTINE_BLOCKS {
+        leaving = (*sampler).oldest;
+        (*sampler).oldest = (leaving as *usize).add(AT_NEXT).read();
+        (*sampler).waiting -= 1;
+    }
+    heap_unlock(heap);
+    if leaving != 0 {
+        let length = guard_end(leaving as *usize) + page - leaving;
+        // pages that cannot be renewed stay taken
+        if renew_pages(leaving, length) {
+            heap_lock(heap);
+            mark_pages((leaving - (*sampler).low) / page, length / page, false);
+            heap_unlock(heap);
+        }
+    }
+}
+
+/// Writes how to sample the same blocks again, below the report of a heap error.
+fn report_sampling() {
+    if !sampling() {
+        return;
+    }
+    let mut line = Line::new();
+    line.put("  EBE_ALLOC=guard-sample EBE_ALLOC_SEED=").number(SAMPLER.seed);
+    line.put(" EBE_ALLOC_SAMPLE=").number(SAMPLER.rate).put(" samples the same blocks again\n");
+    write_whole(2, line.text());
+}

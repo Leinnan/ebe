@@ -1,0 +1,131 @@
+/// A key pressed while modifier keys are held, such as Command-Shift-4 or Ctrl-Alt-T.
+pub struct Shortcut {
+    /// Whether Control is held.
+    pub control: bool,
+    /// Whether Alt (Option) is held.
+    pub alt: bool,
+    /// Whether Shift is held.
+    pub shift: bool,
+    /// Whether Meta (Command, the Windows key, Super) is held.
+    pub meta: bool,
+    /// The key pressed while the modifiers are held.
+    pub key: Key,
+}
+
+impl Shortcut {
+    /// A shortcut of `key` alone.
+    pub fn new(key: Key) -> Shortcut {
+        Shortcut { control: false, alt: false, shift: false, meta: false, key: key }
+    }
+
+    /// Parses a shortcut such as `"cmd+shift+4"`, `"Ctrl+Alt+Delete"` or `"mod+s"`: modifier
+    /// names and then a key name (see [Key::from_name]), joined with `+`. Case and spaces
+    /// around the names are ignored.
+    ///
+    /// `mod` (also `cmdorctrl` and `primary`) is the modifier of a platform's own shortcuts:
+    /// Command on macOS and iOS, Control elsewhere.
+    ///
+    /// Errors: an empty name, an unknown name, a key that is not last, or a key name used as
+    /// a modifier.
+    ///
+    /// ```ebe
+    /// let s = Shortcut::parse("Ctrl + Shift + T").unwrap();
+    /// s.control && s.shift && s.key == Key::Letter('t')   // => true
+    /// Shortcut::parse("ctrl+q+w").is_err()                 // => true
+    /// ```
+    pub fn parse(text: str) -> Result<Shortcut, String> {
+        let mut names: Vec<str> = Vec::new();
+        for part in text.split('+') {
+            names.push(part.trim());
+        }
+        let mut shortcut = Shortcut::new(Key::Space);
+        let last = names.len() - 1;
+        let mut i = 0;
+        while i < names.len() {
+            let name = names[i];
+            if name.is_empty() {
+                return Err(format("an empty key name in the shortcut \"{}\"", text));
+            }
+            let key = if is_primary(name) { primary_modifier() } else {
+                match Key::from_name(name) {
+                    Some(key) => key,
+                    None => return Err(format("unknown key \"{}\" in the shortcut \"{}\"", name, text)),
+                }
+            };
+            if i == last {
+                shortcut.key = key;
+            } else {
+                match key {
+                    Key::Control => shortcut.control = true,
+                    Key::Alt => shortcut.alt = true,
+                    Key::Shift => shortcut.shift = true,
+                    Key::Meta => shortcut.meta = true,
+                    _ => return Err(format("\"{}\" is not a modifier, in the shortcut \"{}\"", name, text)),
+                }
+            }
+            i += 1;
+        }
+        Ok(shortcut)
+    }
+
+    /// The modifier keys held, in the order they are pressed: Control, Alt, Shift, Meta.
+    pub fn modifiers(&self) -> Vec<Key> {
+        let mut keys: Vec<Key> = Vec::new();
+        if self.control {
+            keys.push(Key::Control);
+        }
+        if self.alt {
+            keys.push(Key::Alt);
+        }
+        if self.shift {
+            keys.push(Key::Shift);
+        }
+        if self.meta {
+            keys.push(Key::Meta);
+        }
+        keys
+    }
+
+    /// Presses the modifiers, taps the key and releases the modifiers in reverse order. The
+    /// modifiers are released also when the key fails.
+    pub fn press(&self) -> Result<(), String> {
+        let modifiers = self.modifiers();
+        let mut held = 0;
+        let mut result: Result<(), String> = Ok(());
+        while held < modifiers.len() {
+            result = key_down(modifiers[held]);
+            if result.is_err() {
+                break;
+            }
+            held += 1;
+        }
+        if result.is_ok() {
+            result = tap(self.key);
+        }
+        while held > 0 {
+            held -= 1;
+            let released = key_up(modifiers[held]);
+            if result.is_ok() {
+                result = released;
+            }
+        }
+        result
+    }
+}
+
+/// Returns whether `name` is one of the names of the platform's own shortcut modifier.
+fn is_primary(name: str) -> bool {
+    name.eq_ignore_ascii_case("mod") || name.eq_ignore_ascii_case("cmdorctrl") || name.eq_ignore_ascii_case("primary")
+}
+
+/// Command on Apple systems.
+#[cfg(apple)]
+fn primary_modifier() -> Key {
+    Key::Meta
+}
+
+/// Control outside Apple systems.
+#[cfg(not(apple))]
+fn primary_modifier() -> Key {
+    Key::Control
+}

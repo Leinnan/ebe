@@ -74,11 +74,7 @@ impl<'a> Parser<'a> {
             self.bump();
             branches.push(self.parse_concat()?);
         }
-        if branches.len() == 1 {
-            Ok(branches.pop().unwrap())
-        } else {
-            Ok(Ast::Alt(branches))
-        }
+        if branches.len() == 1 { Ok(branches.pop().unwrap()) } else { Ok(Ast::Alt(branches)) }
     }
 
     fn parse_concat(&mut self) -> Result<Ast, RegexError> {
@@ -154,7 +150,9 @@ impl<'a> Parser<'a> {
             }
             if mx > 128 {
                 return Err(RegexError {
-                    message: format!("quantifier upper bound {mx} exceeds compile-time limit (128)"),
+                    message: format!(
+                        "quantifier upper bound {mx} exceeds compile-time limit (128)"
+                    ),
                     offset: start,
                 });
             }
@@ -203,7 +201,9 @@ impl<'a> Parser<'a> {
                 if self.peek() == Some('?') {
                     self.bump();
                     if self.bump() != Some(':') {
-                        return Err(self.err("only `(?:...)` non-capturing groups are supported in schema patterns"));
+                        return Err(self.err(
+                            "only `(?:...)` non-capturing groups are supported in schema patterns",
+                        ));
                     }
                 }
                 let inner = self.parse_alt()?;
@@ -250,7 +250,9 @@ impl<'a> Parser<'a> {
                 match esc {
                     Ast::Char(ch) => {
                         let lo = ch as u32;
-                        if self.peek() == Some('-') && self.chars.get(self.pos + 1).map(|(_, x)| *x) != Some(']') {
+                        if self.peek() == Some('-')
+                            && self.chars.get(self.pos + 1).map(|(_, x)| *x) != Some(']')
+                        {
                             self.bump();
                             let hi = self.parse_class_single_char()? as u32;
                             if hi < lo {
@@ -263,14 +265,18 @@ impl<'a> Parser<'a> {
                     }
                     Ast::Class { negated: false, ranges: rs } => ranges.extend(rs),
                     Ast::Class { negated: true, .. } => {
-                        return Err(self.err("negated shorthand class inside `[...]` is not supported"));
+                        return Err(
+                            self.err("negated shorthand class inside `[...]` is not supported")
+                        );
                     }
                     _ => unreachable!(),
                 }
             } else {
                 self.bump();
                 let lo = c as u32;
-                if self.peek() == Some('-') && self.chars.get(self.pos + 1).map(|(_, x)| *x) != Some(']') {
+                if self.peek() == Some('-')
+                    && self.chars.get(self.pos + 1).map(|(_, x)| *x) != Some(']')
+                {
                     self.bump();
                     let hi = self.parse_class_single_char()? as u32;
                     if hi < lo {
@@ -334,7 +340,9 @@ impl<'a> Parser<'a> {
             'r' => Ast::Char('\r'),
             't' => Ast::Char('\t'),
             '0'..='9' if !in_class => {
-                return Err(self.err("backreferences are not supported in linear-time schema patterns"));
+                return Err(
+                    self.err("backreferences are not supported in linear-time schema patterns")
+                );
             }
             'x' => {
                 let code = self.parse_hex(2)?;
@@ -584,7 +592,12 @@ pub fn matches(code: &[u8], input: &str) -> bool {
         for &pc in &current {
             match code[pc] {
                 OP_CHAR => {
-                    let want = u32::from_le_bytes([code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4]]);
+                    let want = u32::from_le_bytes([
+                        code[pc + 1],
+                        code[pc + 2],
+                        code[pc + 3],
+                        code[pc + 4],
+                    ]);
                     if ch == want {
                         add_thread(code, pc + 5, pos + 1, len, &mut next, &mut seen, epoch);
                     }
@@ -603,8 +616,18 @@ pub fn matches(code: &[u8], input: &str) -> bool {
                     let mut hit = false;
                     let mut off = pc + 3;
                     for _ in 0..count {
-                        let lo = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
-                        let hi = u32::from_le_bytes([code[off + 4], code[off + 5], code[off + 6], code[off + 7]]);
+                        let lo = u32::from_le_bytes([
+                            code[off],
+                            code[off + 1],
+                            code[off + 2],
+                            code[off + 3],
+                        ]);
+                        let hi = u32::from_le_bytes([
+                            code[off + 4],
+                            code[off + 5],
+                            code[off + 6],
+                            code[off + 7],
+                        ]);
                         if ch >= lo && ch <= hi {
                             hit = true;
                             break;
@@ -612,7 +635,15 @@ pub fn matches(code: &[u8], input: &str) -> bool {
                         off += 8;
                     }
                     if hit != negated {
-                        add_thread(code, pc + 3 + count * 8, pos + 1, len, &mut next, &mut seen, epoch);
+                        add_thread(
+                            code,
+                            pc + 3 + count * 8,
+                            pos + 1,
+                            len,
+                            &mut next,
+                            &mut seen,
+                            epoch,
+                        );
                     }
                 }
                 _ => {}

@@ -10,7 +10,7 @@ const ROWS = [
   ['push_str', 'core::String::push_str', 'method', 'core/struct.String#method.push_str', 0],
   ['VecIntoIter', 'core::VecIntoIter', 'struct', 'core/struct.VecIntoIter', 0],
   ['Vector2', 'raylib::Vector2', 'struct', 'raylib/struct.Vector2', 0],
-  ['vec2', 'gamekit::vec2', 'fn', 'gamekit#fn.vec2', 0],
+  ['vec2', 'sdl3::vec2', 'fn', 'sdl3#fn.vec2', 0],
   ['DrawText', 'raylib::DrawText', 'fn', 'raylib#fn.DrawText', 1],
   ['draw_text', 'raylib::draw_text', 'fn', 'raylib#fn.draw_text', 0],
   ['Window', 'sdl3::Window', 'struct', 'sdl3/struct.Window', 0],
@@ -26,7 +26,7 @@ const symbols = prepareSymbols(ROWS);
 const names = (query, options) => searchSymbols(symbols, query, options).map((row) => row[1]);
 
 test('an exact name comes first, then names that start with the query', () => {
-  assert.deepEqual(names('vec'), ['core::Vec', 'core::VecIntoIter', 'raylib::Vector2', 'gamekit::vec2', 'core::Vec::push']);
+  assert.deepEqual(names('vec'), ['core::Vec', 'core::VecIntoIter', 'raylib::Vector2', 'sdl3::vec2', 'core::Vec::push']);
 });
 
 test('core comes before vendor among equal matches', () => {

@@ -57,7 +57,11 @@ fn the_library_is_rebuilt_only_when_its_inputs_change() {
     let first = engine.build();
     assert!(first.output.is_some(), "{}", render(&ws.root, &first));
     assert_eq!(engine.counters().native, 1);
-    assert!(first.notes.iter().any(|n| n.contains("compiled native library `app` (1 file)")), "{:?}", first.notes);
+    assert!(
+        first.notes.iter().any(|n| n.contains("compiled native library `app` (1 file)")),
+        "{:?}",
+        first.notes
+    );
 
     // nothing changed: no C is compiled and nothing is linked
     engine.reset_counters();
@@ -68,7 +72,10 @@ fn the_library_is_rebuilt_only_when_its_inputs_change() {
 
     // a source edit
     engine.reset_counters();
-    ws.write("native/calc.c", "#include \"calc.h\"\nint calc(int v) { return v * SCALE - OFFSET; }\n");
+    ws.write(
+        "native/calc.c",
+        "#include \"calc.h\"\nint calc(int v) { return v * SCALE - OFFSET; }\n",
+    );
     assert_eq!(run_engine(&ws, &engine), "-85\n");
     assert_eq!(engine.counters().native, 1);
 
@@ -137,12 +144,16 @@ fn relinking_rebuilds_a_replaced_native_archive() {
     let output = first.output.unwrap();
     drop(engine);
 
-    let family = std::fs::read_dir(ws.path(".ebe/build/native"))
-        .unwrap().next().unwrap().unwrap().path();
-    let archive = std::fs::read_dir(family).unwrap().map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "a" || ext == "lib")).unwrap();
+    let family =
+        std::fs::read_dir(ws.path(".ebe/build/native")).unwrap().next().unwrap().unwrap().path();
+    let archive = std::fs::read_dir(family)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "a" || ext == "lib"))
+        .unwrap();
     let replacement = archive.with_extension("replacement");
-    std::fs::write(&replacement, vec![0; std::fs::metadata(&archive).unwrap().len() as usize]).unwrap();
+    std::fs::write(&replacement, vec![0; std::fs::metadata(&archive).unwrap().len() as usize])
+        .unwrap();
     std::fs::rename(replacement, archive).unwrap();
     std::fs::remove_file(output).unwrap();
 
@@ -168,7 +179,10 @@ fn a_dependency_brings_its_own_native_library() {
                 "deps/fast/src/fast.ebe",
                 "extern \"C\" {\n    fn fast_square(v: i32) -> i32;\n}\n\npub fn square(v: i32) -> i32 {\n    unchecked { fast_square(v) }\n}\n",
             ),
-            ("deps/fast/native/a.c", "int fast_mul(int a, int b);\nint fast_square(int v) { return fast_mul(v, v); }\n"),
+            (
+                "deps/fast/native/a.c",
+                "int fast_mul(int a, int b);\nint fast_square(int v) { return fast_mul(v, v); }\n",
+            ),
             ("deps/fast/native/b.c", "int fast_mul(int a, int b) { return a * b; }\n"),
         ],
     );
@@ -182,7 +196,13 @@ fn a_dependency_brings_its_own_native_library() {
 
 #[test]
 fn host_sections_extend_the_common_one() {
-    let os = if cfg!(target_os = "macos") { "macos" } else if cfg!(windows) { "windows" } else { "linux" };
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    };
     let other = if cfg!(target_os = "macos") { "linux" } else { "macos" };
     let manifest = format!(
         "[package]\nname = \"app\"\n\n[native]\nsources = [\"native/calc.c\"]\ninclude = [\"native/include\"]\n\n\
@@ -208,11 +228,17 @@ fn compile_errors_and_bad_sources_fail_the_build() {
 
     ws.write("ebe.toml", "[package]\nname = \"app\"\n\n[native]\nsources = [\"native/nope.c\"]\n");
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("native source `native/nope.c` of package `app` does not exist"), "{text}");
+    assert!(
+        text.contains("native source `native/nope.c` of package `app` does not exist"),
+        "{text}"
+    );
 
     ws.write("ebe.toml", "[package]\nname = \"app\"\n\n[native]\nsources = [\"native/calc.rs\"]\n");
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("native source `native/calc.rs` of package `app` is not a `.c`"), "{text}");
+    assert!(
+        text.contains("native source `native/calc.rs` of package `app` is not a `.c`"),
+        "{text}"
+    );
 
     ws.write("ebe.toml", "[package]\nname = \"app\"\n\n[native]\nsauces = [\"native/calc.c\"]\n");
     let error = ebe_engine::Engine::open(&ws.root).err().expect("unknown key");
@@ -308,13 +334,19 @@ fn the_first_failure_in_link_order_is_reported() {
     let ws = three_libraries();
     ws.write("deps/slow/native/twice.c", "int slow_twice(int v) { return undeclared_twice; }\n");
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("compiling native source `native/twice.c` of package `slow` failed:"), "{text}");
+    assert!(
+        text.contains("compiling native source `native/twice.c` of package `slow` failed:"),
+        "{text}"
+    );
     assert!(text.contains("undeclared_twice"), "{text}");
 
     // the project comes before its dependencies
     ws.write("native/calc.c", "int calc(int v) { return undeclared_calc; }\n");
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("compiling native source `native/calc.c` of package `app` failed:"), "{text}");
+    assert!(
+        text.contains("compiling native source `native/calc.c` of package `app` failed:"),
+        "{text}"
+    );
     assert!(!text.contains("undeclared_twice"), "{text}");
 }
 
@@ -416,7 +448,10 @@ fn root_c_source_does_not_rebuild_on_ebe_edit() {
         "[package]\nname = \"app\"\n\n[native]\nsources = [\"value.c\"]\n",
         &[
             ("value.c", "int c_val(void) { return 7; }\n"),
-            ("src/main.ebe", "extern \"C\" { fn c_val() -> i32; }\nfn main() { println(\"{}\", unchecked { c_val() }); }\n"),
+            (
+                "src/main.ebe",
+                "extern \"C\" { fn c_val() -> i32; }\nfn main() { println(\"{}\", unchecked { c_val() }); }\n",
+            ),
         ],
     );
     let engine = ws.engine();

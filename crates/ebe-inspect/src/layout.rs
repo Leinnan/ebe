@@ -15,14 +15,34 @@ fn field_rows(out: &mut String, fields: &[FieldLayout], indent: &str, lines: boo
         let starts_in = field.offset / CACHE_LINE;
         if lines && starts_in > line {
             line = starts_in;
-            out.push_str(&format!("  ------  cache line {} starts at {}\n", line + 1, line * CACHE_LINE));
+            out.push_str(&format!(
+                "  ------  cache line {} starts at {}\n",
+                line + 1,
+                line * CACHE_LINE
+            ));
         }
         let ends_in = (field.offset + field.size).saturating_sub(1) / CACHE_LINE;
         let crosses = lines && field.size > 0 && field.size <= CACHE_LINE && ends_in > starts_in;
-        let note = if crosses { format!("  (crosses into cache line {})", ends_in + 1) } else { String::new() };
-        row(out, field.offset, field.size, Some(field.align), &format!("{indent}{}: {}{note}", field.name, field.ty));
+        let note = if crosses {
+            format!("  (crosses into cache line {})", ends_in + 1)
+        } else {
+            String::new()
+        };
+        row(
+            out,
+            field.offset,
+            field.size,
+            Some(field.align),
+            &format!("{indent}{}: {}{note}", field.name, field.ty),
+        );
         if field.padding_after > 0 {
-            row(out, field.offset + field.size, field.padding_after, None, &format!("{indent}(padding)"));
+            row(
+                out,
+                field.offset + field.size,
+                field.padding_after,
+                None,
+                &format!("{indent}(padding)"),
+            );
         }
     }
 }
@@ -58,12 +78,16 @@ pub fn format_layout(layout: &TypeLayout) -> String {
             out.push_str(&format!("  {}: {}\n", field.name, field.ty));
         }
         for variant in &layout.variants {
-            let fields: Vec<String> = variant.fields.iter().map(|f| format!("{}: {}", f.name, f.ty)).collect();
+            let fields: Vec<String> =
+                variant.fields.iter().map(|f| format!("{}: {}", f.name, f.ty)).collect();
             out.push_str(&format!("  {}({})\n", variant.name, fields.join(", ")));
         }
     }
     if let Some(element) = &layout.element {
-        out.push_str(&format!("  {} elements of {} ({} bytes each)\n", element.count, element.ty, element.size));
+        out.push_str(&format!(
+            "  {} elements of {} ({} bytes each)\n",
+            element.count, element.ty, element.size
+        ));
     }
     for note in layout.notes() {
         out.push_str(&note);
@@ -97,7 +121,14 @@ pub fn format_layout_table(layouts: &[TypeLayout]) -> String {
                 layout.size, layout.align, layout.padding.total, layout.padding.avoidable
             ));
         } else {
-            out.push_str(&format!("  {:>6}  {:>5}  {:>7}  {:>9}  {name}  ({})\n", "?", "?", "?", "?", layout.summary()));
+            out.push_str(&format!(
+                "  {:>6}  {:>5}  {:>7}  {:>9}  {name}  ({})\n",
+                "?",
+                "?",
+                "?",
+                "?",
+                layout.summary()
+            ));
         }
     }
     out
@@ -105,11 +136,20 @@ pub fn format_layout_table(layouts: &[TypeLayout]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ebe_inspect_model::layout::{BestOrder, Hole, LayoutState, OtherPointer, PaddingSummary, TagLayout, VariantLayout};
+    use ebe_inspect_model::layout::{
+        BestOrder, Hole, LayoutState, OtherPointer, PaddingSummary, TagLayout, VariantLayout,
+    };
 
     use super::*;
 
-    fn field(name: &str, ty: &str, offset: u64, size: u64, align: u64, padding_after: u64) -> FieldLayout {
+    fn field(
+        name: &str,
+        ty: &str,
+        offset: u64,
+        size: u64,
+        align: u64,
+        padding_after: u64,
+    ) -> FieldLayout {
         FieldLayout { name: name.into(), ty: ty.into(), offset, size, align, padding_after }
     }
 
@@ -123,13 +163,20 @@ mod tests {
             size: 24,
             align: 8,
             pointer_bytes: 8,
-            fields: vec![field("flag", "bool", 0, 1, 1, 7), field("next", "*u8", 8, 8, 8, 0), field("small", "u8", 16, 1, 1, 7)],
+            fields: vec![
+                field("flag", "bool", 0, 1, 1, 7),
+                field("next", "*u8", 8, 8, 8, 0),
+                field("small", "u8", 16, 1, 1, 7),
+            ],
             padding: PaddingSummary {
                 total: 14,
                 avoidable: 8,
                 holes: vec![Hole { after: Some("flag".into()), offset: 1, size: 7 }],
             },
-            best_order: Some(BestOrder { fields: vec!["next".into(), "flag".into(), "small".into()], size: 16 }),
+            best_order: Some(BestOrder {
+                fields: vec!["next".into(), "flag".into(), "small".into()],
+                size: 16,
+            }),
             other_pointer: Some(OtherPointer { pointer_bytes: 4, size: 12, align: 4 }),
             ..TypeLayout::default()
         };
@@ -155,11 +202,20 @@ with 4-byte pointers: size 12, align 4
             name: "Wide".into(),
             size: 136,
             align: 8,
-            fields: vec![field("head", "[u8; 60]", 0, 60, 1, 0), field("across", "[u8; 8]", 60, 8, 1, 4), field("tail", "[u64; 8]", 72, 64, 8, 0)],
+            fields: vec![
+                field("head", "[u8; 60]", 0, 60, 1, 0),
+                field("across", "[u8; 8]", 60, 8, 1, 4),
+                field("tail", "[u64; 8]", 72, 64, 8, 0),
+            ],
             ..TypeLayout::default()
         };
         let text = format_layout(&layout);
-        assert!(text.contains("      60       8      1  across: [u8; 8]  (crosses into cache line 2)\n"), "{text}");
+        assert!(
+            text.contains(
+                "      60       8      1  across: [u8; 8]  (crosses into cache line 2)\n"
+            ),
+            "{text}"
+        );
         assert!(text.contains("  ------  cache line 2 starts at 64\n      72      64      8  tail: [u64; 8]  (crosses into cache line 3)\n"), "{text}");
     }
 
@@ -173,8 +229,16 @@ with 4-byte pointers: size 12, align 4
             tag: Some(TagLayout { offset: 0, size: 4, padding_after: 4 }),
             variants: vec![
                 VariantLayout { name: "Quit".into(), size: 4, fields: vec![] },
-                VariantLayout { name: "Key".into(), size: 5, fields: vec![field("0", "u8", 4, 1, 1, 0)] },
-                VariantLayout { name: "At".into(), size: 16, fields: vec![field("0", "f64", 8, 8, 8, 0)] },
+                VariantLayout {
+                    name: "Key".into(),
+                    size: 5,
+                    fields: vec![field("0", "u8", 4, 1, 1, 0)],
+                },
+                VariantLayout {
+                    name: "At".into(),
+                    size: 16,
+                    fields: vec![field("0", "f64", 8, 8, 8, 0)],
+                },
             ],
             padding: PaddingSummary { total: 4, avoidable: 0, holes: vec![] },
             ..TypeLayout::default()
@@ -197,7 +261,13 @@ largest variant: At (16 bytes)
 
     #[test]
     fn a_list_has_a_line_for_each_type() {
-        let known = TypeLayout { name: "Big".into(), path: Some("root::Big".into()), size: 64, align: 8, ..TypeLayout::default() };
+        let known = TypeLayout {
+            name: "Big".into(),
+            path: Some("root::Big".into()),
+            size: 64,
+            align: 8,
+            ..TypeLayout::default()
+        };
         let generic = TypeLayout {
             name: "Pair<A, B>".into(),
             path: Some("root::Pair".into()),

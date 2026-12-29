@@ -43,8 +43,14 @@ fn main() {}
     assert_contains(&out, "the type must be marked `#[reflect]`");
     assert_contains(&out, "src/main.ebe:7: Error: `#[label]` has no effect here");
     assert_contains(&out, "src/main.ebe:13: Error: `#[copy]` is only allowed on structs and enums");
-    assert_contains(&out, "src/main.ebe:15: Error: the arguments of `#[range(..)]` must be literals");
-    assert_contains(&out, "src/main.ebe:19: Error: `#[reflect]` is only allowed on structs and enums");
+    assert_contains(
+        &out,
+        "src/main.ebe:15: Error: the arguments of `#[range(..)]` must be literals",
+    );
+    assert_contains(
+        &out,
+        "src/main.ebe:19: Error: `#[reflect]` is only allowed on structs and enums",
+    );
     assert!(!out.contains("main.ebe:11"), "{out}");
 }
 
@@ -242,7 +248,10 @@ fn main() {
         &out,
         "src/main.ebe:10: Error: cannot describe the type `Vec<Option<Hidden>>`: `Hidden` is not marked",
     );
-    assert_contains(&out, "src/main.ebe:11: Error: `type_info` needs a type argument, as in `type_info::<T>()`");
+    assert_contains(
+        &out,
+        "src/main.ebe:11: Error: `type_info` needs a type argument, as in `type_info::<T>()`",
+    );
     assert!(!out.contains("main.ebe:8:") && !out.contains("main.ebe:12:"), "{out}");
     assert_contains(&out, "src/main.ebe:13: Error");
 
@@ -328,9 +337,20 @@ fn main() {
         let offset = main.rfind(needle).unwrap() as u32 + 1;
         engine.hover(&path, offset).map(|h| h.contents)
     };
-    assert_eq!(hover("name, p.hp").as_deref(), Some("```ebe\nname: String  // offset 0, size 24, align 8\n```\n\nShown on the scoreboard."));
-    assert_eq!(hover("hp, type_info").as_deref(), Some("```ebe\nhp: i32  // offset 24, size 4, align 4\n```"));
-    assert_eq!(hover("Idle;").as_deref(), Some("```ebe\nState::Idle  // uses 4 of 8 bytes\n```\n\nStanding still."));
+    assert_eq!(
+        hover("name, p.hp").as_deref(),
+        Some(
+            "```ebe\nname: String  // offset 0, size 24, align 8\n```\n\nShown on the scoreboard."
+        )
+    );
+    assert_eq!(
+        hover("hp, type_info").as_deref(),
+        Some("```ebe\nhp: i32  // offset 24, size 4, align 4\n```")
+    );
+    assert_eq!(
+        hover("Idle;").as_deref(),
+        Some("```ebe\nState::Idle  // uses 4 of 8 bytes\n```\n\nStanding still.")
+    );
     let builtin = hover("type_info::<Player>").unwrap();
     assert!(builtin.contains("the description of a `#[reflect]` type"), "{builtin}");
     let labels: Vec<String> = engine

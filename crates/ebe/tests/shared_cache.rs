@@ -32,15 +32,27 @@ impl Scratch {
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, text).unwrap();
         };
-        write("ebe.toml", "[package]\nname = \"demo\"\n\n[dependencies]\nfast = { path = \"deps/fast\" }\n");
-        write("deps/fast/ebe.toml", "[package]\nname = \"fast\"\n\n[native]\nsources = [\"native/fast.c\"]\ninclude = [\"native\"]\n");
+        write(
+            "ebe.toml",
+            "[package]\nname = \"demo\"\n\n[dependencies]\nfast = { path = \"deps/fast\" }\n",
+        );
+        write(
+            "deps/fast/ebe.toml",
+            "[package]\nname = \"fast\"\n\n[native]\nsources = [\"native/fast.c\"]\ninclude = [\"native\"]\n",
+        );
         write("deps/fast/native/fast.h", "#define FAST_SCALE 2\n");
-        write("deps/fast/native/fast.c", "#include \"fast.h\"\nint fast_twice(int x) { return x * FAST_SCALE; }\n");
+        write(
+            "deps/fast/native/fast.c",
+            "#include \"fast.h\"\nint fast_twice(int x) { return x * FAST_SCALE; }\n",
+        );
         write(
             "deps/fast/src/fast.ebe",
             "extern \"C\" {\n    fn fast_twice(x: i32) -> i32;\n}\n\npub fn twice(x: i32) -> i32 {\n    unchecked { fast_twice(x) }\n}\n",
         );
-        write("src/main.ebe", "use fast;\n\nfn main() {\n    let v: Vec<i32> = Vec::new();\n    println(\"{} {}\", fast::twice(21), v.len());\n}\n");
+        write(
+            "src/main.ebe",
+            "use fast;\n\nfn main() {\n    let v: Vec<i32> = Vec::new();\n    println(\"{} {}\", fast::twice(21), v.len());\n}\n",
+        );
         root
     }
 
@@ -72,7 +84,10 @@ impl Drop for Scratch {
         if let Ok(entries) = std::fs::read_dir(&self.base) {
             for entry in entries.flatten() {
                 if entry.path().join("ebe.toml").is_file() {
-                    let _ = Command::new(EBE).args(["daemon", "stop", "--all"]).current_dir(entry.path()).output();
+                    let _ = Command::new(EBE)
+                        .args(["daemon", "stop", "--all"])
+                        .current_dir(entry.path())
+                        .output();
                 }
             }
         }
@@ -91,7 +106,10 @@ fn stdout(out: &Output) -> String {
 /// What `--timings` counted of objects compiled.
 fn objects_compiled(out: &Output) -> u32 {
     let text = stderr(out);
-    let counts = text.lines().find(|l| l.starts_with("stage counts:")).unwrap_or_else(|| panic!("no counts in {text}"));
+    let counts = text
+        .lines()
+        .find(|l| l.starts_with("stage counts:"))
+        .unwrap_or_else(|| panic!("no counts in {text}"));
     let objects = counts.split_whitespace().find_map(|w| w.strip_prefix("objects=")).unwrap();
     objects.parse().unwrap()
 }
@@ -112,12 +130,20 @@ fn a_second_project_takes_what_the_first_built() {
     let two = s.project("elsewhere/two");
     let out = s.ebe(&two, true, &["build", "--timings"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stderr(&out).contains("took native library `fast` from the machine-wide cache"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("took native library `fast` from the machine-wide cache"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!stderr(&out).contains("compiled native library"), "{}", stderr(&out));
     let second_objects = objects_compiled(&out);
     // what is left are the files in the project's directory, its own and its dependency's,
     // whose debug information names that directory; nothing is checked again
-    assert!(second_objects <= 2 && second_objects < first_objects, "{first_objects} then {second_objects}:\n{}", stderr(&out));
+    assert!(
+        second_objects <= 2 && second_objects < first_objects,
+        "{first_objects} then {second_objects}:\n{}",
+        stderr(&out)
+    );
     assert!(stderr(&out).contains("checked=0 "), "{}", stderr(&out));
     let out = s.ebe(&two, true, &["run"]);
     assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
@@ -129,7 +155,11 @@ fn a_second_project_takes_what_the_first_built() {
     s.finish_writing(&one);
     let out = s.ebe(&two, true, &["build", "--release", "--timings"]);
     let second_objects = objects_compiled(&out);
-    assert!(second_objects <= 2 && second_objects < first_objects, "release: {first_objects} then {second_objects}:\n{}", stderr(&out));
+    assert!(
+        second_objects <= 2 && second_objects < first_objects,
+        "release: {first_objects} then {second_objects}:\n{}",
+        stderr(&out)
+    );
 
     // a header that differs is another archive, and the program sees it
     std::fs::write(two.join("deps/fast/native/fast.h"), "#define FAST_SCALE 3\n").unwrap();
@@ -144,6 +174,39 @@ fn a_second_project_takes_what_the_first_built() {
     assert!(stderr(&out).contains("compiled native library `fast` (1 file)"), "{}", stderr(&out));
 }
 
+/// Two projects with the same source share what was checked, and each has its own
+/// included file.
+#[test]
+fn a_project_never_gets_another_projects_included_file() {
+    let s = Scratch::new("include");
+    let project = |name: &str, data: Option<&str>| {
+        let root = s.base.join(name);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("ebe.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("src/main.ebe"), "static DATA: str = include_str(\"data.txt\");\n\nfn main() {\n    print(\"{}\", DATA);\n}\n").unwrap();
+        if let Some(data) = data {
+            std::fs::write(root.join("src/data.txt"), data).unwrap();
+        }
+        root
+    };
+    let one = project("one", Some("from one\n"));
+    let out = s.ebe(&one, true, &["run"]);
+    assert_eq!(stdout(&out), "from one\n", "{}", stderr(&out));
+    s.finish_writing(&one);
+
+    // the first project is still there, and its file still holds what it held
+    let two = project("two", Some("from two\n"));
+    let out = s.ebe(&two, true, &["run"]);
+    assert_eq!(stdout(&out), "from two\n", "{}", stderr(&out));
+
+    // and without the file it is missing, whatever the others have
+    let three = project("three", None);
+    let out = s.ebe(&three, true, &["build"]);
+    assert!(!out.status.success());
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(said.contains("cannot find `data.txt` to include"), "{said}");
+}
+
 #[test]
 fn the_cache_is_kept_under_its_size_and_cleaned() {
     let s = Scratch::new("trim");
@@ -151,7 +214,11 @@ fn the_cache_is_kept_under_its_size_and_cleaned() {
     let out = s.ebe(&one, true, &["build"]);
     assert!(out.status.success(), "{}", stderr(&out));
     // the daemon writes in the background; it has written when it stops
-    let _ = Command::new(EBE).args(["daemon", "stop"]).current_dir(&one).env("EBE_CACHE_DIR", s.cache()).output();
+    let _ = Command::new(EBE)
+        .args(["daemon", "stop"])
+        .current_dir(&one)
+        .env("EBE_CACHE_DIR", s.cache())
+        .output();
 
     let cache = |args: &[&str], size: Option<&str>| {
         let mut command = Command::new(EBE);
@@ -171,7 +238,12 @@ fn the_cache_is_kept_under_its_size_and_cleaned() {
 
     let out = cache(&["trim"], Some("1K"));
     assert!(out.status.success(), "{}", stderr(&out));
-    let left: f64 = stdout(&out).split("; ").nth(1).and_then(|t| t.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap();
+    let left: f64 = stdout(&out)
+        .split("; ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap();
     assert!(left < 0.000_001, "{}", stdout(&out));
     // the project's own cache still has everything
     let out = s.ebe(&one, true, &["run"]);
@@ -224,14 +296,20 @@ fn an_edited_copy_of_the_core_library_is_written_anew() {
     let core = core_copy(&s);
     let vec = core.join("vec.ebe");
     let original = std::fs::read_to_string(&vec).unwrap();
-    assert!(std::fs::metadata(&vec).unwrap().permissions().readonly(), "the core library's files are read-only");
+    assert!(
+        std::fs::metadata(&vec).unwrap().permissions().readonly(),
+        "the core library's files are read-only"
+    );
     assert!(std::fs::metadata(core.join("fs").join("fs.ebe")).unwrap().permissions().readonly());
 
     // an edit that still compiles and changes what programs do
     let longer = |text: String| {
         let crlf = text.contains("\r\n");
         let text = text.replace("\r\n", "\n");
-        assert!(text.contains("pub fn len(&self) -> usize {\n        self.len\n"), "vec.ebe changed: adapt this test");
+        assert!(
+            text.contains("pub fn len(&self) -> usize {\n        self.len\n"),
+            "vec.ebe changed: adapt this test"
+        );
         let edited = text.replace(
             "pub fn len(&self) -> usize {\n        self.len\n",
             "pub fn len(&self) -> usize {\n        self.len + 40\n",
@@ -246,7 +324,9 @@ fn an_edited_copy_of_the_core_library_is_written_anew() {
     s.finish_writing(&one);
 
     // one that does not, with a file cut short, one removed and one put beside them
-    edit(&vec, |text| text.replace("pub fn push(&mut self, value: T)", "pub fn push_renamed(&mut self, value: T)"));
+    edit(&vec, |text| {
+        text.replace("pub fn push(&mut self, value: T)", "pub fn push_renamed(&mut self, value: T)")
+    });
     edit(&core.join("option.ebe"), |_| String::new());
     std::fs::remove_file(core.join("string.ebe")).unwrap();
     std::fs::write(core.join("stray.ebe"), "fn broken( {\n").unwrap();
@@ -264,9 +344,17 @@ fn an_edited_copy_of_the_core_library_is_written_anew() {
     // `ebe cache clean` keeps the copy, which running daemons read, and drops the record
     // of its files being as they were written: the next start compares every one of them
     edit(&vec, longer);
-    let out = Command::new(EBE).args(["cache", "clean"]).env("EBE_CACHE_DIR", s.cache()).current_dir(&s.base).output().unwrap();
+    let out = Command::new(EBE)
+        .args(["cache", "clean"])
+        .env("EBE_CACHE_DIR", s.cache())
+        .current_dir(&s.base)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!core.join(".ready").exists(), "`ebe cache clean` leaves no record of the copy being whole");
+    assert!(
+        !core.join(".ready").exists(),
+        "`ebe cache clean` leaves no record of the copy being whole"
+    );
     let out = s.ebe(&one, true, &["run"]);
     assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
     assert_eq!(std::fs::read_to_string(&vec).unwrap(), original);

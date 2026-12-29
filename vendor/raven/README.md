@@ -66,7 +66,8 @@ its window from a document and answers the actions the document fires.
   | File | What |
   |---|---|
   | `app.ebe` | `init`, `init_with`, `init_headless`, `shutdown`, `run`, `step`, `draw`, `quit`, `version`, `delta_time`, `on_frame`, `on_error`, `poll_events` |
-  | `window.ebe` | `Window`: title, size, position, show and hide, focus, maximize, redraw, theme, `on_close`, `on_resize`, `find`; `Insets` |
+  | `window.ebe` | `Window`: title, size, position, show and hide, focus, maximize, redraw, theme, `register_shortcut`, `unregister_shortcut`, `on_close`, `on_resize`, `find`; `Insets` |
+  | `notification.ebe` | `show_notification`, `notifications_supported`, `notification_supports` |
   | `widget.ebe` | `Widget`, the general handle: the tree (`add_child`, `find`, `parent`), the slot (`set_halign`, `set_fill`, `set_grid`, `set_anchors`, ...), visibility, tooltips, focus, actions |
   | `layout.ebe` | panels: `vbox`, `hbox`, `grid`, `uniform_grid`, `overlay`, `border`, `size_box`, `spacer`, `scroll_box`, `splitter`, `wrap_box`, `canvas`, `switcher`, `tab_view`, `expander`, `background_blur`, with their methods |
   | `controls.ebe` | `Label`, `Button`, `Checkbox`, `Slider`, `ProgressBar`, `TextInput`, `SpinBox`, `ComboBox`, `ListView`, `Separator`, `Image`, `TextEditor` |

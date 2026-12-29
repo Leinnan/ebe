@@ -38,7 +38,7 @@
 
 use core::Cell;
 use core::diff_lines;
-use core::{check_freed_blocks, leak_checkpoint, leaks_since, report_leaks_since, threads_running};
+use core::{check_freed_blocks, check_test_leaks, leak_checkpoint, set_exit_check, LeakCount, LeakSkip};
 use core::env;
 use core::fs;
 use core::path::PathBuf;
@@ -78,7 +78,7 @@ pub struct Test {
 // running. A test ends in many places (a fatal failure stops the process), so the lists are
 // kept where every one of them can reach.
 #[thread_local]
-static CLEANUPS: Cell<Vec<Vec<|| -> ()>>> = Cell::new(Vec::new());
+static CLEANUPS: Cell<Vec<Vec<once || -> ()>>> = Cell::new(Vec::new());
 
 // How many scratch directories the test has made.
 #[thread_local]
@@ -86,8 +86,10 @@ static TEMP_DIRS: Cell<i32> = Cell::new(0);
 
 // Where to look for leaked memory from when the test passes: the checkpoint taken when it
 // began, or 0 when the runner did not ask (`--leaks off`, `#[test(allow_leaks)]`).
-#[thread_local]
-static LEAKS_FROM: Cell<usize> = Cell::new(0);
+// Each test has a process of its own, and the thread that ends it need not be the test's.
+static LEAKS_FROM: usize = 0;
+/// Whether the runner asked for the possibly leaked blocks too (`--leaks strict`).
+static LEAKS_STRICT: bool = false;
 
 // Whether the test or one of its subtests has recorded a failure. A subtest that skips
 // ends the whole test, and has only its own `Test` at hand, so the failures of the test
@@ -146,14 +148,14 @@ impl Test {
             println("skipped after a failure: {}", reason.text());
             end(1)
         }
-        LEAKS_FROM.set(0);
+        set_leaks_from(0);
         end(0)
     }
 
     /// Runs `body` as a subtest named `name`, and returns whether it passed. A subtest is reported
     /// separately, and you can select it by name (`ebe test parses/empty`). When a subtest fails,
     /// this test fails too. A subtest that the filter excludes does not run and counts as passed.
-    pub fn run(&mut self, name: str, body: |&mut Test| -> ()) -> bool {
+    pub fn run(&mut self, name: str, body: once |&mut Test| -> ()) -> bool {
         if let Some(wanted) = self.filter.first() {
             if !name.contains(wanted.as_str()) {
                 return true;
@@ -186,7 +188,7 @@ impl Test {
     /// Registers `f` to run when the test, or the subtest that calls this, ends. It also runs when
     /// the test fails or is skipped, but not when it panics. The functions run in reverse order of
     /// registration.
-    pub fn cleanup(&mut self, f: || -> ()) {
+    pub fn cleanup(&mut self, f: once || -> ()) {
         let mut all = CLEANUPS.replace(Vec::new());
         if all.is_empty() {
             all.push(Vec::new());
@@ -283,26 +285,38 @@ fn end(code: i32) -> ! {
     if TEMP_DIRS.get() > 0 {
         let _ = fs::remove_dir_all(scratch().as_path());
     }
-    if code == 0 {
-        look_for_leaks();
-    }
     process::exit(code)
 }
 
+/// The checks that `process::exit` runs in a test, instead of those of a program.
+fn check_at_end(code: i32) {
+    if code == 0 {
+        look_for_leaks();
+    }
+}
+
 /// Tells the runner about the memory a passing test allocated that nothing refers to any
-/// more, and shows where it was allocated. Not while threads it started still run: what
-/// is on their stacks is not looked at.
+/// more, and shows where it was allocated. When a thread cannot be stopped to search its
+/// stack, the runner is told that instead.
 fn look_for_leaks() {
     // a write after free ends the run here, with its report, and not with the leaks
     check_freed_blocks();
-    let from = LEAKS_FROM.get();
-    if from == 0 || threads_running() > 0 {
+    let from = leaks_from();
+    if from == 0 {
         return;
     }
-    let (blocks, bytes) = leaks_since(from);
-    if blocks > 0 {
-        report_leaks_since(from);
+    let strict = unchecked { LEAKS_STRICT };
+    let found = check_test_leaks(from, strict);
+    if let Some(LeakSkip::ThreadsNotStopped(threads)) = found.skipped {
+        event(format("{{\"event\":\"leaks_unchecked\",\"threads\":{}}}", threads));
+    }
+    if found.lost.blocks > 0 {
+        let LeakCount { blocks, bytes } = found.lost;
         event(format("{{\"event\":\"leaks\",\"blocks\":{},\"bytes\":{}}}", blocks, bytes));
+    }
+    if strict && found.possible.blocks > 0 {
+        let LeakCount { blocks, bytes } = found.possible;
+        event(format("{{\"event\":\"possible_leaks\",\"blocks\":{},\"bytes\":{}}}", blocks, bytes));
     }
 }
 
@@ -350,19 +364,33 @@ fn begin(name: str, argc: i32, argv: **u8) -> Test {
     push_cleanups();
     let t = Test { name: String::from(name), failed: false, filter, started: Instant::now() };
     if let Some(wanted) = env::var("EBE_TEST_LEAKS") {
-        if wanted.as_str() == "1" {
-            LEAKS_FROM.set(leak_checkpoint());
+        if wanted.as_str() == "1" || wanted.as_str() == "strict" {
+            set_leaks_from(leak_checkpoint());
+            unchecked {
+                (&LEAKS_STRICT as *bool).write(wanted.as_str() == "strict");
+            }
         }
     }
+    set_exit_check(check_at_end);
     t
 }
 
 /// Ends a test that returned, with the exit code that reports whether it passed.
 fn finish(t: Test) -> i32 {
-    if LEAKS_FROM.get() != 0 {
+    if leaks_from() != 0 {
         scrub_stack();
     }
     end(if t.failed { 1 } else { 0 })
+}
+
+fn leaks_from() -> usize {
+    unchecked { atomic_load(&LEAKS_FROM as *usize) }
+}
+
+fn set_leaks_from(checkpoint: usize) {
+    unchecked {
+        atomic_store(&LEAKS_FROM as *usize, checkpoint);
+    }
 }
 
 /// Zero the stack below the caller, where the test ran. The search for leaks takes any

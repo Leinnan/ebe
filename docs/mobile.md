@@ -203,14 +203,15 @@ These build for phones:
 
 These do not build for phones yet:
 
-- `raylib`, GLFW and the packages built on them (`engine3d`, `gamekit`, `imgui_raylib`,
+- `raylib`, GLFW and the packages built on them (`box3d_raylib`, `imgui_raylib`,
   `imgui_glfw`), which draw with desktop OpenGL. `libui` does not build either.
 - `tls`, and with it HTTPS and secure WebSockets, because a phone has no OpenSSL to link
   against. `iroh` does not build for phones either.
 
 Other limits:
 
-- `wgpu` has no OpenGL ES backend here, so an Android device needs Vulkan.
+- On an Android device without Vulkan, `ebegine` falls back to OpenGL ES, which has the
+  Baseline tier. That path has not been tested on a device.
 - `ebe watch --target` is not supported.
 - `ebe` cannot attach a debugger to a program on a phone.
 - 32-bit Android and the x86-64 emulator and simulator are not supported.

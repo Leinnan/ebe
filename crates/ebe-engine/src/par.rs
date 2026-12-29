@@ -168,7 +168,13 @@ pub(crate) fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> 
 }
 
 /// Like `map`, initializing one worker-local state `S` per participating thread via `init`.
-pub(crate) fn map_with<T: Sync, S, R: Send, Init: Fn() -> S + Sync, F: Fn(&mut S, &T) -> R + Sync>(
+pub(crate) fn map_with<
+    T: Sync,
+    S,
+    R: Send,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &T) -> R + Sync,
+>(
     items: &[T],
     init: Init,
     f: F,
@@ -205,10 +211,8 @@ pub(crate) fn map_with<T: Sync, S, R: Send, Init: Fn() -> S + Sync, F: Fn(&mut S
     }
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.job = Some(ActiveJob {
-            run: run_erased::<T, S, R, Init, F>,
-            ctx: (&raw const ctx).cast(),
-        });
+        st.job =
+            Some(ActiveJob { run: run_erased::<T, S, R, Init, F>, ctx: (&raw const ctx).cast() });
         st.pending_workers = pool.bg_workers;
         st.generation += 1;
         pool.wake.notify_all();
@@ -221,10 +225,7 @@ pub(crate) fn map_with<T: Sync, S, R: Send, Init: Fn() -> S + Sync, F: Fn(&mut S
     if let Some(error) = ctx.failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         ice::rethrow(error);
     }
-    ctx.slots
-        .into_iter()
-        .map(|cell| cell.into_inner().expect("every item processed"))
-        .collect()
+    ctx.slots.into_iter().map(|cell| cell.into_inner().expect("every item processed")).collect()
 }
 
 /// Fallback when the persistent pool is already busy (e.g. concurrent tests or nested calls).
@@ -260,7 +261,9 @@ fn map_scoped<T: Sync, S, R: Send>(
     };
     let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (1..workers)
-            .filter_map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, work).ok())
+            .filter_map(|_| {
+                std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, work).ok()
+            })
             .collect();
         let mut parts = vec![work()];
         for handle in handles {

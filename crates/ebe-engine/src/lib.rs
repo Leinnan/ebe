@@ -8,16 +8,21 @@
 
 pub use ebe_bundle::{app, bundle, metadata, project, signing};
 mod build;
+mod const_values;
 pub mod coverage;
+mod dangling;
+mod dead;
 pub mod deps;
 mod doc;
+mod hidden;
 pub mod ice;
 mod include;
 pub mod inspect;
 mod inspect_calls;
-pub mod inspect_layout;
 pub mod inspect_diff;
 mod inspect_hash;
+pub mod inspect_layout;
+mod lints;
 pub mod openapi_provider;
 mod par;
 pub mod profile;
@@ -34,31 +39,40 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::const_values::BodyInputs;
 use ebe_cache::{Cache, Entry, FileRecord, FileStamp, Fingerprint, Hash, Stage, StageReader};
 use ebe_mir as mir;
 use ebe_sema::dependencies::Dependencies;
 use ebe_sema::item_tree::ItemTree;
-use ebe_sema::scope::{Env, PackageInput, PackageScope};
-use ebe_sema::ty::{Diagnostic, FileId};
+use ebe_sema::scope::{Env, KnownConst, PackageInput, PackageScope};
+use ebe_sema::ty::{DefId, Diagnostic, FileId};
 use ebe_sema::{IdeRef, build_package, package_deps};
 use ebe_syntax::Parse;
 use serde::{Deserialize, Serialize};
 
-pub use build::{Bins, BuildResult, HotPatch, build_dir, core_doctest_build_dir, core_doctest_sources, core_test_build_dir, test_build_dir};
-pub use runner::TestInfo;
-pub use ebe_doc_model::{
-    DocFile, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece, DocScope, DocSource, Docs,
-    prim_page,
+pub use build::TestLens;
+pub use build::{
+    Bins, BuildResult, HotPatch, build_dir, core_doctest_build_dir, core_doctest_sources,
+    core_test_build_dir, test_build_dir,
 };
-pub use ebe_codegen::{Backend, BuildOptions, BuildProfile, Instrument, Lto, ProfileName, TargetCpu, cc, emscripten_tool, toolchain};
+pub use ebe_codegen::{
+    Backend, BuildOptions, BuildProfile, Instrument, Lto, ProfileName, TargetCpu, cc,
+    emscripten_tool, toolchain,
+};
+pub use ebe_doc_model::{
+    DocFile, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece,
+    DocScope, DocSource, Docs, prim_page,
+};
 pub use ebe_native::rust_target;
 pub use ebe_sema::target;
 pub use ebe_sema::ty::{Code, DiagData, Severity, Span};
-pub use build::TestLens;
+pub use lints::LintLevel;
 pub use progress::{Progress, Snapshot};
+pub use runner::TestInfo;
 pub use workspace::{
-    Bin, Binary, Dependency, FeatureSelection, Manifest, Native, Source, TestScope, Workspace, feature_directory,
-    find_root, materialise_core, parse_manifest, read_manifest, select_features, selected_features,
+    Bin, Binary, Dependency, FeatureSelection, Manifest, Native, Source, TestScope, Workspace,
+    feature_directory, find_root, materialise_core, parse_manifest, read_manifest, select_features,
+    selected_features,
 };
 
 /// Which file contents a request sees.
@@ -183,16 +197,80 @@ pub struct FileDiagnostic {
 }
 
 impl FileDiagnostic {
-    pub fn new(span: Span, severity: Severity, message: impl Into<String>) -> Self {
-        FileDiagnostic { span, severity, message: message.into(), notes: Vec::new(), code: None, data: None }
+    /// An error. Warnings come from the checker, which gives each a code.
+    pub fn error(span: Span, message: impl Into<String>) -> Self {
+        FileDiagnostic {
+            span,
+            severity: Severity::Error,
+            message: message.into(),
+            notes: Vec::new(),
+            code: None,
+            data: None,
+        }
     }
+
+    /// Whether the diagnostic says that the code is broken, so that what follows from it
+    /// cannot be trusted: an error, and not a warning that `[lints]` denies.
+    pub fn is_broken(&self) -> bool {
+        self.severity == Severity::Error && !self.code.is_some_and(Code::is_warning)
+    }
+}
+
+/// The diagnostic of a syntax error. One about a construct that Ebe does not have carries
+/// the edits that write it in Ebe, when there are such.
+fn syntax_diagnostic(e: &ebe_syntax::SyntaxError) -> FileDiagnostic {
+    let mut out =
+        FileDiagnostic::error((e.range.start().into(), e.range.end().into()), e.message.clone());
+    if let Some(foreign) = &e.foreign {
+        out.code = Some(Code::Foreign);
+        let edits = foreign
+            .edits
+            .iter()
+            .map(|(r, t)| ((r.start().into(), r.end().into()), t.clone()))
+            .collect();
+        out.data = Some(Box::new(DiagData { edits, ..DiagData::default() }));
+    }
+    out
+}
+
+/// What the checker says of a name that is not there.
+fn missing_name(name: &str) -> [String; 5] {
+    [
+        format!("cannot find `{name}`"),
+        format!("cannot find type `{name}`"),
+        format!("cannot find type or package `{name}`"),
+        format!("cannot find trait `{name}`"),
+        format!("`{name}::"),
+    ]
+}
+
+/// The function around `at`, or the item of the file for what is in none.
+fn item_around(parsed: &ebe_syntax::Parse, at: ebe_syntax::TextSize) -> Span {
+    let root = parsed.syntax();
+    let token = root.token_at_offset(at);
+    let Some(token) = token.clone().right_biased().or_else(|| token.left_biased()) else {
+        return (0, u32::MAX);
+    };
+    let item = token.parent_ancestors().find(|n| {
+        n.kind() == ebe_syntax::SyntaxKind::FN
+            || n.parent().is_some_and(|p| p.kind() == ebe_syntax::SyntaxKind::SOURCE_FILE)
+    });
+    let range = item.map_or(root.text_range(), |n| n.text_range());
+    (range.start().into(), range.end().into())
 }
 
 /// The code of a diagnostic made from a message alone, as name resolution makes them:
 /// "cannot find type `X`", "`x` is private to package `p`".
 fn code_of_message(message: &str) -> Option<(Code, String)> {
+    // a path of Rust's library where only a message comes back, as for a type
+    if message.starts_with("Ebe has no `") {
+        return Some((Code::Foreign, String::new()));
+    }
     let quoted = |rest: &str| rest.split('`').next().map(str::to_string);
-    if let Some(rest) = message.strip_prefix("cannot find type `").or_else(|| message.strip_prefix("cannot find trait `")) {
+    if let Some(rest) = message
+        .strip_prefix("cannot find type `")
+        .or_else(|| message.strip_prefix("cannot find trait `"))
+    {
         return Some((Code::UnknownName, quoted(rest)?));
     }
     if let Some(rest) = message.strip_prefix('`')
@@ -212,7 +290,14 @@ impl From<Diagnostic> for FileDiagnostic {
             code = Some(c);
             data = Some(Box::new(DiagData { name: Some(name), ..DiagData::default() }));
         }
-        FileDiagnostic { span: d.span, severity: d.severity, message: d.message, notes: d.notes, code, data }
+        FileDiagnostic {
+            span: d.span,
+            severity: d.severity,
+            message: d.message,
+            notes: d.notes,
+            code,
+            data,
+        }
     }
 }
 
@@ -223,6 +308,11 @@ pub struct Checked {
     pub diagnostics: Vec<Diagnostic>,
     /// MIR of every function that type-checked.
     pub mir: Vec<mir::Body>,
+    /// The functions, by their place in `mir`, where what a called function does with its
+    /// arguments could make a reference dangle.
+    pub(crate) pending: Vec<u32>,
+    /// The same for a reference that a change to its container could make stale.
+    pub(crate) stale_pending: Vec<u32>,
     /// The files the file includes with `include_str` and `include_bytes`.
     pub(crate) includes: Vec<include::Included>,
     #[serde(skip)]
@@ -231,6 +321,9 @@ pub struct Checked {
     /// patches by; worked out once, when a hot build first asks.
     #[serde(skip)]
     code_hashes: OnceLock<Vec<Hash>>,
+    /// The same, one body at a time, for the few whose summaries are asked for.
+    #[serde(skip)]
+    summarized: OnceLock<Box<[OnceLock<Hash>]>>,
     /// The symbol of each body compiled with its file, worked out once instead of on every
     /// link plan.
     #[serde(skip)]
@@ -238,6 +331,10 @@ pub struct Checked {
     /// `#[optimize]` of each body, or of the function a closure is written in.
     #[serde(skip)]
     optimizes: OnceLock<Vec<Option<ebe_sema::item_tree::Optimize>>>,
+    /// A fingerprint of the bodies that compiling can run: those of `const fn` functions and
+    /// of the initializers of constants.
+    #[serde(skip)]
+    run_fingerprint: OnceLock<Hash>,
 }
 
 /// On-demand IDE tables for one file (references and expression types for hover, goto,
@@ -268,33 +365,59 @@ impl<T> Tracked<T> {
 impl Checked {
     /// A fingerprint of the MIR of the function at `index` of `mir`.
     pub(crate) fn mir_fingerprint(&self, index: usize) -> Hash {
-        self.mir_fingerprints.get_or_init(|| self.mir.iter().map(build::serialized_hash).collect())[index]
+        self.mir_fingerprints.get_or_init(|| self.mir.iter().map(build::serialized_hash).collect())
+            [index]
+    }
+
+    pub(crate) fn run_fingerprint(&self, env: &ebe_sema::Env) -> Hash {
+        *self.run_fingerprint.get_or_init(|| {
+            let mut fp = Fingerprint::new("run while compiling");
+            for (index, body) in self.mir.iter().enumerate() {
+                if env.fn_sig(body.def).is_some_and(|sig| sig.is_const)
+                    || env.const_sig(body.def).is_some()
+                {
+                    fp.hash(&self.mir_fingerprint(index));
+                }
+            }
+            fp.finish()
+        })
     }
 
     /// The symbol of the body at `index` of `mir`, as compiled in its file.
     pub(crate) fn file_symbol(&self, index: usize, env: &ebe_sema::Env) -> &str {
-        self.file_symbols
-            .get_or_init(|| {
-                self.mir
-                    .iter()
-                    .map(|body| ebe_mir::mono::Instance::Fn(body.def, Vec::new()).symbol(env))
-                    .collect()
-            })[index]
+        self.file_symbols.get_or_init(|| {
+            self.mir
+                .iter()
+                .map(|body| ebe_mir::mono::Instance::Fn(body.def, Vec::new()).symbol(env))
+                .collect()
+        })[index]
             .as_str()
     }
 
     /// `#[optimize]` of the body at `index`, or of the function a closure is written in.
-    pub(crate) fn body_optimize(&self, index: usize, env: &ebe_sema::Env) -> Option<ebe_sema::item_tree::Optimize> {
-        self.optimizes
-            .get_or_init(|| {
-                self.mir
-                    .iter()
-                    .map(|body| {
-                        let written_in = ebe_sema::hir::closure_owner(body.def).unwrap_or(body.def);
-                        env.fn_sig(written_in).and_then(|sig| sig.optimize)
-                    })
-                    .collect()
-            })[index]
+    pub(crate) fn body_optimize(
+        &self,
+        index: usize,
+        env: &ebe_sema::Env,
+    ) -> Option<ebe_sema::item_tree::Optimize> {
+        self.optimizes.get_or_init(|| {
+            self.mir
+                .iter()
+                .map(|body| {
+                    let written_in = ebe_sema::hir::closure_owner(body.def).unwrap_or(body.def);
+                    env.fn_sig(written_in).and_then(|sig| sig.optimize)
+                })
+                .collect()
+        })[index]
+    }
+
+    /// [ebe_mir::stale::body_hash] of the body at `index`, wherever it is in the file.
+    pub(crate) fn body_hash(&self, index: usize) -> Hash {
+        let each =
+            self.summarized.get_or_init(|| self.mir.iter().map(|_| OnceLock::new()).collect());
+        *each[index].get_or_init(|| {
+            ebe_cache::Hash::from(ebe_mir::stale::body_hash(&self.mir[index], None))
+        })
     }
 
     /// [build::code_hash] of the body at `index`.
@@ -317,7 +440,7 @@ impl CheckedRecord {
         let mut fp = Fingerprint::new("checked with includes");
         fp.hash(&tracked);
         for file in &self.value.includes {
-            fp.str(&file.path.to_string_lossy()).hash(&file.hash.unwrap_or_default());
+            fp.str(&file.written).hash(&file.hash.unwrap_or_default());
         }
         fp.finish()
     }
@@ -337,6 +460,44 @@ pub struct ItemsResult {
 
 type PackageRecord = Tracked<Arc<PackageScope>>;
 
+/// A package to build, and what it is built from.
+pub(crate) struct PackageJob {
+    pkg: String,
+    fp: Hash,
+    input: Option<PackageInputOwned>,
+}
+
+struct PackageInputOwned {
+    files: Vec<(FileId, Arc<ItemsResult>)>,
+    owner: String,
+    visible_roots: BTreeSet<String>,
+    test_files: BTreeSet<FileId>,
+    binaries: BTreeMap<String, String>,
+    features: ebe_sema::cfg::Features,
+    dev_roots: BTreeSet<String>,
+    names_project: bool,
+    openapi_imports: BTreeMap<(FileId, String), String>,
+}
+
+impl PackageJob {
+    fn input(&self, known: BTreeMap<DefId, KnownConst>) -> PackageInput<'_> {
+        let owned = self.input.as_ref().expect("inputs of a package to build");
+        PackageInput {
+            path: self.pkg.clone(),
+            files: owned.files.iter().map(|(id, items)| (*id, &items.tree)).collect(),
+            owner: owned.owner.clone(),
+            visible_roots: Some(owned.visible_roots.clone()),
+            test_files: owned.test_files.clone(),
+            binaries: owned.binaries.clone(),
+            features: owned.features.clone(),
+            dev_roots: owned.dev_roots.clone(),
+            names_project: owned.names_project,
+            openapi_imports: owned.openapi_imports.clone(),
+            known,
+        }
+    }
+}
+
 /// All active package scopes of the workspace plus the hashes derived from them.
 pub struct Packages {
     pub env: Arc<Env>,
@@ -354,31 +515,50 @@ fn decode_syntax(bytes: &[u8]) -> Option<ParseResult> {
     let err_len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
     let err_bytes = bytes.get(4..4 + err_len)?;
     let green_bytes = bytes.get(4 + err_len..)?;
-    let errors: Vec<(String, u32, u32)> = if err_len == 0 {
-        Vec::new()
-    } else {
-        postcard::from_bytes(err_bytes).ok()?
-    };
+    let errors: Vec<EncodedError> =
+        if err_len == 0 { Vec::new() } else { postcard::from_bytes(err_bytes).ok()? };
     let green = ebe_syntax::decode_green(green_bytes)?;
     let errors = errors
         .into_iter()
-        .map(|(message, a, b)| ebe_syntax::SyntaxError {
+        .map(|(message, a, b, foreign)| ebe_syntax::SyntaxError {
             message,
             range: ebe_syntax::TextRange::new(a.into(), b.into()),
+            foreign: foreign.map(|(edits, hides, local, partial)| {
+                let edits = edits
+                    .into_iter()
+                    .map(|(a, b, text)| (ebe_syntax::TextRange::new(a.into(), b.into()), text))
+                    .collect();
+                Box::new(ebe_syntax::Foreign { edits, hides, local, partial })
+            }),
         })
         .collect();
     Some(ParseResult { parse: Parse { green, errors }, failed: false })
 }
 
+/// A syntax error as it is kept in the cache: the message, its range, and the edits, hidden
+/// messages and reach of one about a construct that Ebe does not have.
+type EncodedForeign = (Vec<(u32, u32, String)>, Vec<String>, Vec<String>, bool);
+type EncodedError = (String, u32, u32, Option<EncodedForeign>);
+
 fn encode_syntax(r: &ParseResult) -> Vec<u8> {
     let err_bytes = if r.parse.errors.is_empty() {
         Vec::new()
     } else {
-        let errors: Vec<(&str, u32, u32)> = r
+        let errors: Vec<EncodedError> = r
             .parse
             .errors
             .iter()
-            .map(|e| (e.message.as_str(), e.range.start().into(), e.range.end().into()))
+            .map(|e| {
+                let foreign = e.foreign.as_deref().map(|f| {
+                    let edits = f
+                        .edits
+                        .iter()
+                        .map(|(r, t)| (r.start().into(), r.end().into(), t.clone()))
+                        .collect();
+                    (edits, f.hides.clone(), f.local.clone(), f.partial)
+                });
+                (e.message.clone(), e.range.start().into(), e.range.end().into(), foreign)
+            })
             .collect();
         postcard::to_stdvec(&errors).unwrap_or_default()
     };
@@ -406,13 +586,20 @@ fn parse_source(key: &str, text: &str) -> ParseResult {
         Ok(parse) => ParseResult { parse, failed: false },
         Err(ice) => {
             let mut parse = ebe_syntax::parse("");
-            parse.errors.push(ebe_syntax::SyntaxError { message: ice.to_string(), range: Default::default() });
+            parse.errors.push(ebe_syntax::SyntaxError {
+                message: ice.to_string(),
+                range: Default::default(),
+                foreign: None,
+            });
             ParseResult { parse, failed: true }
         }
     }
 }
 
-fn lower_items_with_bytes(parsed: &ParseResult, features: &ebe_sema::cfg::Features) -> (ItemsResult, Vec<u8>) {
+fn lower_items_with_bytes(
+    parsed: &ParseResult,
+    features: &ebe_sema::cfg::Features,
+) -> (ItemsResult, Vec<u8>) {
     if parsed.failed {
         ice::taint();
     }
@@ -448,10 +635,14 @@ fn check_one(file: CheckFile, parsed: &ParseResult, env: &Env) -> (Checked, Dura
         let checked = Checked {
             diagnostics: vec![error],
             mir: Vec::new(),
+            pending: Vec::new(),
+            stale_pending: Vec::new(),
             includes: Vec::new(),
             mir_fingerprints: OnceLock::new(),
             code_hashes: OnceLock::new(),
+            summarized: OnceLock::new(),
             file_symbols: OnceLock::new(),
+            run_fingerprint: OnceLock::new(),
             optimizes: OnceLock::new(),
         };
         (checked, Duration::ZERO)
@@ -500,26 +691,49 @@ fn check_one_unguarded(file: CheckFile, parsed: &ParseResult, env: &Env) -> (Che
     let mut diagnostics = check.diagnostics;
     let mut bodies = Vec::new();
     let mut lowering = Duration::ZERO;
+    let mut pending = Vec::new();
+    let mut stale_pending = Vec::new();
     for body in &check.bodies {
         if body.has_errors {
             continue;
         }
         let start = Instant::now();
-        let (mir, diags) = mir::lower_with_lang(body, env, &source, lang.as_ref());
+        let (mir, diags, more) = mir::lower_with_lang(body, env, &source, lang.as_ref());
         lowering += start.elapsed();
         let failed = diags.iter().any(|d| d.severity == Severity::Error);
         diagnostics.extend(diags);
         if !failed {
+            // only the project's own files are told about warnings
+            if key.starts_with("src/") {
+                let found = ebe_mir::assignments::unused(&mir, env);
+                diagnostics
+                    .extend(found.into_iter().filter_map(|d| dead::assignment(&parsed.parse, d)));
+            }
+            if more.borrows {
+                pending.push(bodies.len() as u32);
+            }
+            if more.stale {
+                stale_pending.push(bodies.len() as u32);
+            }
             bodies.push(mir);
         }
     }
-    (Checked {
-        diagnostics, mir: bodies, includes: included.into_inner(),
-        mir_fingerprints: OnceLock::new(),
-        code_hashes: OnceLock::new(),
-        file_symbols: OnceLock::new(),
-        optimizes: OnceLock::new(),
-    }, lowering)
+    (
+        Checked {
+            diagnostics,
+            mir: bodies,
+            pending,
+            stale_pending,
+            includes: included.into_inner(),
+            mir_fingerprints: OnceLock::new(),
+            code_hashes: OnceLock::new(),
+            summarized: OnceLock::new(),
+            file_symbols: OnceLock::new(),
+            run_fingerprint: OnceLock::new(),
+            optimizes: OnceLock::new(),
+        },
+        lowering,
+    )
 }
 
 fn make_checked(
@@ -543,8 +757,8 @@ fn make_checked(
             if !dependencies.matches(env) {
                 return None;
             }
-            let checked: Checked = postcard::from_bytes(body).ok()?;
-            if !file.includes.unchanged(&checked.includes) {
+            let mut checked: Checked = postcard::from_bytes(body).ok()?;
+            if !file.includes.found_again(file.abs, &mut checked.includes) {
                 return None;
             }
             Some(Tracked { dependencies, value: Arc::new(checked) })
@@ -642,14 +856,13 @@ pub(crate) struct State {
     disk_packages_items: HashMap<String, Hash>,
     disk_packages_dirty: BTreeSet<String>,
     disk_packages_stale: bool,
+    /// The `required_core` and `all_core_required` of the session that built
+    /// `disk_packages`, which only a session that asks for the same may take.
+    disk_packages_required: (BTreeSet<String>, bool),
+    /// What the constants of `disk_packages` were worked out from.
+    disk_packages_bodies: BodyInputs,
     /// Cached global trait-impl overlap diagnostics keyed by `env.global_impls_hash()`.
     last_conflicts: Option<(Hash, HashMap<FileId, Vec<FileDiagnostic>>)>,
-    /// Extra `core/*` packages explicitly requested (e.g. `core/hot`, `core/testing`, or
-    /// an editor file opened inside `core/`).
-    required_core: BTreeSet<String>,
-    /// Whether all optional `core/*` packages must be loaded (e.g. `ebe doc --core` or
-    /// IDE auto-import fixes).
-    all_core_required: bool,
     /// Lazily computed IDE tables (`IdeRef` + expression types) by logical path.
     ide_cache: HashMap<String, Vec<(Hash, Arc<IdeRecord>)>>,
     /// Source-map origin of synthesized virtual OpenAPI files, for LSP go-to-definition.
@@ -687,6 +900,13 @@ pub(crate) struct State {
     /// library carries, which therefore link the frameworks too.
     pub(crate) framework_links: std::collections::HashSet<String>,
     pending: Vec<Entry>,
+    /// The references that dangle across calls, by file.
+    dangling: HashMap<String, dangling::Kept>,
+    /// What each file declares and names, for the warnings about unused items.
+    dead_facts: dead::Known,
+    /// What the dead code warnings saw in the code of each checked file.
+    dead_notes: dead::NotedFiles,
+    dead_project: dead::KnownProject,
     /// The fingerprint of each executable's last link and of the plan it was linked from.
     /// Also in the persistent cache, where it arrives a little later than here.
     pub links: HashMap<String, build::LinkRecord>,
@@ -720,6 +940,10 @@ impl State {
         self.check_instance_baseline.clear();
         self.memos.clear();
         self.pending.clear();
+        self.dangling.clear();
+        self.dead_facts.clear();
+        self.dead_notes.clear();
+        self.dead_project = None;
         self.links.clear();
         self.hot_bases.clear();
         self.disk_packages = None;
@@ -733,12 +957,17 @@ impl State {
 
     /// Drop what is remembered about files and packages that no longer exist.
     pub(crate) fn forget_files(&mut self, present: &std::collections::BTreeSet<String>) {
-        let packages: std::collections::BTreeSet<String> = present.iter().map(|p| self.groups.package_of(p)).collect();
-        self.mem[Stage::Objects.index()]
-            .retain(|key, _| present.contains(key.split_once('\0').map_or(key.as_str(), |(path, _)| path)));
+        let packages: std::collections::BTreeSet<String> =
+            present.iter().map(|p| self.groups.package_of(p)).collect();
+        self.mem[Stage::Objects.index()].retain(|key, _| {
+            present.contains(key.split_once('\0').map_or(key.as_str(), |(path, _)| path))
+        });
         for stage in [Stage::Syntax, Stage::Items, Stage::Checked] {
             self.mem[stage.index()].retain(|key, _| present.contains(key));
         }
+        self.dangling.retain(|key, _| present.contains(key));
+        self.dead_facts.retain(|key, _| present.contains(key));
+        self.dead_notes.retain(|key, _| present.contains(key) || key.starts_with("core/"));
         self.mem[Stage::Packages.index()].retain(|key, _| packages.contains(key));
         self.ide_cache.retain(|key, _| present.contains(key));
         self.mem_lru.retain(|(stage, key), _| self.mem[stage.index()].contains_key(key));
@@ -767,22 +996,25 @@ impl Writer {
         let (queue, batches) = channel::<WriteOp>();
         let waiting = Arc::new((Mutex::new(0usize), Condvar::new()));
         let done = waiting.clone();
-        let thread = std::thread::Builder::new().name("cache writer".to_string()).spawn(move || {
-            for op in batches {
-                // a panic here must not leave the count up, or `settle` would wait forever
-                let res = ice::catch(|| match op {
-                    WriteOp::Entries(batch) => cache.put_all(&batch),
-                    WriteOp::Files(records, next_id) => cache.put_files_and_id(&records, next_id),
-                });
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => eprintln!("ebe: {e}"),
-                    Err(ice) => eprintln!("ebe: {ice}"),
+        let thread =
+            std::thread::Builder::new().name("cache writer".to_string()).spawn(move || {
+                for op in batches {
+                    // a panic here must not leave the count up, or `settle` would wait forever
+                    let res = ice::catch(|| match op {
+                        WriteOp::Entries(batch) => cache.put_all(&batch),
+                        WriteOp::Files(records, next_id) => {
+                            cache.put_files_and_id(&records, next_id)
+                        }
+                    });
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("ebe: {e}"),
+                        Err(ice) => eprintln!("ebe: {ice}"),
+                    }
+                    *done.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                    done.1.notify_all();
                 }
-                *done.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-                done.1.notify_all();
-            }
-        });
+            });
         // without the thread the batches are written by whoever brings them
         let queue = thread.is_ok().then_some(queue);
         Writer { queue: Mutex::new(queue), waiting, thread: Mutex::new(thread.ok()) }
@@ -874,7 +1106,8 @@ pub struct Engine {
 /// again only when one of those differs.
 pub fn build_id(root: &Path) -> String {
     static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let stamp = STAMP.get_or_init(|| executable_stamp(root, true).unwrap_or_else(|| "unknown".to_string()));
+    let stamp =
+        STAMP.get_or_init(|| executable_stamp(root, true).unwrap_or_else(|| "unknown".to_string()));
     format!("{}-{stamp}{}{}", env!("CARGO_PKG_VERSION"), build_id_salt(), vendor::build_id_salt())
 }
 
@@ -941,8 +1174,10 @@ fn executable_stamp(root: &Path, persist: bool) -> Option<String> {
 /// builds (an editor's and a terminal's `ebe`, say) each have their own daemon, cache, copy
 /// of the core library and object files, so neither throws away what the other made.
 pub fn state_dir(root: &Path, build_id: &str) -> PathBuf {
-    let name: String =
-        build_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    let name: String = build_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
     root.join(".ebe").join("builds").join(name)
 }
 
@@ -973,19 +1208,48 @@ impl Engine {
     }
 
     /// Open a project engine with private state for this daemon instance.
-    pub fn open_instance(root: &Path, build_id: &str, instance: &str, build_context: Option<String>) -> Result<Engine, String> {
-        Self::open_instance_scoped(root, build_id, instance, TestScope::Project, build_context, false)
+    pub fn open_instance(
+        root: &Path,
+        build_id: &str,
+        instance: &str,
+        build_context: Option<String>,
+    ) -> Result<Engine, String> {
+        Self::open_instance_scoped(
+            root,
+            build_id,
+            instance,
+            TestScope::Project,
+            build_context,
+            false,
+        )
     }
 
     /// [`Engine::open_instance`] for a daemon an editor starts: a project whose manifest
     /// cannot be read is opened all the same, with what is wrong with the manifest among
     /// its diagnostics (see [`Workspace::load_tolerant`]).
-    pub fn open_instance_tolerant(root: &Path, build_id: &str, instance: &str, build_context: Option<String>) -> Result<Engine, String> {
-        Self::open_instance_scoped(root, build_id, instance, TestScope::Project, build_context, true)
+    pub fn open_instance_tolerant(
+        root: &Path,
+        build_id: &str,
+        instance: &str,
+        build_context: Option<String>,
+    ) -> Result<Engine, String> {
+        Self::open_instance_scoped(
+            root,
+            build_id,
+            instance,
+            TestScope::Project,
+            build_context,
+            true,
+        )
     }
 
     fn open_instance_scoped(
-        root: &Path, build_id: &str, instance: &str, scope: TestScope, build_context: Option<String>, tolerant: bool,
+        root: &Path,
+        build_id: &str,
+        instance: &str,
+        scope: TestScope,
+        build_context: Option<String>,
+        tolerant: bool,
     ) -> Result<Engine, String> {
         ice::install_hook();
         let root = dunce::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -1002,10 +1266,12 @@ impl Engine {
                 Some(store) => store.dir().join(store.compiler(build_id, "core")),
                 None => state.join("core"),
             };
-            let loaded = if tolerant { Workspace::load_tolerant(&root) } else { Workspace::load(&root) };
+            let loaded =
+                if tolerant { Workspace::load_tolerant(&root) } else { Workspace::load(&root) };
             let workspace = loaded?.with_core(core);
             // one process writes it out at a time
-            let _lock = shared.and_then(|store| store.lock(&store.compiler(build_id, "core-lock"), &[0; 32]));
+            let _lock = shared
+                .and_then(|store| store.lock(&store.compiler(build_id, "core-lock"), &[0; 32]));
             workspace::materialise_core(&workspace.core)?;
             workspace
         };
@@ -1028,8 +1294,12 @@ impl Engine {
         // The project keeps a cache for each target and choice of features in a directory of
         // its own, but the machine-wide cache behind it is one store: what was checked with
         // one target's `#[cfg]` must not be found by a build for another, whose items differ.
-        let variant = own_dir.strip_prefix(&state).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        let cache_id = if variant.is_empty() { build_id.to_string() } else { format!("{build_id}/{variant}") };
+        let variant = own_dir
+            .strip_prefix(&state)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let cache_id =
+            if variant.is_empty() { build_id.to_string() } else { format!("{build_id}/{variant}") };
         let cache = Arc::new(Cache::open(&cache_path, &cache_id)?);
         let engine = Engine {
             root,
@@ -1055,9 +1325,9 @@ impl Engine {
                 disk_packages_items: HashMap::new(),
                 disk_packages_dirty: BTreeSet::new(),
                 disk_packages_stale: true,
+                disk_packages_required: Default::default(),
+                disk_packages_bodies: BodyInputs::default(),
                 last_conflicts: None,
-                required_core: BTreeSet::new(),
-                all_core_required: false,
                 ide_cache: HashMap::new(),
                 openapi_origins: HashMap::new(),
                 overlays: HashMap::new(),
@@ -1075,6 +1345,10 @@ impl Engine {
                 memos: HashMap::new(),
                 mem_tick: 0,
                 pending: Vec::new(),
+                dangling: HashMap::new(),
+                dead_facts: HashMap::new(),
+                dead_notes: HashMap::new(),
+                dead_project: None,
                 links: HashMap::new(),
                 hot_bases: HashMap::new(),
                 counters: Counters::default(),
@@ -1155,7 +1429,9 @@ impl Engine {
                 let mut state = poisoned.into_inner();
                 state.reset_after_panic();
                 self.state.clear_poison();
-                eprintln!("ebe: a request failed with an internal error; what it computed is forgotten");
+                eprintln!(
+                    "ebe: a request failed with an internal error; what it computed is forgotten"
+                );
                 state
             }
         }
@@ -1220,7 +1496,8 @@ impl Engine {
         }
         let settle = || self.writer.settle();
         let write_files = |records, next_id| self.writer.write_files(&self.cache, records, next_id);
-        let scan = workspace::scan(&self.root, &ws, &self.cache, &settle, &write_files, st, self.scope);
+        let scan =
+            workspace::scan(&self.root, &ws, &self.cache, &settle, &write_files, st, self.scope);
         if scan.structure_changed {
             st.disk_packages_stale = true;
         }
@@ -1250,7 +1527,11 @@ impl Engine {
     }
 
     /// Run an editor query against one buffer snapshot and one disk view.
-    pub fn with_editor<T>(&self, buffers: &EditorBuffers, query: impl FnOnce(&mut Session<'_>) -> T) -> T {
+    pub fn with_editor<T>(
+        &self,
+        buffers: &EditorBuffers,
+        query: impl FnOnce(&mut Session<'_>) -> T,
+    ) -> T {
         let mut session = self.session_with(View::Editor, Some(buffers));
         let result = query(&mut session);
         session.flush();
@@ -1269,16 +1550,34 @@ impl Engine {
     ) -> Session<'a> {
         let ws = self.workspace();
         let mut session = Session {
-            engine: self, st, ws, view, buffers, persist: true, packages: None, speculative: None, progress: None,
+            engine: self,
+            st,
+            ws,
+            view,
+            buffers,
+            persist: true,
+            packages: None,
+            speculative: None,
+            progress: None,
+            summaries: Default::default(),
+            changes: Default::default(),
+            dead: None,
+            required_core: BTreeSet::new(),
+            all_core_required: false,
         };
         // Results are persisted only when they describe what is on disk.
         session.persist = match buffers {
             Some(buffers) => buffers.iter().all(|(path, text)| {
                 session.logical(path).is_some_and(|logical| session.matches_disk(&logical, text))
             }),
-            None => view == View::Disk || session.st.overlays.iter().all(|(logical, text)| {
-                session.matches_disk(logical, text)
-            }),
+            None => {
+                view == View::Disk
+                    || session
+                        .st
+                        .overlays
+                        .iter()
+                        .all(|(logical, text)| session.matches_disk(logical, text))
+            }
         };
         session
     }
@@ -1289,7 +1588,11 @@ impl Engine {
     }
 
     /// `diagnostics`, saying in `progress` how far the checking is.
-    pub fn diagnostics_reporting(&self, view: View, progress: &Progress) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
+    pub fn diagnostics_reporting(
+        &self,
+        view: View,
+        progress: &Progress,
+    ) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
         let mut s = self.session(view);
         s.progress = Some(progress.clone());
         progress.begin(progress::Stage::Check, 0);
@@ -1331,6 +1634,16 @@ pub struct Session<'e> {
     persist: bool,
     packages: Option<Arc<Packages>>,
     speculative: Option<BTreeMap<String, Arc<str>>>,
+    summaries: dangling::Solved<ebe_mir::borrows::Summary>,
+    changes: dangling::Solved<ebe_mir::stale::Summary>,
+    /// What nothing in the project uses, once it has been asked for.
+    dead: Option<Arc<dead::Findings>>,
+    /// The `core/*` packages this request needs beside those the program imports, such as
+    /// `core/hot`. The daemon must not keep them for the next request: code that names one
+    /// without importing it would be accepted.
+    required_core: BTreeSet<String>,
+    /// Whether this request needs every `core/*` package, as `ebe doc --core` does.
+    all_core_required: bool,
     /// Where a build says how far it is. An editor's session has none.
     pub(crate) progress: Option<Progress>,
 }
@@ -1346,7 +1659,8 @@ pub fn package_of(logical: &str) -> String {
     // an example of a single file is a package of its own: `examples/blink.ebe` is
     // `examples/blink`
     if dir == ebe_sema::scope::EXAMPLES {
-        let stem = logical[dir.len() + 1..].strip_suffix(".ebe").unwrap_or(&logical[dir.len() + 1..]);
+        let stem =
+            logical[dir.len() + 1..].strip_suffix(".ebe").unwrap_or(&logical[dir.len() + 1..]);
         let stem = stem.strip_suffix("_test").unwrap_or(stem);
         return format!("{dir}/{stem}");
     }
@@ -1478,11 +1792,12 @@ impl Session<'_> {
         let mut out: BTreeMap<PathBuf, Vec<FileDiagnostic>> = BTreeMap::new();
         for (path, message) in self.ws.problems(&self.engine.root, self.st.files.keys()) {
             // at the entry or the line it is about, when that can be told; else at the top
-            let (span, message) = workspace::place_in_manifest(&path, &message).unwrap_or(((0, 0), message));
-            out.entry(path).or_default().push(FileDiagnostic::new(span, Severity::Error, message));
+            let (span, message) =
+                workspace::place_in_manifest(&path, &message).unwrap_or(((0, 0), message));
+            out.entry(path).or_default().push(FileDiagnostic::error(span, message));
         }
         for (path, message) in &self.st.scan_errors {
-            out.entry(path.clone()).or_default().push(FileDiagnostic::new((0, 0), Severity::Error, message));
+            out.entry(path.clone()).or_default().push(FileDiagnostic::error((0, 0), message));
         }
         out
     }
@@ -1552,7 +1867,11 @@ impl Session<'_> {
         let original = self.speculative.replace(sources);
         let persist = std::mem::replace(&mut self.persist, false);
         let packages = self.packages.take();
+        let summaries = std::mem::take(&mut self.summaries);
+        let dead = self.dead.take();
         let result = query(self);
+        self.dead = dead;
+        self.summaries = summaries;
         self.speculative = original;
         self.persist = persist;
         self.packages = packages;
@@ -1568,7 +1887,7 @@ impl Session<'_> {
     /// instantiate when nothing else is wrong.
     pub fn diagnostics(&mut self) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
         let mut out = self.checked_diagnostics();
-        if !out.values().flatten().any(|d| d.severity == Severity::Error) {
+        if !out.values().flatten().any(FileDiagnostic::is_broken) {
             let found = self.timed(|t| &mut t.mono, |s| s.instantiation_errors());
             for (logical, diagnostics) in found {
                 let list = out.entry(self.absolute(&logical)).or_default();
@@ -1601,9 +1920,14 @@ impl Session<'_> {
         }
         if entry.text.is_none() {
             match workspace::read_source(&entry.abs) {
-                Ok(text) if ebe_cache::hash(text.as_bytes()) == entry.hash => entry.text = Some(text),
+                Ok(text) if ebe_cache::hash(text.as_bytes()) == entry.hash => {
+                    entry.text = Some(text)
+                }
                 result => {
-                    entry.error = Some(result.err().unwrap_or_else(|| "source file changed since the last scan".to_string()));
+                    entry.error =
+                        Some(result.err().unwrap_or_else(|| {
+                            "source file changed since the last scan".to_string()
+                        }));
                     return None;
                 }
             }
@@ -1632,13 +1956,16 @@ impl Session<'_> {
         if let Some(value) = self.remembered(stage, key, fp) {
             return Ok(value);
         }
-        let value: Option<T> = self.timed(|t| &mut t.cache_read, |s| {
-            let value = s.engine.cache.get_if(stage, key, fp, decode);
-            if value.is_some() {
-                s.st.counters.disk_hits += 1;
-            }
-            value
-        });
+        let value: Option<T> = self.timed(
+            |t| &mut t.cache_read,
+            |s| {
+                let value = s.engine.cache.get_if(stage, key, fp, decode);
+                if value.is_some() {
+                    s.st.counters.disk_hits += 1;
+                }
+                value
+            },
+        );
         let value = match value {
             Some(v) => v,
             None => {
@@ -1648,13 +1975,20 @@ impl Session<'_> {
                     Stage::Packages => self.timed(|t| &mut t.packages, compute),
                     Stage::Checked => self.timed(|t| &mut t.check, compute),
                     // object code is compiled outside the session; see `LinkPlan::run`
-                    Stage::Objects | Stage::Instances | Stage::Links | Stage::OpenApi => compute(self),
+                    Stage::Objects | Stage::Instances | Stage::Links | Stage::OpenApi => {
+                        compute(self)
+                    }
                 });
                 let v = v?;
                 self.count(stage);
                 if self.persist && !tainted {
                     let payload = self.timed(|t| &mut t.cache_write, |_| encode(&v));
-                    self.st.pending.push(Entry { stage, key: key.to_string(), fingerprint: fp, payload });
+                    self.st.pending.push(Entry {
+                        stage,
+                        key: key.to_string(),
+                        fingerprint: fp,
+                        payload,
+                    });
                 }
                 v
             }
@@ -1665,7 +1999,12 @@ impl Session<'_> {
     }
 
     /// A stage result that is in memory already.
-    fn remembered<T: Send + Sync + 'static>(&self, stage: Stage, key: &str, fp: Hash) -> Option<Arc<T>> {
+    fn remembered<T: Send + Sync + 'static>(
+        &self,
+        stage: Stage,
+        key: &str,
+        fp: Hash,
+    ) -> Option<Arc<T>> {
         self.remembered_where(stage, key, fp, |_| true)
     }
 
@@ -1677,15 +2016,22 @@ impl Session<'_> {
         valid: impl Fn(&T) -> bool,
     ) -> Option<Arc<T>> {
         let entries = self.st.mem[stage.index()].get(key)?;
-        entries.iter().filter(|(h, _)| *h == fp).find_map(|(_, value)| {
-            value.clone().downcast::<T>().ok().filter(|value| valid(value))
-        })
+        entries
+            .iter()
+            .filter(|(h, _)| *h == fp)
+            .find_map(|(_, value)| value.clone().downcast::<T>().ok().filter(|value| valid(value)))
     }
 
     /// Keep a stage result in memory, with the one it replaces: an editor goes back and
     /// forth between two versions of a file. Compiled object/instance buffers are bounded in
     /// RAM (with `redb` backing evicted entries) so long-lived daemons do not grow unbounded.
-    fn remember<T: Send + Sync + 'static>(&mut self, stage: Stage, key: &str, fp: Hash, value: Arc<T>) {
+    fn remember<T: Send + Sync + 'static>(
+        &mut self,
+        stage: Stage,
+        key: &str,
+        fp: Hash,
+        value: Arc<T>,
+    ) {
         const MAX_MEM_OBJECTS: usize = 256;
         let stage_map = &mut self.st.mem[stage.index()];
         let entries = match stage_map.get_mut(key) {
@@ -1706,9 +2052,12 @@ impl Session<'_> {
                 for (evict, _) in oldest.into_iter().take(overflow) {
                     self.st.mem_lru.remove(&evict);
                     // what says an object is still right stays, without its code
-                    let Some(entries) = self.st.mem[evict.0.index()].get_mut(&evict.1) else { continue };
+                    let Some(entries) = self.st.mem[evict.0.index()].get_mut(&evict.1) else {
+                        continue;
+                    };
                     entries.retain_mut(|(_, value)| {
-                        match value.clone().downcast::<build::Object>().map(|object| object.stub()) {
+                        match value.clone().downcast::<build::Object>().map(|object| object.stub())
+                        {
                             Ok(Some(stub)) => *value = Arc::new(stub),
                             Ok(None) => {}
                             Err(_) => return false,
@@ -1736,7 +2085,13 @@ impl Session<'_> {
     }
 
     /// Take over a result that `make` produced on another thread, as `memo` would have.
-    fn adopt<T: Send + Sync + 'static>(&mut self, stage: Stage, key: &str, fp: Hash, made: Made<T>) {
+    fn adopt<T: Send + Sync + 'static>(
+        &mut self,
+        stage: Stage,
+        key: &str,
+        fp: Hash,
+        made: Made<T>,
+    ) {
         if made.from_disk {
             self.st.counters.disk_hits += 1;
         } else {
@@ -1756,34 +2111,51 @@ impl Session<'_> {
             return;
         }
         for (slot, time) in parts {
-            *slot(&mut self.st.timings) += micros(wall.mul_f64(time.as_secs_f64() / total.as_secs_f64()));
+            *slot(&mut self.st.timings) +=
+                micros(wall.mul_f64(time.as_secs_f64() / total.as_secs_f64()));
         }
         self.st.nested += wall;
     }
 
-    /// Ensure a `core/*` package is included in the active package set.
+    /// Ensure a `core/*` package is included in the active package set of this request.
     pub fn require_core(&mut self, pkg: &str) {
         if always_active_package(pkg) {
             return;
         }
-        if self.st.all_core_required || self.st.required_core.contains(pkg) {
+        if self.all_core_required || self.required_core.contains(pkg) {
             return;
         }
-        self.st.required_core.insert(pkg.to_string());
-        self.st.inspect_graphs.clear();
+        self.required_core.insert(pkg.to_string());
         self.packages = None;
-        self.st.disk_packages_stale = true;
     }
 
     /// Ensure every optional `core/*` package is loaded (used by docs and IDE auto-import fixes).
     pub fn require_all_core(&mut self) {
-        if self.st.all_core_required {
+        if self.all_core_required {
             return;
         }
-        self.st.all_core_required = true;
-        self.st.inspect_graphs.clear();
+        self.all_core_required = true;
         self.packages = None;
-        self.st.disk_packages_stale = true;
+    }
+
+    /// The logical path of a file that an editor asks about, with its package loaded.
+    pub fn queried(&mut self, path: &Path) -> Option<String> {
+        let logical = self.logical(path)?;
+        self.require_package_of(&logical);
+        Some(logical)
+    }
+
+    /// Ensure the package of a file that is asked about is loaded. Only a file of `core`
+    /// that the program does not import needs anything.
+    fn require_package_of(&mut self, logical: &str) {
+        if !logical.starts_with("core/") {
+            return;
+        }
+        let pkg = self.st.groups.package_of(logical);
+        if self.packages().env.package_scope(&pkg).is_some() {
+            return;
+        }
+        self.require_core(&pkg);
     }
 
     /// Bring the per-file stages up to date for every active file at once, on every core.
@@ -1793,7 +2165,7 @@ impl Session<'_> {
     /// this the stage functions below find every result in memory. With fewer than two files
     /// to do, they do the work themselves.
     pub(crate) fn warm(&mut self) {
-        let load_all_core = self.engine.scope.is_core() || self.st.all_core_required;
+        let load_all_core = self.engine.scope.is_core() || self.all_core_required;
         let initial_paths: Vec<String> = if load_all_core {
             self.paths()
         } else {
@@ -1802,7 +2174,7 @@ impl Session<'_> {
                 .keys()
                 .filter(|path| {
                     let pkg = self.st.groups.package_of(path);
-                    always_active_package(&pkg) || self.st.required_core.contains(&pkg)
+                    always_active_package(&pkg) || self.required_core.contains(&pkg)
                 })
                 .cloned()
                 .collect()
@@ -1836,12 +2208,21 @@ impl Session<'_> {
             }
             let overlay = self.overlay(path);
             let Some(entry) = self.st.files.get(path) else { continue };
-            let size = overlay.as_ref().map_or_else(
-                || entry.stamp.map_or(0, |s| s.size),
-                |t| t.len() as u64,
-            );
+            let size = overlay
+                .as_ref()
+                .map_or_else(|| entry.stamp.map_or(0, |s| s.size), |t| t.len() as u64);
             let text = overlay.or_else(|| entry.text.clone());
-            jobs.push(Job { key: path.clone(), hash, size, text, abs: entry.abs.clone(), syntax, items, items_fp, features });
+            jobs.push(Job {
+                key: path.clone(),
+                hash,
+                size,
+                text,
+                abs: entry.abs.clone(),
+                syntax,
+                items,
+                items_fp,
+                features,
+            });
         }
         if jobs.len() < 2 {
             return;
@@ -1904,7 +2285,8 @@ impl Session<'_> {
                         Some(Made { value: Arc::new(value), from_disk: true, payload: None })
                     } else if let Some(parsed) = syntax.as_deref() {
                         let comp_start = Instant::now();
-                        let ((value, bytes), tainted) = ice::tainted(|| lower_items_with_bytes(parsed, &job.features));
+                        let ((value, bytes), tainted) =
+                            ice::tainted(|| lower_items_with_bytes(parsed, &job.features));
                         lowering.compute += comp_start.elapsed();
                         let payload = (persist && !tainted).then_some(bytes);
                         Some(Made { value: Arc::new(value), from_disk: false, payload })
@@ -1981,7 +2363,10 @@ impl Session<'_> {
                     continue;
                 }
                 let path = &paths[idx];
-                let Some(syntax) = self.remembered::<ParseResult>(Stage::Syntax, path, content) else { continue };
+                let Some(syntax) = self.remembered::<ParseResult>(Stage::Syntax, path, content)
+                else {
+                    continue;
+                };
                 jobs.push(Job { key: path.clone(), fp, id, abs: self.absolute(path), syntax });
             }
         } else {
@@ -1991,7 +2376,10 @@ impl Session<'_> {
                     continue;
                 }
                 // without a tree there is nothing to do here; `checked` will say what is wrong
-                let Some(syntax) = self.remembered::<ParseResult>(Stage::Syntax, path, content) else { continue };
+                let Some(syntax) = self.remembered::<ParseResult>(Stage::Syntax, path, content)
+                else {
+                    continue;
+                };
                 jobs.push(Job { key: path.clone(), fp, id, abs: self.absolute(path), syntax });
             }
         }
@@ -2012,7 +2400,8 @@ impl Session<'_> {
             || cache.read_session().and_then(|s| s.stage(Stage::Checked)),
             |reader, job| {
                 let file = CheckFile { key: &job.key, id: job.id, abs: &job.abs, includes };
-                let made = make_checked(reader.as_ref(), cache, persist, (file, job.fp), &job.syntax, env);
+                let made =
+                    make_checked(reader.as_ref(), cache, persist, (file, job.fp), &job.syntax, env);
                 if let Some(progress) = progress {
                     progress.tick();
                 }
@@ -2069,12 +2458,21 @@ impl Session<'_> {
         Some((id, content, fp.finish()))
     }
 
-    fn remembered_checked(&mut self, key: &str, base: Hash, env: &Env) -> Option<Arc<CheckedRecord>> {
-        self.timed(|t| &mut t.cache_read, |s| {
-            s.remembered_where(Stage::Checked, key, base, |record: &CheckedRecord| {
-                record.dependencies.matches(env) && s.engine.includes.unchanged(&record.value.includes)
-            })
-        })
+    fn remembered_checked(
+        &mut self,
+        key: &str,
+        base: Hash,
+        env: &Env,
+    ) -> Option<Arc<CheckedRecord>> {
+        self.timed(
+            |t| &mut t.cache_read,
+            |s| {
+                s.remembered_where(Stage::Checked, key, base, |record: &CheckedRecord| {
+                    record.dependencies.matches(env)
+                        && s.engine.includes.unchanged(&record.value.includes)
+                })
+            },
+        )
     }
 
     // --- stages -----------------------------------------------------------------------------
@@ -2082,17 +2480,10 @@ impl Session<'_> {
     pub fn parse(&mut self, logical: &str) -> Option<Arc<ParseResult>> {
         let hash = self.content_hash(logical)?;
         let key = logical.to_string();
-        self.memo(
-            Stage::Syntax,
-            logical,
-            hash,
-            decode_syntax,
-            encode_syntax,
-            |s| {
-                let (text, _) = s.text(&key).ok_or("file disappeared")?;
-                Ok(parse_source(&key, &text))
-            },
-        )
+        self.memo(Stage::Syntax, logical, hash, decode_syntax, encode_syntax, |s| {
+            let (text, _) = s.text(&key).ok_or("file disappeared")?;
+            Ok(parse_source(&key, &text))
+        })
         .ok()
     }
 
@@ -2102,13 +2493,16 @@ impl Session<'_> {
         if let Some(value) = self.remembered::<ItemsResult>(Stage::Items, logical, hash) {
             return Some(value);
         }
-        let stored: Option<ItemsResult> = self.timed(|t| &mut t.cache_read, |s| {
-            let value = s.engine.cache.get_if(Stage::Items, logical, hash, decode_items);
-            if value.is_some() {
-                s.st.counters.disk_hits += 1;
-            }
-            value
-        });
+        let stored: Option<ItemsResult> = self.timed(
+            |t| &mut t.cache_read,
+            |s| {
+                let value = s.engine.cache.get_if(Stage::Items, logical, hash, decode_items);
+                if value.is_some() {
+                    s.st.counters.disk_hits += 1;
+                }
+                value
+            },
+        );
         let value = match stored {
             Some(v) => v,
             None => {
@@ -2133,12 +2527,28 @@ impl Session<'_> {
         Some(arc)
     }
 
+    fn body_inputs_unchanged(&mut self) -> bool {
+        let read = self.st.disk_packages_bodies.clone();
+        self.engine.includes.unchanged(&read.includes)
+            && read.files.iter().all(|(logical, hash)| self.content_hash(logical) == Some(*hash))
+            && self.hidden_types_unchanged()
+    }
+
     /// Resolve every package of the workspace, dependencies first.
     pub fn packages(&mut self) -> Arc<Packages> {
         if let Some(p) = &self.packages {
             return p.clone();
         }
-        if self.persist && !self.st.disk_packages_stale && let Some(packages) = self.st.disk_packages.clone() {
+        // constants and the types behind `impl Trait` were worked out from function bodies
+        // and included files, which the item trees say nothing of
+        let same_needs = self.st.disk_packages_required.0 == self.required_core
+            && self.st.disk_packages_required.1 == self.all_core_required;
+        let bodies_stay =
+            !self.st.disk_packages_stale && same_needs && self.body_inputs_unchanged();
+        if self.persist
+            && bodies_stay
+            && let Some(packages) = self.st.disk_packages.clone()
+        {
             if self.st.disk_packages_dirty.is_empty() {
                 self.packages = Some(packages.clone());
                 return packages;
@@ -2169,7 +2579,14 @@ impl Session<'_> {
             .openapi
             .iter()
             .map(|(alias, cfg)| {
-                (alias.clone(), openapi_provider::resolve_spec_path(&self.engine.root, &cfg.path.to_string_lossy(), true))
+                (
+                    alias.clone(),
+                    openapi_provider::resolve_spec_path(
+                        &self.engine.root,
+                        &cfg.path.to_string_lossy(),
+                        true,
+                    ),
+                )
             })
             .collect();
         for (alias, spec_path) in manifest_openapi {
@@ -2191,7 +2608,8 @@ impl Session<'_> {
         let ws = self.ws.clone();
         // the name the project's own sources may give themselves (`use imgui::sys;` inside
         // imgui), unless a package of the workspace, a dependency say, has it
-        let self_name_owned = Some(ws.manifest.package.name.clone()).filter(|n| !n.is_empty() && !names.contains(n.as_str()));
+        let self_name_owned = Some(ws.manifest.package.name.clone())
+            .filter(|n| !n.is_empty() && !names.contains(n.as_str()));
         let self_name = self_name_owned.as_deref();
         let dev_roots = ws.dev_roots();
         let mut trees: HashMap<String, Arc<ItemsResult>> = HashMap::new();
@@ -2199,17 +2617,17 @@ impl Session<'_> {
         // what the files other than tests import, to tell a cycle that only a test makes
         let mut program_deps: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut openapi_imports: BTreeMap<(FileId, String), String> = BTreeMap::new();
-        let load_all_core = self.engine.scope.is_core() || self.st.all_core_required;
+        let load_all_core = self.engine.scope.is_core() || self.all_core_required;
         let mut active_pkgs: BTreeSet<String> = BTreeSet::new();
         let mut core_queue: Vec<String> = Vec::new();
         let mut any_schemas = false;
         let load_pkg = |this: &mut Self,
-                            pkg: &str,
-                            members: &BTreeMap<String, Vec<String>>,
-                            names: &BTreeSet<String>,
-                            trees: &mut HashMap<String, Arc<ItemsResult>>,
-                            deps: &mut HashMap<String, BTreeSet<String>>,
-                            program_deps: &mut HashMap<String, BTreeSet<String>>|
+                        pkg: &str,
+                        members: &BTreeMap<String, Vec<String>>,
+                        names: &BTreeSet<String>,
+                        trees: &mut HashMap<String, Arc<ItemsResult>>,
+                        deps: &mut HashMap<String, BTreeSet<String>>,
+                        program_deps: &mut HashMap<String, BTreeSet<String>>|
          -> (BTreeSet<String>, bool, bool) {
             let Some(files) = members.get(pkg) else {
                 return (BTreeSet::new(), false, false);
@@ -2220,12 +2638,18 @@ impl Session<'_> {
                 if let Some(items) = this.items(f) {
                     for d in &items.tree.defs {
                         match &d.kind {
-                            ebe_sema::item_tree::DefKind::Fn(fn_d) if fn_d.test.is_some() => has_tests = true,
+                            ebe_sema::item_tree::DefKind::Fn(fn_d) if fn_d.test.is_some() => {
+                                has_tests = true
+                            }
                             ebe_sema::item_tree::DefKind::SchemaNewtype(_)
                             | ebe_sema::item_tree::DefKind::Api(_)
                             | ebe_sema::item_tree::DefKind::OpenApiImport(_) => has_schemas = true,
-                            ebe_sema::item_tree::DefKind::Struct(s) if s.is_schema => has_schemas = true,
-                            ebe_sema::item_tree::DefKind::Enum(e) if e.is_schema => has_schemas = true,
+                            ebe_sema::item_tree::DefKind::Struct(s) if s.is_schema => {
+                                has_schemas = true
+                            }
+                            ebe_sema::item_tree::DefKind::Enum(e) if e.is_schema => {
+                                has_schemas = true
+                            }
                             _ => {}
                         }
                     }
@@ -2244,8 +2668,9 @@ impl Session<'_> {
             }
             // the project's own sources may put its name before their paths, and so may its
             // examples and the dependencies that depend on it back
-            let names_it = files.iter().any(|f| f.starts_with("src/") || f.starts_with("examples/"))
-                || ws.names_project.contains(pkg.split('/').next().unwrap_or(pkg));
+            let names_it =
+                files.iter().any(|f| f.starts_with("src/") || f.starts_with("examples/"))
+                    || ws.names_project.contains(pkg.split('/').next().unwrap_or(pkg));
             let own = names_it.then_some(self_name).flatten();
             let pkg_deps = package_deps(pkg, &pkg_trees, names, own);
             deps.insert(pkg.to_string(), pkg_deps.clone());
@@ -2256,16 +2681,24 @@ impl Session<'_> {
             let snapshot: Vec<String> = names.iter().cloned().collect();
             for pkg in &snapshot {
                 active_pkgs.insert(pkg.clone());
-                let _ = load_pkg(self, pkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
+                let _ =
+                    load_pkg(self, pkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
             }
         } else {
             let mut any_tests = false;
             let snapshot: Vec<String> = names.iter().cloned().collect();
             for pkg in &snapshot {
-                if always_active_package(pkg) || self.st.required_core.contains(pkg) {
+                if always_active_package(pkg) || self.required_core.contains(pkg) {
                     active_pkgs.insert(pkg.clone());
-                    let (pkg_deps, has_tests, has_schemas) =
-                        load_pkg(self, pkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
+                    let (pkg_deps, has_tests, has_schemas) = load_pkg(
+                        self,
+                        pkg,
+                        &members,
+                        &names,
+                        &mut trees,
+                        &mut deps,
+                        &mut program_deps,
+                    );
                     any_tests |= has_tests;
                     any_schemas |= has_schemas;
                     for d in pkg_deps {
@@ -2298,16 +2731,19 @@ impl Session<'_> {
                 if wave.is_empty() {
                     break;
                 }
-                let wave_paths: Vec<String> = wave
-                    .iter()
-                    .filter_map(|p| members.get(p))
-                    .flatten()
-                    .cloned()
-                    .collect();
+                let wave_paths: Vec<String> =
+                    wave.iter().filter_map(|p| members.get(p)).flatten().cloned().collect();
                 self.warm_syntax(&wave_paths);
                 for pkg in wave {
-                    let (pkg_deps, _, _) =
-                        load_pkg(self, &pkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
+                    let (pkg_deps, _, _) = load_pkg(
+                        self,
+                        &pkg,
+                        &members,
+                        &names,
+                        &mut trees,
+                        &mut deps,
+                        &mut program_deps,
+                    );
                     for d in pkg_deps {
                         if ebe_sema::scope::is_core_package(&d) && !active_pkgs.contains(&d) {
                             core_queue.push(d);
@@ -2324,13 +2760,21 @@ impl Session<'_> {
                 let Some(fid) = self.file_id(f) else { continue };
                 for def in &items.tree.defs {
                     if let ebe_sema::item_tree::DefKind::OpenApiImport(decl) = &def.kind {
-                        discovered_openapi.push((pkg.clone(), f.clone(), fid, def.name.clone(), decl.path.clone()));
+                        discovered_openapi.push((
+                            pkg.clone(),
+                            f.clone(),
+                            fid,
+                            def.name.clone(),
+                            decl.path.clone(),
+                        ));
                     }
                 }
             }
         }
         if !discovered_openapi.is_empty() {
-            if names.contains(ebe_sema::scope::SCHEMA) && !active_pkgs.contains(ebe_sema::scope::SCHEMA) {
+            if names.contains(ebe_sema::scope::SCHEMA)
+                && !active_pkgs.contains(ebe_sema::scope::SCHEMA)
+            {
                 active_pkgs.insert(ebe_sema::scope::SCHEMA.to_string());
                 let (sdeps, _, _) = load_pkg(
                     self,
@@ -2343,7 +2787,15 @@ impl Session<'_> {
                 );
                 for d in sdeps {
                     if ebe_sema::scope::is_core_package(&d) && active_pkgs.insert(d.clone()) {
-                        let _ = load_pkg(self, &d, &members, &names, &mut trees, &mut deps, &mut program_deps);
+                        let _ = load_pkg(
+                            self,
+                            &d,
+                            &members,
+                            &names,
+                            &mut trees,
+                            &mut deps,
+                            &mut program_deps,
+                        );
                     }
                 }
             }
@@ -2363,7 +2815,15 @@ impl Session<'_> {
                     if names.insert(vpkg.clone()) {
                         members.entry(vpkg.clone()).or_default().push(vlogical.clone());
                         active_pkgs.insert(vpkg.clone());
-                        let _ = load_pkg(self, &vpkg, &members, &names, &mut trees, &mut deps, &mut program_deps);
+                        let _ = load_pkg(
+                            self,
+                            &vpkg,
+                            &members,
+                            &names,
+                            &mut trees,
+                            &mut deps,
+                            &mut program_deps,
+                        );
                     }
                     deps.entry(declaring_pkg.clone()).or_default().insert(vpkg.clone());
                     if !workspace::is_test_file(&file_logical) {
@@ -2475,7 +2935,10 @@ impl Session<'_> {
         let mut level_of: HashMap<&str, usize> = HashMap::new();
         let mut levels: Vec<Vec<&String>> = Vec::new();
         for pkg in &order {
-            let level = deps.get(pkg).into_iter().flatten()
+            let level = deps
+                .get(pkg)
+                .into_iter()
+                .flatten()
                 .filter_map(|d| level_of.get(d.as_str()))
                 .max()
                 .map_or(0, |l| l + 1);
@@ -2485,30 +2948,17 @@ impl Session<'_> {
             }
             levels[level].push(pkg);
         }
-        struct Job {
-            pkg: String,
-            fp: Hash,
-            input: Option<PackageInputOwned>,
-        }
-        struct PackageInputOwned {
-            files: Vec<(FileId, Arc<ItemsResult>)>,
-            owner: String,
-            visible_roots: BTreeSet<String>,
-            test_files: BTreeSet<FileId>,
-            binaries: BTreeMap<String, String>,
-            features: ebe_sema::cfg::Features,
-            dev_roots: BTreeSet<String>,
-            names_project: bool,
-            openapi_imports: BTreeMap<(FileId, String), String>,
-        }
+        let mut body_inputs = BodyInputs::default();
         for level in levels {
-            let mut jobs: Vec<Job> = Vec::new();
+            let mut jobs: Vec<PackageJob> = Vec::new();
             for pkg in level {
                 let files = &members[pkg];
                 let (owner, visible_roots) = visibility(pkg, files);
                 // the programs of the project, which its other packages cannot import
                 let binaries: BTreeMap<String, String> = if owner.is_empty() {
-                    ws.manifest.bin.iter()
+                    ws.manifest
+                        .bin
+                        .iter()
                         .map(|(name, bin)| (bin.package_path(), name.clone()))
                         .filter(|(package, _)| !package.is_empty())
                         .collect()
@@ -2527,9 +2977,11 @@ impl Session<'_> {
                 }
                 fp.str(&visible_roots.iter().cloned().collect::<Vec<_>>().join(","));
                 // the project's packages may name its dev-dependencies in their test files
-                let pkg_dev_roots = if owner.is_empty() { dev_roots.clone() } else { BTreeSet::new() };
+                let pkg_dev_roots =
+                    if owner.is_empty() { dev_roots.clone() } else { BTreeSet::new() };
                 let names_project = !owner.is_empty() && ws.names_project.contains(&owner);
-                fp.str(&pkg_dev_roots.iter().cloned().collect::<Vec<_>>().join(",")).bytes(&[u8::from(names_project)]);
+                fp.str(&pkg_dev_roots.iter().cloned().collect::<Vec<_>>().join(","))
+                    .bytes(&[u8::from(names_project)]);
                 let mut inputs: Vec<(FileId, Arc<ItemsResult>)> = Vec::new();
                 let mut test_files: BTreeSet<FileId> = BTreeSet::new();
                 let mut pkg_openapi_imports: BTreeMap<(FileId, String), String> = BTreeMap::new();
@@ -2547,7 +2999,7 @@ impl Session<'_> {
                         }
                     }
                 }
-                jobs.push(Job {
+                jobs.push(PackageJob {
                     pkg: pkg.clone(),
                     fp: fp.finish(),
                     input: Some(PackageInputOwned {
@@ -2579,24 +3031,31 @@ impl Session<'_> {
                 }
                 if !reader_tried {
                     reader_tried = true;
-                    pkg_reader = self.engine.cache.read_session().and_then(|s| s.stage(Stage::Packages));
+                    pkg_reader =
+                        self.engine.cache.read_session().and_then(|s| s.stage(Stage::Packages));
                 }
-                let stored = self.timed(|t| &mut t.cache_read, |s| {
-                    let decode = |payload: &[u8]| {
-                        let (dependencies, body) = postcard::take_from_bytes::<Dependencies>(payload).ok()?;
-                        if !dependencies.matches(&env) {
-                            return None;
-                        }
-                        let scope: PackageScope = postcard::from_bytes(body).ok()?;
-                        Some(Tracked { dependencies, value: Arc::new(scope) })
-                    };
-                    let record = match pkg_reader.as_ref() {
-                        Some(reader) => reader.get_if(&job.pkg, job.fp, decode)?,
-                        None => s.engine.cache.get_if(Stage::Packages, &job.pkg, job.fp, decode)?,
-                    };
-                    s.st.counters.disk_hits += 1;
-                    Some(Arc::new(record))
-                });
+                let stored = self.timed(
+                    |t| &mut t.cache_read,
+                    |s| {
+                        let decode = |payload: &[u8]| {
+                            let (dependencies, body) =
+                                postcard::take_from_bytes::<Dependencies>(payload).ok()?;
+                            if !dependencies.matches(&env) {
+                                return None;
+                            }
+                            let scope: PackageScope = postcard::from_bytes(body).ok()?;
+                            Some(Tracked { dependencies, value: Arc::new(scope) })
+                        };
+                        let record = match pkg_reader.as_ref() {
+                            Some(reader) => reader.get_if(&job.pkg, job.fp, decode)?,
+                            None => {
+                                s.engine.cache.get_if(Stage::Packages, &job.pkg, job.fp, decode)?
+                            }
+                        };
+                        s.st.counters.disk_hits += 1;
+                        Some(Arc::new(record))
+                    },
+                );
                 if let Some(result) = &stored {
                     self.remember(Stage::Packages, &job.pkg, job.fp, result.clone());
                 }
@@ -2612,49 +3071,53 @@ impl Session<'_> {
                 let start = Instant::now();
                 let built = par::map(&missing, |index| {
                     let job = &jobs_ref[*index];
-                    let owned = job.input.as_ref().expect("inputs of a package to build");
-                    let input = PackageInput {
-                        path: job.pkg.clone(),
-                        files: owned.files.iter().map(|(id, items)| (*id, &items.tree)).collect(),
-                        owner: owned.owner.clone(),
-                        visible_roots: Some(owned.visible_roots.clone()),
-                        test_files: owned.test_files.clone(),
-                        binaries: owned.binaries.clone(),
-                        features: owned.features.clone(),
-                        dev_roots: owned.dev_roots.clone(),
-                        names_project: owned.names_project,
-                        openapi_imports: owned.openapi_imports.clone(),
-                    };
+                    let input = job.input(BTreeMap::new());
                     let comp_start = Instant::now();
                     let ((scope, dependencies), tainted) = ice::tainted(|| {
                         Dependencies::record(env_ref, || build_package(&input, env_ref))
                     });
                     let comp_time = comp_start.elapsed();
                     let enc_start = Instant::now();
-                    let payload = (persist && !tainted).then(|| {
-                        postcard::to_stdvec(&(&dependencies, &scope)).unwrap_or_default()
-                    });
+                    let payload = (persist && !tainted)
+                        .then(|| postcard::to_stdvec(&(&dependencies, &scope)).unwrap_or_default());
                     let enc_time = enc_start.elapsed();
                     (Tracked { dependencies, value: Arc::new(scope) }, payload, comp_time, enc_time)
                 });
                 let wall = start.elapsed();
                 let (mut comp_sum, mut enc_sum) = (Duration::ZERO, Duration::ZERO);
-                for (index, (record, payload, comp_time, enc_time)) in missing.into_iter().zip(built) {
+                for (index, (record, payload, comp_time, enc_time)) in
+                    missing.into_iter().zip(built)
+                {
                     let job = &jobs[index];
                     comp_sum += comp_time;
                     enc_sum += enc_time;
                     self.count(Stage::Packages);
                     if let Some(payload) = payload {
-                        self.st.pending.push(Entry { stage: Stage::Packages, key: job.pkg.clone(), fingerprint: job.fp, payload });
+                        self.st.pending.push(Entry {
+                            stage: Stage::Packages,
+                            key: job.pkg.clone(),
+                            fingerprint: job.fp,
+                            payload,
+                        });
                     }
                     let result = Arc::new(record);
                     self.remember(Stage::Packages, &job.pkg, job.fp, result.clone());
                     found[index] = Some(result);
                 }
-                self.account(wall, &[(|t| &mut t.packages, comp_sum), (|t| &mut t.cache_write, enc_sum)]);
+                self.account(
+                    wall,
+                    &[(|t| &mut t.packages, comp_sum), (|t| &mut t.cache_write, enc_sum)],
+                );
             }
             for result in found.into_iter().flatten() {
                 env.insert(result.value.clone());
+            }
+            // the types behind `impl Trait` first: a constant may run a function that has one
+            let mut hidden = self.work_out_hidden(&jobs, &mut env, &mut body_inputs);
+            if self.work_out_constants(&jobs, &mut env, &mut body_inputs, &hidden)
+                && !hidden.is_empty()
+            {
+                hidden = self.work_out_hidden(&jobs, &mut env, &mut body_inputs);
             }
         }
         let mut global = Fingerprint::new("global");
@@ -2669,14 +3132,16 @@ impl Session<'_> {
         }
         active_paths.sort();
         let impls_hash = env.global_impls_hash();
-        let conflicts: HashMap<FileId, Vec<FileDiagnostic>> = if let Some((cached_hash, cached)) = &self.st.last_conflicts
+        let conflicts: HashMap<FileId, Vec<FileDiagnostic>> = if let Some((cached_hash, cached)) =
+            &self.st.last_conflicts
             && *cached_hash == impls_hash
         {
             cached.clone()
         } else {
             let mut conflicts: HashMap<FileId, Vec<FileDiagnostic>> = HashMap::new();
             for overlap in ebe_sema::traits::overlapping_impls(&env) {
-                let (Some(imp), Some(span)) = (env.impl_def(overlap.at), env.impl_span(overlap.at)) else {
+                let (Some(imp), Some(span)) = (env.impl_def(overlap.at), env.impl_span(overlap.at))
+                else {
                     continue;
                 };
                 let name = env.trait_def(overlap.trait_id).map_or("?", |t| t.name.as_str());
@@ -2685,7 +3150,7 @@ impl Session<'_> {
                     env.display(&imp.self_ty, &imp.generics)
                 );
                 let mut diagnostic = if overlap.other.file == overlap.at.file {
-                    let mut d = FileDiagnostic::new(span, Severity::Error, message);
+                    let mut d = FileDiagnostic::error(span, message);
                     if let Some(other) = env.impl_span(overlap.other) {
                         d.notes.push((other, "the other implementation".to_string()));
                     }
@@ -2693,7 +3158,7 @@ impl Session<'_> {
                 } else {
                     let other = self.logical_of(overlap.other.file).unwrap_or_default();
                     message.push_str(&format!(": the other one is in `{other}`"));
-                    FileDiagnostic::new(span, Severity::Error, message)
+                    FileDiagnostic::error(span, message)
                 };
                 diagnostic.notes.dedup();
                 conflicts.entry(overlap.at.file).or_default().push(diagnostic);
@@ -2709,7 +3174,11 @@ impl Session<'_> {
         let mut conflicts = conflicts;
         let programs: Vec<String> = {
             let (declared, _) = self.ws.manifest.declared_binaries();
-            declared.into_iter().filter(|b| !b.package.is_empty()).map(|b| format!("src/{}/", b.package)).collect()
+            declared
+                .into_iter()
+                .filter(|b| !b.package.is_empty())
+                .map(|b| format!("src/{}/", b.package))
+                .collect()
         };
         let program_of = |logical: &str| -> Option<String> {
             if let Some(rest) = logical.strip_prefix("examples/") {
@@ -2722,7 +3191,10 @@ impl Session<'_> {
         for scope in env.scopes() {
             for sig in scope.fns.values() {
                 let Some(export) = &sig.export else { continue };
-                let Some(logical) = self.logical_of(sig.id.file).filter(|path| active_paths.binary_search(path).is_ok()) else {
+                let Some(logical) = self
+                    .logical_of(sig.id.file)
+                    .filter(|path| active_paths.binary_search(path).is_ok())
+                else {
                     continue;
                 };
                 let span = scope.def_info.get(&sig.id).map_or((0, 0), |d| d.name_span);
@@ -2737,27 +3209,37 @@ impl Session<'_> {
             for (index, (path, span, file)) in places.iter().enumerate().skip(1) {
                 let program = program_of(path);
                 // the first export before this one that a link can meet it in
-                let Some((other_path, other_span, _)) = places[..index].iter().find(|(other, _, _)| {
-                    let theirs = program_of(other);
-                    program.is_none() || theirs.is_none() || program == theirs
-                }) else {
+                let Some((other_path, other_span, _)) =
+                    places[..index].iter().find(|(other, _, _)| {
+                        let theirs = program_of(other);
+                        program.is_none() || theirs.is_none() || program == theirs
+                    })
+                else {
                     continue;
                 };
                 let diagnostic = if path == other_path {
-                    let mut d = FileDiagnostic::new(*span, Severity::Error, format!("`{name}` is exported twice"));
+                    let mut d = FileDiagnostic::error(*span, format!("`{name}` is exported twice"));
                     d.notes.push((*other_span, "the other export of the name".to_string()));
                     d
                 } else {
-                    let message = format!("`{name}` is exported twice: the other export is in `{other_path}`");
-                    FileDiagnostic::new(*span, Severity::Error, message)
+                    let message = format!(
+                        "`{name}` is exported twice: the other export is in `{other_path}`"
+                    );
+                    FileDiagnostic::error(*span, message)
                 };
                 conflicts.entry(*file).or_default().push(diagnostic);
             }
         }
-        let packages =
-            Arc::new(Packages { env: Arc::new(env), global: global.finish(), conflicts, active_paths });
+        let packages = Arc::new(Packages {
+            env: Arc::new(env),
+            global: global.finish(),
+            conflicts,
+            active_paths,
+        });
         if self.persist {
             self.st.disk_packages = Some(packages.clone());
+            self.st.disk_packages_required = (self.required_core.clone(), self.all_core_required);
+            self.st.disk_packages_bodies = body_inputs;
             self.st.disk_packages_items = trees.into_iter().map(|(k, v)| (k, v.hash)).collect();
         }
         self.packages = Some(packages.clone());
@@ -2774,9 +3256,16 @@ impl Session<'_> {
                 let syntax = self.parse(logical)?;
                 let start = Instant::now();
                 let abs = self.absolute(logical);
-                let file = CheckFile { key: logical, id, abs: &abs, includes: &self.engine.includes };
-                let (made, spent, lowering) =
-                    make_checked(None, &self.engine.cache, self.persist, (file, base), &syntax, &packages.env);
+                let file =
+                    CheckFile { key: logical, id, abs: &abs, includes: &self.engine.includes };
+                let (made, spent, lowering) = make_checked(
+                    None,
+                    &self.engine.cache,
+                    self.persist,
+                    (file, base),
+                    &syntax,
+                    &packages.env,
+                );
                 self.account_checked(start.elapsed(), spent, lowering);
                 let made = made?;
                 let record = made.value.clone();
@@ -2790,9 +3279,7 @@ impl Session<'_> {
     /// Lazily compute IDE reference and expression-type tables for one file, cached in memory
     /// while the file and its semantic dependencies match.
     pub fn ide_info(&mut self, logical: &str) -> Option<Arc<IdeInfo>> {
-        if logical.starts_with("core/") {
-            self.require_core(&self.st.groups.package_of(logical));
-        }
+        self.require_package_of(logical);
         let packages = self.packages();
         let (id, _, base) = self.checked_inputs(logical)?;
         if let Some(entries) = self.st.ide_cache.get(logical)
@@ -2825,9 +3312,7 @@ impl Session<'_> {
 
     /// All diagnostics of one file: syntax, declarations and bodies.
     pub fn file_diagnostics(&mut self, logical: &str) -> Vec<FileDiagnostic> {
-        if logical.starts_with("core/") {
-            self.require_core(&self.package_of(logical));
-        }
+        self.require_package_of(logical);
         let mut out: Vec<FileDiagnostic> = Vec::new();
         // The functions that did not parse, each from its first syntax error to its end: what
         // the checker says of that part follows from the syntax error, and would bury it.
@@ -2836,28 +3321,58 @@ impl Session<'_> {
         // leaves out.
         let mut unparsed: Vec<Span> = Vec::new();
         let mut matches: Vec<Span> = Vec::new();
+        // the messages that would only follow from a construct that Ebe does not have, and
+        // where they would
+        let mut hidden: Vec<(Span, String)> = Vec::new();
+        let mut syntax_errors = 0;
         if let Some(parsed) = self.parse(logical) {
             for e in &parsed.parse.errors {
-                out.push(FileDiagnostic::new(
-                    (e.range.start().into(), e.range.end().into()),
-                    Severity::Error,
-                    e.message.clone(),
-                ));
+                out.push(syntax_diagnostic(e));
+                if let Some(foreign) = &e.foreign {
+                    hidden.extend(foreign.hides.iter().map(|m| ((0, u32::MAX), m.clone())));
+                    if !foreign.local.is_empty() {
+                        let item = item_around(&parsed.parse, e.range.start());
+                        hidden.extend(foreign.local.iter().map(|m| (item, m.clone())));
+                    }
+                }
             }
+            syntax_errors = out.len();
             if !parsed.failed && !parsed.parse.errors.is_empty() {
                 let root = parsed.parse.syntax();
-                for e in &parsed.parse.errors {
+                // where the parser read such a construct as what was meant, all of the function
+                // can be checked
+                for e in parsed
+                    .parse
+                    .errors
+                    .iter()
+                    .filter(|e| e.foreign.as_ref().is_none_or(|f| f.partial))
+                {
                     let token = root.token_at_offset(e.range.start());
-                    let Some(token) = token.clone().right_biased().or_else(|| token.left_biased()) else { continue };
-                    let function = token.parent_ancestors().find(|n| n.kind() == ebe_syntax::SyntaxKind::FN);
+                    let Some(token) = token.clone().right_biased().or_else(|| token.left_biased())
+                    else {
+                        continue;
+                    };
+                    let function =
+                        token.parent_ancestors().find(|n| n.kind() == ebe_syntax::SyntaxKind::FN);
                     if let Some(function) = function {
                         let end = function.text_range().end();
                         unparsed.push((e.range.start().into(), end.into()));
-                        let inner = token.parent_ancestors().take_while(|n| n.kind() != ebe_syntax::SyntaxKind::FN);
-                        let inner = inner.filter(|n| n.kind() == ebe_syntax::SyntaxKind::MATCH_EXPR);
-                        matches.extend(inner.map(|n| (n.text_range().start().into(), n.text_range().end().into())));
-                        let arm = token.parent_ancestors().find(|n| n.kind() == ebe_syntax::SyntaxKind::MATCH_ARM);
-                        if let Some(arm) = arm.filter(|arm| arm.text_range().start() >= function.text_range().start()) {
+                        let inner = token
+                            .parent_ancestors()
+                            .take_while(|n| n.kind() != ebe_syntax::SyntaxKind::FN);
+                        let inner =
+                            inner.filter(|n| n.kind() == ebe_syntax::SyntaxKind::MATCH_EXPR);
+                        matches.extend(
+                            inner.map(|n| {
+                                (n.text_range().start().into(), n.text_range().end().into())
+                            }),
+                        );
+                        let arm = token
+                            .parent_ancestors()
+                            .find(|n| n.kind() == ebe_syntax::SyntaxKind::MATCH_ARM);
+                        if let Some(arm) = arm
+                            .filter(|arm| arm.text_range().start() >= function.text_range().start())
+                        {
                             unparsed.push((arm.text_range().start().into(), end.into()));
                         }
                     }
@@ -2865,12 +3380,19 @@ impl Session<'_> {
             }
         }
         let packages = self.packages();
+        // the `use`s that failed, whose own diagnostics stay
+        let mut imports: Vec<Span> = Vec::new();
         if let Some(id) = self.file_id(logical)
-            && let Some(scope) = packages.env.scope_of(id) {
-                out.extend(
-                    scope.diagnostics.iter().filter(|(f, _)| *f == id).map(|(_, d)| d.clone().into()),
-                );
+            && let Some(scope) = packages.env.scope_of(id)
+        {
+            out.extend(
+                scope.diagnostics.iter().filter(|(f, _)| *f == id).map(|(_, d)| d.clone().into()),
+            );
+            for (_, name, span) in scope.failed_imports.iter().filter(|(f, ..)| *f == id) {
+                imports.push(*span);
+                hidden.extend(missing_name(name).into_iter().map(|m| ((0, u32::MAX), m)));
             }
+        }
         if let Some(id) = self.file_id(logical)
             && let Some(conflicts) = packages.conflicts.get(&id)
         {
@@ -2883,15 +3405,50 @@ impl Session<'_> {
                         && matches.iter().any(|(start, end)| *start <= d.span.0 && d.span.0 < *end))
             };
             out.extend(checked.diagnostics.iter().cloned().map(Into::into).filter(|d| !inside(d)));
+            for d in self.dangling_across_calls(logical, &checked).iter() {
+                let d = FileDiagnostic::from(d.clone());
+                if !inside(&d)
+                    && !out.iter().any(|seen| seen.span == d.span && seen.message == d.message)
+                {
+                    out.push(d);
+                }
+            }
         }
         if self.overlay(logical).is_none()
             && let Some(error) = self.st.files.get(logical).and_then(|file| file.error.as_ref())
         {
-            out.push(FileDiagnostic::new((0, 0), Severity::Error, error));
+            out.push(FileDiagnostic::error((0, 0), error));
+        }
+        if logical.starts_with("src/") {
+            out.extend(
+                self.dead_code().get(logical).into_iter().flatten().cloned().map(Into::into),
+            );
+        }
+        if !hidden.is_empty() {
+            let mut seen = 0;
+            out.retain(|d| {
+                seen += 1;
+                let of_an_import = |(start, end): &Span| *start <= d.span.0 && d.span.1 <= *end;
+                seen <= syntax_errors
+                    || imports.iter().any(of_an_import)
+                    || !hidden.iter().any(|((start, end), message)| {
+                        *start <= d.span.0 && d.span.0 < *end && d.message.contains(message)
+                    })
+            });
+        }
+        // `#[allow]` is read from the file as it is now, after what was checked comes out of
+        // the cache: the levels of warnings are no part of any cached result
+        let mut allows = Vec::new();
+        if self.text(logical).is_some_and(|(text, _)| text.contains("allow"))
+            && let Some(parsed) = self.parse(logical)
+        {
+            allows = lints::allows(&parsed.parse.syntax(), &mut out);
         }
         // Warnings are advice to whoever owns the code: none for the core library or for
         // dependencies.
-        if !logical.starts_with("src/") {
+        if logical.starts_with("src/") {
+            lints::apply(&mut out, &allows, &self.ws.manifest.lints);
+        } else {
             out.retain(|d| d.severity == Severity::Error);
         }
         out.sort_by_key(|d| (d.span, d.message.clone()));
@@ -2910,7 +3467,12 @@ impl Session<'_> {
     }
 
     /// Synthesize and register an in-memory Ebe file from an external OpenAPI 3.1 spec.
-    fn load_openapi_virtual(&mut self, logical: &str, spec_path: &Path, api_name: &str) -> Result<FileId, String> {
+    fn load_openapi_virtual(
+        &mut self,
+        logical: &str,
+        spec_path: &Path,
+        api_name: &str,
+    ) -> Result<FileId, String> {
         // Track the spec file in `engine.includes` so the daemon's watcher invalidates on edit.
         let _ = self.engine.includes.read(spec_path, &spec_path.to_string_lossy());
         let loaded = openapi_provider::load_spec(&self.engine.cache, spec_path, api_name)?;
@@ -2925,7 +3487,8 @@ impl Session<'_> {
         let id = if let Some(existing) = self.st.files.get(logical) {
             existing.id
         } else {
-            let taken: std::collections::HashSet<u32> = self.st.files.values().map(|e| e.id.0).collect();
+            let taken: std::collections::HashSet<u32> =
+                self.st.files.values().map(|e| e.id.0).collect();
             FileId(workspace::stable_file_id(logical, |candidate| taken.contains(&candidate)))
         };
         self.st.files.insert(
@@ -2964,7 +3527,10 @@ impl Session<'_> {
         let chosen = match api_name {
             Some(wanted) => apis
                 .into_iter()
-                .find(|a| a.name == wanted || format!("{}::{}", a.package.replace('/', "::"), a.name) == wanted)
+                .find(|a| {
+                    a.name == wanted
+                        || format!("{}::{}", a.package.replace('/', "::"), a.name) == wanted
+                })
                 .ok_or_else(|| format!("no `api` contract named `{wanted}` found in workspace"))?,
             None => match apis.as_slice() {
                 [] => return Err("no `api` contract declarations found in workspace".to_string()),
@@ -2980,15 +3546,15 @@ impl Session<'_> {
         };
         let doc = ebe_sema::schema_check::export_api_doc(env, chosen.id)
             .ok_or_else(|| format!("failed to export OpenAPI document for `{}`", chosen.name))?;
-        Ok(if yaml {
-            ebe_openapi::emit_yaml(&doc)
-        } else {
-            ebe_openapi::emit_json(&doc)
-        })
+        Ok(if yaml { ebe_openapi::emit_yaml(&doc) } else { ebe_openapi::emit_json(&doc) })
     }
 
     /// Compare an existing OpenAPI spec file against either another spec file or an Ebe `api` contract.
-    pub fn diff_openapi(&mut self, old_spec: &Path, new_target: &str) -> Result<ebe_openapi::DiffReport, String> {
+    pub fn diff_openapi(
+        &mut self,
+        old_spec: &Path,
+        new_target: &str,
+    ) -> Result<ebe_openapi::DiffReport, String> {
         let old_src = std::fs::read_to_string(old_spec)
             .map_err(|e| format!("could not read `{}`: {e}", old_spec.display()))?;
         let old_doc = ebe_openapi::parse_openapi(&old_src)
@@ -3000,16 +3566,17 @@ impl Session<'_> {
             let src = std::fs::read_to_string(new_path)
                 .map_err(|e| format!("could not read `{}`: {e}", new_path.display()))?;
             ebe_openapi::parse_openapi(&src)
-                .map_err(|e| format!("invalid OpenAPI spec `{}`: {}", new_path.display(), e.message))?
+                .map_err(|e| {
+                    format!("invalid OpenAPI spec `{}`: {}", new_path.display(), e.message)
+                })?
                 .doc
         } else {
             let packages = self.packages();
             let env = &packages.env;
-            let chosen = env
-                .all_apis()
-                .into_iter()
-                .find(|a| a.name == new_target)
-                .ok_or_else(|| format!("neither a file nor an `api` named `{new_target}` was found"))?;
+            let chosen =
+                env.all_apis().into_iter().find(|a| a.name == new_target).ok_or_else(|| {
+                    format!("neither a file nor an `api` named `{new_target}` was found")
+                })?;
             ebe_sema::schema_check::export_api_doc(env, chosen.id)
                 .ok_or_else(|| format!("failed to export OpenAPI document for `{new_target}`"))?
         };

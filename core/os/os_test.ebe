@@ -65,3 +65,58 @@ fn a_process_knows_what_it_used_and_what_it_runs_on() {
     assert(here.logical_cores >= here.physical_cores && here.physical_cores >= 1);
     assert(here.memory_gib() >= 1.0);
 }
+
+#[test]
+fn processor_utilization_uses_counter_deltas() {
+    let previous = CpuTimes { idle: 20, total: 100 };
+    assert_eq(
+        CpuTimes { idle: 50, total: 200 }.busy_percent_since(previous),
+        Some(70.0),
+    );
+    assert(CpuTimes { idle: 50, total: 100 }.busy_percent_since(previous).is_none());
+    assert(CpuTimes { idle: 30, total: 100 }.busy_percent_since(previous).is_none());
+    assert(CpuTimes { idle: 130, total: 200 }.busy_percent_since(previous).is_none());
+}
+
+#[test]
+fn linux_processor_counters_ignore_guest_time() {
+    let times = parse_linux_cpu_times("cpu 1 2 3 4 5 6 7 8 100 200").unwrap();
+    assert_eq(times.total, 36);
+    assert_eq(times.idle, 9);
+    assert(parse_linux_cpu_times("cpu 1 2 3").is_none());
+    assert(parse_linux_cpu_times("cpu 1 2 invalid 4").is_none());
+}
+
+#[test]
+fn linux_memory_counters_require_valid_values() {
+    assert_eq(
+        parse_linux_memory_kib("MemTotal: 1024 kB\nMemAvailable: 256 kB\n", "MemAvailable:"),
+        Some(256),
+    );
+    assert(parse_linux_memory_kib("MemTotal: 1024 kB\n", "MemAvailable:").is_none());
+    assert(parse_linux_memory_kib("MemAvailable: unknown kB\n", "MemAvailable:").is_none());
+}
+
+#[test]
+fn memory_utilization_uses_available_memory() {
+    let memory = MemoryUsage { total_bytes: 100, available_bytes: 40 };
+    assert_eq(memory.used_bytes(), Some(60));
+    assert_eq(memory.used_percent(), Some(60.0));
+    assert(MemoryUsage { total_bytes: 0, available_bytes: 0 }.used_percent().is_none());
+    assert(MemoryUsage { total_bytes: 100, available_bytes: 110 }.used_percent().is_none());
+}
+
+#[cfg(not(arch = "wasm32"))]
+#[test]
+fn the_system_reports_processor_counters() {
+    let times = cpu_times().unwrap();
+    assert(times.total > 0);
+    assert(times.idle <= times.total);
+    let memory = memory_usage().unwrap();
+    assert(memory.total_bytes > 0);
+    assert(memory.available_bytes <= memory.total_bytes);
+    let uptime_before = uptime().unwrap();
+    assert(uptime_before > core::time::Duration::zero());
+    core::time::sleep(core::time::Duration::from_millis(5));
+    assert(uptime().unwrap() >= uptime_before);
+}

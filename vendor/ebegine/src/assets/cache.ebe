@@ -1,4 +1,4 @@
-//! Scoped, deduplicated asset cache with bulk unloading, background async decoding, and
+//! Scoped, deduplicated asset cache with bulk unloading, loading in the background, and
 //! hot reload on desktop systems, like MonoGame's `ContentManager`.
 //!
 //! ```ebe no_run
@@ -15,12 +15,14 @@
 
 use core::fs;
 use core::sync::{Receiver, Sender, channel};
-use core::thread::Pool;
+use core::thread;
+use core::thread::Job;
 use core::time::SystemTime;
 use ebegine::gpu::{Gpu, Texture};
-use ebegine::kit::PackedAtlas;
+use ebegine::kit::{LoadTimer, PackedAtlas};
 use ebegine::shader::Library;
 use gfx_core::Image;
+use basisu::Ktx2;
 use gltf::Document;
 
 /// A generational handle to a cached [gpu::Texture]. It becomes invalid when the texture is
@@ -130,7 +132,10 @@ pub enum Reloaded {
 
 enum DecodedPayload {
     Rgba { width: u32, height: u32, pixels: Vec<u8> },
-    Ktx2(Vec<u8>),
+    /// A KTX2 file whose Basis data is transcoded to what the GPU reads, at the upload.
+    Basis(Vec<u8>),
+    /// The images of a KTX2 file, unpacked and ready to upload.
+    Texels(Texels),
     Err(String),
 }
 
@@ -152,6 +157,23 @@ struct TextureSlot {
     texture: Option<Texture>,
     pending: bool,
     failed: Option<String>,
+    /// The job of a load in the background.
+    job: Option<Job<()>>,
+    /// When the texture was released, if it is one that the cache keeps for a later load.
+    released: Option<u64>,
+}
+
+/// A texture to read and decode.
+struct TextureWork {
+    name: String,
+    options: TextureOptions,
+    source: Source,
+}
+
+/// An image to read and decode.
+struct ImageWork {
+    name: String,
+    source: Source,
 }
 
 /// An image that was decoded off the main thread and that [AssetCache::poll] stores in the cache.
@@ -167,6 +189,7 @@ struct ImageSlot {
     image: Option<Image>,
     pending: bool,
     failed: Option<String>,
+    job: Option<Job<()>>,
 }
 
 struct BytesSlot {
@@ -199,6 +222,46 @@ struct GltfSlot {
     document: Option<Document>,
 }
 
+/// A texture that is decoded and not yet on the GPU. A job makes one with
+/// [TextureData::decode], which needs no GPU, and the main thread uploads it with
+/// [TextureData::upload] or [AssetCache::insert_texture].
+pub struct TextureData {
+    payload: DecodedPayload,
+    options: TextureOptions,
+}
+
+impl TextureData {
+    /// Decodes the bytes of an image file or a KTX2 file, and does the pixel work that `options`
+    /// ask for. `name` appears in errors and in the load log. A KTX2 file with Basis data is
+    /// transcoded at the upload, because the target format depends on the GPU.
+    ///
+    /// ```ebe
+    /// use ebegine::assets::TextureData;
+    ///
+    /// assert(TextureData::decode("notes.txt", "not an image".bytes().to_vec(), &TextureOptions::sprite()).is_err());
+    /// ```
+    pub fn decode(name: str, bytes: Vec<u8>, options: &TextureOptions) -> Result<TextureData, String> {
+        let timer = LoadTimer::start();
+        let payload = decode_texture_payload(Ok(bytes), name, *options);
+        timer.done("decode", name);
+        match payload {
+            DecodedPayload::Err(why) => Err(why),
+            payload => Ok(TextureData { payload, options: *options }),
+        }
+    }
+
+    /// Creates the GPU texture.
+    pub fn upload(self, gpu: &Gpu, label: str) -> Result<Texture, String> {
+        let TextureData { payload, options } = self;
+        upload_payload(gpu, label, &options, payload)
+    }
+
+    /// Returns the options that the texture was decoded with.
+    pub fn options(&self) -> TextureOptions {
+        self.options
+    }
+}
+
 /// A scoped, deduplicating cache over a [Source]: caches loaded assets by key, supports
 /// bulk scoped unloading ([AssetCache::unload_all]), background async decoding
 /// ([AssetCache::load_texture_async], [AssetCache::load_image_async] and [AssetCache::poll]),
@@ -218,7 +281,6 @@ pub struct AssetCache {
     atlas_keys: Map<String, u32>,
     gltfs: Vec<GltfSlot>,
     gltf_keys: Map<String, u32>,
-    pool: Option<Pool>,
     tx: Sender<AsyncTextureResult>,
     rx: Receiver<AsyncTextureResult>,
     image_tx: Sender<AsyncImageResult>,
@@ -228,6 +290,8 @@ pub struct AssetCache {
     /// Seconds between filesystem mtime checks in [AssetCache::watch_changes].
     pub watch_interval: f32,
     watch_wait: f32,
+    budget: usize,
+    releases: u64,
 }
 
 fn texture_cache_key(name: str, opts: &TextureOptions) -> String {
@@ -264,7 +328,6 @@ impl AssetCache {
             atlas_keys: Map::new(),
             gltfs: Vec::new(),
             gltf_keys: Map::new(),
-            pool: None,
             tx,
             rx,
             image_tx,
@@ -273,6 +336,8 @@ impl AssetCache {
             total_async: 0,
             watch_interval: 0.5,
             watch_wait: 0.0,
+            budget: 0,
+            releases: 0,
         }
     }
 
@@ -296,28 +361,165 @@ impl AssetCache {
     pub fn texture(&mut self, gpu: &Gpu, name: str, options: &TextureOptions) -> Result<TextureHandle, Error> {
         let key = texture_cache_key(name, options);
         if let Some(idx) = self.texture_keys.get(&key) {
-            let i = *idx as usize;
-            if self.textures[i].texture.is_some() {
-                return Ok(TextureHandle { index: *idx, gen: self.textures[i].gen });
+            let handle = self.revive(*idx);
+            match self.wait_texture(gpu, handle) {
+                LoadState::Ready => return Ok(handle),
+                // a load that failed is tried again
+                _ => {}
             }
         }
         let tex = self.source.texture_with(gpu, name, options)?;
-        let path = self.source.path_of(name);
-        let stamp = file_stamp(&path);
-        let idx = self.alloc_texture_slot(key.clone(), String::from(name), *options, path, stamp, Some(tex), false);
-        self.texture_keys.insert(key, idx);
-        Ok(TextureHandle { index: idx, gen: self.textures[idx as usize].gen })
+        Ok(self.keep_texture(key, name, options, tex))
     }
 
-    /// Queues `name` to be read and decoded off the main thread, and returns its handle. Call
-    /// [AssetCache::poll] each frame to upload decoded textures to the GPU. Duplicate requests
-    /// return the same handle.
+    /// Returns the handle of `name` loaded with `options`, if the cache holds it or is loading
+    /// it. A released texture that the cache still holds counts, and is in use again after this
+    /// call. Use it to skip the decode of a texture that is here already.
+    pub fn find_texture(&mut self, name: str, options: &TextureOptions) -> Option<TextureHandle> {
+        let idx = *self.texture_keys.get(&texture_cache_key(name, options))?;
+        let i = idx as usize;
+        if self.textures[i].texture.is_none() && !self.textures[i].pending {
+            return None;
+        }
+        Some(self.revive(idx))
+    }
+
+    /// Uploads a texture that was decoded elsewhere, for example on a job, and stores it under
+    /// `name` and the options of `data`. A later load of that name with those options returns
+    /// the same handle. If the cache holds that texture already, `data` is dropped.
+    ///
+    /// ```ebe no_run
+    /// # use ebegine::app::{App, AppDesc};
+    /// use ebegine::assets::TextureData;
+    ///
+    /// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+    /// # let mut cache = AssetCache::resources();
+    /// let source = cache.source().clone();
+    /// let options = TextureOptions::sprite();
+    /// let job = core::thread::submit(|| -> Result<TextureData, String> {
+    ///     let bytes = source.bytes("assets/hero.png").map_err(|e| String::from(e.message()))?;
+    ///     TextureData::decode("assets/hero.png", bytes, &options)
+    /// });
+    /// // ... other work ...
+    /// if let Some(data) = job.wait() {
+    ///     let hero = cache.insert_texture(app.gpu(), "assets/hero.png", data?)?;
+    /// }
+    /// ```
+    pub fn insert_texture(&mut self, gpu: &Gpu, name: str, data: TextureData) -> Result<TextureHandle, String> {
+        let options = data.options;
+        let key = texture_cache_key(name, &options);
+        if let Some(idx) = self.texture_keys.get(&key) {
+            let handle = self.revive(*idx);
+            if let LoadState::Ready = self.wait_texture(gpu, handle) {
+                return Ok(handle);
+            }
+        }
+        let tex = data.upload(gpu, name)?;
+        Ok(self.keep_texture(key, name, &options, tex))
+    }
+
+    fn keep_texture(&mut self, key: String, name: str, options: &TextureOptions, texture: Texture) -> TextureHandle {
+        let path = self.source.path_of(name);
+        let stamp = file_stamp(&path);
+        let idx = self.alloc_texture_slot(key.clone(), String::from(name), *options, path, stamp, Some(texture), false);
+        self.texture_keys.insert(key, idx);
+        self.trim();
+        TextureHandle { index: idx, gen: self.textures[idx as usize].gen }
+    }
+
+    // puts a released texture back in use, and returns the handle of its slot
+    fn revive(&mut self, idx: u32) -> TextureHandle {
+        self.textures[idx as usize].released = None;
+        TextureHandle { index: idx, gen: self.textures[idx as usize].gen }
+    }
+
+    /// Sets the memory budget in bytes. The cache keeps released textures while the textures it
+    /// holds take at most this much, and drops the ones released longest ago first. Textures in
+    /// use are never dropped, even when they alone exceed the budget. The default is 0, which
+    /// keeps no released texture.
+    pub fn set_budget(&mut self, bytes: usize) {
+        self.budget = bytes;
+        self.trim();
+    }
+
+    /// Returns the number of bytes of the textures that the cache holds, in use and released.
+    pub fn memory_used(&self) -> usize {
+        let mut total = 0usize;
+        for slot in self.textures.iter() {
+            if let Some(texture) = &slot.texture {
+                total += texture.byte_size();
+            }
+        }
+        total
+    }
+
+    /// Ends the use of a texture and keeps it on the GPU if the budget allows. The handle becomes
+    /// invalid, and a later load of the same name and options returns a new handle without
+    /// reading the file.
+    pub fn release_texture(&mut self, handle: TextureHandle) {
+        let i = handle.index as usize;
+        if i >= self.textures.len() || self.textures[i].gen != handle.gen {
+            return;
+        }
+        if self.budget == 0 || self.textures[i].texture.is_none() {
+            self.unload_texture(handle);
+            return;
+        }
+        self.releases += 1;
+        self.textures[i].released = Some(self.releases);
+        self.textures[i].gen += 1;
+        self.trim();
+    }
+
+    /// Releases every texture and unloads every other asset. Call it when a level ends, instead
+    /// of [AssetCache::unload_all], so that the next level finds the textures that both use.
+    pub fn release_all(&mut self) {
+        for i in 0..self.textures.len() {
+            if self.textures[i].released.is_none() {
+                let handle = TextureHandle { index: i as u32, gen: self.textures[i].gen };
+                self.release_texture(handle);
+            }
+        }
+        self.unload_others();
+    }
+
+    // drops released textures, the ones released longest ago first, until the budget holds
+    fn trim(&mut self) {
+        let mut used = self.memory_used();
+        while used > self.budget {
+            let mut oldest: Option<(usize, u64)> = None;
+            for i in 0..self.textures.len() {
+                if let Some(when) = self.textures[i].released {
+                    let older = match oldest {
+                        Some((_, best)) => when < best,
+                        None => true,
+                    };
+                    if older {
+                        oldest = Some((i, when));
+                    }
+                }
+            }
+            let Some((i, _)) = oldest else { return };
+            if let Some(texture) = &self.textures[i].texture {
+                let size = texture.byte_size();
+                used -= size;
+            }
+            let handle = TextureHandle { index: i as u32, gen: self.textures[i].gen };
+            self.unload_texture(handle);
+        }
+    }
+
+    /// Queues `name` to be read and decoded on a thread of the cache, and returns its handle.
+    /// Call [AssetCache::poll] each frame to upload decoded textures to the GPU, or
+    /// [AssetCache::wait_texture] when the texture is needed now. Duplicate requests return the
+    /// same handle. In a browser build without threads the file is read and decoded during this
+    /// call.
     pub fn load_texture_async(&mut self, name: str, options: &TextureOptions) -> TextureHandle {
         let key = texture_cache_key(name, options);
         if let Some(idx) = self.texture_keys.get(&key) {
             let i = *idx as usize;
             if self.textures[i].texture.is_some() || self.textures[i].pending {
-                return TextureHandle { index: *idx, gen: self.textures[i].gen };
+                return self.revive(*idx);
             }
         }
         let path = self.source.path_of(name);
@@ -328,32 +530,69 @@ impl AssetCache {
         self.pending += 1;
         self.total_async += 1;
 
-        let raw_result = self.source.bytes(name);
-        let sender = self.tx.clone();
-        let name_owned = String::from(name);
-        let opts = *options;
-        self.dispatch_texture_decode(idx, gen, name_owned, opts, raw_result, sender);
+        let work = TextureWork { name: String::from(name), options: *options, source: self.source.clone() };
+        self.dispatch_texture(idx, gen, work);
         TextureHandle { index: idx, gen }
     }
 
-    #[cfg(not(arch = "wasm32"))]
-    fn dispatch_texture_decode(&mut self, idx: u32, gen: u32, name: String, opts: TextureOptions, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncTextureResult>) {
-        if self.pool.is_none() {
-            self.pool = Some(Pool::new(2));
-        }
-        if let Some(pool) = &self.pool {
-            pool.run_with((raw_result, name, sender), |work: (Result<Vec<u8>, Error>, String, Sender<AsyncTextureResult>)| {
-                let (raw_result, name, sender) = work;
-                let payload = decode_texture_payload(raw_result, opts);
-                let _ = sender.send(AsyncTextureResult { index: idx, gen, name, options: opts, payload });
-            });
-        }
+    #[cfg(threads)]
+    fn dispatch_texture(&mut self, idx: u32, gen: u32, work: TextureWork) {
+        let sender = self.tx.clone();
+        let load: send once || = || {
+            let _ = sender.send(run_texture_work(idx, gen, work));
+        };
+        self.textures[idx as usize].job = Some(thread::submit(load));
     }
 
-    #[cfg(arch = "wasm32")]
-    fn dispatch_texture_decode(&mut self, idx: u32, gen: u32, name: String, opts: TextureOptions, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncTextureResult>) {
-        let payload = decode_texture_payload(raw_result, opts);
-        let _ = sender.send(AsyncTextureResult { index: idx, gen, name, options: opts, payload });
+    #[cfg(not(threads))]
+    fn dispatch_texture(&mut self, idx: u32, gen: u32, work: TextureWork) {
+        let _ = self.tx.send(run_texture_work(idx, gen, work));
+    }
+
+    /// Finishes the load of a texture now and returns its state: a load that no thread has
+    /// started is done on the calling thread, and one that a thread is doing is waited for.
+    /// Textures that finish meanwhile are uploaded as [AssetCache::poll] does.
+    ///
+    /// ```ebe no_run
+    /// # use ebegine::app::{App, AppDesc};
+    /// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+    /// # let mut cache = AssetCache::resources();
+    /// let hero = cache.load_texture_async("assets/hero.png", &TextureOptions::sprite());
+    /// // ... other work ...
+    /// cache.wait_texture(app.gpu(), hero);
+    /// let texture = cache.get_texture(hero);
+    /// ```
+    pub fn wait_texture(&mut self, gpu: &Gpu, handle: TextureHandle) -> LoadState {
+        let i = handle.index as usize;
+        if i >= self.textures.len() || self.textures[i].gen != handle.gen {
+            return LoadState::Unloaded;
+        }
+        // runs the load here when no thread has started it
+        if let Some(job) = self.textures[i].job.take() {
+            let _ = job.wait();
+        }
+        while self.textures[i].pending {
+            let Some(item) = self.rx.recv() else { break };
+            self.finish_texture(gpu, item);
+        }
+        self.texture_state(handle)
+    }
+
+    /// Finishes the load of an image now and returns its state, as [AssetCache::wait_texture]
+    /// does for a texture.
+    pub fn wait_image(&mut self, handle: ImageHandle) -> LoadState {
+        let i = handle.index as usize;
+        if i >= self.images.len() || self.images[i].gen != handle.gen {
+            return LoadState::Unloaded;
+        }
+        if let Some(job) = self.images[i].job.take() {
+            let _ = job.wait();
+        }
+        while self.images[i].pending {
+            let Some(item) = self.image_rx.recv() else { break };
+            self.finish_image(item);
+        }
+        self.image_state(handle)
     }
 
     /// Uploads up to `max_uploads` textures that were decoded in the background to `gpu` (0 for no
@@ -364,45 +603,38 @@ impl AssetCache {
         let images = self.poll_images();
         let mut done = 0usize;
         while max_uploads == 0 || done < max_uploads {
-            let item = match self.rx.try_recv() {
-                Some(item) => item,
-                None => break,
-            };
-            let AsyncTextureResult { index, gen, name, options, payload } = item;
-            let i = index as usize;
-            if i >= self.textures.len() || self.textures[i].gen != gen {
-                // slot was unloaded while decoding
-                continue;
+            let Some(item) = self.rx.try_recv() else { break };
+            if self.finish_texture(gpu, item) {
+                done += 1;
             }
-            if self.textures[i].pending {
-                self.textures[i].pending = false;
-                if self.pending > 0 {
-                    self.pending -= 1;
-                }
-            }
-            match payload {
-                DecodedPayload::Rgba { width, height, pixels } => {
-                    let img = Image::from_rgba(width as i32, height as i32, pixels);
-                    let tex = texture_from_image(gpu, name.as_str(), &img, options.srgb, options.mips);
-                    self.textures[i].texture = Some(tex);
-                    self.textures[i].failed = None;
-                }
-                DecodedPayload::Ktx2(bytes) => match texture_from_ktx2(gpu, name.as_str(), bytes.as_slice(), options.srgb) {
-                    Ok(tex) => {
-                        self.textures[i].texture = Some(tex);
-                        self.textures[i].failed = None;
-                    }
-                    Err(why) => {
-                        self.textures[i].failed = Some(why);
-                    }
-                },
-                DecodedPayload::Err(why) => {
-                    self.textures[i].failed = Some(why);
-                }
-            }
-            done += 1;
         }
         done + images
+    }
+
+    /// Uploads a decoded texture into its slot. Returns `false` when the slot was unloaded
+    /// while the texture was decoded.
+    fn finish_texture(&mut self, gpu: &Gpu, item: AsyncTextureResult) -> bool {
+        let AsyncTextureResult { index, gen, name, options, payload } = item;
+        let i = index as usize;
+        if i >= self.textures.len() || self.textures[i].gen != gen {
+            return false;
+        }
+        if self.textures[i].pending {
+            self.textures[i].pending = false;
+            if self.pending > 0 {
+                self.pending -= 1;
+            }
+        }
+        self.textures[i].job = None;
+        match upload_payload(gpu, name.as_str(), &options, payload) {
+            Ok(texture) => {
+                self.textures[i].texture = Some(texture);
+                self.textures[i].failed = None;
+                self.trim();
+            }
+            Err(why) => self.textures[i].failed = Some(why),
+        }
+        true
     }
 
     /// Stores the images decoded in the background since the last call in the cache, and returns
@@ -410,33 +642,37 @@ impl AssetCache {
     /// too.
     pub fn poll_images(&mut self) -> usize {
         let mut done = 0usize;
-        loop {
-            let item = match self.image_rx.try_recv() {
-                Some(item) => item,
-                None => break,
-            };
-            let AsyncImageResult { index, gen, decoded } = item;
-            let i = index as usize;
-            // unloaded while decoding, or loaded synchronously in the meantime
-            if i >= self.images.len() || self.images[i].gen != gen || !self.images[i].pending {
-                continue;
+        while let Some(item) = self.image_rx.try_recv() {
+            if self.finish_image(item) {
+                done += 1;
             }
-            self.images[i].pending = false;
-            if self.pending > 0 {
-                self.pending -= 1;
-            }
-            match decoded {
-                Ok(image) => {
-                    self.images[i].image = Some(image);
-                    self.images[i].failed = None;
-                }
-                Err(why) => {
-                    self.images[i].failed = Some(why);
-                }
-            }
-            done += 1;
         }
         done
+    }
+
+    /// Stores a decoded image in its slot. Returns `false` when the slot was unloaded or loaded
+    /// while the image was decoded.
+    fn finish_image(&mut self, item: AsyncImageResult) -> bool {
+        let AsyncImageResult { index, gen, decoded } = item;
+        let i = index as usize;
+        if i >= self.images.len() || self.images[i].gen != gen || !self.images[i].pending {
+            return false;
+        }
+        self.images[i].pending = false;
+        self.images[i].job = None;
+        if self.pending > 0 {
+            self.pending -= 1;
+        }
+        match decoded {
+            Ok(image) => {
+                self.images[i].image = Some(image);
+                self.images[i].failed = None;
+            }
+            Err(why) => {
+                self.images[i].failed = Some(why);
+            }
+        }
+        true
     }
 
     /// How many async loads (textures and images) have not finished yet.
@@ -494,9 +730,11 @@ impl AssetCache {
         if self.textures[i].pending && self.pending > 0 {
             self.pending -= 1;
         }
+        cancel(&mut self.textures[i].job);
         self.textures[i].texture = None;
         self.textures[i].pending = false;
         self.textures[i].failed = None;
+        self.textures[i].released = None;
         self.textures[i].gen += 1;
     }
 
@@ -512,6 +750,7 @@ impl AssetCache {
         if self.images[i].pending && self.pending > 0 {
             self.pending -= 1;
         }
+        cancel(&mut self.images[i].job);
         self.images[i].image = None;
         self.images[i].pending = false;
         self.images[i].failed = None;
@@ -529,28 +768,26 @@ impl AssetCache {
                 return Ok(ImageHandle { index: *idx, gen: self.images[i].gen });
             }
             if self.images[i].pending {
-                let img = self.source.image(name)?;
-                self.images[i].pending = false;
-                if self.pending > 0 {
-                    self.pending -= 1;
+                let handle = ImageHandle { index: *idx, gen: self.images[i].gen };
+                if let LoadState::Ready = self.wait_image(handle) {
+                    return Ok(handle);
                 }
-                self.images[i].image = Some(img);
-                return Ok(ImageHandle { index: *idx, gen: self.images[i].gen });
             }
         }
         let img = self.source.image(name)?;
         let idx = self.images.len() as u32;
-        self.images.push(ImageSlot { gen: 1, name: key.clone(), image: Some(img), pending: false, failed: None });
+        self.images.push(ImageSlot { gen: 1, name: key.clone(), image: Some(img), pending: false, failed: None, job: None });
         self.image_keys.insert(key, idx);
         Ok(ImageHandle { index: idx, gen: 1 })
     }
 
-    /// Reads `name` now, queues it to be decoded into an [gfx_core::Image] on a worker thread, and
-    /// returns its handle.
+    /// Queues `name` to be read and decoded into an [gfx_core::Image] on a thread of the cache,
+    /// and returns its handle.
     ///
     /// [AssetCache::poll] or [AssetCache::poll_images] stores the decoded image, and
     /// [AssetCache::get_image] then returns it. A request for an image that is loaded or being
-    /// decoded returns the same handle. In a browser the image is decoded during this call.
+    /// decoded returns the same handle. In a browser build without threads the image is read and
+    /// decoded during this call.
     ///
     /// ```ebe no_run
     /// # let mut cache = AssetCache::resources();
@@ -570,34 +807,27 @@ impl AssetCache {
             }
         }
         let idx = self.images.len() as u32;
-        self.images.push(ImageSlot { gen: 1, name: key.clone(), image: None, pending: true, failed: None });
+        self.images.push(ImageSlot { gen: 1, name: key.clone(), image: None, pending: true, failed: None, job: None });
         self.image_keys.insert(key, idx);
         self.pending += 1;
         self.total_async += 1;
-        let raw_result = self.source.bytes(name);
-        let sender = self.image_tx.clone();
-        self.dispatch_image_decode(idx, 1, String::from(name), raw_result, sender);
+        let work = ImageWork { name: String::from(name), source: self.source.clone() };
+        self.dispatch_image(idx, 1, work);
         ImageHandle { index: idx, gen: 1 }
     }
 
-    #[cfg(not(arch = "wasm32"))]
-    fn dispatch_image_decode(&mut self, idx: u32, gen: u32, name: String, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncImageResult>) {
-        if self.pool.is_none() {
-            self.pool = Some(Pool::new(2));
-        }
-        if let Some(pool) = &self.pool {
-            pool.run_with((raw_result, name, sender), |work: (Result<Vec<u8>, Error>, String, Sender<AsyncImageResult>)| {
-                let (raw_result, name, sender) = work;
-                let decoded = decode_image_payload(raw_result, name.as_str());
-                let _ = sender.send(AsyncImageResult { index: idx, gen, decoded });
-            });
-        }
+    #[cfg(threads)]
+    fn dispatch_image(&mut self, idx: u32, gen: u32, work: ImageWork) {
+        let sender = self.image_tx.clone();
+        let load: send once || = || {
+            let _ = sender.send(run_image_work(idx, gen, work));
+        };
+        self.images[idx as usize].job = Some(thread::submit(load));
     }
 
-    #[cfg(arch = "wasm32")]
-    fn dispatch_image_decode(&mut self, idx: u32, gen: u32, name: String, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncImageResult>) {
-        let decoded = decode_image_payload(raw_result, name.as_str());
-        let _ = sender.send(AsyncImageResult { index: idx, gen, decoded });
+    #[cfg(not(threads))]
+    fn dispatch_image(&mut self, idx: u32, gen: u32, work: ImageWork) {
+        let _ = self.image_tx.send(run_image_work(idx, gen, work));
     }
 
     /// Current [LoadState] of an image handle, loaded now or in the background.
@@ -762,13 +992,21 @@ impl AssetCache {
     /// to MonoGame's `ContentManager.Unload()`.
     pub fn unload_all(&mut self) {
         for slot in self.textures.iter_mut() {
+            cancel(&mut slot.job);
             slot.texture = None;
             slot.pending = false;
             slot.failed = None;
+            slot.released = None;
             slot.gen += 1;
         }
         self.texture_keys.clear();
+        self.unload_others();
+    }
+
+    // unloads everything but textures
+    fn unload_others(&mut self) {
         for slot in self.images.iter_mut() {
+            cancel(&mut slot.job);
             slot.image = None;
             slot.pending = false;
             slot.failed = None;
@@ -796,14 +1034,19 @@ impl AssetCache {
         }
         self.gltf_keys.clear();
         self.pending = 0;
-        self.total_async = 0;
+        for slot in self.textures.iter() {
+            if slot.pending {
+                self.pending += 1;
+            }
+        }
+        self.total_async = self.pending;
     }
 
-    /// How many textures are currently loaded in this cache.
+    /// How many textures are loaded and in use in this cache.
     pub fn texture_count(&self) -> usize {
         let mut n = 0usize;
         for slot in self.textures.iter() {
-            if slot.texture.is_some() {
+            if slot.texture.is_some() && slot.released.is_none() {
                 n += 1;
             }
         }
@@ -831,7 +1074,10 @@ impl AssetCache {
                 if let Ok(tex) = self.source.texture_with(gpu, name.as_str(), &opts) {
                     self.textures[i].texture = Some(tex);
                     self.textures[i].stamp = now;
-                    reloaded.push(Reloaded::Texture(TextureHandle { index: i as u32, gen: self.textures[i].gen }, name));
+                    // nobody holds a handle of a released texture
+                    if self.textures[i].released.is_none() {
+                        reloaded.push(Reloaded::Texture(TextureHandle { index: i as u32, gen: self.textures[i].gen }, name));
+                    }
                 }
             }
         }
@@ -886,13 +1132,25 @@ impl AssetCache {
         for i in 0..self.textures.len() {
             if self.textures[i].texture.is_none() && !self.textures[i].pending {
                 let gen = self.textures[i].gen;
-                self.textures[i] = TextureSlot { gen, key, name, options, path, stamp, texture, pending, failed: None };
+                self.textures[i] = TextureSlot { gen, key, name, options, path, stamp, texture, pending, failed: None, job: None, released: None };
                 return i as u32;
             }
         }
         let idx = self.textures.len() as u32;
-        self.textures.push(TextureSlot { gen: 1, key, name, options, path, stamp, texture, pending, failed: None });
+        self.textures.push(TextureSlot { gen: 1, key, name, options, path, stamp, texture, pending, failed: None, job: None, released: None });
         idx
+    }
+}
+
+impl Drop for AssetCache {
+    fn drop(&mut self) {
+        // nobody will want what these load
+        for slot in self.textures.iter_mut() {
+            cancel(&mut slot.job);
+        }
+        for slot in self.images.iter_mut() {
+            cancel(&mut slot.job);
+        }
     }
 }
 
@@ -902,6 +1160,29 @@ fn stamp_changed(old: &Option<SystemTime>, now: &Option<SystemTime>) -> bool {
         (None, Some(_)) => true,
         _ => false,
     }
+}
+
+/// Cancels a queued load, so that it is not done.
+fn cancel(job: &mut Option<Job<()>>) {
+    if let Some(job) = job.take() {
+        job.cancel();
+    }
+}
+
+fn run_texture_work(index: u32, gen: u32, work: TextureWork) -> AsyncTextureResult {
+    let TextureWork { name, options, source } = work;
+    let timer = LoadTimer::start();
+    let payload = decode_texture_payload(source.bytes(name.as_str()), name.as_str(), options);
+    timer.done("decode", name.as_str());
+    AsyncTextureResult { index, gen, name, options, payload }
+}
+
+fn run_image_work(index: u32, gen: u32, work: ImageWork) -> AsyncImageResult {
+    let ImageWork { name, source } = work;
+    let timer = LoadTimer::start();
+    let decoded = decode_image_payload(source.bytes(name.as_str()), name.as_str());
+    timer.done("decode", name.as_str());
+    AsyncImageResult { index, gen, decoded }
 }
 
 fn decode_image_payload(raw_result: Result<Vec<u8>, Error>, name: str) -> Result<Image, String> {
@@ -914,13 +1195,43 @@ fn decode_image_payload(raw_result: Result<Vec<u8>, Error>, name: str) -> Result
     }
 }
 
-fn decode_texture_payload(raw_result: Result<Vec<u8>, Error>, opts: TextureOptions) -> DecodedPayload {
+fn upload_payload(gpu: &Gpu, label: str, options: &TextureOptions, payload: DecodedPayload) -> Result<Texture, String> {
+    match payload {
+        DecodedPayload::Rgba { width, height, pixels } => {
+            let image = Image::from_rgba(width as i32, height as i32, pixels);
+            Ok(texture_from_image(gpu, label, &image, options.srgb, options.mips))
+        }
+        DecodedPayload::Basis(bytes) => texture_from_ktx2_capped(gpu, label, bytes.as_slice(), options.srgb, options.max_size),
+        DecodedPayload::Texels(texels) => {
+            let timer = LoadTimer::start();
+            let made = upload(gpu, label, texels);
+            timer.done("upload ktx2", label);
+            made
+        }
+        DecodedPayload::Err(why) => Err(why),
+    }
+}
+
+fn decode_texture_payload(raw_result: Result<Vec<u8>, Error>, name: str, opts: TextureOptions) -> DecodedPayload {
     let bytes = match raw_result {
         Ok(b) => b,
         Err(e) => return DecodedPayload::Err(String::from(e.message())),
     };
     if is_ktx2(bytes.as_slice()) {
-        return DecodedPayload::Ktx2(bytes);
+        let timer = LoadTimer::start();
+        let file = match Ktx2::parse(bytes.as_slice()) {
+            Ok(file) => file,
+            Err(why) => return DecodedPayload::Err(format("{}: {}", name, why)),
+        };
+        if file.is_basis() {
+            return DecodedPayload::Basis(bytes);
+        }
+        let texels = unpack(name, &file, opts.srgb, opts.max_size);
+        timer.done("unpack ktx2", name);
+        return match texels {
+            Ok(texels) => DecodedPayload::Texels(texels),
+            Err(why) => DecodedPayload::Err(why),
+        };
     }
     match Image::decode_noting_opacity(bytes.as_slice()) {
         Ok((img, opaque)) => {

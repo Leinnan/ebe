@@ -41,10 +41,7 @@ impl Connection {
         generation: u64,
         events: Sender<Event>,
     ) -> Result<Self, String> {
-        let writer = reader
-            .get_ref()
-            .try_clone()
-            .map_err(|error| error.to_string())?;
+        let writer = reader.get_ref().try_clone().map_err(|error| error.to_string())?;
         std::thread::spawn(move || {
             let mut reader = reader;
             while let Some(body) = read_message(&mut reader) {
@@ -76,12 +73,8 @@ impl Candidate {
         initialize: Option<&Value>,
     ) -> Result<Self, String> {
         let stream = connect_as(root, config, Channel::Lsp, false)?;
-        stream
-            .set_write_timeout(Some(IO_TIMEOUT))
-            .map_err(|error| error.to_string())?;
-        stream
-            .set_read_timeout(Some(IO_TIMEOUT))
-            .map_err(|error| error.to_string())?;
+        stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+        stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
         let mut reader = BufReader::new(stream);
         let mut initialized_reply = None;
         if let Some(initialize) = initialize {
@@ -94,22 +87,13 @@ impl Candidate {
             }
             initialized_reply = Some(reply);
         }
-        reader
-            .get_ref()
-            .set_read_timeout(None)
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
-            reader,
-            initialized_reply,
-        })
+        reader.get_ref().set_read_timeout(None).map_err(|error| error.to_string())?;
+        Ok(Self { reader, initialized_reply })
     }
 
     fn replay(&mut self, editor: &Editor) -> std::io::Result<()> {
         if editor.initialized {
-            write_json(
-                self.reader.get_mut(),
-                &notification("initialized", json!({})),
-            )?;
+            write_json(self.reader.get_mut(), &notification("initialized", json!({})))?;
             for doc in editor.documents.values() {
                 write_json(
                     self.reader.get_mut(),
@@ -155,30 +139,41 @@ impl Editor {
             "initialize" => self.initialize = Some(frame.clone()),
             "initialized" => self.initialized = true,
             "textDocument/didOpen" => {
-                if let Ok(params) = serde_json::from_value::<DidOpenTextDocumentParams>(params.clone()) {
+                if let Ok(params) =
+                    serde_json::from_value::<DidOpenTextDocumentParams>(params.clone())
+                {
                     let doc = params.text_document;
                     self.documents.entry(buffer_uri(&doc.uri)).or_insert(doc);
                 }
             }
             "textDocument/didChange" => {
                 // The server negotiates full document synchronization.
-                if let Ok(params) = serde_json::from_value::<DidChangeTextDocumentParams>(params.clone())
-                    && let Some(doc) = self.documents.get_mut(&buffer_uri(&params.text_document.uri))
+                if let Ok(params) =
+                    serde_json::from_value::<DidChangeTextDocumentParams>(params.clone())
+                    && let Some(doc) =
+                        self.documents.get_mut(&buffer_uri(&params.text_document.uri))
                     && params.text_document.version > doc.version
-                    && let Some(change) = params.content_changes.into_iter().last().filter(|change| change.range.is_none())
+                    && let Some(change) = params
+                        .content_changes
+                        .into_iter()
+                        .last()
+                        .filter(|change| change.range.is_none())
                 {
                     doc.text = change.text;
                     doc.version = params.text_document.version;
                 }
             }
             "textDocument/didClose" => {
-                if let Ok(params) = serde_json::from_value::<DidCloseTextDocumentParams>(params.clone()) {
+                if let Ok(params) =
+                    serde_json::from_value::<DidCloseTextDocumentParams>(params.clone())
+                {
                     self.documents.remove(&buffer_uri(&params.text_document.uri));
                 }
             }
             _ => {}
         }
-        if let Some(id) = frame.get("id").filter(|_| method != "initialize" && method != "shutdown") {
+        if let Some(id) = frame.get("id").filter(|_| method != "initialize" && method != "shutdown")
+        {
             self.waiting.push(id.clone());
         }
     }
@@ -201,12 +196,7 @@ impl Editor {
                 self.shutdown_id = None;
                 self.shutdown_complete = frame.get("result") == Some(&Value::Null);
             }
-            if self
-                .initialize
-                .as_ref()
-                .and_then(|initialize| initialize.get("id"))
-                == Some(id)
-            {
+            if self.initialize.as_ref().and_then(|initialize| initialize.get("id")) == Some(id) {
                 self.initialize_answered = true;
             }
             self.waiting.retain(|pending| pending != id);
@@ -219,30 +209,40 @@ impl Editor {
         }
         for uri in std::mem::take(&mut self.diagnostics) {
             let mut params = json!({ "uri": uri, "diagnostics": [] });
-            if let Some(doc) = Url::parse(&uri).ok().and_then(|uri| self.documents.get(&buffer_uri(&uri))) {
+            if let Some(doc) =
+                Url::parse(&uri).ok().and_then(|uri| self.documents.get(&buffer_uri(&uri)))
+            {
                 params["version"] = json!(doc.version);
             }
-            write_json(
-                stdout,
-                &notification("textDocument/publishDiagnostics", params),
-            )?;
+            write_json(stdout, &notification("textDocument/publishDiagnostics", params))?;
         }
         Ok(())
     }
 }
 
 fn buffer_uri(uri: &Url) -> String {
-    uri.to_file_path().ok()
+    uri.to_file_path()
+        .ok()
         .and_then(|path| dunce::canonicalize(path).ok())
         .and_then(|path| Url::from_file_path(path).ok())
-        .as_ref().unwrap_or(uri).to_string()
+        .as_ref()
+        .unwrap_or(uri)
+        .to_string()
 }
 
-fn request_error(stdout: &mut impl Write, id: &Value, code: i32, message: &str) -> std::io::Result<()> {
-    write_json(stdout, &json!({
-        "jsonrpc": "2.0", "id": id,
-        "error": { "code": code, "message": message },
-    }))
+fn request_error(
+    stdout: &mut impl Write,
+    id: &Value,
+    code: i32,
+    message: &str,
+) -> std::io::Result<()> {
+    write_json(
+        stdout,
+        &json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": { "code": code, "message": message },
+        }),
+    )
 }
 
 fn notification(method: &str, params: Value) -> Value {
@@ -264,13 +264,7 @@ fn announce(stdout: &mut impl Write, config: &Configuration, pinned: bool) -> st
 }
 
 fn warn(stdout: &mut impl Write, message: &str) -> std::io::Result<()> {
-    write_json(
-        stdout,
-        &notification(
-            "window/logMessage",
-            json!({ "type": 2, "message": message }),
-        ),
-    )
+    write_json(stdout, &notification("window/logMessage", json!({ "type": 2, "message": message })))
 }
 
 fn write_json(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
@@ -308,11 +302,7 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
         Err(error) => return Err(error),
     };
     let mut generation = 0;
-    let mut active = Some(Connection::start(
-        initial.reader,
-        generation,
-        events.clone(),
-    )?);
+    let mut active = Some(Connection::start(initial.reader, generation, events.clone())?);
     let from_editor = events.clone();
     std::thread::spawn(move || {
         let mut stdin = BufReader::new(std::io::stdin().lock());
@@ -329,22 +319,24 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
     let mut exit: Option<Vec<u8>> = None;
     let mut candidate_pending = false;
     let mut next_poll = Instant::now();
-    let mut retry_at = Instant::now()
-        + if initial_failed {
-            Duration::from_secs(1)
-        } else {
-            Duration::ZERO
-        };
+    let mut retry_at =
+        Instant::now() + if initial_failed { Duration::from_secs(1) } else { Duration::ZERO };
     let mut backoff = Duration::from_secs(1);
     let mut losses: Vec<Instant> = Vec::new();
 
     let result = (|| -> std::io::Result<ExitCode> {
         loop {
-            if editor.shutdown_id.is_none() && let Some(body) = exit.take() {
+            if editor.shutdown_id.is_none()
+                && let Some(body) = exit.take()
+            {
                 if let Some(connection) = &mut active {
                     let _ = write_message(&mut connection.writer, &body);
                 }
-                return Ok(if editor.shutdown_complete { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+                return Ok(if editor.shutdown_complete {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
             }
             let now = Instant::now();
             if now >= next_poll {
@@ -398,7 +390,10 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
                     let method = frame["method"].as_str();
                     let id = frame.get("id").filter(|id| id.is_string() || id.is_i64());
                     if frame["jsonrpc"] == "2.0" {
-                        if method == Some("exit") && frame.get("id").is_none() && frame.get("params").is_none() {
+                        if method == Some("exit")
+                            && frame.get("id").is_none()
+                            && frame.get("params").is_none()
+                        {
                             // Some clients send shutdown and exit together. Deliver the
                             // outstanding shutdown reply before closing either stream.
                             exit = Some(body);
@@ -406,20 +401,37 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
                         }
                         if method == Some("exit") {
                             if let Some(id) = id {
-                                request_error(&mut stdout, id, -32600, "exit must be a notification")?;
+                                request_error(
+                                    &mut stdout,
+                                    id,
+                                    -32600,
+                                    "exit must be a notification",
+                                )?;
                             }
                             continue;
                         }
                         if editor.shutting_down() {
-                            if method.is_some() && let Some(id) = id {
-                                request_error(&mut stdout, id, -32600, "the language server is shut down")?;
+                            if method.is_some()
+                                && let Some(id) = id
+                            {
+                                request_error(
+                                    &mut stdout,
+                                    id,
+                                    -32600,
+                                    "the language server is shut down",
+                                )?;
                             }
                             continue;
                         }
                         if method == Some("shutdown") {
                             let Some(id) = id else { continue };
                             if frame.get("params").is_some() {
-                                request_error(&mut stdout, id, -32602, "shutdown takes no parameters")?;
+                                request_error(
+                                    &mut stdout,
+                                    id,
+                                    -32602,
+                                    "shutdown takes no parameters",
+                                )?;
                                 continue;
                             }
                             editor.shutdown_id = Some(id.clone());
@@ -429,8 +441,17 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
                             }
                         }
                     }
-                    if active.is_none() && method.is_some() && method != Some("initialize") && let Some(id) = id {
-                        request_error(&mut stdout, id, -32801, "the compiler daemon is reconnecting; ask again")?;
+                    if active.is_none()
+                        && method.is_some()
+                        && method != Some("initialize")
+                        && let Some(id) = id
+                    {
+                        request_error(
+                            &mut stdout,
+                            id,
+                            -32801,
+                            "the compiler daemon is reconnecting; ask again",
+                        )?;
                         continue;
                     }
                     if frame["jsonrpc"] == "2.0" {
@@ -447,9 +468,7 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
                 Event::EditorClosed if exit.is_none() => return Ok(ExitCode::SUCCESS),
                 Event::EditorClosed => {}
                 Event::Daemon(id, body)
-                    if active
-                        .as_ref()
-                        .is_some_and(|connection| connection.generation == id) =>
+                    if active.as_ref().is_some_and(|connection| connection.generation == id) =>
                 {
                     if let Ok(frame) = serde_json::from_slice(&body) {
                         editor.received(&frame);
@@ -457,9 +476,7 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
                     write_message(&mut stdout, &body)?;
                 }
                 Event::DaemonClosed(id)
-                    if active
-                        .as_ref()
-                        .is_some_and(|connection| connection.generation == id) =>
+                    if active.as_ref().is_some_and(|connection| connection.generation == id) =>
                 {
                     active = None;
                     editor.retired(&mut stdout)?;
@@ -493,9 +510,7 @@ pub fn lsp_bridge(root: &Path, pin: Option<Configuration>) -> Result<ExitCode, S
                         if candidate.initialized_reply.is_none() && editor.initialize.is_some() {
                             return Err("editor initialization changed while connecting".into());
                         }
-                        candidate
-                            .replay(&editor)
-                            .map_err(|error| error.to_string())?;
+                        candidate.replay(&editor).map_err(|error| error.to_string())?;
                         generation += 1;
                         let connection =
                             Connection::start(candidate.reader, generation, events.clone())?;
@@ -572,21 +587,31 @@ pub fn lsp_without_project(problem: &str) -> Result<ExitCode, String> {
         let Ok(frame) = serde_json::from_slice::<Value>(&body) else { continue };
         let method = frame["method"].as_str().unwrap_or_default();
         let sent = match (method, frame.get("id")) {
-            ("exit", _) => return Ok(if shut_down { ExitCode::SUCCESS } else { ExitCode::FAILURE }),
-            ("initialize", Some(id)) => write_json(&mut stdout, &json!({
-                "jsonrpc": "2.0", "id": id,
-                "result": { "capabilities": {}, "serverInfo": { "name": "ebe", "version": env!("CARGO_PKG_VERSION") } },
-            })),
+            ("exit", _) => {
+                return Ok(if shut_down { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+            }
+            ("initialize", Some(id)) => write_json(
+                &mut stdout,
+                &json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "capabilities": {}, "serverInfo": { "name": "ebe", "version": env!("CARGO_PKG_VERSION") } },
+                }),
+            ),
             ("initialized", _) => write_json(
                 &mut stdout,
-                &notification("window/showMessage", json!({ "type": 2, "message": format!("Ebe: {problem}") })),
+                &notification(
+                    "window/showMessage",
+                    json!({ "type": 2, "message": format!("Ebe: {problem}") }),
+                ),
             ),
             ("shutdown", Some(id)) => {
                 shut_down = true;
                 write_json(&mut stdout, &json!({ "jsonrpc": "2.0", "id": id, "result": null }))
             }
             // a request for what was not offered
-            (method, Some(id)) if !method.is_empty() => request_error(&mut stdout, id, -32601, problem),
+            (method, Some(id)) if !method.is_empty() => {
+                request_error(&mut stdout, id, -32601, problem)
+            }
             _ => Ok(()),
         };
         if sent.is_err() {

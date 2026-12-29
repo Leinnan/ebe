@@ -36,11 +36,15 @@ pub fn set_project_minimum(version: &str) -> Result<(), String> {
         Os::Ios => {
             let numbers = version_numbers(version);
             if !is_apple_version(version) {
-                return Err(format!("`min_os = \"{version}\"` is not a version of iOS, such as `{IOS_MINIMUM}`"));
+                return Err(format!(
+                    "`min_os = \"{version}\"` is not a version of iOS, such as `{IOS_MINIMUM}`"
+                ));
             }
             // an app with scenes, which is what `ebe` makes, takes iOS 13
             if numbers < vec![13] {
-                return Err(format!("`min_os = \"{version}\"` is older than `ebe` builds for: iOS 13.0 is the oldest"));
+                return Err(format!(
+                    "`min_os = \"{version}\"` is older than `ebe` builds for: iOS 13.0 is the oldest"
+                ));
             }
         }
         Os::Android => {
@@ -59,7 +63,9 @@ pub fn set_project_minimum(version: &str) -> Result<(), String> {
 }
 
 fn is_apple_version(version: &str) -> bool {
-    !version.is_empty() && version.split('.').count() <= 3 && version.split('.').all(|part| part.parse::<u32>().is_ok())
+    !version.is_empty()
+        && version.split('.').count() <= 3
+        && version.split('.').all(|part| part.parse::<u32>().is_ok())
 }
 
 /// A version of an Apple system from the environment, or `minimum`.
@@ -73,13 +79,17 @@ fn apple_version(variable: &str, minimum: &str) -> Result<String, String> {
 
 /// The oldest iOS programs are built to run on.
 pub fn ios_minimum() -> Result<String, String> {
-    apple_version("IPHONEOS_DEPLOYMENT_TARGET", PROJECT_MINIMUM.get().map_or(IOS_MINIMUM, String::as_str))
+    apple_version(
+        "IPHONEOS_DEPLOYMENT_TARGET",
+        PROJECT_MINIMUM.get().map_or(IOS_MINIMUM, String::as_str),
+    )
 }
 
 /// The oldest Android, as its API level, programs are built to run on.
 pub fn android_api() -> Result<String, String> {
-    let api = std::env::var("ANDROID_API")
-        .unwrap_or_else(|_| PROJECT_MINIMUM.get().map_or(ANDROID_MINIMUM, String::as_str).to_string());
+    let api = std::env::var("ANDROID_API").unwrap_or_else(|_| {
+        PROJECT_MINIMUM.get().map_or(ANDROID_MINIMUM, String::as_str).to_string()
+    });
     if api.parse::<u32>().is_err() {
         return Err(format!("invalid ANDROID_API: {api}"));
     }
@@ -131,7 +141,10 @@ pub struct Kit {
 /// have none. An error says what is missing and how to get it.
 pub fn kit() -> Result<Option<&'static Kit>, String> {
     static KIT: OnceLock<Result<Option<Kit>, String>> = OnceLock::new();
-    KIT.get_or_init(|| kit_of(ebe_sema::target::current())).as_ref().map(Option::as_ref).map_err(String::clone)
+    KIT.get_or_init(|| kit_of(ebe_sema::target::current()))
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(String::clone)
 }
 
 /// The kit of `target`, looked for now.
@@ -155,7 +168,12 @@ fn xcrun(sdk: &str, args: &[&str]) -> Result<String, String> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || text.is_empty() {
         let said = String::from_utf8_lossy(&out.stderr);
-        let said = said.lines().find(|line| !line.trim().is_empty()).unwrap_or("it found nothing").trim().to_string();
+        let said = said
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("it found nothing")
+            .trim()
+            .to_string();
         return Err(format!("`xcrun --sdk {sdk} {}` failed: {said}; {hint}", args.join(" ")));
     }
     Ok(text)
@@ -184,11 +202,18 @@ fn xcode_kit(target: Target) -> Result<Kit, String> {
 
 /// The user's home directory.
 fn home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|h| !h.is_empty()).map(PathBuf::from)
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
 }
 
 fn env_dir(names: &[&str]) -> Option<PathBuf> {
-    names.iter().filter_map(std::env::var_os).filter(|v| !v.is_empty()).map(PathBuf::from).find(|dir| dir.is_dir())
+    names
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .find(|dir| dir.is_dir())
 }
 
 /// The Android SDK: `$ANDROID_HOME` (or `$ANDROID_SDK_ROOT`), or where Android Studio puts it.
@@ -207,7 +232,10 @@ pub fn android_sdk() -> Option<PathBuf> {
 
 /// The numbers of a version, for telling which of two is newer: `29.0.13846066`.
 pub fn version_numbers(text: &str) -> Vec<u64> {
-    text.split(|c: char| !c.is_ascii_digit()).filter(|part| !part.is_empty()).filter_map(|part| part.parse().ok()).collect()
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse().ok())
+        .collect()
 }
 
 /// The directory of `dir` whose name is the newest version.
@@ -228,7 +256,8 @@ pub fn newest_version_in(dir: &Path) -> Option<PathBuf> {
 /// The newest build tools of the Android SDK: `aapt2`, `d8`, `zipalign` and `apksigner`,
 /// which make an app's package.
 pub fn android_build_tools() -> Option<PathBuf> {
-    newest_version_in(&android_sdk()?.join("build-tools")).filter(|dir| dir.join(tool_name("aapt2")).is_file())
+    newest_version_in(&android_sdk()?.join("build-tools"))
+        .filter(|dir| dir.join(tool_name("aapt2")).is_file())
 }
 
 fn tool_name(name: &str) -> String {
@@ -248,7 +277,11 @@ pub fn android_platform_jar(api: u32) -> Option<PathBuf> {
         .flatten()
         .map(|entry| entry.path().join("android.jar"))
         .filter(|jar| jar.is_file())
-        .max_by_key(|jar| version_numbers(&jar.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy()))
+        .max_by_key(|jar| {
+            version_numbers(
+                &jar.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy(),
+            )
+        })
 }
 
 /// A Java development kit, for an Android app's Java sources: `$JAVA_HOME`, the one `javac`
@@ -260,7 +293,10 @@ pub fn java_home() -> Option<PathBuf> {
     }
     // macOS has a `javac` that only says there is no Java; `java_home` knows
     if cfg!(target_os = "macos") {
-        let asked = std::process::Command::new("/usr/libexec/java_home").stderr(std::process::Stdio::null()).output().ok();
+        let asked = std::process::Command::new("/usr/libexec/java_home")
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok();
         if let Some(out) = asked.filter(|out| out.status.success()) {
             let home = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
             if has_javac(&home) {
@@ -270,7 +306,8 @@ pub fn java_home() -> Option<PathBuf> {
     } else if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             if let Ok(javac) = dir.join(tool_name("javac")).canonicalize()
-                && let Some(home) = javac.parent().and_then(Path::parent).map(Path::to_path_buf).filter(has_javac)
+                && let Some(home) =
+                    javac.parent().and_then(Path::parent).map(Path::to_path_buf).filter(has_javac)
             {
                 return Some(home);
             }
@@ -279,11 +316,23 @@ pub fn java_home() -> Option<PathBuf> {
     let mut studios: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
         studios.push(PathBuf::from("/Applications/Android Studio.app/Contents/jbr/Contents/Home"));
-        studios.extend(home().map(|h| h.join("Applications/Android Studio.app/Contents/jbr/Contents/Home")));
+        studios.extend(
+            home().map(|h| h.join("Applications/Android Studio.app/Contents/jbr/Contents/Home")),
+        );
     } else if cfg!(windows) {
-        studios.extend(std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Android").join("Android Studio").join("jbr")));
+        studios.extend(
+            std::env::var_os("ProgramFiles")
+                .map(|p| PathBuf::from(p).join("Android").join("Android Studio").join("jbr")),
+        );
     } else {
-        studios.extend(["/opt/android-studio/jbr", "/usr/local/android-studio/jbr", "/snap/android-studio/current/jbr"].map(PathBuf::from));
+        studios.extend(
+            [
+                "/opt/android-studio/jbr",
+                "/usr/local/android-studio/jbr",
+                "/snap/android-studio/current/jbr",
+            ]
+            .map(PathBuf::from),
+        );
         studios.extend(home().map(|h| h.join("android-studio/jbr")));
     }
     studios.into_iter().find(has_javac)
@@ -306,7 +355,9 @@ fn ndk_version(ndk: &Path) -> String {
                 (key.trim() == "Pkg.Revision").then(|| value.trim().to_string())
             })
         })
-        .unwrap_or_else(|| ndk.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        .unwrap_or_else(|| {
+            ndk.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        })
 }
 
 fn ndk_kit(target: Target) -> Result<Kit, String> {
@@ -322,10 +373,15 @@ fn ndk_kit(target: Target) -> Result<Kit, String> {
         "linux-x86_64"
     };
     let prebuilt = ndk.join("toolchains").join("llvm").join("prebuilt").join(host);
-    let tool = |name: &str| prebuilt.join("bin").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let tool =
+        |name: &str| prebuilt.join("bin").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let cc = tool("clang");
     if !cc.is_file() {
-        return Err(format!("the Android NDK at {} has no {}; {hint}", ndk.display(), cc.display()));
+        return Err(format!(
+            "the Android NDK at {} has no {}; {hint}",
+            ndk.display(),
+            cc.display()
+        ));
     }
     Ok(Kit {
         cc,
@@ -344,8 +400,14 @@ mod tests {
     fn triples_carry_the_oldest_system() {
         // the variables are not set where the tests run
         assert_eq!(llvm_triple(Target::IOS).unwrap(), format!("arm64-apple-ios{IOS_MINIMUM}"));
-        assert_eq!(llvm_triple(Target::IOS_SIMULATOR).unwrap(), format!("arm64-apple-ios{IOS_MINIMUM}-simulator"));
-        assert_eq!(llvm_triple(Target::ANDROID).unwrap(), format!("aarch64-linux-android{ANDROID_MINIMUM}"));
+        assert_eq!(
+            llvm_triple(Target::IOS_SIMULATOR).unwrap(),
+            format!("arm64-apple-ios{IOS_MINIMUM}-simulator")
+        );
+        assert_eq!(
+            llvm_triple(Target::ANDROID).unwrap(),
+            format!("aarch64-linux-android{ANDROID_MINIMUM}")
+        );
         assert_eq!(llvm_triple(Target::WASM32_EMSCRIPTEN).unwrap(), "wasm32-unknown-emscripten");
     }
 

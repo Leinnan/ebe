@@ -1,11 +1,12 @@
 //! Monomorphisation: turning generic MIR into concrete instances and finding everything a
 //! program needs to link.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ebe_sema::dependencies::Dependencies;
-use ebe_sema::scope::{AdtKind, Env};
+use ebe_sema::scope::{AdtKind, ConstFailure, Env, FnSig};
 use ebe_sema::ty::{DefId, IntTy, Span, Ty};
 use serde::{Deserialize, Serialize};
 
@@ -20,10 +21,16 @@ pub enum Instance {
     Fn(DefId, Vec<Ty>),
     /// The body of a closure, compiled as a function. No declaration describes it, so the
     /// instance carries its parameter and result types itself.
-    Closure { def: DefId, targs: Vec<Ty>, params: Vec<Ty>, ret: Ty },
+    Closure {
+        def: DefId,
+        targs: Vec<Ty>,
+        params: Vec<Ty>,
+        ret: Ty,
+    },
     Glue(Glue, Ty),
-    /// Enum variant constructor used as a function value.
-    Ctor(DefId, Vec<Ty>, u32),
+    /// The constructor of an enum variant, or of a tuple struct when it has none, used as a
+    /// function value.
+    Ctor(DefId, Vec<Ty>, Option<u32>),
     /// The C `main` entry point.
     Main,
     /// The description of a type that `type_info` returns the address of. It is data, not a
@@ -75,8 +82,12 @@ fn const_value(value: &ebe_sema::consteval::ConstVal) -> ConstValue {
         ConstVal::Lit(Lit::Char(c)) => ConstValue::Int(*c as i128),
         ConstVal::Lit(Lit::Str(s)) => ConstValue::Str(s.clone()),
         ConstVal::Lit(_) => ConstValue::Zeroed,
-        ConstVal::Fields { variant: None, fields } => ConstValue::Struct(fields.iter().map(const_value).collect()),
-        ConstVal::Fields { variant: Some(v), fields } => ConstValue::Variant(*v, fields.iter().map(const_value).collect()),
+        ConstVal::Fields { variant: None, fields } => {
+            ConstValue::Struct(fields.iter().map(const_value).collect())
+        }
+        ConstVal::Fields { variant: Some(v), fields } => {
+            ConstValue::Variant(*v, fields.iter().map(const_value).collect())
+        }
         ConstVal::Elems(elems) => ConstValue::Slice(elems.iter().map(const_value).collect()),
     }
 }
@@ -86,6 +97,27 @@ fn eval_mir_const<'b>(
     body: &Body,
     env: &Env,
     body_of: &dyn Fn(DefId) -> Option<&'b Body>,
+) -> Result<ConstValue, String> {
+    eval_mir_within(body, env, body_of, &ConstStack::default())
+}
+
+/// The constants whose values are being worked out, and where one of them failed.
+#[derive(Default)]
+struct ConstStack {
+    /// Each for its type arguments.
+    waiting: RefCell<Vec<(DefId, Vec<Ty>)>>,
+    fault: RefCell<Option<ConstFailure>>,
+}
+
+/// How many constants may be waiting for one another. One of a type that names itself with a
+/// larger type each time would otherwise go on without end.
+const MAX_CONST_DEPTH: usize = 128;
+
+fn eval_mir_within<'b>(
+    body: &Body,
+    env: &Env,
+    body_of: &dyn Fn(DefId) -> Option<&'b Body>,
+    stack: &ConstStack,
 ) -> Result<ConstValue, String> {
     crate::const_eval::eval_body(
         body,
@@ -102,32 +134,108 @@ fn eval_mir_const<'b>(
             }
         },
         &mut |const_id| {
-            let Some(sig) = env.const_sig(const_id) else {
+            if env.const_sig(const_id).is_none() {
                 return Err("unknown constant in constant evaluation".into());
-            };
-            if sig.eval_in_mir {
-                let Some(src) = body_of(const_id) else {
-                    return Err(format!("missing body for constant `{}`", sig.name));
-                };
-                eval_mir_const(src, env, body_of)
-            } else if let Some(agg) = &sig.aggregate {
-                Ok(const_value(agg))
-            } else {
-                Ok(const_value(&ebe_sema::consteval::ConstVal::Lit(sig.value.clone())))
             }
+            const_of(const_id, &[], env, body_of, stack)
         },
-        &mut |block_id, targs| {
-            let Some(src) = body_of(block_id) else {
-                return Err("missing body for `const` block".into());
-            };
-            let inst_body = if targs.is_empty() {
-                src.clone()
-            } else {
-                subst_body(src, targs, env).map_err(|(m, _)| m)?
-            };
-            eval_mir_const(&inst_body, env, body_of)
-        },
+        &mut |block_id, targs| const_of(block_id, targs, env, body_of, stack),
+        &stack.fault,
     )
+}
+
+/// The value of a constant that is not generic, by running its initializer.
+pub fn eval_constant<'b>(
+    id: DefId,
+    env: &Env,
+    body_of: &dyn Fn(DefId) -> Option<&'b Body>,
+) -> Result<ConstValue, ConstFailure> {
+    let stack = ConstStack::default();
+    const_of(id, &[], env, body_of, &stack).map_err(|message| {
+        let mut failure = stack.fault.take().unwrap_or_else(|| ConstFailure {
+            message: String::new(),
+            at: None,
+            within: String::new(),
+        });
+        // the operation is in the constant's own value, which needs no name
+        if failure.within == env.const_sig(id).map_or("", |sig| &sig.name) {
+            failure.within = String::new();
+        }
+        failure.message = message;
+        failure
+    })
+}
+
+/// The value of the constant or `const` block `id` for the type arguments `targs`. A
+/// constant as a trait declares it is that of the impl for the type it is read for.
+fn const_of<'b>(
+    id: DefId,
+    targs: &[Ty],
+    env: &Env,
+    body_of: &dyn Fn(DefId) -> Option<&'b Body>,
+    stack: &ConstStack,
+) -> Result<ConstValue, String> {
+    let (id, targs) = impl_const(id, targs, env)?;
+    let sig = env.const_sig(id);
+    if let Some(sig) = sig
+        && !sig.eval_in_mir
+    {
+        return match (&sig.aggregate, &sig.value) {
+            (Some(agg), _) => Ok(const_value(agg)),
+            (None, Some(value)) => {
+                Ok(const_value(&ebe_sema::consteval::ConstVal::Lit(value.clone())))
+            }
+            (None, None) => Err(format!("constant `{}` has no value", sig.name)),
+        };
+    }
+    let Some(src) = body_of(id) else {
+        return Err(match sig {
+            Some(sig) => format!("missing body for constant `{}`", sig.name),
+            None => "missing body for `const` block".into(),
+        });
+    };
+    let key = (id, targs.clone());
+    {
+        let mut waiting = stack.waiting.borrow_mut();
+        if waiting.contains(&key) || waiting.len() >= MAX_CONST_DEPTH {
+            let name = sig.map_or("a `const` block", |s| s.name.as_str());
+            return Err(format!("constant `{name}` depends on itself"));
+        }
+        waiting.push(key);
+    }
+    let value = if targs.is_empty() {
+        eval_mir_within(src, env, body_of, stack)
+    } else {
+        subst_body(src, &targs, env)
+            .map_err(|(m, _)| m)
+            .and_then(|body| eval_mir_within(&body, env, body_of, stack))
+    };
+    stack.waiting.borrow_mut().pop();
+    value
+}
+
+/// What `id` stands for when it is a constant of a trait: that of the impl for `targs`,
+/// which are the type it is read for and the trait's arguments, or else the trait's default.
+/// Any other constant is itself.
+fn impl_const(id: DefId, targs: &[Ty], env: &Env) -> Result<(DefId, Vec<Ty>), String> {
+    let same = || Ok((id, targs.to_vec()));
+    let Some(sig) = env.const_sig(id) else { return same() };
+    let Some(trait_id) = sig.of_trait else { return same() };
+    let declares = env.trait_def(trait_id).is_some_and(|t| t.consts.iter().any(|c| c.id == id));
+    let (true, Some(self_ty)) = (declares, targs.first()) else { return same() };
+    let tr = ebe_sema::ty::TraitRef { trait_id, args: targs[1..].to_vec() };
+    let Some((imp, impl_args)) = ebe_sema::traits::select_impl(env, None, &tr, self_ty) else {
+        let shown = env.display(self_ty, &[]);
+        return Err(format!("`{shown}` has no constant `{}`", sig.name));
+    };
+    match imp.consts.get(&sig.name) {
+        Some(found) => {
+            let generic = env.const_sig(*found).is_some_and(|c| !c.generics.is_empty());
+            Ok((*found, if generic { impl_args } else { Vec::new() }))
+        }
+        None if sig.eval_in_mir => same(),
+        None => Err(format!("`{}` has no constant `{}`", env.display(self_ty, &[]), sig.name)),
+    }
 }
 
 /// Verify any `const_assert(cond, [msg])` calls in a concrete MIR body at compile time.
@@ -137,7 +245,9 @@ fn check_const_asserts<'b>(
     body_of: &dyn Fn(DefId) -> Option<&'b Body>,
 ) -> Result<(), (String, Option<Span>)> {
     for (bb_idx, block) in body.blocks.iter().enumerate() {
-        let Term::Call { callee: Callee::ConstAssert, args, .. } = &block.term else { continue };
+        let Term::Call { callee: Callee::ConstAssert(start), args, .. } = &block.term else {
+            continue;
+        };
         let Some(cond_op) = args.first() else { continue };
         let mut mini = Body {
             def: body.def,
@@ -145,22 +255,28 @@ fn check_const_asserts<'b>(
             generics: Vec::new(),
             locals: body.locals.clone(),
             arg_count: 0,
-            blocks: vec![Block {
-                stmts: block.stmts.clone(),
-                spans: block.spans.clone(),
-                term: Term::Return,
-                term_span: block.term_span,
-            }],
+            blocks: body.blocks.clone(),
             span: block.term_span,
             lines: Lines::default(),
             c_abi: false,
+            refs_may_leave: false,
             const_asserts: false,
             projections: false,
         };
         mini.locals[RETURN as usize].ty = Ty::Bool;
-        mini.blocks[0].stmts.push(Stmt::Assign(Place::local(RETURN), Rvalue::Use(cond_op.clone())));
-        mini.blocks[0].spans.push(block.term_span);
-        let cond_val = eval_mir_const(&mini, env, body_of).map_err(|m| (m, Some(block.term_span)))?;
+        // from where the condition is worked out to the assertion, which returns it
+        mini.blocks[0] = Block {
+            stmts: Vec::new(),
+            spans: Vec::new(),
+            term: Term::Goto(*start),
+            term_span: block.term_span,
+        };
+        let last = &mut mini.blocks[bb_idx];
+        last.stmts.push(Stmt::Assign(Place::local(RETURN), Rvalue::Use(cond_op.clone())));
+        last.spans.push(block.term_span);
+        last.term = Term::Return;
+        let cond_val =
+            eval_mir_const(&mini, env, body_of).map_err(|m| (m, Some(block.term_span)))?;
         match cond_val {
             ConstValue::Bool(true) => {}
             ConstValue::Bool(false) => {
@@ -175,7 +291,9 @@ fn check_const_asserts<'b>(
             }
             _ => {
                 return Err((
-                    format!("`const_assert` condition in block {bb_idx} did not evaluate to a `bool`"),
+                    format!(
+                        "`const_assert` condition in block {bb_idx} did not evaluate to a `bool`"
+                    ),
                     Some(block.term_span),
                 ));
             }
@@ -190,7 +308,11 @@ const FNV_PRIME: u64 = 0x100000001b3;
 /// What `type_id::<T>()` (when `id`) or `type_name::<T>()` is for a known type: the hash of
 /// its key ([Env::type_key]), which is also its `TypeInfo.id`, or its path.
 pub fn type_const(id: bool, ty: &Ty, env: &Env) -> Const {
-    if id { Const::Int(fnv(&env.type_key(ty)) as i128, Ty::U64) } else { Const::Str(env.display_path(ty)) }
+    if id {
+        Const::Int(fnv(&env.type_key(ty)) as i128, Ty::U64)
+    } else {
+        Const::Str(env.display_path(ty))
+    }
 }
 
 pub fn fnv(text: &str) -> u64 {
@@ -231,7 +353,13 @@ fn fnv_ty(h: &mut u64, ty: &Ty) {
         }
         Ty::Float(f) => {
             fnv_u8(h, 2);
-            fnv_u8(h, match f { FloatTy::F32 => 0, FloatTy::F64 => 1 });
+            fnv_u8(
+                h,
+                match f {
+                    FloatTy::F32 => 0,
+                    FloatTy::F64 => 1,
+                },
+            );
         }
         Ty::Bool => fnv_u8(h, 3),
         Ty::Char => fnv_u8(h, 4),
@@ -273,6 +401,17 @@ fn fnv_ty(h: &mut u64, ty: &Ty) {
                 fnv_ty(h, p);
             }
             fnv_ty(h, ret);
+        }
+        // never in code that is compiled, which is made for the type behind it
+        Ty::Opaque(o) => {
+            fnv_u8(h, 22);
+            fnv_u32(h, o.def.file.0);
+            fnv_u32(h, o.def.index);
+            fnv_u32(h, o.index);
+            fnv_u32(h, o.args.len() as u32);
+            for a in &o.args {
+                fnv_ty(h, a);
+            }
         }
         Ty::Param(i) => {
             fnv_u8(h, 14);
@@ -344,7 +483,9 @@ impl Instance {
                     return s.link_name.clone().unwrap_or_else(|| name.to_string());
                 }
                 // an exported function is found by its C name
-                if let (Some(export), true) = (sig.and_then(|s| s.export.as_ref()), targs.is_empty()) {
+                if let (Some(export), true) =
+                    (sig.and_then(|s| s.export.as_ref()), targs.is_empty())
+                {
                     return export.clone();
                 }
                 if targs.is_empty() {
@@ -367,6 +508,7 @@ impl Instance {
                 let tag = match kind {
                     Glue::Eq => "eq",
                     Glue::Cmp => "cmp",
+                    Glue::PartialCmp => "pcmp",
                     Glue::Hash => "hash",
                     Glue::Fmt => "fmt",
                     Glue::Debug => "debug",
@@ -376,9 +518,10 @@ impl Instance {
                 format!("_Eglue_{tag}_{:016x}", fnv_one_ty(ty))
             }
             Instance::Ctor(adt, targs, variant) => format!(
-                "_Ector_{}_{}_{variant}_{:016x}",
+                "_Ector_{}_{}_{}_{:016x}",
                 adt.file.0,
                 adt.index,
+                variant.map_or("s".to_string(), |v| v.to_string()),
                 fnv_targs(targs)
             ),
             Instance::Main => "main".to_string(),
@@ -416,11 +559,7 @@ impl Instance {
         match self {
             Instance::Fn(id, targs) => match env.fn_sig(*id) {
                 Some(sig) => {
-                    // an associated type in the signature is that of the type arguments
-                    let at = |ty: &Ty| {
-                        let ty = ty.subst(targs);
-                        if sig.has_proj { ebe_sema::traits::normalize(env, &[], None, &ty) } else { ty }
-                    };
+                    let at = |ty: &Ty| sig_ty(env, sig, ty, targs);
                     let mut params: Vec<Ty> = sig.params.iter().map(|p| at(&p.1)).collect();
                     // where it was called from: see `lower_body`
                     if sig.track_caller {
@@ -436,11 +575,11 @@ impl Instance {
                 match kind {
                     Glue::Eq => (vec![r.clone(), r], Ty::Bool),
                     Glue::Cmp => (vec![r.clone(), r], Ty::Adt(lang.ordering, Vec::new())),
+                    Glue::PartialCmp => (vec![r.clone(), r], crate::build::DISCR_TY),
                     Glue::Hash => (vec![r, Ty::U64], Ty::U64),
-                    Glue::Fmt | Glue::Debug => (
-                        vec![r, Ty::reference(Ty::Adt(lang.string, Vec::new()), true)],
-                        Ty::Unit,
-                    ),
+                    Glue::Fmt | Glue::Debug => {
+                        (vec![r, Ty::reference(Ty::Adt(lang.string, Vec::new()), true)], Ty::Unit)
+                    }
                     Glue::Clone => (vec![r], ty.clone()),
                     Glue::Drop => (vec![Ty::reference(ty.clone(), true)], Ty::Unit),
                 }
@@ -448,18 +587,25 @@ impl Instance {
             Instance::Ctor(adt, targs, variant) => {
                 let params = env
                     .adt(*adt)
-                    .map(|a| a.fields(Some(*variant)).iter().map(|f| f.ty.subst(targs)).collect())
+                    .map(|a| a.fields(*variant).iter().map(|f| f.ty.subst(targs)).collect())
                     .unwrap_or_default();
                 (params, Ty::Adt(*adt, targs.clone()))
             }
             // `int main(int argc, char **argv)`
-            Instance::Main => (
-                vec![Ty::Int(IntTy::I32), Ty::ptr(Ty::ptr(Ty::U8))],
-                Ty::Int(IntTy::I32),
-            ),
+            Instance::Main => {
+                (vec![Ty::Int(IntTy::I32), Ty::ptr(Ty::ptr(Ty::U8))], Ty::Int(IntTy::I32))
+            }
             Instance::CEntry(inner) => inner.signature(env, lang),
             // not a function; nothing calls it
-            Instance::TypeInfo(_) | Instance::SchemaInfo(_) | Instance::ApiInfo(_) | Instance::Vtable(..) | Instance::Static(_) | Instance::ConstData(_) | Instance::ConstBlock(..) | Instance::StaticData(_) | Instance::AppInfo(_) => (Vec::new(), Ty::Unit),
+            Instance::TypeInfo(_)
+            | Instance::SchemaInfo(_)
+            | Instance::ApiInfo(_)
+            | Instance::Vtable(..)
+            | Instance::Static(_)
+            | Instance::ConstData(_)
+            | Instance::ConstBlock(..)
+            | Instance::StaticData(_)
+            | Instance::AppInfo(_) => (Vec::new(), Ty::Unit),
         }
     }
 }
@@ -473,7 +619,9 @@ pub fn needs_drop(ty: &Ty, env: &Env) -> bool {
                 return true;
             }
             match &adt.kind {
-                AdtKind::Struct(fields) => fields.iter().any(|f| needs_drop(&f.ty.subst(targs), env)),
+                AdtKind::Struct(fields) => {
+                    fields.iter().any(|f| needs_drop(&f.ty.subst(targs), env))
+                }
                 AdtKind::Enum(variants) => variants
                     .iter()
                     .flat_map(|v| v.fields.iter())
@@ -536,9 +684,14 @@ impl Subst<'_> {
                     *c = answer;
                 }
             }
-            Const::StaticBlock(_) | Const::ConstData(_) | Const::StaticData(_) | Const::Counters(_) => {}
+            Const::StaticBlock(_)
+            | Const::ConstData(_)
+            | Const::StaticData(_)
+            | Const::Counters(_) => {}
             Const::ConstBlock(_, ts) => ts.iter_mut().for_each(|t| self.ty(t)),
-            Const::Fn(_, ts) | Const::VariantCtor(_, ts, _) => ts.iter_mut().for_each(|t| self.ty(t)),
+            Const::Fn(_, ts) | Const::VariantCtor(_, ts, _) => {
+                ts.iter_mut().for_each(|t| self.ty(t))
+            }
             Const::Vtable(concrete, dynamic) => {
                 self.ty(concrete);
                 self.ty(dynamic);
@@ -571,8 +724,10 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
     // An instance for a `dyn` type: pointers to it are two words, which changes what a
     // few operations on them are.
     let dynamic = targs.iter().any(Ty::has_dyn);
+    // the relational operators whose types are known now: what each block goes on to compute
+    let mut tests = Vec::new();
     let Body { locals, blocks, .. } = &mut out;
-    for block in blocks.iter_mut() {
+    for (index, block) in blocks.iter_mut().enumerate() {
         for (stmt, span) in block.stmts.iter_mut().zip(block.spans.iter().copied()) {
             let Stmt::Assign(_, rv) = stmt else { continue };
             if dynamic {
@@ -590,9 +745,10 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                 }
             }
             match rv {
-                Rvalue::Use(op) | Rvalue::UnOp(_, op) | Rvalue::DataPtr(op) | Rvalue::Repeat(op, _) => {
-                    s.operand(op)
-                }
+                Rvalue::Use(op)
+                | Rvalue::UnOp(_, op)
+                | Rvalue::DataPtr(op)
+                | Rvalue::Repeat(op, _) => s.operand(op),
                 Rvalue::Cast(op, from, to) => {
                     s.operand(op);
                     s.ty(from);
@@ -603,6 +759,11 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                     } else if from.is_fat_pointer() {
                         *rv = Rvalue::DataPtr(op.clone());
                     }
+                }
+                Rvalue::Unsize(op, from, to) => {
+                    s.operand(op);
+                    s.ty(from);
+                    s.ty(to);
                 }
                 Rvalue::BinOp(_, a, b) => {
                     s.operand(a);
@@ -623,7 +784,11 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                     // generic code is judged here, where the type is known
                     if let Some(wanted) = op.problem(ty) {
                         return Err((
-                            format!("`{}` works on {wanted}, not on a `{}`", op.name(), env.display(ty, &[])),
+                            format!(
+                                "`{}` works on {wanted}, not on a `{}`",
+                                op.name(),
+                                env.display(ty, &[])
+                            ),
                             span,
                         ));
                     }
@@ -639,7 +804,11 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                     // generic code is judged here, where the type is known
                     if let Some(wanted) = op.problem(ty) {
                         return Err((
-                            format!("`{}` works on {wanted}, not on a `{}`", op.name(), env.display(ty, &[])),
+                            format!(
+                                "`{}` works on {wanted}, not on a `{}`",
+                                op.name(),
+                                env.display(ty, &[])
+                            ),
                             span,
                         ));
                     }
@@ -649,7 +818,10 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                     fields.iter_mut().for_each(|f| s.operand(f));
                 }
                 Rvalue::Array(elems) => elems.iter_mut().for_each(|f| s.operand(f)),
-                Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::FrameAddress => {}
+                Rvalue::Ref(_)
+                | Rvalue::Discriminant(_)
+                | Rvalue::Len(_)
+                | Rvalue::FrameAddress => {}
             }
         }
         match &mut block.term {
@@ -672,8 +844,31 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                     };
                 }
             }
-            Term::Call { callee, args, .. } => {
+            Term::Call { callee, args, dest, target } => {
                 match callee {
+                    Callee::Order(op, ty) => {
+                        s.ty(ty);
+                        args.iter_mut().for_each(|a| s.operand(a));
+                        let Some(ordering) = env.core_type("Ordering") else {
+                            return Err((
+                                "the core library has no `Ordering`".into(),
+                                block.term_span,
+                            ));
+                        };
+                        let span = block.term_span;
+                        let unordered = crate::glue::may_be_unordered(ty, env);
+                        let mut local = |ty: Ty| {
+                            locals.push(LocalDecl { ty, name: None, span });
+                            locals.len() as LocalIdx - 1
+                        };
+                        let test = crate::build::order_test(
+                            *op, ty, unordered, ordering, dest, &mut local,
+                        );
+                        *callee = test.callee;
+                        *dest = Place::local(test.answer);
+                        tests.push((index, *target, test.stmts));
+                        continue;
+                    }
                     Callee::Fn(_, ts) => ts.iter_mut().for_each(|t| s.ty(t)),
                     Callee::TraitFn(id, ts) => {
                         ts.iter_mut().for_each(|t| s.ty(t));
@@ -686,7 +881,14 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                                 args.first().cloned(),
                             );
                             let (Some(slot), Some(fn_ty), Some(receiver)) = found else {
-                                return Err(("internal error: a method that a `dyn` value does not have".into(), block.term_span));
+                                let method =
+                                    env.fn_sig(*id).map_or("a method", |sig| sig.name.as_str());
+                                let shown = env.display(&Ty::Dyn(d.clone()), &[]);
+                                let message = format!(
+                                    "`{method}` has no `self`, so no value says which code to run: it cannot be \
+                                     called for `{shown}`"
+                                );
+                                return Err((message, block.term_span));
                             };
                             let span = block.term_span;
                             let stmts = &mut block.stmts;
@@ -701,22 +903,55 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, (String,
                             let Some((function, data)) =
                                 crate::dynamic::callee(&receiver, slot, fn_ty, &mut emit)
                             else {
-                                return Err(("internal error: a `dyn` value that is not held anywhere".into(), span));
+                                return Err((
+                                    "internal error: a `dyn` value that is not held anywhere"
+                                        .into(),
+                                    span,
+                                ));
                             };
                             args[0] = data;
                             *callee = Callee::Ptr(function);
                             continue;
                         }
-                        *callee = trait_method(*id, ts, env).map_err(|message| (message, block.term_span))?;
+                        *callee = trait_method(*id, ts, env)
+                            .map_err(|message| (message, block.term_span))?;
                         continue;
                     }
                     Callee::Ptr(op) | Callee::Value(op) => s.operand(op),
                     Callee::Glue(_, ty) => s.ty(ty),
-                    Callee::ConstAssert => {}
+                    Callee::ConstAssert(_) => {}
                 }
                 args.iter_mut().for_each(|a| s.operand(a));
             }
             _ => {}
+        }
+    }
+    // the statements go at the start of the block the call goes on to, or in a block of their
+    // own when something else goes there too
+    let mut entries = vec![0u32; if tests.is_empty() { 0 } else { out.blocks.len() }];
+    if !tests.is_empty() {
+        for block in &out.blocks {
+            block.term.successors().iter().for_each(|b| entries[*b as usize] += 1);
+        }
+    }
+    for (index, after, stmts) in tests {
+        let span = out.blocks[index].term_span;
+        let spans = vec![span; stmts.len()];
+        match after {
+            Some(after) if entries[after as usize] == 1 => {
+                let block = &mut out.blocks[after as usize];
+                block.stmts.splice(0..0, stmts);
+                block.spans.splice(0..0, spans);
+            }
+            _ => {
+                let next = out.blocks.len() as BlockIdx;
+                let Term::Call { target, .. } = &mut out.blocks[index].term else {
+                    unreachable!("an operator is a call")
+                };
+                *target = Some(next);
+                let term = after.map_or(Term::Unreachable, Term::Goto);
+                out.blocks.push(Block { stmts, spans, term, term_span: span });
+            }
         }
     }
     crate::passes::fold_const_branches(&mut out, None, None);
@@ -748,11 +983,25 @@ pub fn trait_method(decl: DefId, targs: &[Ty], env: &Env) -> Result<Callee, Stri
                 LangTrait::Hash => Glue::Hash,
                 LangTrait::Fmt => Glue::Fmt,
                 LangTrait::Clone => Glue::Clone,
-                LangTrait::Drop | LangTrait::AsStr | LangTrait::AsSlice | LangTrait::AsMutSlice => return missing(),
+                LangTrait::Drop | LangTrait::AsStr | LangTrait::AsSlice | LangTrait::AsMutSlice => {
+                    return missing();
+                }
             };
             Ok(Callee::Glue(glue, targs[0].clone()))
         }
         Method::Later | Method::Dynamic | Method::Missing => missing(),
+    }
+}
+
+/// A type of a signature for type arguments, as code has it: the type behind an `impl Trait`,
+/// and an associated type as the arguments say what it is.
+fn sig_ty(env: &Env, sig: &FnSig, ty: &Ty, targs: &[Ty]) -> Ty {
+    let ty = ty.subst(targs);
+    let ty = env.reveal(&ty);
+    if sig.has_proj || !sig.opaques.is_empty() {
+        ebe_sema::traits::normalize(env, &[], None, &ty)
+    } else {
+        ty.into_owned()
     }
 }
 
@@ -762,15 +1011,12 @@ fn value_signature(inst: &Instance, env: &Env) -> Option<(Vec<Ty>, Ty)> {
     match inst {
         Instance::Fn(id, targs) => {
             let sig = env.fn_sig(*id)?;
-            let at = |ty: &Ty| {
-                let ty = ty.subst(targs);
-                if sig.has_proj { ebe_sema::traits::normalize(env, &[], None, &ty) } else { ty }
-            };
+            let at = |ty: &Ty| sig_ty(env, sig, ty, targs);
             Some((sig.params.iter().map(|p| at(&p.1)).collect(), at(&sig.ret)))
         }
         Instance::Ctor(adt, targs, variant) => {
             let adt_def = env.adt(*adt)?;
-            let params = adt_def.fields(Some(*variant)).iter().map(|f| f.ty.subst(targs)).collect();
+            let params = adt_def.fields(*variant).iter().map(|f| f.ty.subst(targs)).collect();
             Some((params, Ty::Adt(*adt, targs.clone())))
         }
         _ => None,
@@ -780,7 +1026,8 @@ fn value_signature(inst: &Instance, env: &Env) -> Option<(Vec<Ty>, Ty)> {
 /// What the address of a function or variant constructor is: the function itself, or its
 /// C entry when the function's type is C-shaped. A C function is called the C way already.
 pub fn fn_value(inst: Instance, env: &Env) -> Instance {
-    let is_extern = matches!(&inst, Instance::Fn(id, _) if env.fn_sig(*id).is_some_and(|s| s.is_extern));
+    let is_extern =
+        matches!(&inst, Instance::Fn(id, _) if env.fn_sig(*id).is_some_and(|s| s.is_extern));
     match value_signature(&inst, env) {
         Some((params, ret)) if !is_extern && ebe_sema::scope::c_shaped(env, &params, &ret) => {
             Instance::CEntry(Box::new(inst))
@@ -813,10 +1060,17 @@ fn const_refs(c: &Const, env: &Env, span: Span, out: &mut impl FnMut(Instance, S
     match c {
         Const::Fn(id, targs) => out(fn_value(Instance::Fn(*id, targs.clone()), env), span),
         Const::Closure { def, targs, params, ret } => out(
-            Instance::Closure { def: *def, targs: targs.clone(), params: params.clone(), ret: ret.clone() },
+            Instance::Closure {
+                def: *def,
+                targs: targs.clone(),
+                params: params.clone(),
+                ret: ret.clone(),
+            },
             span,
         ),
-        Const::VariantCtor(adt, targs, v) => out(fn_value(Instance::Ctor(*adt, targs.clone(), *v), env), span),
+        Const::VariantCtor(adt, targs, v) => {
+            out(fn_value(Instance::Ctor(*adt, targs.clone(), *v), env), span)
+        }
         Const::TypeInfo(ty) => out(Instance::TypeInfo(ty.clone()), span),
         Const::SchemaInfo(ty) => out(Instance::SchemaInfo(ty.clone()), span),
         Const::ApiInfo(id) => out(Instance::ApiInfo(*id), span),
@@ -849,6 +1103,13 @@ fn each_reference(body: &Body, env: &Env, out: &mut impl FnMut(Instance, Span)) 
                 | Rvalue::DataPtr(op)
                 | Rvalue::Repeat(op, _)
                 | Rvalue::Cast(op, _, _) => operand_refs(op, env, span, out),
+                Rvalue::Unsize(op, from, to) => {
+                    operand_refs(op, env, span, out);
+                    // the table of a `dyn` value is found in the table that it has
+                    if !matches!(from, Ty::Dyn(_)) {
+                        out(Instance::Vtable(from.clone(), to.clone()), span);
+                    }
+                }
                 Rvalue::BinOp(_, a, b) => {
                     operand_refs(a, env, span, out);
                     operand_refs(b, env, span, out);
@@ -868,9 +1129,14 @@ fn each_reference(body: &Body, env: &Env, out: &mut impl FnMut(Instance, Span)) 
                 Rvalue::Int { args, .. } | Rvalue::Simd { args, .. } => {
                     args.iter().for_each(|a| operand_refs(a, env, span, out))
                 }
-                Rvalue::Aggregate { fields, .. } => fields.iter().for_each(|f| operand_refs(f, env, span, out)),
+                Rvalue::Aggregate { fields, .. } => {
+                    fields.iter().for_each(|f| operand_refs(f, env, span, out))
+                }
                 Rvalue::Array(elems) => elems.iter().for_each(|f| operand_refs(f, env, span, out)),
-                Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::FrameAddress => {}
+                Rvalue::Ref(_)
+                | Rvalue::Discriminant(_)
+                | Rvalue::Len(_)
+                | Rvalue::FrameAddress => {}
             }
         }
         let span = block.term_span;
@@ -880,10 +1146,10 @@ fn each_reference(body: &Body, env: &Env, out: &mut impl FnMut(Instance, Span)) 
                 match callee {
                     Callee::Fn(id, targs) => out(Instance::Fn(*id, targs.clone()), span),
                     // only in generic code, which is instantiated before it is looked at
-                    Callee::TraitFn(..) => {}
+                    Callee::TraitFn(..) | Callee::Order(..) => {}
                     Callee::Ptr(op) | Callee::Value(op) => operand_refs(op, env, span, out),
                     Callee::Glue(kind, ty) => out(Instance::Glue(*kind, ty.clone()), span),
-                    Callee::ConstAssert => {}
+                    Callee::ConstAssert(_) => {}
                 }
                 args.iter().for_each(|a| operand_refs(a, env, span, out));
             }
@@ -924,7 +1190,13 @@ pub struct Made {
 impl Made {
     pub fn new(body: Body, env: &Env) -> Self {
         let refs = references(&body, env);
-        Made { body, refs, fingerprint: OnceLock::new(), code_hash: OnceLock::new(), optimize: OnceLock::new() }
+        Made {
+            body,
+            refs,
+            fingerprint: OnceLock::new(),
+            code_hash: OnceLock::new(),
+            optimize: OnceLock::new(),
+        }
     }
 
     pub fn optimize(&self, env: &Env) -> Option<ebe_sema::item_tree::Optimize> {
@@ -982,27 +1254,68 @@ pub struct MonoCache {
     last: Option<LastCollected>,
 }
 
-/// Generated functions by instance: generic body fingerprint, recorded env dependencies,
+/// What a generated function or static was made from, besides the instance itself.
+struct Rests {
+    /// What it read of the declarations.
+    declared: Dependencies,
+    /// The bodies that were run while compiling to make it, with their fingerprints.
+    ran: Reads,
+}
+
+/// Bodies by their definitions, with their fingerprints.
+type Reads = Vec<(DefId, [u8; 32])>;
+
+/// Run `work`, and say which bodies it asked `body_of` for, which is how what runs code
+/// while compiling gets at it.
+fn running<'b, T>(
+    body_of: &(dyn Fn(DefId) -> Option<&'b Body> + Sync),
+    fingerprint_of: &(dyn Fn(DefId) -> Option<([u8; 32], [u8; 32])> + Sync),
+    work: impl FnOnce(&dyn Fn(DefId) -> Option<&'b Body>) -> T,
+) -> (T, Reads) {
+    let ran: RefCell<BTreeMap<DefId, [u8; 32]>> = RefCell::default();
+    let tracked = |def: DefId| {
+        if let Some((fp, _)) = fingerprint_of(def) {
+            ran.borrow_mut().insert(def, fp);
+        }
+        body_of(def)
+    };
+    let done = work(&tracked);
+    (done, ran.into_inner().into_iter().collect())
+}
+
+/// Generated functions by instance: generic body fingerprint, what they rest on,
 /// symbol, and code.
-type MadeByInstance = HashMap<Instance, (Option<[u8; 32]>, Dependencies, String, Arc<Made>)>;
-type StaticByInstance = HashMap<Instance, (Dependencies, Arc<MadeStatic>)>;
+type MadeByInstance = HashMap<Instance, (Option<[u8; 32]>, Rests, String, Arc<Made>)>;
+type StaticByInstance = HashMap<Instance, (Rests, Arc<MadeStatic>)>;
 
 /// Type arguments nested deeper than this are taken for a generic function that calls itself
 /// with ever larger types (`f::<Vec<T>>` inside `f<T>`), which has no finite set of instances.
-const MAX_TYPE_DEPTH: usize = 64;
+pub(crate) const MAX_TYPE_DEPTH: usize = 64;
 
 /// Instances that can be named but not generated.
 fn check_instance(inst: &Instance, env: &Env) -> Result<(), String> {
     let tys: &[Ty] = match inst {
-        Instance::Fn(_, targs) | Instance::Closure { targs, .. } | Instance::Ctor(_, targs, _) => targs,
-        Instance::Glue(_, ty) | Instance::TypeInfo(ty) | Instance::SchemaInfo(ty) | Instance::Vtable(ty, _) => std::slice::from_ref(ty),
+        Instance::Fn(_, targs) | Instance::Closure { targs, .. } | Instance::Ctor(_, targs, _) => {
+            targs
+        }
+        Instance::Glue(_, ty)
+        | Instance::TypeInfo(ty)
+        | Instance::SchemaInfo(ty)
+        | Instance::Vtable(ty, _) => std::slice::from_ref(ty),
         Instance::CEntry(inner) => return check_instance(inner, env),
-        Instance::Main | Instance::Static(_) | Instance::ConstData(_) | Instance::StaticData(_) | Instance::AppInfo(_) | Instance::ApiInfo(_) => return Ok(()),
+        Instance::Main
+        | Instance::Static(_)
+        | Instance::ConstData(_)
+        | Instance::StaticData(_)
+        | Instance::AppInfo(_)
+        | Instance::ApiInfo(_) => return Ok(()),
         Instance::ConstBlock(_, targs) => targs,
     };
     if tys.iter().any(|t| t.depth() > MAX_TYPE_DEPTH) {
         let what = match inst {
-            Instance::Fn(id, _) => env.fn_sig(*id).map_or(String::new(), |s| format!("`{}`", s.name)),
+            Instance::Fn(id, _) => {
+                env.fn_sig(*id).map_or(String::new(), |s| format!("`{}`", s.name))
+            }
             Instance::Closure { .. } => "a closure".to_string(),
             Instance::Glue(_, ty) => format!("`{}`", env.display(ty, &[])),
             Instance::Ctor(..) => String::new(),
@@ -1012,10 +1325,14 @@ fn check_instance(inst: &Instance, env: &Env) -> Result<(), String> {
             _ => String::new(),
         };
         let why = match inst {
-            Instance::TypeInfo(_) | Instance::SchemaInfo(_) => "a type that holds itself with a larger type argument each time",
+            Instance::TypeInfo(_) | Instance::SchemaInfo(_) => {
+                "a type that holds itself with a larger type argument each time"
+            }
             _ => "a generic function that calls itself with a larger type argument each time",
         };
-        return Err(format!("reached the instantiation limit while instantiating {what}: {why} has no end"));
+        return Err(format!(
+            "reached the instantiation limit while instantiating {what}: {why} has no end"
+        ));
     }
     if let Instance::Glue(Glue::Clone, ty) = inst
         && let Some(blocker) = env.clone_blocker(ty)
@@ -1028,7 +1345,10 @@ fn check_instance(inst: &Instance, env: &Env) -> Result<(), String> {
     }
     // nothing is derived from the parts of a value whose type only shows when the program
     // runs, except how it prints
-    if let Instance::Glue(kind @ (Glue::Eq | Glue::Cmp | Glue::Hash | Glue::Clone), ty) = inst
+    if let Instance::Glue(
+        kind @ (Glue::Eq | Glue::Cmp | Glue::PartialCmp | Glue::Hash | Glue::Clone),
+        ty,
+    ) = inst
         && let Some(held) = env.dyn_inside(ty, *kind == Glue::Clone)
     {
         let what = match kind {
@@ -1051,23 +1371,30 @@ fn check_instance(inst: &Instance, env: &Env) -> Result<(), String> {
     {
         let (method, name, what) = match kind {
             Glue::Eq => (adt.hooks.eq, "Eq", "compare values"),
-            Glue::Cmp => (adt.hooks.cmp, "Ord", "order values"),
+            Glue::Cmp | Glue::PartialCmp => (adt.hooks.cmp, "Ord", "order values"),
             Glue::Hash => (adt.hooks.hash, "Hash", "hash a value"),
             Glue::Fmt | Glue::Debug => (adt.hooks.fmt, "Fmt", "print a value"),
             Glue::Clone => (adt.hooks.clone, "Clone", "clone a value"),
             Glue::Drop => (None, "Drop", ""),
         };
-        let imp = method.and_then(|m| env.fn_sig(m)).and_then(|sig| sig.trait_impl).and_then(|i| env.impl_def(i));
+        let imp = method
+            .and_then(|m| env.fn_sig(m))
+            .and_then(|sig| sig.trait_impl)
+            .and_then(|i| env.impl_def(i));
         for bound in imp.map_or(&[][..], |imp| &imp.bounds) {
             if env.lang_trait(bound.trait_ref.trait_id).is_some() {
                 continue;
             }
             let bound = bound.subst(targs);
             let asked = ebe_sema::traits::normalize(env, &[], None, &bound.ty);
-            if let Some(failed) = ebe_sema::traits::unmet(env, &[], None, &asked, &bound.trait_ref) {
+            if let Some(failed) = ebe_sema::traits::unmet(env, &[], None, &asked, &bound.trait_ref)
+            {
                 let needs = env.display_trait(&bound.trait_ref, &[]);
                 if ebe_sema::traits::gave_up() {
-                    return Err(ebe_sema::traits::gave_up_message(&env.display(&asked, &[]), &needs));
+                    return Err(ebe_sema::traits::gave_up_message(
+                        &env.display(&asked, &[]),
+                        &needs,
+                    ));
                 }
                 let mut message = format!(
                     "cannot {what} of type `{}`: the impl of `{name}` for it needs `{}` to implement `{needs}`",
@@ -1124,7 +1451,11 @@ pub struct Collected {
 /// Two instances must never share a symbol: for the description of a type the address is the
 /// type's identity, and for a function the wrong body would be linked. Symbols of generated
 /// instances carry a hash of their types, so this guards against two types hashing alike.
-fn claim(owners: &mut HashMap<String, Instance>, symbol: &str, inst: &Instance) -> Result<(), String> {
+fn claim(
+    owners: &mut HashMap<String, Instance>,
+    symbol: &str,
+    inst: &Instance,
+) -> Result<(), String> {
     // a closure is named like the function its body is compiled as, on purpose
     if matches!(inst, Instance::Closure { .. }) {
         return Ok(());
@@ -1149,6 +1480,39 @@ pub struct MonoError {
     /// first one known) to the one that needs the instance itself. Empty when nothing in a
     /// source file asks for it.
     pub trace: Vec<Use>,
+    /// The operation that failed, in the file of the first use, when that is not the use.
+    pub note: Option<Span>,
+}
+
+/// A result that does not fit in an initializer, said at the constant with the operation noted,
+/// as for any constant. Other failures are told by the uses that lead to them.
+fn at_constant<'b>(
+    message: &str,
+    inst: &Instance,
+    fault: &ConstFailure,
+    env: &Env,
+    body_of: &dyn Fn(DefId) -> Option<&'b Body>,
+) -> Option<MonoError> {
+    let (Instance::ConstData(id) | Instance::ConstBlock(id, _) | Instance::StaticData(id)) = inst
+    else {
+        return None;
+    };
+    if !message.starts_with(crate::const_eval::OUT_OF_RANGE) {
+        return None;
+    }
+    let body = body_of(*id).filter(|body| !body.lines.file.is_empty())?;
+    let operation = fault.at.filter(|(file, _)| *file == id.file).map(|(_, span)| span);
+    // a `const` block has no name to point at
+    let name =
+        env.scope_of(id.file).and_then(|scope| scope.def_info.get(id)).map(|info| info.name_span);
+    let span = name.or(operation).unwrap_or(body.span);
+    let mut message = message.to_string();
+    if operation.is_none() && !fault.within.is_empty() {
+        message.push_str(&format!("\n  the operation that fails is in `{}`", fault.within));
+    }
+    let (file, line) = (body.lines.file.clone(), body.lines.line_of(span.0));
+    let constant = Use { file, line, span, within: String::new(), uses: String::new() };
+    Some(MonoError { message, trace: vec![constant], note: operation.filter(|at| *at != span) })
 }
 
 /// One use on the way to an instance that cannot be made.
@@ -1179,7 +1543,8 @@ enum Origin {
 /// An instance as a message names it: "`dup<Handle>`", "`Vec<Handle>::clone`", "to clone a
 /// `Handle`".
 fn describe(inst: &Instance, env: &Env) -> String {
-    let list = |targs: &[Ty]| targs.iter().map(|t| env.display(t, &[])).collect::<Vec<_>>().join(", ");
+    let list =
+        |targs: &[Ty]| targs.iter().map(|t| env.display(t, &[])).collect::<Vec<_>>().join(", ");
     let shown = |ty: &Ty| env.display(ty, &[]);
     match inst {
         Instance::Fn(id, targs) => match env.fn_sig(*id) {
@@ -1190,14 +1555,16 @@ fn describe(inst: &Instance, env: &Env) -> String {
             },
             None => "a function".to_string(),
         },
-        Instance::Closure { def, .. } => match ebe_sema::hir::closure_owner(*def).and_then(|owner| env.fn_sig(owner)) {
-            Some(sig) => format!("a closure in `{}`", sig.name),
-            None => "a closure".to_string(),
-        },
+        Instance::Closure { def, .. } => {
+            match ebe_sema::hir::closure_owner(*def).and_then(|owner| env.fn_sig(owner)) {
+                Some(sig) => format!("a closure in `{}`", sig.name),
+                None => "a closure".to_string(),
+            }
+        }
         Instance::Glue(kind, ty) => {
             let what = match kind {
                 Glue::Eq => "to compare two",
-                Glue::Cmp => "to order two",
+                Glue::Cmp | Glue::PartialCmp => "to order two",
                 Glue::Hash => "to hash a",
                 Glue::Fmt | Glue::Debug => "to print a",
                 Glue::Clone => "to clone a",
@@ -1208,8 +1575,10 @@ fn describe(inst: &Instance, env: &Env) -> String {
         Instance::Ctor(adt, targs, variant) => {
             let ty = shown(&Ty::Adt(*adt, targs.clone()));
             match env.adt(*adt).map(|a| &a.kind) {
-                Some(AdtKind::Enum(variants)) if (*variant as usize) < variants.len() => {
-                    format!("`{ty}::{}`", variants[*variant as usize].name)
+                Some(AdtKind::Enum(variants))
+                    if variant.is_some_and(|v| (v as usize) < variants.len()) =>
+                {
+                    format!("`{ty}::{}`", variants[variant.unwrap_or_default() as usize].name)
                 }
                 _ => format!("`{ty}`"),
             }
@@ -1217,12 +1586,30 @@ fn describe(inst: &Instance, env: &Env) -> String {
         Instance::Main => "`main`".to_string(),
         Instance::TypeInfo(ty) => format!("the description of `{}`", shown(ty)),
         Instance::SchemaInfo(ty) => format!("the OpenAPI schema of `{}`", shown(ty)),
-        Instance::ApiInfo(id) => env.api(*id).map_or("an API contract".to_string(), |a| format!("`api {}`", a.name)),
-        Instance::Vtable(ty, dynamic) => format!("the method table of `{}` as `{}`", shown(ty), shown(dynamic)),
-        Instance::Static(id) => env.static_sig(*id).map_or("a static".to_string(), |s| format!("`{}`", s.name)),
-        Instance::ConstData(id) => env.const_sig(*id).map_or("a constant".to_string(), |c| format!("`{}`", c.name)),
-        Instance::ConstBlock(..) => "a `const` block".to_string(),
-        Instance::StaticData(id) => env.static_sig(*id).map_or("a static".to_string(), |s| format!("`{}`", s.name)),
+        Instance::ApiInfo(id) => {
+            env.api(*id).map_or("an API contract".to_string(), |a| format!("`api {}`", a.name))
+        }
+        Instance::Vtable(ty, dynamic) => {
+            format!("the method table of `{}` as `{}`", shown(ty), shown(dynamic))
+        }
+        Instance::Static(id) => {
+            env.static_sig(*id).map_or("a static".to_string(), |s| format!("`{}`", s.name))
+        }
+        Instance::ConstData(id) => {
+            env.const_sig(*id).map_or("a constant".to_string(), |c| format!("`{}`", c.name))
+        }
+        Instance::ConstBlock(id, targs) => match env.const_sig(*id) {
+            Some(sig) => match (sig.of_trait.and_then(|t| env.trait_def(t)), targs.first()) {
+                (Some(tr), Some(ty)) => {
+                    format!("`{}::{}` of `{}`", tr.name, sig.name, env.display(ty, &[]))
+                }
+                _ => format!("the constant `{}`", sig.name),
+            },
+            None => "a `const` block".to_string(),
+        },
+        Instance::StaticData(id) => {
+            env.static_sig(*id).map_or("a static".to_string(), |s| format!("`{}`", s.name))
+        }
         Instance::AppInfo(_) => "the program's metadata".to_string(),
         Instance::CEntry(inner) => describe(inner, env),
     }
@@ -1345,6 +1732,8 @@ pub fn collect<'b>(
     // what could not be made: the message, the place of the problem in the generic body the
     // instance is made from when it is in one, and the instance
     let mut failed: Vec<(String, Option<Span>, Option<Instance>)> = Vec::new();
+    // where the initializers of constants failed, by their instance
+    let faults: Mutex<HashMap<Instance, ConstFailure>> = Mutex::default();
 
     // Extract references for a batch of bodies, reusing cached reference sets and running
     // uncached scans across all cores when the batch is large enough to amortise thread sync.
@@ -1404,34 +1793,42 @@ pub fn collect<'b>(
 
     for body in whole {
         live.insert(body.def);
-        if body.const_asserts
-            && let Err((msg, span)) = check_const_asserts(body, env, &body_of)
-        {
-            failed.push((msg, span, None));
+        if body.const_asserts {
+            let (result, ran) =
+                running(body_of, fingerprint_of, |body_of| check_const_asserts(body, env, body_of));
+            generic_fps.extend(ran.into_iter().filter(|(def, _)| seen_generic.insert(*def)));
+            if let Err((msg, span)) = result {
+                failed.push((msg, span, None));
+            }
         }
     }
     collect_refs_batch(whole, &mut new_refs, &mut origins, &mut work);
 
     // a generated function from the last collection, if it was made from the same body and
     // its recorded environment reads still match
-    let mut reuse = |inst: &Instance, from: Option<[u8; 32]>| -> Option<(Dependencies, String, Arc<Made>)> {
+    let ran_the_same = |ran: &Reads| {
+        ran.iter().all(|(def, fp)| fingerprint_of(*def).is_some_and(|(body_fp, _)| body_fp == *fp))
+    };
+    let mut reuse = |inst: &Instance,
+                     from: Option<[u8; 32]>|
+     -> Option<(Rests, String, Arc<Made>)> {
         if old_made.is_empty() {
             return None;
         }
-        let (fp, deps, symbol, made) = old_made.remove(inst)?;
-        if fp == from && (same_global || deps.matches(env)) {
-            Some((deps, symbol, made))
+        let (fp, rests, symbol, made) = old_made.remove(inst)?;
+        if fp == from && (same_global || rests.declared.matches(env)) && ran_the_same(&rests.ran) {
+            Some((rests, symbol, made))
         } else {
             None
         }
     };
-    let mut reuse_static = |inst: &Instance| -> Option<(Dependencies, Arc<MadeStatic>)> {
+    let mut reuse_static = |inst: &Instance| -> Option<(Rests, Arc<MadeStatic>)> {
         if old_statics.is_empty() {
             return None;
         }
-        let (deps, made) = old_statics.remove(inst)?;
-        if same_global || deps.matches(env) {
-            Some((deps, made))
+        let (rests, made) = old_statics.remove(inst)?;
+        if (same_global || rests.declared.matches(env)) && ran_the_same(&rests.ran) {
+            Some((rests, made))
         } else {
             None
         }
@@ -1445,7 +1842,7 @@ pub fn collect<'b>(
         let mut reach_bodies: Vec<&Body> = Vec::new();
         let mut build_jobs: Vec<BuildJob<'b>> = Vec::new();
         let mut reused_fns: Vec<ReusedFn> = Vec::new();
-        let mut reused_statics: Vec<(Instance, Option<Dependencies>, Arc<MadeStatic>)> = Vec::new();
+        let mut reused_statics: Vec<(Instance, Option<Rests>, Arc<MadeStatic>)> = Vec::new();
 
         for (inst, origin) in wave {
             if seen.contains_key(&inst) {
@@ -1455,7 +1852,11 @@ pub fn collect<'b>(
             match &inst {
                 Instance::Fn(id, targs) => {
                     let Some(sig) = env.fn_sig(*id) else {
-                        failed.push(("internal error: reference to an unknown function".into(), None, Some(inst)));
+                        failed.push((
+                            "internal error: reference to an unknown function".into(),
+                            None,
+                            Some(inst),
+                        ));
                         continue;
                     };
                     if sig.is_extern || targs.is_empty() {
@@ -1467,12 +1868,18 @@ pub fn collect<'b>(
                         continue;
                     }
                     let Some(generic) = body_of(*id) else {
-                        let message = format!("function `{}` cannot be instantiated because it has errors", sig.name);
+                        let message = format!(
+                            "function `{}` cannot be instantiated because it has errors",
+                            sig.name
+                        );
                         failed.push((message, None, Some(inst)));
                         continue;
                     };
                     if targs.iter().any(|t| t.has_param() || t.has_error()) {
-                        let message = format!("could not determine the type arguments for a call to `{}`", sig.name);
+                        let message = format!(
+                            "could not determine the type arguments for a call to `{}`",
+                            sig.name
+                        );
                         failed.push((message, None, Some(inst)));
                         continue;
                     }
@@ -1483,7 +1890,9 @@ pub fn collect<'b>(
                         generic_fps.push((*id, fp));
                     }
                     match reuse(&inst, from).filter(|_| from.is_some()) {
-                        Some((deps, symbol, made)) => reused_fns.push((inst, from, deps, symbol, made)),
+                        Some((deps, symbol, made)) => {
+                            reused_fns.push((inst, from, deps, symbol, made))
+                        }
                         None => build_jobs.push(BuildJob::Fn { inst, generic, from }),
                     }
                 }
@@ -1497,11 +1906,19 @@ pub fn collect<'b>(
                         continue;
                     }
                     let Some(generic) = body_of(*def) else {
-                        failed.push(("a closure cannot be instantiated because it has errors".into(), None, Some(inst)));
+                        failed.push((
+                            "a closure cannot be instantiated because it has errors".into(),
+                            None,
+                            Some(inst),
+                        ));
                         continue;
                     };
                     if targs.iter().any(|t| t.has_param() || t.has_error()) {
-                        failed.push(("could not determine the type arguments for a closure".into(), None, Some(inst)));
+                        failed.push((
+                            "could not determine the type arguments for a closure".into(),
+                            None,
+                            Some(inst),
+                        ));
                         continue;
                     }
                     let from = fingerprint_of(*def).map(|(fp, _)| fp);
@@ -1511,14 +1928,20 @@ pub fn collect<'b>(
                         generic_fps.push((*def, fp));
                     }
                     match reuse(&inst, from).filter(|_| from.is_some()) {
-                        Some((deps, symbol, made)) => reused_fns.push((inst, from, deps, symbol, made)),
+                        Some((deps, symbol, made)) => {
+                            reused_fns.push((inst, from, deps, symbol, made))
+                        }
                         None => build_jobs.push(BuildJob::Closure { inst, generic, from }),
                     }
                 }
-                Instance::Glue(..) | Instance::Ctor(..) | Instance::CEntry(..) => match reuse(&inst, None) {
-                    Some((deps, symbol, made)) => reused_fns.push((inst, None, deps, symbol, made)),
-                    None => build_jobs.push(BuildJob::Synthesized(inst)),
-                },
+                Instance::Glue(..) | Instance::Ctor(..) | Instance::CEntry(..) => {
+                    match reuse(&inst, None) {
+                        Some((deps, symbol, made)) => {
+                            reused_fns.push((inst, None, deps, symbol, made))
+                        }
+                        None => build_jobs.push(BuildJob::Synthesized(inst)),
+                    }
+                }
                 Instance::Main => continue,
                 Instance::AppInfo(field) => {
                     use ebe_sema::hir::AppField;
@@ -1539,12 +1962,10 @@ pub fn collect<'b>(
                 | Instance::ConstData(..)
                 | Instance::ConstBlock(..)
                 | Instance::StaticData(..)
-                | Instance::Static(..) => {
-                    match reuse_static(&inst) {
-                        Some((deps, made)) => reused_statics.push((inst, Some(deps), made)),
-                        None => build_jobs.push(BuildJob::Static(inst)),
-                    }
-                }
+                | Instance::Static(..) => match reuse_static(&inst) {
+                    Some((deps, made)) => reused_statics.push((inst, Some(deps), made)),
+                    None => build_jobs.push(BuildJob::Static(inst)),
+                },
                 Instance::TypeInfo(..) => match reuse_static(&inst) {
                     Some((deps, made)) => reused_statics.push((inst, Some(deps), made)),
                     None => {
@@ -1584,10 +2005,15 @@ pub fn collect<'b>(
 
         if !reach_bodies.is_empty() {
             for body in &reach_bodies {
-                if body.const_asserts
-                    && let Err((msg, span)) = check_const_asserts(body, env, &body_of)
-                {
-                    failed.push((msg, span, None));
+                if body.const_asserts {
+                    let (result, ran) = running(body_of, fingerprint_of, |body_of| {
+                        check_const_asserts(body, env, body_of)
+                    });
+                    generic_fps
+                        .extend(ran.into_iter().filter(|(def, _)| seen_generic.insert(*def)));
+                    if let Err((msg, span)) = result {
+                        failed.push((msg, span, None));
+                    }
                 }
             }
             collect_refs_batch(&reach_bodies, &mut new_refs, &mut origins, &mut work);
@@ -1604,6 +2030,8 @@ pub fn collect<'b>(
         };
 
         for (inst, from, deps, symbol, made) in reused_fns {
+            generic_fps
+                .extend(deps.ran.iter().copied().filter(|(def, _)| seen_generic.insert(*def)));
             if let Err(message) = claim(&mut owners, &symbol, &inst) {
                 failed.push((message, None, None));
                 continue;
@@ -1621,6 +2049,8 @@ pub fn collect<'b>(
             asked_by(&inst, &made.refs, &mut work);
             statics.insert(made.data.symbol.clone(), made.clone());
             if let Some(deps) = deps {
+                generic_fps
+                    .extend(deps.ran.iter().copied().filter(|(def, _)| seen_generic.insert(*def)));
                 new_statics.insert(inst, (deps, made));
             }
         }
@@ -1628,31 +2058,62 @@ pub fn collect<'b>(
         if !build_jobs.is_empty() {
             let rlang = reflect_lang.as_ref();
             let slang = schema_lang.as_ref();
+            // runs an initializer, keeping where it failed
+            let run =
+                |inst: &Instance, work: &dyn Fn(&ConstStack) -> Result<ConstValue, String>| {
+                    let stack = ConstStack::default();
+                    let value = work(&stack);
+                    if value.is_err()
+                        && let Some(fault) = stack.fault.take()
+                    {
+                        faults
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .insert(inst.clone(), fault);
+                    }
+                    value
+                };
             let run_job = |job: &BuildJob<'b>| -> Result<BuiltItem, (String, Option<Span>)> {
                 let plain = |message: String| (message, None);
                 match job {
                     BuildJob::Fn { inst, generic, from } => {
                         let Instance::Fn(_, targs) = inst else { unreachable!() };
                         let (built, deps) = Dependencies::record(env, || {
-                            check_instance(inst, env).map_err(plain)?;
-                            let body = subst_body(generic, targs, env).map_err(|(message, span)| (message, Some(span)))?;
-                            check_const_asserts(&body, env, &body_of)?;
-                            let symbol = inst.symbol(env);
-                            Ok::<_, (String, Option<Span>)>((symbol, Arc::new(Made::new(body, env))))
+                            running(body_of, fingerprint_of, |body_of| {
+                                check_instance(inst, env).map_err(plain)?;
+                                let body = subst_body(generic, targs, env)
+                                    .map_err(|(message, span)| (message, Some(span)))?;
+                                check_const_asserts(&body, env, body_of)?;
+                                let symbol = inst.symbol(env);
+                                Ok::<_, (String, Option<Span>)>((
+                                    symbol,
+                                    Arc::new(Made::new(body, env)),
+                                ))
+                            })
                         });
+                        let (built, ran) = built;
                         let (symbol, made) = built?;
+                        let deps = Rests { declared: deps, ran };
                         Ok(BuiltItem::Fn { inst: inst.clone(), from: *from, deps, symbol, made })
                     }
                     BuildJob::Closure { inst, generic, from } => {
                         let Instance::Closure { targs, .. } = inst else { unreachable!() };
                         let (built, deps) = Dependencies::record(env, || {
-                            check_instance(inst, env).map_err(plain)?;
-                            let body = subst_body(generic, targs, env).map_err(|(message, span)| (message, Some(span)))?;
-                            check_const_asserts(&body, env, &body_of)?;
-                            let symbol = inst.symbol(env);
-                            Ok::<_, (String, Option<Span>)>((symbol, Arc::new(Made::new(body, env))))
+                            running(body_of, fingerprint_of, |body_of| {
+                                check_instance(inst, env).map_err(plain)?;
+                                let body = subst_body(generic, targs, env)
+                                    .map_err(|(message, span)| (message, Some(span)))?;
+                                check_const_asserts(&body, env, body_of)?;
+                                let symbol = inst.symbol(env);
+                                Ok::<_, (String, Option<Span>)>((
+                                    symbol,
+                                    Arc::new(Made::new(body, env)),
+                                ))
+                            })
                         });
+                        let (built, ran) = built;
                         let (symbol, made) = built?;
+                        let deps = Rests { declared: deps, ran };
                         Ok(BuiltItem::Fn { inst: inst.clone(), from: *from, deps, symbol, made })
                     }
                     BuildJob::Synthesized(inst) => {
@@ -1660,7 +2121,9 @@ pub fn collect<'b>(
                             check_instance(inst, env)?;
                             let body = match inst {
                                 Instance::Glue(kind, ty) => glue::build(*kind, ty, env, lang),
-                                Instance::Ctor(adt, targs, variant) => glue::build_ctor(*adt, targs, *variant, env),
+                                Instance::Ctor(adt, targs, variant) => {
+                                    glue::build_ctor(*adt, targs, *variant, env)
+                                }
                                 Instance::CEntry(inner) => glue::build_c_entry(inner, env, lang)?,
                                 _ => unreachable!(),
                             };
@@ -1668,77 +2131,110 @@ pub fn collect<'b>(
                             Ok::<_, String>((symbol, Arc::new(Made::new(body, env))))
                         });
                         let (symbol, made) = built.map_err(plain)?;
+                        let deps = Rests { declared: deps, ran: Vec::new() };
                         Ok(BuiltItem::Fn { inst: inst.clone(), from: None, deps, symbol, made })
                     }
                     BuildJob::Static(inst) => {
-                        let (built, deps) = Dependencies::record(env, || match inst {
-                            Instance::Vtable(ty, dynamic) => {
-                                check_instance(inst, env)?;
-                                if ty.has_param() || ty.has_error() {
-                                    return Err("could not determine the type a `dyn` value is made from".into());
+                        let (built, deps) = Dependencies::record(env, || {
+                            running(body_of, fingerprint_of, |body_of| match inst {
+                                Instance::Vtable(ty, dynamic) => {
+                                    check_instance(inst, env)?;
+                                    if ty.has_param() || ty.has_error() {
+                                        return Err("could not determine the type a `dyn` value is made from".into());
+                                    }
+                                    let data = crate::dynamic::vtable(ty, dynamic, env)?;
+                                    let mut r = Vec::new();
+                                    reflect::references(&data.value, &mut r);
+                                    Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
                                 }
-                                let data = crate::dynamic::vtable(ty, dynamic, env)?;
-                                let mut r = Vec::new();
-                                reflect::references(&data.value, &mut r);
-                                Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
-                            }
-                            Instance::ConstData(id) => {
-                                let Some(sig) = env.const_sig(*id) else {
-                                    return Err("internal error: reference to an unknown constant".into());
-                                };
-                                let value = if sig.eval_in_mir {
+                                Instance::ConstData(id) => {
+                                    let Some(sig) = env.const_sig(*id) else {
+                                        return Err(
+                                            "internal error: reference to an unknown constant"
+                                                .into(),
+                                        );
+                                    };
+                                    let value = run(inst, &|stack| {
+                                        const_of(*id, &[], env, body_of, stack)
+                                    })?;
+                                    let data = Static {
+                                        symbol: inst.symbol(env),
+                                        ty: sig.ty.clone(),
+                                        value,
+                                    };
+                                    Ok(Arc::new(MadeStatic::new(data, Vec::new())))
+                                }
+                                Instance::ConstBlock(id, targs) => {
+                                    // a constant says what type it is; a `const` block is its body
+                                    let ty = match env.const_sig(*id) {
+                                        Some(sig) => ebe_sema::traits::normalize(
+                                            env,
+                                            &[],
+                                            None,
+                                            &sig.ty.subst(targs),
+                                        ),
+                                        None => {
+                                            let Some(src) = body_of(*id) else {
+                                                return Err("internal error: missing body for `const` block".into());
+                                            };
+                                            let ret = src
+                                                .locals
+                                                .first()
+                                                .map_or(Ty::Unit, |l| l.ty.clone());
+                                            ret.subst(targs)
+                                        }
+                                    };
+                                    let value = run(inst, &|stack| {
+                                        const_of(*id, targs, env, body_of, stack)
+                                    })?;
+                                    let data = Static { symbol: inst.symbol(env), ty, value };
+                                    Ok(Arc::new(MadeStatic::new(data, Vec::new())))
+                                }
+                                Instance::StaticData(id) => {
+                                    let Some(sig) = env.static_sig(*id) else {
+                                        return Err(
+                                            "internal error: reference to an unknown static".into(),
+                                        );
+                                    };
                                     let Some(src) = body_of(*id) else {
-                                        return Err(format!("internal error: missing body for constant `{}`", sig.name));
+                                        return Err(format!(
+                                            "internal error: missing body for static `{}`",
+                                            sig.name
+                                        ));
                                     };
-                                    eval_mir_const(src, env, &body_of)?
-                                } else {
-                                    let Some(agg) = &sig.aggregate else {
-                                        return Err(format!("internal error: the constant `{}` has no value", sig.name));
+                                    let value = run(inst, &|stack| {
+                                        eval_mir_within(src, env, body_of, stack)
+                                    })?;
+                                    let data = Static {
+                                        symbol: inst.symbol(env),
+                                        ty: sig.ty.clone(),
+                                        value,
                                     };
-                                    const_value(agg)
-                                };
-                                let data = Static { symbol: inst.symbol(env), ty: sig.ty.clone(), value };
-                                Ok(Arc::new(MadeStatic::new(data, Vec::new())))
-                            }
-                            Instance::ConstBlock(id, targs) => {
-                                let Some(src) = body_of(*id) else {
-                                    return Err("internal error: missing body for `const` block".into());
-                                };
-                                let inst_body = if targs.is_empty() {
-                                    src.clone()
-                                } else {
-                                    subst_body(src, targs, env).map_err(|(m, _)| m)?
-                                };
-                                let ty = inst_body.locals.first().map_or(Ty::Unit, |l| l.ty.clone());
-                                let value = eval_mir_const(&inst_body, env, &body_of)?;
-                                let data = Static { symbol: inst.symbol(env), ty, value };
-                                Ok(Arc::new(MadeStatic::new(data, Vec::new())))
-                            }
-                            Instance::StaticData(id) => {
-                                let Some(sig) = env.static_sig(*id) else {
-                                    return Err("internal error: reference to an unknown static".into());
-                                };
-                                let Some(src) = body_of(*id) else {
-                                    return Err(format!("internal error: missing body for static `{}`", sig.name));
-                                };
-                                let value = eval_mir_const(src, env, &body_of)?;
-                                let data = Static { symbol: inst.symbol(env), ty: sig.ty.clone(), value };
-                                Ok(Arc::new(MadeStatic::new(data, Vec::new())))
-                            }
-                            Instance::Static(id) => {
-                                let Some(sig) = env.static_sig(*id) else {
-                                    return Err("internal error: reference to an unknown static".into());
-                                };
-                                let data = Static {
-                                    symbol: inst.symbol(env),
-                                    ty: crate::mir::static_block_ty(env, &sig.ty),
-                                    value: ConstValue::Zeroed,
-                                };
-                                Ok(Arc::new(MadeStatic::new(data, Vec::new())))
-                            }
-                            _ => unreachable!(),
+                                    Ok(Arc::new(MadeStatic::new(data, Vec::new())))
+                                }
+                                Instance::Static(id) => {
+                                    let Some(sig) = env.static_sig(*id) else {
+                                        return Err(
+                                            "internal error: reference to an unknown static".into(),
+                                        );
+                                    };
+                                    let data = Static {
+                                        symbol: inst.symbol(env),
+                                        ty: crate::mir::static_block_ty(env, &sig.ty),
+                                        value: ConstValue::Zeroed,
+                                    };
+                                    Ok(Arc::new(MadeStatic::new(data, Vec::new())))
+                                }
+                                _ => unreachable!(),
+                            })
                         });
-                        Ok(BuiltItem::Static { inst: inst.clone(), deps, made: built.map_err(plain)? })
+                        let (built, ran) = built;
+                        let deps = Rests { declared: deps, ran };
+                        Ok(BuiltItem::Static {
+                            inst: inst.clone(),
+                            deps,
+                            made: built.map_err(plain)?,
+                        })
                     }
                     BuildJob::TypeInfo(inst) => {
                         let Instance::TypeInfo(ty) = inst else { unreachable!() };
@@ -1750,7 +2246,12 @@ pub fn collect<'b>(
                             reflect::references(&data.value, &mut r);
                             Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
                         });
-                        Ok(BuiltItem::Static { inst: inst.clone(), deps, made: built.map_err(plain)? })
+                        let deps = Rests { declared: deps, ran: Vec::new() };
+                        Ok(BuiltItem::Static {
+                            inst: inst.clone(),
+                            deps,
+                            made: built.map_err(plain)?,
+                        })
                     }
                     BuildJob::SchemaInfo(inst) => {
                         let Instance::SchemaInfo(ty) = inst else { unreachable!() };
@@ -1762,7 +2263,12 @@ pub fn collect<'b>(
                             reflect::references(&data.value, &mut r);
                             Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
                         });
-                        Ok(BuiltItem::Static { inst: inst.clone(), deps, made: built.map_err(plain)? })
+                        let deps = Rests { declared: deps, ran: Vec::new() };
+                        Ok(BuiltItem::Static {
+                            inst: inst.clone(),
+                            deps,
+                            made: built.map_err(plain)?,
+                        })
                     }
                     BuildJob::ApiInfo(inst) => {
                         let Instance::ApiInfo(id) = inst else { unreachable!() };
@@ -1773,7 +2279,12 @@ pub fn collect<'b>(
                             reflect::references(&data.value, &mut r);
                             Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
                         });
-                        Ok(BuiltItem::Static { inst: inst.clone(), deps, made: built.map_err(plain)? })
+                        let deps = Rests { declared: deps, ran: Vec::new() };
+                        Ok(BuiltItem::Static {
+                            inst: inst.clone(),
+                            deps,
+                            made: built.map_err(plain)?,
+                        })
                     }
                 }
             };
@@ -1784,8 +2295,13 @@ pub fn collect<'b>(
             };
             for (item, job) in built.into_iter().zip(&build_jobs) {
                 match item {
-                    Err((message, span)) => failed.push((message, span, Some(job.instance().clone()))),
+                    Err((message, span)) => {
+                        failed.push((message, span, Some(job.instance().clone())))
+                    }
                     Ok(BuiltItem::Fn { inst, from, deps, symbol, made }) => {
+                        generic_fps.extend(
+                            deps.ran.iter().copied().filter(|(def, _)| seen_generic.insert(*def)),
+                        );
                         if let Err(message) = claim(&mut owners, &symbol, &inst) {
                             failed.push((message, None, None));
                             continue;
@@ -1795,6 +2311,9 @@ pub fn collect<'b>(
                         items.insert(symbol.clone(), Item { instance: inst, symbol, made });
                     }
                     Ok(BuiltItem::Static { inst, deps, made }) => {
+                        generic_fps.extend(
+                            deps.ran.iter().copied().filter(|(def, _)| seen_generic.insert(*def)),
+                        );
                         if let Err(message) = claim(&mut owners, &made.data.symbol, &inst) {
                             failed.push((message, None, None));
                             continue;
@@ -1824,7 +2343,8 @@ pub fn collect<'b>(
                     uses.push(Use { file, line, span, within, uses: used });
                 }
             };
-            if let (Some(span), Instance::Fn(def, _) | Instance::Closure { def, .. }) = (inner, inst)
+            if let (Some(span), Instance::Fn(def, _) | Instance::Closure { def, .. }) =
+                (inner, inst)
                 && let Some(body) = body_of(*def)
             {
                 push(body, describe(inst, env), span, String::new());
@@ -1860,9 +2380,15 @@ pub fn collect<'b>(
             uses
         };
         let mut errors: Vec<MonoError> = Vec::with_capacity(failed.len());
+        let faults = faults.into_inner().unwrap_or_else(|poison| poison.into_inner());
         for (message, inner, inst) in &failed {
-            let trace = inst.as_ref().map_or_else(Vec::new, |inst| trace(inst, *inner));
-            let error = MonoError { message: message.clone(), trace };
+            let constant = inst
+                .as_ref()
+                .and_then(|inst| at_constant(message, inst, faults.get(inst)?, env, body_of));
+            let error = constant.unwrap_or_else(|| {
+                let trace = inst.as_ref().map_or_else(Vec::new, |inst| trace(inst, *inner));
+                MonoError { message: message.clone(), trace, note: None }
+            });
             if !errors.contains(&error) {
                 errors.push(error);
             }
@@ -1872,7 +2398,8 @@ pub fn collect<'b>(
         drop_elsewhere((old_refs, old_made, old_statics, old_last));
         return Err(errors);
     }
-    let collected = Collected { fns: Arc::new(items), statics: Arc::new(statics), live: Arc::new(live) };
+    let collected =
+        Collected { fns: Arc::new(items), statics: Arc::new(statics), live: Arc::new(live) };
     cache.last = Some(LastCollected {
         roots: roots.to_vec(),
         whole_defs: whole.iter().map(|b| b.def).collect(),
@@ -1890,7 +2417,7 @@ struct UncachedRef<'a> {
     fps: Option<([u8; 32], [u8; 32])>,
 }
 
-type ReusedFn = (Instance, Option<[u8; 32]>, Dependencies, String, Arc<Made>);
+type ReusedFn = (Instance, Option<[u8; 32]>, Rests, String, Arc<Made>);
 
 enum BuildJob<'b> {
     Fn { inst: Instance, generic: &'b Body, from: Option<[u8; 32]> },
@@ -1916,8 +2443,8 @@ impl BuildJob<'_> {
 }
 
 enum BuiltItem {
-    Fn { inst: Instance, from: Option<[u8; 32]>, deps: Dependencies, symbol: String, made: Arc<Made> },
-    Static { inst: Instance, deps: Dependencies, made: Arc<MadeStatic> },
+    Fn { inst: Instance, from: Option<[u8; 32]>, deps: Rests, symbol: String, made: Arc<Made> },
+    Static { inst: Instance, deps: Rests, made: Arc<MadeStatic> },
 }
 
 /// Apply `f` to every item across available cores, preserving order.

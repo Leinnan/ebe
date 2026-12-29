@@ -1,6 +1,7 @@
 //! The [Mixer]: buses, sounds and their voices, music and streams.
 
 use ebegine::files;
+use ebegine::kit::LoadTimer;
 use core::math3d::{Vec2, Vec3};
 use core::rand::Rng;
 use sdl3;
@@ -92,6 +93,73 @@ struct Tune {
     playing: bool,
 }
 
+/// Maximum frames rendered per chunk inside a pull-stream callback scratch buffer.
+const PULL_SCRATCH_FRAMES: usize = 4096;
+
+/// State owned on the heap for a pull-callback stream (fixed address for SDL's audio thread).
+struct PullStreamState {
+    callback: fn(*u8, *f32, usize),
+    userdata: *u8,
+    channels: usize,
+    scratch: Vec<f32>,
+}
+
+fn new_pull_state(callback: fn(*u8, *f32, usize), userdata: *u8, channels: usize) -> *PullStreamState {
+    let mut scratch: Vec<f32> = Vec::with_capacity(PULL_SCRATCH_FRAMES * channels);
+    for _ in 0..(PULL_SCRATCH_FRAMES * channels) {
+        scratch.push(0.0);
+    }
+    let state = PullStreamState { callback, userdata, channels, scratch };
+    unchecked {
+        let held = core::alloc::<PullStreamState>(1);
+        held.write(state);
+        held
+    }
+}
+
+fn free_pull_state(state: *PullStreamState) {
+    if unchecked { state.is_null() } {
+        return;
+    }
+    unchecked {
+        let _ = state.read();
+        core::dealloc(state);
+    }
+}
+
+fn no_pull_get_cb() -> fn(*u8, *sdl3::sys::SDL_AudioStream, i32, i32) {
+    unchecked { null::<u8>() as fn(*u8, *sdl3::sys::SDL_AudioStream, i32, i32) }
+}
+
+fn pull_stream_get(userdata: *u8, stream: *sdl3::sys::SDL_AudioStream, additional_amount: i32, _total_amount: i32) {
+    if additional_amount <= 0 {
+        return;
+    }
+    unchecked {
+        let state = userdata as *PullStreamState;
+        let channels = (*state).channels;
+        if channels == 0 {
+            return;
+        }
+        let frame_bytes = (channels * 4) as i32;
+        let mut need_frames = ((additional_amount + frame_bytes - 1) / frame_bytes) as usize;
+        let cap_frames = (*state).scratch.len() / channels;
+        if cap_frames == 0 {
+            return;
+        }
+        let cb = (*state).callback;
+        let user = (*state).userdata;
+        while need_frames > 0 {
+            let n = need_frames.min(cap_frames);
+            let samples = n * channels;
+            let ptr = (*state).scratch.as_mut_slice().ptr();
+            cb(user, ptr, n);
+            let _ = sdl3::sys::SDL_PutAudioStreamData(stream, ptr as *u8, (samples * 4) as i32);
+            need_frames -= n;
+        }
+    }
+}
+
 /// A stream of samples and the track that plays it.
 #[copy]
 struct StreamSlot {
@@ -104,6 +172,7 @@ struct StreamSlot {
     pan: f32,
     position: Option<Vec3>,
     channels: u32,
+    pull: *PullStreamState,
 }
 
 /// The current and target cutoff of a low-pass filter and the time left to reach the target.
@@ -319,7 +388,20 @@ impl Mixer {
     /// sound plays on [Bus::Effects], on up to [DEFAULT_VOICES] voices at once. The mixer does not
     /// keep `bytes`.
     pub fn load_sound(&mut self, bytes: [u8]) -> Result<SoundId, String> {
+        let timer = LoadTimer::start();
         let audio = self.raw.load_bytes(bytes)?;
+        timer.done("sound", "decoded");
+        Ok(self.add_sound(audio))
+    }
+
+    /// Loads a sound as [Mixer::load_sound] does, but keeps the file and decodes it as it plays.
+    /// The call returns sooner and the sound takes less memory, at the cost of decoding on every
+    /// playback. It suits long sounds, such as ambience and speech, and sounds that are loaded
+    /// while the game runs.
+    pub fn load_sound_streamed(&mut self, bytes: [u8]) -> Result<SoundId, String> {
+        let timer = LoadTimer::start();
+        let audio = self.raw.load_bytes_streamed(bytes)?;
+        timer.done("sound", "streamed");
         Ok(self.add_sound(audio))
     }
 
@@ -882,7 +964,65 @@ impl Mixer {
             return Err(e);
         }
         self.route(track, bus.index() + 1);
-        self.streams.push(StreamSlot { raw, track, open: true, output: bus.index() + 1, volume: 1.0, pitch: 1.0, pan: 0.0, position: None, channels });
+        self.streams.push(StreamSlot { raw, track, open: true, output: bus.index() + 1, volume: 1.0, pitch: 1.0, pan: 0.0, position: None, channels, pull: unchecked { null::<PullStreamState>() } });
+        Ok(StreamId { index: self.streams.len() - 1 })
+    }
+
+    /// Returns the mixer's native output sample rate in Hz (falling back to [RENDER_RATE]).
+    pub fn output_rate(&self) -> u32 {
+        let mut spec = sdl3::AudioSpec::new(0, 0, 0);
+        let ok = unchecked { sys::MIX_GetMixerFormat(self.raw.raw(), &mut spec as *sdl3::AudioSpec as *sdl3::sys::SDL_AudioSpec) };
+        if ok && spec.freq > 0 { spec.freq as u32 } else { RENDER_RATE }
+    }
+
+    /// Opens a pull-callback stream: SDL's audio thread invokes `callback(userdata, out, frames)`
+    /// whenever the track needs more interleaved float32 samples at `sample_rate` Hz with
+    /// `channels` channels. The callback must never allocate or block.
+    pub fn open_pull_stream(&mut self, sample_rate: u32, channels: u32, bus: Bus, callback: fn(*u8, *f32, usize), userdata: *u8) -> Result<StreamId, String> {
+        if channels == 0 || sample_rate == 0 {
+            return Err(String::from("a stream needs a sample rate and channels"));
+        }
+        let spec = sdl3::AudioSpec::new(sdl3::AUDIO_F32, channels as i32, sample_rate as i32);
+        let raw = sdl3::AudioStream::new(spec, spec)?;
+        let pull = new_pull_state(callback, userdata, channels as usize);
+        let cb_ok = unchecked { sdl3::sys::SDL_SetAudioStreamGetCallback(raw.raw(), pull_stream_get, pull as *u8) };
+        if !cb_ok {
+            let e = sdl3::error();
+            raw.destroy();
+            free_pull_state(pull);
+            return Err(e);
+        }
+        let track = match sdl3_mixer::Track::new(self.raw) {
+            Ok(track) => track,
+            Err(e) => {
+                unchecked {
+                    let _ = sdl3::sys::SDL_SetAudioStreamGetCallback(raw.raw(), no_pull_get_cb(), null::<u8>());
+                }
+                raw.destroy();
+                free_pull_state(pull);
+                return Err(e);
+            }
+        };
+        let ok = unchecked {
+            let set = sys::MIX_SetTrackAudioStream(track.raw(), raw.raw());
+            let props = sdl3::sys::SDL_CreateProperties();
+            sdl3::sys::SDL_SetBooleanProperty(props, sdl3::cstr(sdl3_mixer::PROP_PLAY_HALT_WHEN_EXHAUSTED_BOOLEAN), false);
+            let played = set && sys::MIX_PlayTrack(track.raw(), props);
+            sdl3::sys::SDL_DestroyProperties(props);
+            played
+        };
+        if !ok {
+            let e = sdl3::error();
+            track.destroy();
+            unchecked {
+                let _ = sdl3::sys::SDL_SetAudioStreamGetCallback(raw.raw(), no_pull_get_cb(), null::<u8>());
+            }
+            raw.destroy();
+            free_pull_state(pull);
+            return Err(e);
+        }
+        self.route(track, bus.index() + 1);
+        self.streams.push(StreamSlot { raw, track, open: true, output: bus.index() + 1, volume: 1.0, pitch: 1.0, pan: 0.0, position: None, channels, pull });
         Ok(StreamId { index: self.streams.len() - 1 })
     }
 
@@ -969,9 +1109,17 @@ impl Mixer {
     /// Closes a stream and discards its queued samples. Its ID is not reused.
     pub fn close_stream(&mut self, stream: StreamId) {
         if let Some(slot) = self.stream(stream) {
+            // Destroy the track first so the mixer cannot invoke the pull callback during teardown.
             slot.track.destroy();
+            if unchecked { !slot.pull.is_null() } {
+                unchecked {
+                    let _ = sdl3::sys::SDL_SetAudioStreamGetCallback(slot.raw.raw(), no_pull_get_cb(), null::<u8>());
+                }
+            }
             slot.raw.destroy();
+            free_pull_state(slot.pull);
             self.streams[stream.index].open = false;
+            self.streams[stream.index].pull = unchecked { null::<PullStreamState>() };
         }
     }
 
@@ -1088,7 +1236,13 @@ impl Mixer {
         for slot in streams.iter() {
             if slot.open {
                 slot.track.destroy();
+                if unchecked { !slot.pull.is_null() } {
+                    unchecked {
+                        let _ = sdl3::sys::SDL_SetAudioStreamGetCallback(slot.raw.raw(), no_pull_get_cb(), null::<u8>());
+                    }
+                }
                 slot.raw.destroy();
+                free_pull_state(slot.pull);
             }
         }
         // no callback runs once the mixer is gone

@@ -640,7 +640,7 @@ impl Parser {
     /// The character an escape after `\u` names: `{1F600}`, or four digits, with a second
     /// `\u` for a character beyond the first 65536 as JSON writes it.
     fn unicode_escape(&mut self, at: usize) -> Result<char, Error> {
-        let mut code: u32 = 0;
+        let mut code: u32;
         if self.peek() == b'{' {
             self.pos += 1;
             code = self.hex(6, false)?;
@@ -905,7 +905,7 @@ impl Parser {
             negative = true;
             self.pos += 1;
         }
-        let mut number = 0.0;
+        let mut number;
         // digits that name a number too big for the type, as against `inf`
         let mut digits = false;
         if self.word("inf") {
@@ -1303,6 +1303,20 @@ impl Parser {
                 self.built(Value::unit(info), at)?
             }
             Kind::Struct => self.structure(info)?,
+            Kind::Tuple if info.is_newtype() => {
+                // `(5)`, as `ron` writes it for a newtype, or the value alone
+                let mut builder = self.built(Builder::new(info), at)?;
+                let inside = self.eat(b'(');
+                let inner = self.value(builder.info_of(0))?;
+                if inside {
+                    self.skip_space();
+                    self.eat(b',');
+                    self.skip_space();
+                    self.expect(b')', "`)`")?;
+                }
+                self.built(builder.set(0, inner), at)?;
+                self.built(builder.finish(), at)?
+            }
             Kind::Tuple | Kind::Array => {
                 let mut builder = self.built(Builder::new(info), at)?;
                 let close = if self.eat(b'[') {

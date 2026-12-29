@@ -3,6 +3,7 @@
 mod abi;
 mod debug;
 mod function;
+mod names;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -21,10 +22,10 @@ use inkwell::types::{BasicTypeEnum, IntType, StructType};
 use inkwell::values::{BasicValueEnum, FunctionValue, PointerValue, StructValue, UnnamedAddress};
 use inkwell::{AddressSpace, OptimizationLevel};
 
-use crate::{BuildOptions, BuildProfile, Layouts, Lto, OptLevel, TargetCpu, UnitFn, body_sig};
 use crate::cabi::CTarget;
 use crate::data::{self, Blob, Flat, Target as DataTarget};
 use crate::layout::ptr_size;
+use crate::{BuildOptions, BuildProfile, Layouts, Lto, OptLevel, TargetCpu, UnitFn, body_sig};
 use abi::Signature;
 
 /// CPU name and feature string for the target machine.
@@ -37,12 +38,10 @@ fn cpu_and_features(cpu: TargetCpu, c_target: CTarget) -> (String, String) {
     use ebe_sema::target::{Arch, Os};
     let target = ebe_sema::target::current();
     if cpu == TargetCpu::Native && target.is_host() && c_target != CTarget::Wasm {
-        let name = inkwell::targets::TargetMachine::get_host_cpu_name()
-            .to_string_lossy()
-            .into_owned();
-        let features = inkwell::targets::TargetMachine::get_host_cpu_features()
-            .to_string_lossy()
-            .into_owned();
+        let name =
+            inkwell::targets::TargetMachine::get_host_cpu_name().to_string_lossy().into_owned();
+        let features =
+            inkwell::targets::TargetMachine::get_host_cpu_features().to_string_lossy().into_owned();
         if !name.is_empty() {
             return (name, features);
         }
@@ -51,8 +50,13 @@ fn cpu_and_features(cpu: TargetCpu, c_target: CTarget) -> (String, String) {
         (Arch::Aarch64, Os::Macos) => "apple-m1",
         _ => "generic",
     };
-    // every browser runs WebAssembly's 128-bit vectors, which `#[simd]` structs lower to
-    let features = if c_target == CTarget::Wasm { "+simd128" } else { "" };
+    // every browser runs WebAssembly's 128-bit vectors, which `#[simd]` structs lower to; with
+    // threads, atomic operations are real ones, on memory that workers share
+    let features = match c_target {
+        CTarget::Wasm if target.has_threads() => "+simd128,+atomics,+bulk-memory,+mutable-globals",
+        CTarget::Wasm => "+simd128",
+        _ => "",
+    };
     (name.to_string(), features.to_string())
 }
 
@@ -66,7 +70,9 @@ fn target() -> Result<(TargetTriple, CTarget), String> {
         (Arch::Aarch64, Os::Linux | Os::Android) => CTarget::Aarch64,
         (Arch::X86_64, Os::Macos | Os::Linux | Os::Android | Os::Ios) => CTarget::X64SysV,
         (Arch::X86_64, Os::Windows) => CTarget::X64Win,
-        (arch, os) => return Err(format!("LLVM code generation does not support {arch:?} on {os:?}")),
+        (arch, os) => {
+            return Err(format!("LLVM code generation does not support {arch:?} on {os:?}"));
+        }
     };
     Ok((TargetTriple::create(&crate::toolchain::llvm_triple(target)?), abi))
 }
@@ -145,23 +151,16 @@ fn emit_object(
     // spun forever on what it found there.
     let cx = Context::create();
     let machine = target
-        .create_target_machine(
-            &triple,
-            &cpu_name,
-            &features,
-            opt,
-            reloc,
-            CodeModel::Default,
-        )
+        .create_target_machine(&triple, &cpu_name, &features, opt, reloc, CodeModel::Default)
         .ok_or("could not create LLVM target machine")?;
     let module = cx.create_module(name);
     let data = machine.get_target_data();
     module.set_triple(&triple);
     module.set_data_layout(&data.get_data_layout());
     // no debug information in WebAssembly, which the browser's own tools look into
-    let debug = paths
-        .filter(|_| c_target != CTarget::Wasm)
-        .map(|paths| debug::Debug::new(&cx, &module, name, paths, options.profile == BuildProfile::Release));
+    let debug = paths.filter(|_| c_target != CTarget::Wasm).map(|paths| {
+        debug::Debug::new(&cx, &module, name, paths, options.profile == BuildProfile::Release)
+    });
     let mut unit = Unit {
         cx: &cx,
         module,
@@ -202,10 +201,7 @@ fn emit_object(
     for f in fns {
         let (params, ret) = body_sig(f.body);
         let sig = unit.signature(&params, &ret, f.body.c_abi)?;
-        let function = unit
-            .module
-            .get_function(f.symbol)
-            .ok_or("missing function declaration")?;
+        let function = unit.module.get_function(f.symbol).ok_or("missing function declaration")?;
         function::lower(&mut unit, function, f.body, &f.config, &sig)
             .map_err(|error| format!("{}: {error}", f.body.name))?;
         if optimise {
@@ -216,7 +212,10 @@ fn emit_object(
             };
             for name in attributes {
                 let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
-                function.add_attribute(inkwell::attributes::AttributeLoc::Function, cx.create_enum_attribute(kind, 0));
+                function.add_attribute(
+                    inkwell::attributes::AttributeLoc::Function,
+                    cx.create_enum_attribute(kind, 0),
+                );
             }
         }
         if f.import {
@@ -251,6 +250,9 @@ fn emit_object(
             unit.module.verify().map_err(|error| error.to_string())?;
         }
     }
+    if ebe_sema::target::current().is_windows() {
+        names::add_table(&cx, &unit.module);
+    }
     let buffer = machine
         .write_to_memory_buffer(&unit.module, FileType::Object)
         .map_err(|error| error.to_string())?;
@@ -284,9 +286,7 @@ pub(super) fn link_lto(
         let buf = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(bytes, name);
         let part = Module::parse_bitcode_from_buffer(&buf, &cx)
             .map_err(|e| format!("LTO bitcode parse failed for {name}: {e}"))?;
-        combined
-            .link_in_module(part)
-            .map_err(|e| format!("LTO merge failed for {name}: {e}"))?;
+        combined.link_in_module(part).map_err(|e| format!("LTO merge failed for {name}: {e}"))?;
     }
     // Internalise every defined function except program entry points and `#[export]` symbols so
     // LLVM can inline aggressively and dead-strip unreferenced functions across units.
@@ -313,6 +313,9 @@ pub(super) fn link_lto(
         if verify {
             combined.verify().map_err(|error| error.to_string())?;
         }
+    }
+    if ebe_sema::target::current().is_windows() {
+        names::add_table(&cx, &combined);
     }
     let buffer = machine
         .write_to_memory_buffer(&combined, FileType::Object)
@@ -345,9 +348,7 @@ impl<'cx> Unit<'cx, '_> {
     }
 
     fn int_type(&self, bits: u32) -> IntType<'cx> {
-        self.cx
-            .custom_width_int_type(NonZeroU32::new(bits).unwrap())
-            .unwrap()
+        self.cx.custom_width_int_type(NonZeroU32::new(bits).unwrap()).unwrap()
     }
 
     fn scalar_type(&self, ty: &Ty) -> Option<BasicTypeEnum<'cx>> {
@@ -374,21 +375,29 @@ impl<'cx> Unit<'cx, '_> {
             return Ok(function);
         }
         let function = self.module.add_function(name, ty, None);
-        sig.attributes(self.cx, self.c_target == CTarget::Wasm, |loc, attr| function.add_attribute(loc, attr));
+        sig.attributes(self.cx, self.c_target == CTarget::Wasm, |loc, attr| {
+            function.add_attribute(loc, attr)
+        });
         // a frame pointer and unwind tables in every function, so that a backtrace can walk
         // the stack, as through the code Cranelift makes
         if self.c_target != CTarget::Wasm {
             let frame_pointer = self.cx.create_string_attribute("frame-pointer", "all");
             function.add_attribute(inkwell::attributes::AttributeLoc::Function, frame_pointer);
-            let uwtable = self
-                .cx
-                .create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("uwtable"), 2);
+            let uwtable = self.cx.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("uwtable"),
+                2,
+            );
             function.add_attribute(inkwell::attributes::AttributeLoc::Function, uwtable);
         }
         Ok(function)
     }
 
-    fn add_enum_attr(&self, function: FunctionValue<'cx>, loc: inkwell::attributes::AttributeLoc, name: &str) {
+    fn add_enum_attr(
+        &self,
+        function: FunctionValue<'cx>,
+        loc: inkwell::attributes::AttributeLoc,
+        name: &str,
+    ) {
         let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
         if kind != 0 {
             function.add_attribute(loc, self.cx.create_enum_attribute(kind, 0));
@@ -459,19 +468,36 @@ impl<'cx> Unit<'cx, '_> {
         let extern_c = matches!(inst, Instance::CEntry(_))
             || matches!(inst, Instance::Fn(id, _) if self.env.fn_sig(*id).is_some_and(|s| s.is_extern));
         let mut sig = self.signature(&params, &ret, extern_c)?;
-        sig.variadic = matches!(inst, Instance::Fn(id, _) if self.env.fn_sig(*id).is_some_and(|s| s.variadic));
+        sig.variadic =
+            matches!(inst, Instance::Fn(id, _) if self.env.fn_sig(*id).is_some_and(|s| s.variadic));
         let function = self.declare(&inst.symbol(self.env), &sig)?;
         match inst {
             Instance::Fn(id, _) => self.apply_fn_attrs(function, *id, &ret, extern_c, false),
             Instance::Closure { .. } | Instance::Glue(..) | Instance::Ctor(..) | Instance::Main => {
-                self.add_enum_attr(function, inkwell::attributes::AttributeLoc::Function, "nounwind");
+                self.add_enum_attr(
+                    function,
+                    inkwell::attributes::AttributeLoc::Function,
+                    "nounwind",
+                );
                 if ret == Ty::Never {
-                    self.add_enum_attr(function, inkwell::attributes::AttributeLoc::Function, "noreturn");
-                    self.add_enum_attr(function, inkwell::attributes::AttributeLoc::Function, "cold");
+                    self.add_enum_attr(
+                        function,
+                        inkwell::attributes::AttributeLoc::Function,
+                        "noreturn",
+                    );
+                    self.add_enum_attr(
+                        function,
+                        inkwell::attributes::AttributeLoc::Function,
+                        "cold",
+                    );
                 }
             }
             Instance::CEntry(_) => {
-                self.add_enum_attr(function, inkwell::attributes::AttributeLoc::Function, "nounwind");
+                self.add_enum_attr(
+                    function,
+                    inkwell::attributes::AttributeLoc::Function,
+                    "nounwind",
+                );
             }
             _ => {}
         }
@@ -538,11 +564,17 @@ impl<'cx> Unit<'cx, '_> {
     }
 
     /// `written` are the globals of the blobs that come before this one.
-    fn blob_value(&mut self, blob: &Blob, written: &[PointerValue<'cx>]) -> Result<StructValue<'cx>, String> {
+    fn blob_value(
+        &mut self,
+        blob: &Blob,
+        written: &[PointerValue<'cx>],
+    ) -> Result<StructValue<'cx>, String> {
         let mut fields: Vec<BasicValueEnum<'cx>> = Vec::new();
         for (start, end, target) in Self::blob_pieces(blob) {
             let field = match target {
-                None => self.cx.const_string(&blob.bytes[start as usize..end as usize], false).into(),
+                None => {
+                    self.cx.const_string(&blob.bytes[start as usize..end as usize], false).into()
+                }
                 Some(DataTarget::Static(symbol)) => self.static_addr(symbol).into(),
                 Some(DataTarget::Bytes(bytes)) => self.string_data(bytes).into(),
                 Some(DataTarget::Included(hash)) => self.included_data(hash)?.into(),
@@ -570,6 +602,7 @@ impl<'cx> Unit<'cx, '_> {
         global.set_linkage(Linkage::Private);
         global.set_constant(true);
         global.set_initializer(&contents);
+        global.set_alignment(crate::INCLUDED_ALIGN);
         let pointer = global.as_pointer_value();
         self.included_data.insert(*hash, pointer);
         Ok(pointer)
@@ -579,12 +612,8 @@ impl<'cx> Unit<'cx, '_> {
         if let Some(pointer) = self.strings.get(bytes) {
             return *pointer;
         }
-        let contents = self
-            .cx
-            .const_string(if bytes.is_empty() { &[0] } else { bytes }, false);
-        let global = self
-            .module
-            .add_global(contents.get_type(), None, ".ebe.str");
+        let contents = self.cx.const_string(if bytes.is_empty() { &[0] } else { bytes }, false);
+        let global = self.module.add_global(contents.get_type(), None, ".ebe.str");
         global.set_linkage(Linkage::Private);
         global.set_constant(true);
         global.set_initializer(&contents);

@@ -4,8 +4,8 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use ebe_engine::{FileDiagnostic, Session};
-use ebe_sema::ty::{Code, Span};
 use ebe_inspect_model::layout::LayoutKind;
+use ebe_sema::ty::{Code, Span};
 use ebe_syntax::{AstNode, NodeOrToken, SyntaxKind, SyntaxNode, ast};
 
 use crate::ide::{CompletionKind, is_ident_byte};
@@ -50,7 +50,12 @@ pub struct ImportCompletion {
 }
 
 impl Fix {
-    fn edit(title: impl Into<String>, path: &Path, edits: Vec<(Span, String)>, d: &FileDiagnostic) -> Fix {
+    fn edit(
+        title: impl Into<String>,
+        path: &Path,
+        edits: Vec<(Span, String)>,
+        d: &FileDiagnostic,
+    ) -> Fix {
         Fix {
             title: title.into(),
             edits: vec![(path.to_path_buf(), edits)],
@@ -127,7 +132,8 @@ fn import_place(text: &str, root: &SyntaxNode) -> (u32, bool) {
 fn import_edit(text: &str, root: &SyntaxNode, path: &str) -> (Span, String) {
     let (at, blank) = import_place(text, root);
     let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let leading = if blank || (at > 0 && !text[..at as usize].ends_with('\n')) { ending } else { "" };
+    let leading =
+        if blank || (at > 0 && !text[..at as usize].ends_with('\n')) { ending } else { "" };
     ((at, at), format!("{leading}use {path};{ending}"))
 }
 
@@ -140,18 +146,31 @@ impl FixCx<'_, '_> {
     /// and the order they are dropped in, so this is never the fix to take without asking.
     /// It is not offered for a struct whose order is fixed (`#[keep_order]`, `#[reflect]`,
     /// `#[simd]`, shared with C).
-    fn reorder_fields(&mut self, path: &Path, text: &str, root: &SyntaxNode, span: Span, diags: &[FileDiagnostic]) -> Option<Fix> {
+    fn reorder_fields(
+        &mut self,
+        path: &Path,
+        text: &str,
+        root: &SyntaxNode,
+        span: Span,
+        diags: &[FileDiagnostic],
+    ) -> Option<Fix> {
         let (item, name) = struct_named_at(root, span)?;
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let layout = self.layout_at(&logical, name.0)?;
         if layout.kind != LayoutKind::Struct || layout.order_fixed.is_some() {
             return None;
         }
         let best = layout.best_order.as_ref()?;
         let edit = crate::reorder::reorder_fields(text, &item, &best.fields)?;
-        let warning = diags.iter().find(|d| d.code == Some(Code::AvoidablePadding) && touches(d.span, name));
+        let warning =
+            diags.iter().find(|d| d.code == Some(Code::AvoidablePadding) && touches(d.span, name));
         Some(Fix {
-            title: format!("Reorder fields to save {} bytes ({} → {})", layout.size - best.size, layout.size, best.size),
+            title: format!(
+                "Reorder fields to save {} bytes ({} → {})",
+                layout.size - best.size,
+                layout.size,
+                best.size
+            ),
             edits: vec![(path.to_path_buf(), vec![edit])],
             preferred: false,
             diagnostic: warning.map(|d| (d.span, d.message.clone())),
@@ -165,7 +184,7 @@ impl FixCx<'_, '_> {
     pub fn code_actions(&mut self, path: &Path, span: Span) -> Vec<Fix> {
         // Check only the requested file (or its manifest diagnostics) instead of warming
         // diagnostics across the entire workspace on every cursor move.
-        let (diags, text, root) = if let Some(logical) = self.logical(path) {
+        let (diags, text, root) = if let Some(logical) = self.queried(path) {
             let mut diags = self.file_diagnostics(&logical);
             if let Some(mut manifest) = self.manifest_diagnostics().remove(path) {
                 diags.append(&mut manifest);
@@ -212,14 +231,24 @@ impl FixCx<'_, '_> {
                     let only = candidates.len() == 1;
                     for candidate in candidates {
                         let what = if code == Code::NoMethod { "the trait " } else { "" };
-                        let mut fix = Fix::edit(format!("Import {what}`{candidate}`"), path, vec![import_edit(&text, &root, &candidate)], d);
+                        let mut fix = Fix::edit(
+                            format!("Import {what}`{candidate}`"),
+                            path,
+                            vec![import_edit(&text, &root, &candidate)],
+                            d,
+                        );
                         fix.preferred = only;
                         out.push(fix);
                     }
                 }
                 Code::NotMut => {
                     if let Some(at) = data.span {
-                        let mut fix = Fix::edit(format!("Make `{name}` mutable"), path, vec![((at.0, at.0), "mut ".to_string())], d);
+                        let mut fix = Fix::edit(
+                            format!("Make `{name}` mutable"),
+                            path,
+                            vec![((at.0, at.0), "mut ".to_string())],
+                            d,
+                        );
                         fix.preferred = true;
                         out.push(fix);
                     }
@@ -228,7 +257,12 @@ impl FixCx<'_, '_> {
                     if let Some(at) = data.span
                         && let Some(start) = mut_before(&text, at.0)
                     {
-                        let mut fix = Fix::edit("Remove `mut`", path, vec![((start, at.0), String::new())], d);
+                        let mut fix = Fix::edit(
+                            "Remove `mut`",
+                            path,
+                            vec![((start, at.0), String::new())],
+                            d,
+                        );
                         fix.preferred = true;
                         out.push(fix);
                     }
@@ -253,6 +287,16 @@ impl FixCx<'_, '_> {
                         out.push(fix);
                     }
                 }
+                // offered only where nothing else writes the name, so that nothing breaks
+                Code::DeadCode | Code::UnusedField | Code::UnusedVariant => {
+                    if let Some(name) = &data.name
+                        && !data.edits.is_empty()
+                    {
+                        let mut fix = Fix::edit(format!("Name it `_{name}`"), path, data.edits, d);
+                        fix.preferred = true;
+                        out.push(fix);
+                    }
+                }
                 Code::UnusedImport => {
                     if let Some(at) = data.span
                         && let Some(edit) = remove_import(&text, &root, at)
@@ -271,6 +315,11 @@ impl FixCx<'_, '_> {
                         out.push(fix);
                     }
                 }
+                Code::Foreign | Code::MismatchedTypes if !data.edits.is_empty() => {
+                    let mut fix = Fix::edit("Write it as Ebe does", path, data.edits, d);
+                    fix.preferred = true;
+                    out.push(fix);
+                }
                 _ => {}
             }
         }
@@ -284,20 +333,29 @@ impl FixCx<'_, '_> {
         self.import_candidates(path, name, true).into_iter().map(|(_, path, _)| path).collect()
     }
 
-    fn import_candidates(&mut self, path: &Path, prefix: &str, exact: bool) -> Vec<(String, String, CompletionKind)> {
+    fn import_candidates(
+        &mut self,
+        path: &Path,
+        prefix: &str,
+        exact: bool,
+    ) -> Vec<(String, String, CompletionKind)> {
         let here = self.package_of(path);
-        let logical = self.logical(path).unwrap_or_default();
+        let logical = self.queried(path).unwrap_or_default();
         let env = self.packages().env.clone();
         let mut out = Vec::new();
         for scope in env.scopes() {
             // the project's root package is the program, which nothing imports
-            if scope.path == here || scope.path.is_empty()
+            if scope.path == here
+                || scope.path.is_empty()
                 || !exact && !self.project_can_import(&logical, scope)
             {
                 continue;
             }
             for names in [&scope.types, &scope.values] {
-                for (name, id) in names.range(prefix.to_string()..).take_while(|(name, _)| name.starts_with(prefix)) {
+                for (name, id) in names
+                    .range(prefix.to_string()..)
+                    .take_while(|(name, _)| name.starts_with(prefix))
+                {
                     if exact && name != prefix {
                         break;
                     }
@@ -320,7 +378,11 @@ impl FixCx<'_, '_> {
                         None
                     };
                     if let Some(kind) = kind {
-                        out.push((name.clone(), format!("{}::{name}", import_path(&scope.path)), kind));
+                        out.push((
+                            name.clone(),
+                            format!("{}::{name}", import_path(&scope.path)),
+                            kind,
+                        ));
                     }
                 }
             }
@@ -330,8 +392,12 @@ impl FixCx<'_, '_> {
         out
     }
 
-    pub fn import_completions(&mut self, path: &Path, offset: u32) -> Option<Vec<ImportCompletion>> {
-        let logical = self.logical(path)?;
+    pub fn import_completions(
+        &mut self,
+        path: &Path,
+        offset: u32,
+    ) -> Option<Vec<ImportCompletion>> {
+        let logical = self.queried(path)?;
         if !logical.starts_with("src/") {
             return None;
         }
@@ -344,20 +410,34 @@ impl FixCx<'_, '_> {
         }
         let root = self.parse(&logical)?.parse.syntax();
         let token = root.token_at_offset(offset.into()).left_biased()?;
-        if token.kind() != SyntaxKind::IDENT || !token.parent()?.ancestors().any(|node| {
-            matches!(node.kind(), SyntaxKind::PATH_EXPR | SyntaxKind::PATH_TYPE)
-        }) {
+        if token.kind() != SyntaxKind::IDENT
+            || !token
+                .parent()?
+                .ancestors()
+                .any(|node| matches!(node.kind(), SyntaxKind::PATH_EXPR | SyntaxKind::PATH_TYPE))
+        {
             return None;
         }
         let range = token.text_range();
-        Some(self.import_candidates(path, prefix, false).into_iter().map(|(name, path, kind)| {
-            let import = import_edit(&text, &root, &path);
-            ImportCompletion { name, path, kind, replacement: (range.start().into(), range.end().into()), import }
-        }).collect())
+        Some(
+            self.import_candidates(path, prefix, false)
+                .into_iter()
+                .map(|(name, path, kind)| {
+                    let import = import_edit(&text, &root, &path);
+                    ImportCompletion {
+                        name,
+                        path,
+                        kind,
+                        replacement: (range.start().into(), range.end().into()),
+                        import,
+                    }
+                })
+                .collect(),
+        )
     }
 
     pub fn organize_imports(&mut self, path: &Path) -> Option<Vec<(Span, String)>> {
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let (text, _) = self.text(&logical)?;
         let parsed = self.parse(&logical)?;
         if !parsed.parse.errors.is_empty() {
@@ -374,11 +454,13 @@ impl FixCx<'_, '_> {
                 && !node.descendants().any(|n| n.kind() == SyntaxKind::ATTR)
                 && !node.descendants_with_tokens().any(|part| part.kind() == SyntaxKind::COMMENT)
                 && !attached_import_comment(&node)
-                && !errors.iter().any(|d| d.severity == ebe_engine::Severity::Error && touches(d.span, span));
-            if !eligible || group.last().is_some_and(|&((_, previous), _)| {
-                let gap: &str = &text[previous as usize..span.0 as usize];
-                !gap.trim().is_empty() || gap.bytes().filter(|&b| b == b'\n').count() > 1
-            }) {
+                && !errors.iter().any(|d| d.is_broken() && touches(d.span, span));
+            if !eligible
+                || group.last().is_some_and(|&((_, previous), _)| {
+                    let gap: &str = &text[previous as usize..span.0 as usize];
+                    !gap.trim().is_empty() || gap.bytes().filter(|&b| b == b'\n').count() > 1
+                })
+            {
                 sort_import_group(&mut edits, &mut group);
             }
             if eligible {
@@ -414,7 +496,7 @@ impl FixCx<'_, '_> {
     /// directory under `src` (the root package is ``), the others by their logical directory
     /// (`core/sync`, `geo`).
     fn package_of(&mut self, path: &Path) -> String {
-        match self.logical(path) {
+        match self.queried(path) {
             Some(logical) => self.0.package_of(&logical),
             None => String::new(),
         }
@@ -423,7 +505,9 @@ impl FixCx<'_, '_> {
 
 fn attached_import_comment(node: &SyntaxNode) -> bool {
     use ebe_syntax::NodeOrToken::Token;
-    for (neighbor, before) in [(node.prev_sibling_or_token(), true), (node.next_sibling_or_token(), false)] {
+    for (neighbor, before) in
+        [(node.prev_sibling_or_token(), true), (node.next_sibling_or_token(), false)]
+    {
         let mut lines = 0;
         let mut neighbor = neighbor;
         while let Some(Token(token)) = neighbor {
@@ -437,7 +521,8 @@ fn attached_import_comment(node: &SyntaxNode) -> bool {
             if lines > usize::from(before) {
                 break;
             }
-            neighbor = if before { token.prev_sibling_or_token() } else { token.next_sibling_or_token() };
+            neighbor =
+                if before { token.prev_sibling_or_token() } else { token.next_sibling_or_token() };
         }
     }
     false
@@ -446,9 +531,13 @@ fn attached_import_comment(node: &SyntaxNode) -> bool {
 fn sort_import_group(edits: &mut Vec<(Span, String)>, group: &mut Vec<(Span, &str)>) {
     let mut sorted: Vec<_> = group.iter().map(|&(_, original)| original).collect();
     sorted.sort_unstable();
-    edits.extend(group.drain(..).zip(sorted)
-        .filter(|((_, original), sorted)| original != sorted)
-        .map(|((span, _), sorted)| (span, sorted.to_string())));
+    edits.extend(
+        group
+            .drain(..)
+            .zip(sorted)
+            .filter(|((_, original), sorted)| original != sorted)
+            .map(|((span, _), sorted)| (span, sorted.to_string())),
+    );
 }
 
 /// How a `use` names a package: `core/sync` is `core::sync`.
@@ -479,11 +568,19 @@ fn remove_import(text: &str, root: &SyntaxNode, at: Span) -> Option<(Span, Strin
         // the line with its line break
         let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
         let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i + 1);
-        let only_this = text[line_start..start].trim().is_empty() && text[end..line_end].trim().is_empty();
-        return Some(if only_this { ((line_start as u32, line_end as u32), String::new()) } else { ((start as u32, end as u32), String::new()) });
+        let only_this =
+            text[line_start..start].trim().is_empty() && text[end..line_end].trim().is_empty();
+        return Some(if only_this {
+            ((line_start as u32, line_end as u32), String::new())
+        } else {
+            ((start as u32, end as u32), String::new())
+        });
     }
     // one name of a group: it and the comma after it, or the one before it at the end
-    let tree = node.ancestors().find(|n| n.kind() == SyntaxKind::USE_TREE && n.parent().is_some_and(|p| p.kind() == SyntaxKind::USE_TREE_LIST))?;
+    let tree = node.ancestors().find(|n| {
+        n.kind() == SyntaxKind::USE_TREE
+            && n.parent().is_some_and(|p| p.kind() == SyntaxKind::USE_TREE_LIST)
+    })?;
     let r = tree.text_range();
     let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
     let after = &text[e..];
@@ -507,7 +604,8 @@ fn missing_arms(text: &str, at: Span, patterns: &[String]) -> Option<Vec<(Span, 
     }
     let close = end - 1;
     let line_start = text[..close].rfind('\n').map_or(0, |i| i + 1);
-    let indent: String = text[line_start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+    let indent: String =
+        text[line_start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
     let arm_indent = format!("{indent}    ");
     let before = text[..close].trim_end();
     let mut edits = Vec::new();

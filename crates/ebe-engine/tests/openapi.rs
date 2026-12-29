@@ -343,10 +343,11 @@ fn main() {
             .expect("imported petstore package exists");
         let pet_pkg_path = pet_scope.path.clone();
         let pet_id = pet_scope.types.get("Pet").copied().expect("imported Pet ADT exists");
-        let (syn_text, _) = session
-            .text(&format!("src/{pet_pkg_path}/api.ebe"))
-            .expect("synthesized text exists");
-        let pet_offset = syn_text.find("pub schema struct Pet").expect("Pet declaration in synthesized file") as u32;
+        let (syn_text, _) =
+            session.text(&format!("src/{pet_pkg_path}/api.ebe")).expect("synthesized text exists");
+        let pet_offset = syn_text
+            .find("pub schema struct Pet")
+            .expect("Pet declaration in synthesized file") as u32;
         let origin = session.openapi_origin(pet_id.file, pet_offset);
         assert!(origin.is_some(), "expected openapi origin mapping for imported Pet");
         let (spec_path, span) = origin.unwrap();
@@ -355,13 +356,14 @@ fn main() {
     }
 
     // Verify incremental recheck when `petstore.yaml` adds a new required field
-    let spec_v2 = format!(
-        "{spec_v1}        species:\n          type: string\n"
-    )
-    .replace("required: [id, name]", "required: [id, name, species]");
+    let spec_v2 = format!("{spec_v1}        species:\n          type: string\n")
+        .replace("required: [id, name]", "required: [id, name, species]");
     std::fs::write(ws.root.join("src/petstore.yaml"), spec_v2).unwrap();
     let recheck = engine.build();
-    assert!(recheck.output.is_none(), "expected compile error after petstore.yaml added required field `species`");
+    assert!(
+        recheck.output.is_none(),
+        "expected compile error after petstore.yaml added required field `species`"
+    );
     let rendered = render(&ws.root, &recheck);
     assert!(rendered.contains("species"), "{rendered}");
 }

@@ -4,6 +4,7 @@
 //! built or checked in a handful of situations (from nothing, with nothing changed, after an
 //! edit), and the wall-clock times are written to a report. See `benchmarks/README.md`.
 
+pub mod alloc;
 pub mod generate;
 pub mod measure;
 pub mod project;

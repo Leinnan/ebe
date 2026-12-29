@@ -1,4 +1,4 @@
-use core::dealloc;
+use core::{dealloc, keep_reachable};
 use wgpu::sys;
 
 /// A block of the device's memory: vertices, indices, uniforms, or what a copy reads and
@@ -6,6 +6,10 @@ use wgpu::sys;
 pub struct Buffer {
     raw: *sys::WGPUBufferImpl,
 }
+
+unchecked impl Send for Buffer {}
+
+unchecked impl Sync for Buffer {}
 
 impl Drop for Buffer {
     fn drop(&mut self) {
@@ -194,9 +198,11 @@ impl Drop for MapRequest {
     fn drop(&mut self) {
         unchecked {
             // an answer that has not come keeps its room: the callback will still write to it
-            if (*self.at).done {
+            if (*self.at).done.load() {
                 let _answer = self.at.read();
                 dealloc(self.at);
+            } else {
+                keep_reachable(self.at as *u8);
             }
         }
     }
@@ -205,13 +211,13 @@ impl Drop for MapRequest {
 impl MapRequest {
     /// Whether the answer has come. On the desktop it comes in [Device::poll].
     pub fn is_done(&self) -> bool {
-        unchecked { (*self.at).done }
+        unchecked { (*self.at).done.load() }
     }
 
     /// Returns `None` while the mapping is in progress, then whether it succeeded.
     pub fn result(&self) -> Option<Result<(), Error>> {
         unchecked {
-            if !(*self.at).done {
+            if !(*self.at).done.load() {
                 return None;
             }
             if (*self.at).status == MapAsyncStatus::Success as i32 {

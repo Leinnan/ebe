@@ -115,7 +115,8 @@ pub fn bundle(
 ) -> Result<Bundled, String> {
     let mut out = Bundled::default();
     if matches!(target, MetadataTarget::Ios | MetadataTarget::Android) && phone.is_none() {
-        let (system, section) = if target == MetadataTarget::Ios { ("iOS", "ios") } else { ("Android", "android") };
+        let (system, section) =
+            if target == MetadataTarget::Ios { ("iOS", "ios") } else { ("Android", "android") };
         return Err(format!(
             "this project builds a program for {system} and not an app: none of its packages starts one \
              (`sdl3` does, in `[native.{section}]`). `ebe run` and `ebe test` start a program as it is"
@@ -146,17 +147,39 @@ pub fn bundle(
         // the program lies at the top of an app under its own name, an example's too
         let file = program_file(name);
         let made = match target {
-            MetadataTarget::MacOs => mac_app(root, file, exe, &meta, icon.as_mut(), into, &mut out.notes)?,
-            MetadataTarget::Linux => linux_tree(root, manifest, file, exe, &meta, icon.as_mut(), into)?,
+            MetadataTarget::MacOs => {
+                mac_app(root, file, exe, &meta, icon.as_mut(), into, &mut out.notes)?
+            }
+            MetadataTarget::Linux => {
+                linux_tree(root, manifest, file, exe, &meta, icon.as_mut(), into)?
+            }
             MetadataTarget::Windows => windows_dir(root, manifest, exe, &meta, into)?,
             MetadataTarget::Emscripten => web_dir(root, file, exe, &meta, icon.as_mut(), into)?,
             MetadataTarget::Ios => {
                 let phone = phone.expect("checked above");
-                crate::ios::ios_app(root, file, exe, &meta, icon.as_mut(), phone, into, &mut out.notes)?
+                crate::ios::ios_app(
+                    root,
+                    file,
+                    exe,
+                    &meta,
+                    icon.as_mut(),
+                    phone,
+                    into,
+                    &mut out.notes,
+                )?
             }
             MetadataTarget::Android => {
                 let phone = phone.expect("checked above");
-                crate::android::android_apk(root, file, exe, &meta, icon.as_mut(), phone, into, &mut out.notes)?
+                crate::android::android_apk(
+                    root,
+                    file,
+                    exe,
+                    &meta,
+                    icon.as_mut(),
+                    phone,
+                    into,
+                    &mut out.notes,
+                )?
             }
         };
         out.made.push((name.clone(), made));
@@ -222,7 +245,9 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 pub(crate) fn copy_resources(root: &Path, meta: &Metadata, dir: &Path) -> Result<(), String> {
     for resource in &meta.resources {
         let from = root.join(resource);
-        let name = from.file_name().ok_or_else(|| format!("the resource `{}` has no name", resource.display()))?;
+        let name = from
+            .file_name()
+            .ok_or_else(|| format!("the resource `{}` has no name", resource.display()))?;
         copy_tree(&from, &dir.join(name))?;
     }
     Ok(())
@@ -325,7 +350,9 @@ fn mac_app(
                 app.display(),
                 String::from_utf8_lossy(&out.stderr).trim()
             )),
-            Err(e) => notes.push(format!("{} is not signed: cannot run codesign: {e}", app.display())),
+            Err(e) => {
+                notes.push(format!("{} is not signed: cannot run codesign: {e}", app.display()))
+            }
         }
     }
     Ok(app)
@@ -380,7 +407,14 @@ fn linux_tree(
 
 /// An `AppDir` for one program, as `appimagetool` packs it: the Linux tree's layout under
 /// `usr/`, with the desktop entry and the icon at the top, and `AppRun` the program.
-fn app_dir(root: &Path, name: &str, exe: &Path, meta: &Metadata, icon: Option<&mut Icon>, into: &Path) -> Result<PathBuf, String> {
+fn app_dir(
+    root: &Path,
+    name: &str,
+    exe: &Path,
+    meta: &Metadata,
+    icon: Option<&mut Icon>,
+    into: &Path,
+) -> Result<PathBuf, String> {
     let dir = into.join(format!("{}.AppDir", file_name(&meta.name)));
     fresh(&dir)?;
     let usr = dir.join("usr");
@@ -388,7 +422,10 @@ fn app_dir(root: &Path, name: &str, exe: &Path, meta: &Metadata, icon: Option<&m
     let has_icon = icon.is_some();
     if let Some(icon) = icon {
         for (size, png) in icon.pngs(&HICOLOR)? {
-            write(&usr.join(format!("share/icons/hicolor/{size}x{size}/apps/{}.png", meta.id)), &png)?;
+            write(
+                &usr.join(format!("share/icons/hicolor/{size}x{size}/apps/{}.png", meta.id)),
+                &png,
+            )?;
         }
         let side = icon.side().min(256);
         if let Some(png) = icon.png(side)? {
@@ -425,7 +462,8 @@ fn find_appimagetool() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("APPIMAGETOOL") {
         return Some(PathBuf::from(path));
     }
-    let names = ["appimagetool".to_string(), format!("appimagetool-{}.AppImage", std::env::consts::ARCH)];
+    let names =
+        ["appimagetool".to_string(), format!("appimagetool-{}.AppImage", std::env::consts::ARCH)];
     for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
         for name in &names {
             let path = dir.join(name);
@@ -439,12 +477,21 @@ fn find_appimagetool() -> Option<PathBuf> {
 
 /// Pack an `AppDir` into an AppImage beside it, when this is Linux and `appimagetool` is
 /// there; otherwise say how.
-fn app_image(dir: &Path, meta: &Metadata, has_icon: bool, into: &Path, notes: &mut Vec<String>) -> Result<Option<PathBuf>, String> {
+fn app_image(
+    dir: &Path,
+    meta: &Metadata,
+    has_icon: bool,
+    into: &Path,
+    notes: &mut Vec<String>,
+) -> Result<Option<PathBuf>, String> {
     if !cfg!(target_os = "linux") {
         return Ok(None);
     }
     if !has_icon {
-        notes.push(format!("{} is not packed into an AppImage: an AppImage needs an icon", dir.display()));
+        notes.push(format!(
+            "{} is not packed into an AppImage: an AppImage needs an icon",
+            dir.display()
+        ));
         return Ok(None);
     }
     let Some(tool) = find_appimagetool() else {
@@ -455,7 +502,11 @@ fn app_image(dir: &Path, meta: &Metadata, has_icon: bool, into: &Path, notes: &m
         return Ok(None);
     };
     let arch = std::env::consts::ARCH;
-    let image = into.join(format!("{}-{}-{arch}.AppImage", file_name(&meta.name).replace(' ', "_"), meta.version));
+    let image = into.join(format!(
+        "{}-{}-{arch}.AppImage",
+        file_name(&meta.name).replace(' ', "_"),
+        meta.version
+    ));
     let _ = std::fs::remove_file(&image);
     let packed = std::process::Command::new(&tool).env("ARCH", arch).arg(dir).arg(&image).output();
     match packed {
@@ -492,7 +543,9 @@ fn glibc_floor(bytes: &[u8]) -> Option<(u32, u32)> {
             at += 1;
         }
         // `GLIBC_2.2.5` is 2.2; what follows a second dot is a patch level
-        if let Some(minor) = std::str::from_utf8(&bytes[start..at]).ok().and_then(|t| t.parse::<u32>().ok()) {
+        if let Some(minor) =
+            std::str::from_utf8(&bytes[start..at]).ok().and_then(|t| t.parse::<u32>().ok())
+        {
             let terminated = at == bytes.len() || matches!(bytes[at], 0 | b'.');
             if terminated && best.is_none_or(|(_, m)| minor > m) {
                 best = Some((2, minor));
@@ -503,8 +556,13 @@ fn glibc_floor(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The files under `dir`, each with its name under `prefix/`, in the order of their names.
-pub(crate) fn tree_files(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).map_err(io(dir))?.collect::<Result<_, _>>().map_err(io(dir))?;
+pub(crate) fn tree_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> =
+        std::fs::read_dir(dir).map_err(io(dir))?.collect::<Result<_, _>>().map_err(io(dir))?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
@@ -534,7 +592,10 @@ fn zip_tree(dir: &Path, prefix: &str) -> Result<Vec<u8>, String> {
 /// time (a 22 MB pak that deflated by 3% took a tenth of a second on a Galaxy A05s), and
 /// Android reads a stored asset straight from the package. No times, so that the same files
 /// give the same archive.
-pub(crate) fn zip_files(list: &[(String, PathBuf)], as_it_is: impl Fn(&str) -> bool) -> Result<Vec<u8>, String> {
+pub(crate) fn zip_files(
+    list: &[(String, PathBuf)],
+    as_it_is: impl Fn(&str) -> bool,
+) -> Result<Vec<u8>, String> {
     use std::io::Write;
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
@@ -545,9 +606,11 @@ pub(crate) fn zip_files(list: &[(String, PathBuf)], as_it_is: impl Fn(&str) -> b
         let deflated = if as_it_is(name) {
             None
         } else {
-            let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
             encoder.write_all(&data).map_err(io(path))?;
-            Some(encoder.finish().map_err(io(path))?).filter(|deflated| deflated.len() < data.len() - data.len() / 10)
+            Some(encoder.finish().map_err(io(path))?)
+                .filter(|deflated| deflated.len() < data.len() - data.len() / 10)
         };
         let (method, stored): (u16, &[u8]) = match &deflated {
             Some(deflated) => (8, deflated),
@@ -612,7 +675,14 @@ fn windows_dir(
     Ok(dir)
 }
 
-fn web_dir(root: &Path, name: &str, page: &Path, meta: &Metadata, icon: Option<&mut Icon>, into: &Path) -> Result<PathBuf, String> {
+fn web_dir(
+    root: &Path,
+    name: &str,
+    page: &Path,
+    meta: &Metadata,
+    icon: Option<&mut Icon>,
+    into: &Path,
+) -> Result<PathBuf, String> {
     let dir = into.join(name);
     fresh(&dir)?;
     let from = page.parent().ok_or("the page is in no directory")?;
@@ -657,7 +727,10 @@ mod tests {
             android: Default::default(),
         };
         let plist = info_plist("rock", &meta, true);
-        assert!(plist.contains("<key>CFBundleName</key>\n\t<string>Rock &amp; Roll</string>"), "{plist}");
+        assert!(
+            plist.contains("<key>CFBundleName</key>\n\t<string>Rock &amp; Roll</string>"),
+            "{plist}"
+        );
         assert!(plist.contains("<key>CFBundleIconFile</key>\n\t<string>rock.icns</string>"));
         assert!(plist.contains("<key>CFBundleExecutable</key>\n\t<string>rock</string>"));
         let entry = desktop_entry("rock", &meta, true);

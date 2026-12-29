@@ -38,9 +38,18 @@ pub fn shapes(quick: bool) -> Vec<Shape> {
         Shape { name: "gen-generic", kind: Kind::Generic { packages: 10, types: 20 } },
     ];
     if !quick {
-        out.push(Shape { name: "gen-wide-m", kind: Kind::Wide { packages: 50, files: 4, groups: 4 } });
-        out.push(Shape { name: "gen-wide-l", kind: Kind::Wide { packages: 200, files: 4, groups: 4 } });
-        out.push(Shape { name: "gen-game", kind: Kind::Layered { packages: 20, files: 12, groups: 8 } });
+        out.push(Shape {
+            name: "gen-wide-m",
+            kind: Kind::Wide { packages: 50, files: 4, groups: 4 },
+        });
+        out.push(Shape {
+            name: "gen-wide-l",
+            kind: Kind::Wide { packages: 200, files: 4, groups: 4 },
+        });
+        out.push(Shape {
+            name: "gen-game",
+            kind: Kind::Layered { packages: 20, files: 12, groups: 8 },
+        });
     }
     out
 }
@@ -86,7 +95,11 @@ fn fill(template: &str, vars: &[(&str, String)]) -> String {
         while let Some(start) = rest.find('@') {
             let end = start + 1 + rest[start + 1..].find('@').expect("unclosed @ in a template");
             let name = &rest[start + 1..end];
-            let value = &vars.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("unknown @{name}@")).1;
+            let value = &vars
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("unknown @{name}@"))
+                .1;
             filled.push_str(&rest[..start]);
             filled.push_str(value);
             rest = &rest[end + 1..];
@@ -104,7 +117,12 @@ fn fill(template: &str, vars: &[(&str, String)]) -> String {
 fn language(lang: Lang) -> Vec<(&'static str, String)> {
     let (bang, map, derive, show) = match lang {
         Lang::Ebe => ("", "Map", "", "{}"),
-        Lang::Rust => ("!", "HashMap", "#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]", "{:?}"),
+        Lang::Rust => (
+            "!",
+            "HashMap",
+            "#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]",
+            "{:?}",
+        ),
     };
     vec![
         ("bang", bang.to_string()),
@@ -201,14 +219,19 @@ pub fn calc_@f@(seed: i64) -> i64 {
 /// `far` is a call into another package, or `0`.
 fn group(name: &str, unit: usize, g: usize, far: &str, marked: bool) -> String {
     let mut rng = Rng::new(name, unit, g);
-    let mut vars: Vec<(&str, String)> = vec![("t", format!("{unit}x{g}")), ("f", format!("{unit}_{g}"))];
+    let mut vars: Vec<(&str, String)> =
+        vec![("t", format!("{unit}x{g}")), ("f", format!("{unit}_{g}"))];
     const NAMES: [&str; 23] = [
-        "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13", "c14", "c15", "c16",
-        "c17", "c18", "c19", "c20", "c21", "c22", "c23",
+        "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13", "c14",
+        "c15", "c16", "c17", "c18", "c19", "c20", "c21", "c22", "c23",
     ];
     for name in NAMES {
         // loop counts stay small so that the generated program runs in no time
-        let value = if name == "c15" || name == "c19" { (3 + rng.below(6)).to_string() } else { rng.constant() };
+        let value = if name == "c15" || name == "c19" {
+            (3 + rng.below(6)).to_string()
+        } else {
+            rng.constant()
+        };
         vars.push((name, value));
     }
     if marked {
@@ -223,7 +246,8 @@ fn group(name: &str, unit: usize, g: usize, far: &str, marked: bool) -> String {
 
 /// The function of a package or library that runs every group in it.
 fn runner(unit: usize, groups: usize, extra: &[String]) -> String {
-    let mut out = format!("\npub fn run_{unit}(seed: i64) -> i64 {{\n    let mut total: i64 = seed;\n");
+    let mut out =
+        format!("\npub fn run_{unit}(seed: i64) -> i64 {{\n    let mut total: i64 = seed;\n");
     for g in 0..groups {
         out.push_str(&format!("    total = total * 31 + calc_{unit}_{g}(total % 1000);\n"));
     }
@@ -338,7 +362,9 @@ fn wide(lang: Lang, name: &str, packages: usize, files: usize, groups: usize) ->
             }
             if p == 0 && f == 0 {
                 text.push_str(&format!("{API_MARK}\n"));
-                text.push_str(&format!("pub fn bench_used() -> [i64; 1] {{ [0; 1] }} {USED_API_MARK}\n"));
+                text.push_str(&format!(
+                    "pub fn bench_used() -> [i64; 1] {{ [0; 1] }} {USED_API_MARK}\n"
+                ));
             }
             text.push_str(&body);
             out.push(Source { path: format!("src/pkg{p:03}/part{f}.{ext}"), text });
@@ -355,7 +381,8 @@ fn wide(lang: Lang, name: &str, packages: usize, files: usize, groups: usize) ->
 
 /// Which libraries each library of the `Deps` shape uses: one base, four in the middle that
 /// use it, four on top that each use two of the middle ones.
-const LIBRARY_DEPS: [&[usize]; 9] = [&[], &[0], &[0], &[0], &[0], &[1, 2], &[2, 3], &[3, 4], &[4, 1]];
+const LIBRARY_DEPS: [&[usize]; 9] =
+    [&[], &[0], &[0], &[0], &[0], &[1, 2], &[2, 3], &[3, 4], &[4, 1]];
 const TOP_LIBRARIES: [usize; 4] = [5, 6, 7, 8];
 
 fn deps(lang: Lang, name: &str, files: usize, groups: usize) -> Vec<Source> {
@@ -367,7 +394,8 @@ fn deps(lang: Lang, name: &str, files: usize, groups: usize) -> Vec<Source> {
     let mut out = vec![manifest(lang, PROGRAM, &direct, &members)];
     for (l, uses) in LIBRARY_DEPS.iter().enumerate() {
         let dir = format!("deps/lib{l}");
-        let needed: Vec<(String, String)> = uses.iter().map(|d| (format!("lib{d}"), format!("../lib{d}"))).collect();
+        let needed: Vec<(String, String)> =
+            uses.iter().map(|d| (format!("lib{d}"), format!("../lib{d}"))).collect();
         let mut library = manifest(lang, &format!("lib{l}"), &needed, &[]);
         library.path = format!("{dir}/{}", library.path);
         out.push(library);
@@ -388,7 +416,8 @@ fn deps(lang: Lang, name: &str, files: usize, groups: usize) -> Vec<Source> {
             if f == files - 1 {
                 // a library's runner also runs the libraries below it, so that all of them
                 // contribute to what the program prints
-                let below: Vec<String> = uses.iter().map(|d| format!("lib{d}::run_{d}(total % 1000)")).collect();
+                let below: Vec<String> =
+                    uses.iter().map(|d| format!("lib{d}::run_{d}(total % 1000)")).collect();
                 imports.extend(uses.iter().copied());
                 body.push_str(&runner(l, per_library, &below));
             }
@@ -488,7 +517,8 @@ fn generic(lang: Lang, name: &str, packages: usize, types: usize) -> Vec<Source>
         if k == 0 {
             text.push_str(&format!("{API_MARK}\n"));
         }
-        let mut run = format!("\npub fn run_{k}(seed: i64) -> i64 {{\n    let mut total: i64 = seed;\n");
+        let mut run =
+            format!("\npub fn run_{k}(seed: i64) -> i64 {{\n    let mut total: i64 = seed;\n");
         for t in 0..types {
             let i = k * types + t;
             let mut rng = Rng::new(name, k, t);
@@ -515,7 +545,10 @@ fn generic(lang: Lang, name: &str, packages: usize, types: usize) -> Vec<Source>
         text.push_str(&run);
         out.push(Source { path: format!("src/kind{k:02}/items.{ext}"), text });
         if lang == Lang::Rust {
-            out.push(Source { path: format!("src/kind{k:02}/mod.rs"), text: "mod items;\n\npub use self::items::*;\n".into() });
+            out.push(Source {
+                path: format!("src/kind{k:02}/mod.rs"),
+                text: "mod items;\n\npub use self::items::*;\n".into(),
+            });
         }
     }
     let imports: Vec<String> = (0..packages).map(|k| format!("kind{k:02}")).collect();
@@ -745,9 +778,13 @@ fn layered(lang: Lang, name: &str, packages: usize, files: usize, groups: usize)
                 body.push_str(&game_group(lang, name, p, g, &far, p == packages / 2 && g == 0));
             }
             if f == files - 1 {
-                let mut run = format!("\npub fn run_{p}(seed: i64) -> i64 {{\n    let mut total: i64 = seed;\n");
+                let mut run = format!(
+                    "\npub fn run_{p}(seed: i64) -> i64 {{\n    let mut total: i64 = seed;\n"
+                );
                 for g in 0..per_package {
-                    run.push_str(&format!("    total = (total * 31 + score_{p}_{g}(total % 1000)) % 1000000007;\n"));
+                    run.push_str(&format!(
+                        "    total = (total * 31 + score_{p}_{g}(total % 1000)) % 1000000007;\n"
+                    ));
                 }
                 if p > 0 {
                     imports.insert(0);
@@ -777,7 +814,9 @@ fn layered(lang: Lang, name: &str, packages: usize, files: usize, groups: usize)
             }
             if p == 0 && f == 0 {
                 text.push_str(&format!("{API_MARK}\n"));
-                text.push_str(&format!("pub fn bench_used() -> [i64; 1] {{ [0; 1] }} {USED_API_MARK}\n"));
+                text.push_str(&format!(
+                    "pub fn bench_used() -> [i64; 1] {{ [0; 1] }} {USED_API_MARK}\n"
+                ));
             }
             text.push_str(&body);
             out.push(Source { path: format!("src/pkg{p:03}/part{f}.{ext}"), text });
@@ -798,7 +837,9 @@ fn layered(lang: Lang, name: &str, packages: usize, files: usize, groups: usize)
     }
     main.push_str("\nfn main() {\n    let mut total: i64 = 17;\n");
     for p in 0..packages {
-        main.push_str(&format!("    total = (total * 31 + pkg{p:03}::run_{p}(total % 1000)) % 1000000007;\n"));
+        main.push_str(&format!(
+            "    total = (total * 31 + pkg{p:03}::run_{p}(total % 1000)) % 1000000007;\n"
+        ));
     }
     let bang = if lang == Lang::Rust { "!" } else { "" };
     main.push_str(&format!("    println{bang}(\"checksum {{}}\", total);\n}}\n"));
@@ -812,7 +853,9 @@ pub fn sources(shape: &Shape, lang: Lang) -> Vec<Source> {
         Kind::Wide { packages, files, groups } => wide(lang, shape.name, packages, files, groups),
         Kind::Generic { packages, types } => generic(lang, shape.name, packages, types),
         Kind::Deps { files, groups } => deps(lang, shape.name, files, groups),
-        Kind::Layered { packages, files, groups } => layered(lang, shape.name, packages, files, groups),
+        Kind::Layered { packages, files, groups } => {
+            layered(lang, shape.name, packages, files, groups)
+        }
     }
 }
 

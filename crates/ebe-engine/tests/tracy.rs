@@ -22,7 +22,10 @@ fn repo(path: &str) -> PathBuf {
 
 /// A manifest for a program that depends on the tracy package.
 fn manifest(name: &str) -> String {
-    format!("[package]\nname = \"{name}\"\n\n[dependencies]\ntracy = {{ path = '{}' }}\n", repo("vendor/tracy").display())
+    format!(
+        "[package]\nname = \"{name}\"\n\n[dependencies]\ntracy = {{ path = '{}' }}\n",
+        repo("vendor/tracy").display()
+    )
 }
 
 fn read(path: &str) -> String {
@@ -51,12 +54,26 @@ fn the_declarations_match_the_header_and_the_browser_stub() {
     let header = read("vendor/tracy/native/tracy/public/tracy/TracyC.h");
     let stub = read("vendor/tracy/native/stub/stub.c");
     // a definition starts at the start of a line and is not a declaration
-    let definitions: Vec<&str> = stub.lines().filter(|line| line.starts_with(|c: char| c.is_ascii_alphabetic()) && line.contains(" ___tracy_") && !line.ends_with(';')).collect();
+    let definitions: Vec<&str> = stub
+        .lines()
+        .filter(|line| {
+            line.starts_with(|c: char| c.is_ascii_alphabetic())
+                && line.contains(" ___tracy_")
+                && !line.ends_with(';')
+        })
+        .collect();
     for name in &bound {
         assert!(header.contains(&format!(" {name}(")), "TracyC.h declares no {name}");
-        assert!(definitions.iter().any(|line| line.contains(&format!(" {name}("))), "stub.c defines no {name}");
+        assert!(
+            definitions.iter().any(|line| line.contains(&format!(" {name}("))),
+            "stub.c defines no {name}"
+        );
     }
-    assert_eq!(definitions.len(), bound.len(), "stub.c defines functions tracy::sys does not declare: {definitions:#?}");
+    assert_eq!(
+        definitions.len(),
+        bound.len(),
+        "stub.c defines functions tracy::sys does not declare: {definitions:#?}"
+    );
 }
 
 struct Run {
@@ -83,7 +100,11 @@ fn run(exe: &Path, args: &[&str]) -> Run {
     let started = Instant::now();
     let Ok(output) = receive.recv_timeout(Duration::from_secs(60)) else {
         let _ = Command::new(if cfg!(windows) { "taskkill" } else { "kill" })
-            .args(if cfg!(windows) { vec!["/F".to_string(), "/PID".to_string(), id.to_string()] } else { vec!["-9".to_string(), id.to_string()] })
+            .args(if cfg!(windows) {
+                vec!["/F".to_string(), "/PID".to_string(), id.to_string()]
+            } else {
+                vec!["-9".to_string(), id.to_string()]
+            })
             .status();
         panic!("{} did not finish within a minute", exe.display());
     };

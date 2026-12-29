@@ -42,7 +42,11 @@ pub struct Options {
 
 /// The archive of the target: `.zip` on Windows, `.tar.gz` elsewhere.
 pub fn archive_file(target: &str) -> String {
-    if target.contains("windows") { format!("ebe-{target}.zip") } else { format!("ebe-{target}.tar.gz") }
+    if target.contains("windows") {
+        format!("ebe-{target}.zip")
+    } else {
+        format!("ebe-{target}.tar.gz")
+    }
 }
 
 /// Build, stage, check and pack. Returns the archive.
@@ -53,7 +57,10 @@ pub fn dist(options: Options) -> Result<PathBuf> {
         None => util::host_triple()?,
     };
     if !matches!(options.channel.as_str(), "nightly" | "stable" | "dev") {
-        return Err(format!("the channel is `nightly`, `stable` or `dev`, not `{}`", options.channel));
+        return Err(format!(
+            "the channel is `nightly`, `stable` or `dev`, not `{}`",
+            options.channel
+        ));
     }
     for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
         if !root.join(file).is_file() {
@@ -65,7 +72,9 @@ pub fn dist(options: Options) -> Result<PathBuf> {
     let prefix = match &options.llvm {
         Llvm::None => None,
         Llvm::Prefix(prefix) => Some(util::canonical(prefix)),
-        Llvm::Release(tag) => Some(llvm::fetch(tag, &target, &root.join("target").join("xtask").join("llvm"))?),
+        Llvm::Release(tag) => {
+            Some(llvm::fetch(tag, &target, &root.join("target").join("xtask").join("llvm"))?)
+        }
     };
     if let Some(prefix) = &prefix {
         llvm::check_static(prefix)?;
@@ -75,7 +84,11 @@ pub fn dist(options: Options) -> Result<PathBuf> {
     let report = inspect::check(&binary, &target, options.any_glibc)?;
     eprintln!("xtask: {} loads {}", binary.display(), report.libraries.join(", "));
     if inspect::mentions(&binary, &root.to_string_lossy())? {
-        return Err(format!("{} carries the path of the repository, {}", binary.display(), root.display()));
+        return Err(format!(
+            "{} carries the path of the repository, {}",
+            binary.display(),
+            root.display()
+        ));
     }
 
     let top = format!("ebe-{target}");
@@ -83,7 +96,12 @@ pub fn dist(options: Options) -> Result<PathBuf> {
     util::fresh_dir(&stage)?;
     util::copy_file(&binary, &stage.join("bin").join(util::exe("ebe", &target)))?;
     stage_vendor(&root, &stage.join("vendor"))?;
-    licenses::write(&stage.join("LICENSES"), &target, prefix.as_deref(), options.allow_missing_notices)?;
+    licenses::write(
+        &stage.join("LICENSES"),
+        &target,
+        prefix.as_deref(),
+        options.allow_missing_notices,
+    )?;
     for file in ["README.md", "CHANGELOG.md"] {
         util::copy_file(&root.join(file), &stage.join(file))?;
     }
@@ -96,11 +114,20 @@ pub fn dist(options: Options) -> Result<PathBuf> {
         "target": target,
         "llvm": prefix.as_ref().map(|_| llvm::VERSION),
     });
-    std::fs::write(stage.join("toolchain.json"), serde_json::to_string_pretty(&toolchain).unwrap() + "\n")
-        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        stage.join("toolchain.json"),
+        serde_json::to_string_pretty(&toolchain).unwrap() + "\n",
+    )
+    .map_err(|e| e.to_string())?;
 
     if !options.skip_smoke {
-        smoke::run(&stage, &target, &options.channel, prefix.is_some(), &out.join(format!("smoke-{target}")))?;
+        smoke::run(
+            &stage,
+            &target,
+            &options.channel,
+            prefix.is_some(),
+            &out.join(format!("smoke-{target}")),
+        )?;
     }
 
     let file = out.join(archive_file(&target));
@@ -109,7 +136,11 @@ pub fn dist(options: Options) -> Result<PathBuf> {
     } else {
         archive::write_tar_gz(&stage, &top, &file, util::commit_time())?;
     }
-    eprintln!("xtask: wrote {} ({} MB)", file.display(), std::fs::metadata(&file).map(|m| m.len() / 1_000_000).unwrap_or(0));
+    eprintln!(
+        "xtask: wrote {} ({} MB)",
+        file.display(),
+        std::fs::metadata(&file).map(|m| m.len() / 1_000_000).unwrap_or(0)
+    );
     Ok(file)
 }
 
@@ -132,7 +163,16 @@ fn version(root: &Path) -> Result<String> {
 fn build(root: &Path, target: &str, channel: &str, llvm: Option<&Path>) -> Result<PathBuf> {
     let target_dir = root.join("target").join(if llvm.is_some() { "dist-llvm" } else { "dist" });
     let mut cargo = Command::new("cargo");
-    cargo.current_dir(root).args(["build", "--locked", "--profile", "dist", "-p", "ebe", "--target", target]);
+    cargo.current_dir(root).args([
+        "build",
+        "--locked",
+        "--profile",
+        "dist",
+        "-p",
+        "ebe",
+        "--target",
+        target,
+    ]);
     cargo.arg("--target-dir").arg(&target_dir);
     // a release finds its vendor packages beside itself, and names its channel
     cargo.env("EBE_DIST", "1").env("EBE_CHANNEL", channel);
@@ -144,7 +184,9 @@ fn build(root: &Path, target: &str, channel: &str, llvm: Option<&Path>) -> Resul
     }
     // no path of this machine in panic messages
     let mut rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let home = std::env::var("CARGO_HOME").ok().or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.cargo")));
+    let home = std::env::var("CARGO_HOME")
+        .ok()
+        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.cargo")));
     for (from, to) in [(Some(root.to_string_lossy().into_owned()), "/ebe"), (home, "/cargo")] {
         if let Some(from) = from {
             rustflags.push_str(&format!(" --remap-path-prefix={from}={to}"));
@@ -162,7 +204,9 @@ fn build(root: &Path, target: &str, channel: &str, llvm: Option<&Path>) -> Resul
 /// The vendor packages as the repository has them: tracked files only, none of what a build
 /// left beside them.
 fn stage_vendor(root: &Path, into: &Path) -> Result<()> {
-    let listed = util::output(Command::new("git").current_dir(root).args(["ls-files", "-z", "--", "vendor"]))?;
+    let listed = util::output(
+        Command::new("git").current_dir(root).args(["ls-files", "-z", "--", "vendor"]),
+    )?;
     let mut count = 0;
     for file in listed.split('\0').filter(|f| !f.is_empty()) {
         let relative = Path::new(file).strip_prefix("vendor").map_err(|e| e.to_string())?;
@@ -206,12 +250,17 @@ pub fn checksums(dir: &Path) -> Result<PathBuf> {
 pub fn manifest(dir: &Path, tag: &str, channel: &str) -> Result<PathBuf> {
     let (commit, date) = util::commit()?;
     let mut archives = serde_json::Map::new();
-    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).map_err(|e| format!("SHA256SUMS: {e}"))?;
+    let sums =
+        std::fs::read_to_string(dir.join("SHA256SUMS")).map_err(|e| format!("SHA256SUMS: {e}"))?;
     for line in sums.lines() {
         let Some((sha, name)) = line.split_once("  ") else { continue };
-        let target = name.trim_start_matches("ebe-").trim_end_matches(".tar.gz").trim_end_matches(".zip");
+        let target =
+            name.trim_start_matches("ebe-").trim_end_matches(".tar.gz").trim_end_matches(".zip");
         let size = std::fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0);
-        archives.insert(target.to_string(), serde_json::json!({ "file": name, "sha256": sha, "size": size }));
+        archives.insert(
+            target.to_string(),
+            serde_json::json!({ "file": name, "sha256": sha, "size": size }),
+        );
     }
     let manifest = serde_json::json!({
         "channel": channel,
@@ -223,6 +272,7 @@ pub fn manifest(dir: &Path, tag: &str, channel: &str) -> Result<PathBuf> {
         "archives": archives,
     });
     let file = dir.join("nightly.json");
-    std::fs::write(&file, serde_json::to_string_pretty(&manifest).unwrap() + "\n").map_err(|e| e.to_string())?;
+    std::fs::write(&file, serde_json::to_string_pretty(&manifest).unwrap() + "\n")
+        .map_err(|e| e.to_string())?;
     Ok(file)
 }

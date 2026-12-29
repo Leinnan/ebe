@@ -5,7 +5,7 @@
 use core::os;
 use core::os::Fd;
 use core::sync::{Arc, Atomic};
-use core::time::Duration;
+use core::time::{Duration, Instant};
 
 #[copy]
 struct Timespec {
@@ -282,6 +282,14 @@ fn new_shared() -> Result<Shared, Error> {
     Ok(Shared { fd, waker: Atomic::new(0), wake_fd: Atomic::new(-1) })
 }
 
+/// When a wait with `limit` ends.
+fn deadline_of(limit: Option<Duration>) -> Option<Instant> {
+    match limit {
+        Some(d) => Some(Instant::now() + d),
+        None => None,
+    }
+}
+
 /// The time to wait as the system takes it: milliseconds, rounded up.
 fn millis_of(limit: Option<Duration>) -> i32 {
     match limit {
@@ -367,6 +375,7 @@ fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>,
         }
         None => null(),
     };
+    let deadline = deadline_of(limit);
     let mut count = 0;
     loop {
         let n = unchecked { kevent(shared.fd.raw(), null(), 0, found.as_mut_slice().ptr(), BATCH as i32, timeout) };
@@ -377,7 +386,12 @@ fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>,
         if os::errno() != os::EINTR {
             return Err(Error::last("waiting for events"));
         }
-        // a signal: try again; with a limit, the time counts from the start again
+        // a signal: try again with what is left of the limit
+        if let Some(at) = deadline {
+            let left = at.remaining();
+            time.seconds = left.as_secs() as i64;
+            time.nanos = left.subsec_nanos() as i64;
+        }
     }
     let mut i = 0;
     while i < count as usize {
@@ -429,12 +443,12 @@ fn make_queue() -> Result<Fd, Error> {
 fn put_event(bytes: [mut u8], flags: u32, data: u64) {
     let mut i = 0;
     while i < 4 {
-        bytes[i] = (flags >>(8 * i)) as u8;
+        bytes[i] = (flags >> (8 * i)) as u8;
         i += 1;
     }
     let mut j = 0;
     while j < 8 {
-        bytes[EPOLL_DATA_AT + j] = (data >>(8 * j)) as u8;
+        bytes[EPOLL_DATA_AT + j] = (data >> (8 * j)) as u8;
         j += 1;
     }
 }
@@ -490,14 +504,20 @@ fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>,
     let mut found: [u8; 4096] = [0; 4096];
     let room = 4096 / EPOLL_EVENT_BYTES;
     let mut count = 0;
+    let deadline = deadline_of(limit);
+    let mut millis = millis_of(limit);
     loop {
-        let n = unchecked { epoll_wait(shared.fd.raw(), found.as_mut_slice().ptr(), room as i32, millis_of(limit)) };
+        let n = unchecked { epoll_wait(shared.fd.raw(), found.as_mut_slice().ptr(), room as i32, millis) };
         if n >= 0 {
             count = n;
             break;
         }
         if os::errno() != os::EINTR {
             return Err(Error::last("waiting for events"));
+        }
+        // a signal: try again with what is left of the limit
+        if let Some(at) = deadline {
+            millis = millis_of(Some(at.remaining()));
         }
     }
     let mut i = 0;

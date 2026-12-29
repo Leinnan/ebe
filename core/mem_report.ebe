@@ -1,0 +1,545 @@
+// The report of leaked blocks. A leaked block that no other leaked block refers to is a root:
+// it is what the program lost hold of, and what it alone leads to was lost with it. Blocks
+// that refer to one another, with nothing else referring to any of them, are a cycle and are
+// one root together. The report lists the roots and cycles, grouped by the functions and lines
+// of the calls that allocated them, the largest first. The heap stays locked while it
+// is written, so its room comes from C's allocator, and nothing here may make a closure.
+
+/// The number of groups a report shows, and the number of types one group names.
+const LEAK_GROUPS_SHOWN: usize = 10;
+const GROUP_TYPES: usize = 4;
+
+/// The slots of the table that remembers what each return address is.
+const SITE_SLOTS: usize = 8192;
+const SITE_WORDS: usize = 4;
+
+/// The total of one type in a group.
+#[copy]
+struct TypeTotal {
+    /// The type word of the blocks, or 0 for blocks of bytes.
+    kind: usize,
+    blocks: usize,
+    bytes: usize,
+    /// The number of values of the type that the blocks have room for.
+    values: usize,
+    /// The header of the block allocated first.
+    first: usize,
+}
+
+/// The roots, or the cycles, that were allocated by the same calls.
+#[copy]
+struct LeakGroup {
+    key: usize,
+    /// The number of blocks in each cycle, or 0 for blocks that are in none.
+    cycle: usize,
+    /// How many roots or cycles.
+    roots: usize,
+    /// The header of the block allocated first among them.
+    first: usize,
+    blocks: usize,
+    bytes: usize,
+    /// The blocks reachable from one of them and from no other root.
+    owned_blocks: usize,
+    owned_bytes: usize,
+    types: [TypeTotal; 4],
+    /// The types beyond the first [GROUP_TYPES].
+    others: TypeTotal,
+    shown: bool,
+}
+
+/// A table of the return addresses looked up so far, because a lookup is slow. A slot holds the
+/// address, its [frame_flags], the start of its function and its line.
+struct Sites {
+    slots: *usize,
+    used: usize,
+    full: bool,
+}
+
+/// Returns the [frame_flags], the start of the function and the line of a return address. The
+/// line is 0 where it is not known.
+unchecked fn site_of(sites: *Sites, address: usize) -> (u8, usize, usize) {
+    let slots = (*sites).slots;
+    let mut at = (address >> 2) % SITE_SLOTS;
+    while !slots.is_null() {
+        let slot = slots.add(SITE_WORDS * at);
+        if slot.read() == address {
+            return (slot.add(1).read() as u8, slot.add(2).read(), slot.add(3).read());
+        }
+        if slot.read() == 0 {
+            break;
+        }
+        at = (at + 1) % SITE_SLOTS;
+    }
+    let frame = frame_at(address);
+    let flags = frame_flags(&frame);
+    let start = if frame.start != 0 { frame.start } else { address };
+    // a table with free slots left, so that a search ends
+    if !slots.is_null() && (*sites).used < SITE_SLOTS / 2 {
+        (*sites).used += 1;
+        let slot = slots.add(SITE_WORDS * at);
+        slot.write(address);
+        slot.add(1).write(flags as usize);
+        slot.add(2).write(start);
+        slot.add(3).write(frame.line);
+    }
+    (flags, start, frame.line)
+}
+
+/// A number that two recorded stacks share when the frames a report shows for them are calls from the
+/// same lines of the same functions. A recursion counts once, at any depth: of its calls only
+/// the innermost ones keep their lines in the number, and the others are left out.
+unchecked fn site_key(sites: *Sites, stack: *usize) -> u64 {
+    let frames = slice_from_raw(stack, ALLOCATED_FRAMES);
+    let count = stack_depth(frames);
+    let mut flags: [u8; 12] = [0; 12];
+    let mut starts: [usize; 12] = [0; 12];
+    let mut lines: [usize; 12] = [0; 12];
+    for i in 0..count {
+        let (f, start, line) = site_of(sites, frames[i]);
+        flags[i] = f;
+        starts[i] = start;
+        lines[i] = line;
+    }
+    let (from, to) = shown_of(flags.as_slice()[0..count], (*sites).full);
+    let mut kept: [usize; 12] = [0; 12];
+    let len = fold_calls(starts.as_slice()[0..count], from, to, kept.as_mut_slice());
+    let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+    for i in 0..len {
+        key = (key ^ starts[kept[i]] as u64).wrapping_mul(0x100_0000_01b3);
+        key = (key ^ lines[kept[i]] as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    key
+}
+
+/// Whether the word `value`, which points into leaked block `node`, is a `Weak` reference to
+/// an `Arc` that still has owners. Such a reference owns nothing, so it is no edge of the
+/// graph: a tree with parent links is not a cycle. The last `Arc` leaves a block that only a
+/// `Weak` keeps, and there the edge counts.
+unchecked fn is_weak_reference(scan: *LeakScan, value: usize, node: usize) -> bool {
+    // the address of the value of an `Arc`, plus one (`sync/arc.ebe`)
+    let header = (*scan).blocks.add(node).read() as *usize;
+    if value != user_of(header) + 17 {
+        return false;
+    }
+    let (wrapper, _, _) = block_type(header);
+    wrapper == "Arc" && (user_of(header) as *usize).read() != 0
+}
+
+/// The successors of a leaked block, for [find_owners]: the other leaked blocks that its words
+/// point into. `cursor` is how many of its bytes have been read.
+fn next_pointed(data: *u8, node: usize, cursor: *usize) -> usize {
+    unchecked {
+        let scan = data as *LeakScan;
+        let header = (*scan).blocks.add(node).read() as *usize;
+        let user = user_of(header);
+        let size = header.add(AT_SIZE).read();
+        let word = size_of::<usize>();
+        let mut at = cursor.read();
+        while at + word <= size {
+            let value = ((user + at) as *usize).read();
+            at += word;
+            if value >= (*scan).low && value < (*scan).high {
+                let found = index_at(scan, value);
+                // a block that points into itself keeps nothing else alive
+                if found != NO_NODE && found != node && !is_weak_reference(scan, value, found) {
+                    cursor.write(at);
+                    return found;
+                }
+            }
+        }
+        cursor.write(at);
+    }
+    NO_NODE
+}
+
+/// The last type word looked up, and the size of one value of its type, 0 for bytes.
+#[copy]
+struct LastType {
+    word: usize,
+    size: usize,
+}
+
+/// Returns the type word of a block and how many values it holds, or zeros for bytes.
+unchecked fn values_in(header: *usize, last: *LastType) -> (usize, usize) {
+    let word = header.add(AT_TYPE).read();
+    if word != (*last).word {
+        let (_, _, size) = block_type(header);
+        (*last).word = word;
+        (*last).size = size;
+    }
+    let size = (*last).size;
+    let bytes = header.add(AT_SIZE).read();
+    if size == 0 || bytes % size != 0 { (0, 0) } else { (word, bytes / size) }
+}
+
+unchecked fn add_to_total(total: *TypeTotal, header: *usize, values: usize) {
+    let first = (*total).first as *usize;
+    if (*total).blocks == 0 || header.add(AT_SERIAL).read() < first.add(AT_SERIAL).read() {
+        (*total).first = header as usize;
+    }
+    (*total).blocks += 1;
+    (*total).bytes += header.add(AT_SIZE).read();
+    (*total).values += values;
+}
+
+/// Counts a block of a root or cycle in its group.
+unchecked fn add_to_group(group: *LeakGroup, header: *usize, last: *LastType) {
+    (*group).blocks += 1;
+    (*group).bytes += header.add(AT_SIZE).read();
+    let (kind, values) = values_in(header, last);
+    let types = &(*group).types as *[TypeTotal; 4] as *TypeTotal;
+    for i in 0..GROUP_TYPES {
+        let total = types.add(i);
+        if (*total).blocks == 0 {
+            (*total).kind = kind;
+        }
+        if (*total).kind == kind {
+            add_to_total(total, header, values);
+            return;
+        }
+    }
+    add_to_total(&(*group).others as *TypeTotal, header, values);
+}
+
+/// Puts `count` and the word for one or more bytes on `line`.
+fn put_bytes(line: &mut Line, count: usize) {
+    line.number(count).put(if count == 1 { " byte" } else { " bytes" });
+}
+
+/// Puts `count` blocks and their size on `line`: `3 blocks (48 bytes)`.
+fn put_blocks(line: &mut Line, count: usize, bytes: usize) {
+    line.number(count).put(if count == 1 { " block (" } else { " blocks (" });
+    put_bytes(line, bytes);
+    line.put(")");
+}
+
+/// Writes which blocks were leaked: `scan` holds them, sorted by address, and `bytes` is their
+/// size together. `possible` is for those that only a stack or a register refers to.
+unchecked fn report_leaked(scan: *LeakScan, bytes: usize, say: usize, possible: bool) {
+    flush_before_panic();
+    let count = (*scan).count;
+    let mut line = Line::new();
+    if say == LEAKS_AT_EXIT {
+        line.put("ebe: when the program ended, ");
+        put_blocks(&mut line, count, bytes);
+        line.put(if count == 1 { " was" } else { " were" });
+        if possible {
+            line.put(" possibly leaked: only a stack slot or a register referred to ");
+            line.put(if count == 1 { "it\n" } else { "them\n" });
+        } else {
+            line.put(" still allocated and nothing referred to them\n");
+        }
+    } else {
+        line.put("ebe: ");
+        put_blocks(&mut line, count, bytes);
+        line.put(" allocated since the checkpoint ").put(if count == 1 { "is" } else { "are" });
+        if possible {
+            line.put(" possibly leaked: only a stack slot or a register refers to ");
+            line.put(if count == 1 { "it\n" } else { "them\n" });
+        } else {
+            line.put(" not referred to from anywhere\n");
+        }
+    }
+    write_whole(2, line.text());
+    write_leak_groups(scan);
+}
+
+/// Finds the roots and cycles among the leaked blocks and writes their groups.
+unchecked fn write_leak_groups(scan: *LeakScan) {
+    let count = (*scan).count;
+    let room = malloc((graph_room(count) + 2 * (count + 1)) * size_of::<usize>()) as *usize;
+    if room.is_null() {
+        return;
+    }
+    let owners = find_owners(count, scan as *u8, next_pointed, room);
+    let components = owners.components;
+    // by root component: how much is reachable only from it
+    let owned_blocks = room.add(graph_room(count));
+    let owned_bytes = owned_blocks.add(count + 1);
+    memset(owned_blocks as *u8, 0, 2 * (count + 1) * size_of::<usize>());
+    let mut roots = 0;
+    let (mut shared_blocks, mut shared_bytes) = (0, 0);
+    let mut c = 1;
+    while c <= components {
+        let owner = owners.owner.add(c).read();
+        if owner == c {
+            roots += 1;
+        } else {
+            let mut size = 0;
+            let mut m = owners.start.add(c).read();
+            while m < owners.start.add(c + 1).read() {
+                let header = (*scan).blocks.add(owners.members.add(m).read()).read() as *usize;
+                size += header.add(AT_SIZE).read();
+                m += 1;
+            }
+            let blocks = owners.start.add(c + 1).read() - owners.start.add(c).read();
+            if owner == SHARED_OWNER {
+                shared_blocks += blocks;
+                shared_bytes += size;
+            } else {
+                owned_blocks.add(owner).write(owned_blocks.add(owner).read() + blocks);
+                owned_bytes.add(owner).write(owned_bytes.add(owner).read() + size);
+            }
+        }
+        c += 1;
+    }
+    let mut slots = 16;
+    while slots < 2 * roots {
+        slots *= 2;
+    }
+    let groups = malloc(roots * size_of::<LeakGroup>()) as *LeakGroup;
+    // by key: one more than the place of its group
+    let table = calloc(slots, size_of::<usize>()) as *usize;
+    let mut sites = Sites {
+        slots: calloc(SITE_WORDS * SITE_SLOTS, size_of::<usize>()) as *usize,
+        used: 0,
+        full: every_frame_wanted(),
+    };
+    if !groups.is_null() && !table.is_null() {
+        let mut last = LastType { word: 0, size: 0 };
+        let mut found = 0;
+        c = 1;
+        while c <= components {
+            if owners.owner.add(c).read() == c {
+                let from = owners.start.add(c).read();
+                let to = owners.start.add(c + 1).read();
+                let mut first = (*scan).blocks.add(owners.members.add(from).read()).read() as *usize;
+                let mut m = from + 1;
+                while m < to {
+                    let header = (*scan).blocks.add(owners.members.add(m).read()).read() as *usize;
+                    if header.add(AT_SERIAL).read() < first.add(AT_SERIAL).read() {
+                        first = header;
+                    }
+                    m += 1;
+                }
+                let cycle = if to - from > 1 { to - from } else { 0 };
+                let key = (site_key(&mut sites as *Sites, first.add(AT_ALLOCATED)) ^ cycle as u64).wrapping_mul(0x100_0000_01b3) as usize;
+                let mut slot = (key ^ (key >> 16)) & (slots - 1);
+                while table.add(slot).read() != 0 && (*groups.add(table.add(slot).read() - 1)).key != key {
+                    slot = (slot + 1) & (slots - 1);
+                }
+                if table.add(slot).read() == 0 {
+                    let group = groups.add(found);
+                    memset(group as *u8, 0, size_of::<LeakGroup>());
+                    (*group).key = key;
+                    (*group).cycle = cycle;
+                    (*group).first = first as usize;
+                    found += 1;
+                    table.add(slot).write(found);
+                }
+                let group = groups.add(table.add(slot).read() - 1);
+                (*group).roots += 1;
+                if first.add(AT_SERIAL).read() < ((*group).first as *usize).add(AT_SERIAL).read() {
+                    (*group).first = first as usize;
+                }
+                (*group).owned_blocks += owned_blocks.add(c).read();
+                (*group).owned_bytes += owned_bytes.add(c).read();
+                m = from;
+                while m < to {
+                    add_to_group(group, (*scan).blocks.add(owners.members.add(m).read()).read() as *usize, &mut last as *LastType);
+                    m += 1;
+                }
+            }
+            c += 1;
+        }
+        write_largest_groups(groups, found);
+    }
+    if shared_blocks > 0 {
+        let mut shared = Line::new();
+        shared.put("  ");
+        put_blocks(&mut shared, shared_blocks, shared_bytes);
+        shared.put(if shared_blocks == 1 { " is" } else { " are" });
+        shared.put(" reachable from more than one of these\n");
+        write_whole(2, shared.text());
+    }
+    free(sites.slots as *u8);
+    free(table as *u8);
+    free(groups as *u8);
+    free(room as *u8);
+}
+
+/// Whether group `a` comes before group `b`: it lost more, or as much and earlier.
+unchecked fn comes_before(a: *LeakGroup, b: *LeakGroup) -> bool {
+    let (x, y) = ((*a).bytes + (*a).owned_bytes, (*b).bytes + (*b).owned_bytes);
+    x > y || (x == y && ((*a).first as *usize).add(AT_SERIAL).read() < ((*b).first as *usize).add(AT_SERIAL).read())
+}
+
+unchecked fn write_largest_groups(groups: *LeakGroup, count: usize) {
+    let mut shown = 0;
+    let mut cycles = false;
+    while shown < count && shown < LEAK_GROUPS_SHOWN {
+        let mut best = null::<LeakGroup>();
+        let mut i = 0;
+        while i < count {
+            let group = groups.add(i);
+            if !(*group).shown && (best.is_null() || comes_before(group, best)) {
+                best = group;
+            }
+            i += 1;
+        }
+        (*best).shown = true;
+        if (*best).cycle == 0 {
+            write_root_group(best);
+        } else {
+            write_cycle_group(best);
+            cycles = true;
+        }
+        shown += 1;
+    }
+    if cycles {
+        write_whole(2, "  a cycle is never freed by itself: make one of its `Arc` references a `Weak`, from `Arc::downgrade`,\n".bytes());
+        write_whole(2, "  or clear a reference before dropping the last owner outside the cycle\n".bytes());
+    }
+    if count > shown {
+        let (mut blocks, mut bytes) = (0, 0);
+        let mut i = 0;
+        while i < count {
+            let group = groups.add(i);
+            if !(*group).shown {
+                blocks += (*group).blocks + (*group).owned_blocks;
+                bytes += (*group).bytes + (*group).owned_bytes;
+            }
+            i += 1;
+        }
+        let left = count - shown;
+        let mut rest = Line::new();
+        rest.put("  and ").number(left).put(if left == 1 { " more group" } else { " more groups" });
+        rest.put(" with ");
+        put_blocks(&mut rest, blocks, bytes);
+        rest.put(if left == 1 { " is" } else { " are" }).put(" left out\n");
+        write_whole(2, rest.text());
+    }
+}
+
+unchecked fn write_root_group(group: *LeakGroup) {
+    let mut line = Line::new();
+    line.put("  ").number((*group).blocks).put(if (*group).blocks == 1 { " block, " } else { " blocks, " });
+    put_bytes(&mut line, (*group).bytes);
+    write_whole(2, line.text());
+    let types = &(*group).types as *[TypeTotal; 4] as *TypeTotal;
+    sort_totals(types);
+    // blocks of bytes are only worth naming next to blocks with a type
+    let typed = (*types).kind != 0 || (*types.add(1)).blocks != 0;
+    let several = (*types.add(1)).blocks != 0;
+    if typed {
+        for i in 0..GROUP_TYPES {
+            let total = types.add(i);
+            if (*total).blocks == 0 {
+                break;
+            }
+            write_whole(2, if i == 0 { ": ".bytes() } else { ", ".bytes() });
+            write_total(total, several);
+        }
+        if (*group).others.blocks != 0 {
+            let mut others = Line::new();
+            others.put(", and other types (");
+            put_bytes(&mut others, (*group).others.bytes);
+            others.put(")");
+            write_whole(2, others.text());
+        }
+    }
+    write_whole(2, "\n".bytes());
+    write_owned(group);
+    let first = (*group).first as *usize;
+    let mut about = Line::new();
+    about.put("    the first allocation #").number(first.add(AT_SERIAL).read()).put(", allocated at:\n");
+    write_whole(2, about.text());
+    write_allocation(first);
+}
+
+unchecked fn write_cycle_group(group: *LeakGroup) {
+    let mut line = Line::new();
+    if (*group).roots == 1 {
+        line.put("  a cycle of ").number((*group).cycle).put(" blocks, ");
+    } else {
+        line.put("  ").number((*group).roots).put(" cycles of ").number((*group).cycle).put(" blocks each, ");
+    }
+    put_bytes(&mut line, (*group).bytes);
+    line.put("\n");
+    write_whole(2, line.text());
+    write_owned(group);
+    let types = &(*group).types as *[TypeTotal; 4] as *TypeTotal;
+    sort_totals(types);
+    for i in 0..GROUP_TYPES {
+        let total = types.add(i);
+        if (*total).blocks == 0 {
+            break;
+        }
+        write_whole(2, "    ".bytes());
+        write_total(total, true);
+        let first = (*total).first as *usize;
+        let mut about = Line::new();
+        about.put(", the first allocation #").number(first.add(AT_SERIAL).read()).put(", allocated at:\n");
+        write_whole(2, about.text());
+        write_allocation(first);
+    }
+    if (*group).others.blocks != 0 {
+        let mut others = Line::new();
+        others.put("    and other types (");
+        put_bytes(&mut others, (*group).others.bytes);
+        others.put(")\n");
+        write_whole(2, others.text());
+    }
+}
+
+/// Writes what is reachable only from the roots of a group, if anything is.
+unchecked fn write_owned(group: *LeakGroup) {
+    let blocks = (*group).owned_blocks;
+    if blocks == 0 {
+        return;
+    }
+    let mut line = Line::new();
+    line.put("    and ");
+    put_blocks(&mut line, blocks, (*group).owned_bytes);
+    line.put(" reachable only from ");
+    line.put(if (*group).roots == 1 && ((*group).cycle != 0 || (*group).blocks == 1) { "it\n" } else { "them\n" });
+    write_whole(2, line.text());
+}
+
+/// Writes what a group holds of one type, with its size when `sized` asks for it.
+unchecked fn write_total(total: *TypeTotal, sized: bool) {
+    let mut line = Line::new();
+    if (*total).kind == 0 {
+        if sized {
+            put_bytes(&mut line, (*total).bytes);
+            line.put(" without a type");
+        }
+    } else {
+        let (wrapper, name, _) = block_type((*total).first as *usize);
+        put_values(&mut line, wrapper, name, (*total).values);
+        if sized {
+            line.put(" (");
+            put_bytes(&mut line, (*total).bytes);
+            line.put(")");
+        }
+    }
+    write_whole(2, line.text());
+}
+
+/// Puts the types of a group in order of their bytes, the most first.
+unchecked fn sort_totals(types: *TypeTotal) {
+    for i in 1..GROUP_TYPES {
+        let mut k = i;
+        while k > 0 {
+            let (a, b) = (types.add(k - 1).read(), types.add(k).read());
+            if b.blocks == 0 || a.bytes > b.bytes || (a.bytes == b.bytes && earlier(a.first, b.first)) {
+                break;
+            }
+            types.add(k - 1).write(b);
+            types.add(k).write(a);
+            k -= 1;
+        }
+    }
+}
+
+/// Whether the block of header `a` was allocated before that of header `b`.
+unchecked fn earlier(a: usize, b: usize) -> bool {
+    (a as *usize).add(AT_SERIAL).read() < (b as *usize).add(AT_SERIAL).read()
+}
+
+/// Writes the stack that allocated a block.
+unchecked fn write_allocation(header: *usize) {
+    if write_stack_as(slice_from_raw(header.add(AT_ALLOCATED), ALLOCATED_FRAMES), STACK_FOLDED) == 0 {
+        write_whole(2, "      (no stack: this system has no frame pointers to follow)\n".bytes());
+    }
+}

@@ -246,7 +246,10 @@ impl CallKind {
     /// Whether the edge is a call written at its place: not a drop, not a use of a function
     /// as a value or of a static, and not the link from a trait's method to an impl.
     pub fn written_call(self) -> bool {
-        !matches!(self, CallKind::TraitImpl | CallKind::ImplicitDrop | CallKind::FnValue | CallKind::StaticUse)
+        !matches!(
+            self,
+            CallKind::TraitImpl | CallKind::ImplicitDrop | CallKind::FnValue | CallKind::StaticUse
+        )
     }
 
     /// Whether which code runs is decided by a type that the call site does not name: the
@@ -304,13 +307,29 @@ pub struct OutlineNode {
 pub enum OutlineKind {
     /// A call site. `target` is a symbol id, or `<indirect>` / `glue::…` for calls with no
     /// symbol; `in_scope` says whether the graph of the requested scope has the target.
-    Call { target: String, target_qualified: String, call_kind: CallKind, in_scope: bool },
-    Loop { loop_kind: LoopKind, header: String },
-    If { cond: String },
+    Call {
+        target: String,
+        target_qualified: String,
+        call_kind: CallKind,
+        in_scope: bool,
+    },
+    Loop {
+        loop_kind: LoopKind,
+        header: String,
+    },
+    If {
+        cond: String,
+    },
     Else,
-    Match { scrutinee: String },
-    MatchArm { pattern: String },
-    Closure { params: String },
+    Match {
+        scrutinee: String,
+    },
+    MatchArm {
+        pattern: String,
+    },
+    Closure {
+        params: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,7 +463,11 @@ pub struct SourceRange {
 
 impl SourceRange {
     pub fn of(symbol: &SymbolNode) -> Self {
-        SourceRange { file: symbol.file.clone(), start_line: symbol.start_line, end_line: symbol.end_line }
+        SourceRange {
+            file: symbol.file.clone(),
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+        }
     }
 }
 
@@ -908,13 +931,21 @@ pub enum InspectRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum InspectResponse {
-    Revision { revision: u64, process_id: u32 },
+    Revision {
+        revision: u64,
+        process_id: u32,
+    },
     Graph(Box<WorkspaceGraph>),
     Flow(Box<FunctionFlow>),
     CallOutline(Box<CallOutline>),
     Slice(Box<SliceResult>),
     ErrorFlow(Box<ErrorFlowGraph>),
-    Source { file: String, contents: String },
+    Source {
+        file: String,
+        contents: String,
+    },
     /// A struct variant: a tagged enum cannot hold a bare list.
-    Layout { layouts: Vec<TypeLayout> },
+    Layout {
+        layouts: Vec<TypeLayout>,
+    },
 }

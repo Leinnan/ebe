@@ -1,0 +1,72 @@
+//! Values and their bytes, without copying.
+//!
+//! Start with these:
+//!
+//! * [view] returns bytes as a slice of values, such as the vertices in a file.
+//! * [bytes_of] returns values as their bytes, such as a slice to write to a file.
+//!
+//! Both ask for `Plain`, a trait that the compiler derives for numbers, and for the arrays,
+//! tuples and structs made of them that have no padding. Numbers are stored with their lowest
+//! byte first, on every target that Ebe builds for.
+//!
+//! ```
+//! use core::bytes;
+//!
+//! struct Point {
+//!     pub x: u16,
+//!     pub y: u16,
+//! }
+//!
+//! let points = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+//! let raw = bytes::bytes_of(points.as_slice());
+//! raw.len()                                   // => 8
+//! let back: [Point] = bytes::view(raw).unwrap();
+//! back[1].y                                   // => 4
+//! ```
+
+/// Returns `bytes` as values of `T`, in place. Returns `None` when the length is not a whole
+/// number of values, when the first byte is not at a multiple of the alignment of `T`, or when
+/// `T` has no size.
+///
+/// ```
+/// use core::bytes;
+///
+/// let numbers: Vec<u32> = [7u32, 8].as_slice().to_vec();
+/// let raw = bytes::bytes_of(numbers.as_slice());
+/// let back: Option<[u32]> = bytes::view(raw);
+/// back.unwrap()[1]                            // => 8
+/// // seven bytes are not a whole number of them
+/// bytes::view::<u32>(raw[0..7]).is_none()     // => true
+/// ```
+pub fn view<T: Plain>(bytes: [u8]) -> Option<[T]> {
+    let size = size_of::<T>();
+    if size == 0 || bytes.len() % size != 0 {
+        return None;
+    }
+    unchecked {
+        if bytes.ptr() as usize % align_of::<T>() != 0 {
+            return None;
+        }
+        Some(slice_from_raw(bytes.ptr() as *T, bytes.len() / size))
+    }
+}
+
+/// Returns `bytes` as values of `T` that can be changed, in place. It returns `None` where
+/// [view] does.
+pub fn view_mut<T: Plain>(bytes: [mut u8]) -> Option<[mut T]> {
+    let size = size_of::<T>();
+    if size == 0 || bytes.len() % size != 0 {
+        return None;
+    }
+    unchecked {
+        if bytes.ptr() as usize % align_of::<T>() != 0 {
+            return None;
+        }
+        Some(slice_from_raw_mut(bytes.ptr() as *T, bytes.len() / size))
+    }
+}
+
+/// Returns the bytes of `values`, in place.
+pub fn bytes_of<T: Plain>(values: [T]) -> [u8] {
+    unchecked { slice_from_raw(values.ptr() as *u8, values.len() * size_of::<T>()) }
+}

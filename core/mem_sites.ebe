@@ -1,0 +1,281 @@
+// The live blocks by allocation site, and the report of them that `EBE_HEAP` asks for. The
+// debug allocator copies the header of each block in use while the heap is locked
+// (`mem_debug.ebe`), and the copies are grouped here with the heap unlocked. A site is the
+// type of a block and the calls that allocated it, chosen and folded as the leak report does.
+//
+// `EBE_HEAP=on` reports when the program ends. `EBE_HEAP_EVERY=<seconds>` also reports while
+// it runs. That report is made by the first allocation after the interval, and not by a thread
+// of its own: a program that allocates nothing does not grow, and a thread would be one more
+// for the leak check to stop.
+//
+// The report is written from inside an allocation, so nothing here allocates through Ebe's
+// allocator or makes a closure. It also keeps the report out of the numbers, and keeps
+// programs that never ask for a snapshot small.
+
+/// The number of sites that a report or the text of a snapshot shows.
+const HEAP_SITES_SHOWN: usize = 10;
+
+const HEAP_TABLE_HEAD: str = "\n       bytes   blocks  type and stack";
+
+/// The blocks of one site.
+#[copy]
+struct SiteGroup {
+    key: u64,
+    /// The record of the block allocated first among them.
+    record: *usize,
+    blocks: usize,
+    bytes: usize,
+    shown: bool,
+}
+
+/// The sites of the blocks in use at one moment. The memory is C's.
+struct SiteGroups {
+    live: LiveBlocks,
+    /// One for each site, or null when there was no memory.
+    groups: *SiteGroup,
+    count: usize,
+    /// The bytes of all blocks.
+    bytes: usize,
+}
+
+/// Groups the blocks in use by site. [free_sites] frees the result.
+unchecked fn group_sites() -> SiteGroups {
+    let live = copy_live_blocks();
+    let mut found = SiteGroups { live, groups: null::<SiteGroup>(), count: 0, bytes: 0 };
+    if found.live.words.is_null() {
+        return found;
+    }
+    let count = found.live.count;
+    let mut slots = 16;
+    while slots < 2 * count {
+        slots *= 2;
+    }
+    let groups = malloc((count + 1) * size_of::<SiteGroup>()) as *SiteGroup;
+    // by key: one more than the place of its group
+    let table = calloc(slots, size_of::<usize>()) as *usize;
+    let mut sites = Sites {
+        slots: calloc(SITE_WORDS * SITE_SLOTS, size_of::<usize>()) as *usize,
+        used: 0,
+        full: every_frame_wanted(),
+    };
+    if groups.is_null() || table.is_null() {
+        free(groups as *u8);
+        free(table as *u8);
+        free(sites.slots as *u8);
+        return found;
+    }
+    for i in 0..count {
+        let record = found.live.words.add(i * COPIED_WORDS);
+        let size = record.add(COPIED_SIZE).read();
+        found.bytes += size;
+        let kind = record.add(COPIED_TYPE).read();
+        let key = (site_key(&mut sites as *Sites, record.add(COPIED_FRAMES)) ^ kind as u64).wrapping_mul(0x100_0000_01b3);
+        let mut slot = (key ^ (key >> 32)) as usize & (slots - 1);
+        while table.add(slot).read() != 0 && (*groups.add(table.add(slot).read() - 1)).key != key {
+            slot = (slot + 1) & (slots - 1);
+        }
+        if table.add(slot).read() == 0 {
+            let group = groups.add(found.count);
+            (*group).key = key;
+            (*group).record = record;
+            (*group).blocks = 0;
+            (*group).bytes = 0;
+            (*group).shown = false;
+            found.count += 1;
+            table.add(slot).write(found.count);
+        }
+        let group = groups.add(table.add(slot).read() - 1);
+        (*group).blocks += 1;
+        (*group).bytes += size;
+        if record.add(COPIED_SERIAL).read() < (*group).record.add(COPIED_SERIAL).read() {
+            (*group).record = record;
+        }
+    }
+    free(table as *u8);
+    free(sites.slots as *u8);
+    found.groups = groups;
+    found
+}
+
+unchecked fn free_sites(found: &SiteGroups) {
+    free(found.groups as *u8);
+    free(found.live.words as *u8);
+}
+
+/// The wrapper and the type name of the blocks of a site, empty for blocks of bytes.
+unchecked fn type_of_site(group: *SiteGroup) -> (str, str) {
+    let word = (*group).record.add(COPIED_TYPE).read();
+    if word == 0 || !is_loaded(word) {
+        return ("", "");
+    }
+    let describe = word as *u8 as fn() -> (str, str, usize);
+    let (wrapper, name, value) = describe();
+    if value == 0 || (*group).record.add(COPIED_SIZE).read() % value != 0 {
+        ("", "")
+    } else {
+        (wrapper, name)
+    }
+}
+
+/// Puts `value` on `line`, with spaces in front of it up to `width`.
+fn put_right(line: &mut Line, value: usize, width: usize) {
+    let mut digits = 1;
+    let mut rest = value / 10;
+    while rest > 0 {
+        digits += 1;
+        rest /= 10;
+    }
+    for _ in digits..width {
+        line.put(" ");
+    }
+    line.number(value);
+}
+
+/// Whether site `a` comes before site `b`: it holds more bytes, or as many from earlier on.
+unchecked fn comes_first(a: *SiteGroup, b: *SiteGroup) -> bool {
+    let (x, y) = ((*a).bytes, (*b).bytes);
+    y < x || (x == y && (*a).record.add(COPIED_SERIAL).read() < (*b).record.add(COPIED_SERIAL).read())
+}
+
+/// The site with the most bytes among those not yet shown, the one allocated first among
+/// equals.
+unchecked fn largest_site(found: &SiteGroups) -> *SiteGroup {
+    let mut best = null::<SiteGroup>();
+    for i in 0..found.count {
+        let group = found.groups.add(i);
+        if !(*group).shown && (best.is_null() || comes_first(group, best)) {
+            best = group;
+        }
+    }
+    best
+}
+
+/// Writes the totals and the largest sites to standard error, below `head`.
+unchecked fn write_heap_report(head: str) {
+    let found = group_sites();
+    if found.groups.is_null() {
+        write_whole(2, "ebe: no heap report: there was no memory for it\n".bytes());
+        free_sites(&found);
+        return;
+    }
+    let mut line = Line::new();
+    line.put(head);
+    put_bytes(&mut line, found.bytes);
+    line.put(" in ").number(found.live.count).put(if found.live.count == 1 { " block" } else { " blocks" });
+    line.put(" live, peak ");
+    put_bytes(&mut line, found.live.peak_bytes);
+    line.put(", ").number(found.live.allocations);
+    line.put(if found.live.allocations == 1 { " allocation" } else { " allocations" });
+    write_whole(2, line.text());
+    if found.count > 0 {
+        write_whole(2, HEAP_TABLE_HEAD.bytes());
+    }
+    write_whole(2, "\n".bytes());
+    let mut shown = 0;
+    let (mut blocks, mut bytes) = (0, 0);
+    while shown < found.count && shown < HEAP_SITES_SHOWN {
+        let group = largest_site(&found);
+        (*group).shown = true;
+        shown += 1;
+        blocks += (*group).blocks;
+        bytes += (*group).bytes;
+        let mut row = Line::new();
+        put_right(&mut row, (*group).bytes, 12);
+        put_right(&mut row, (*group).blocks, 9);
+        row.put("  ");
+        let (wrapper, name) = type_of_site(group);
+        if name == "" {
+            row.put("bytes");
+        } else if wrapper == "" {
+            row.put(name);
+        } else {
+            row.put(wrapper).put("<").put(name).put(">");
+        }
+        row.put("\n");
+        write_whole(2, row.text());
+        write_stack_as(slice_from_raw((*group).record.add(COPIED_FRAMES), ALLOCATED_FRAMES), STACK_TABLE);
+    }
+    if found.count > shown {
+        let left = found.count - shown;
+        let mut rest = Line::new();
+        rest.put("  and ").number(left).put(if left == 1 { " more site" } else { " more sites" }).put(" with ");
+        put_blocks(&mut rest, found.live.count - blocks, found.bytes - bytes);
+        rest.put("\n");
+        write_whole(2, rest.text());
+    }
+    write_whole(2, "  (EBE_HEAP=0 leaves this report out)\n".bytes());
+    free_sites(&found);
+}
+
+/// Whether `EBE_HEAP` or `EBE_HEAP_EVERY` asks for reports.
+fn heap_report_wanted() -> bool {
+    let value = match env_text("EBE_HEAP\0") {
+        Some(value) => value,
+        None => return env_number("EBE_HEAP_EVERY\0").unwrap_or(0) > 0,
+    };
+    if value == "on" || value == "1" {
+        return true;
+    }
+    if !(value == "off" || value == "0" || value == "") {
+        write_whole(2, "ebe: EBE_HEAP is `on` or `off`; using `off`\n".bytes());
+    }
+    false
+}
+
+/// Sets when the first report of a running program is due, at the first allocation.
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+unchecked fn start_heap_reports() {
+    let every = env_number("EBE_HEAP_EVERY\0").unwrap_or(0);
+    let off = match env_text("EBE_HEAP\0") {
+        Some(value) => value == "off" || value == "0",
+        None => false,
+    };
+    if every > 0 && !off {
+        let heap = &DEBUG_HEAP as *DebugHeap;
+        (*heap).report_due = wall_seconds(null::<u8>()) as usize + every;
+        (*heap).report_every = every;
+    }
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn start_heap_reports() {}
+
+/// Writes a report if the interval of `EBE_HEAP_EVERY` has passed. An allocation calls this,
+/// with the heap unlocked.
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+fn report_heap_when_due() {
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    unchecked {
+        let now = wall_seconds(null::<u8>()) as usize;
+        let due = atomic_load(&(*heap).report_due as *usize);
+        // one thread reports, and no other waits for it
+        if now < due || panic_hook_running() {
+            return;
+        }
+        if atomic_cas(&(*heap).report_due as *usize, due, now + (*heap).report_every) == due {
+            write_heap_report("ebe: heap of the running program: ");
+        }
+    }
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+fn report_heap_when_due() {}
+
+/// Writes the report of the live memory at the end of the program, when it was asked for.
+fn report_heap_at_end() {
+    if !heap_report_wanted() {
+        return;
+    }
+    flush_before_panic();
+    if !development_build() {
+        write_whole(2, "ebe: no heap report: a release build has no debug allocator\n".bytes());
+    } else if !debug_heap() {
+        write_whole(2, if DEBUG_HEAP_HERE {
+            "ebe: no heap report: EBE_ALLOC=system turns the debug allocator off\n".bytes()
+        } else {
+            "ebe: no heap report: there is no debug allocator on the web\n".bytes()
+        });
+    } else {
+        unchecked { write_heap_report("ebe: heap when the program ended: ") }
+    }
+}

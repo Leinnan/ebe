@@ -10,7 +10,8 @@ fn has(diags: &str, needle: &str) {
 
 #[test]
 fn what_is_not_send() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Handle { raw: *u8 }
 struct Window { title: String, handle: Handle }
 trait Shape { fn area(&self) -> f64; }
@@ -42,8 +43,12 @@ fn main() {
     let mut windows: Vec<Window> = Vec::new();
     send(windows);
 }
-"#);
-    has(&diags, "src/main.ebe:12: Error: `T` is not `Send`, which `send` asks of `T`: add the bound `T: Send`");
+"#,
+    );
+    has(
+        &diags,
+        "src/main.ebe:12: Error: `T` is not `Send`, which `send` asks of `T`: add the bound `T: Send`",
+    );
     has(
         &diags,
         "src/main.ebe:17: Error: `*i32` is not `Send`, which `send` asks of `T`: a raw pointer says nothing \
@@ -59,7 +64,10 @@ fn main() {
         "src/main.ebe:20: Error: `&mut i32` is not `Send`, which `send` asks of `T`: a `&mut` is copied, \
          not moved, so both threads could write through it",
     );
-    has(&diags, "src/main.ebe:22: Error: `[mut i32]` is not `Send`, which `send` asks of `T`: a `&mut` is copied");
+    has(
+        &diags,
+        "src/main.ebe:22: Error: `[mut i32]` is not `Send`, which `send` asks of `T`: a `&mut` is copied",
+    );
     has(
         &diags,
         "src/main.ebe:24: Error: `Box<dyn Shape>` is not `Send`, which `send` asks of `T`: it holds a \
@@ -71,15 +79,22 @@ fn main() {
         "src/main.ebe:28: Error: `&Handle` is not `Send`, which `send` asks of `T`: its field `raw` holds \
          a `*u8`, which is not `Sync`",
     );
-    has(&diags, "src/main.ebe:29: Error: `Handle` is not `Sync`, which `sync` asks of `T`: its field `raw` holds a `*u8`");
-    has(&diags, "src/main.ebe:31: Error: `Vec<Window>` is not `Send`, which `send` asks of `T`: it holds a `Window`, \
-         whose field `handle.raw` holds a `*u8`, which is not `Send`");
+    has(
+        &diags,
+        "src/main.ebe:29: Error: `Handle` is not `Sync`, which `sync` asks of `T`: its field `raw` holds a `*u8`",
+    );
+    has(
+        &diags,
+        "src/main.ebe:31: Error: `Vec<Window>` is not `Send`, which `send` asks of `T`: it holds a `Window`, \
+         whose field `handle.raw` holds a `*u8`, which is not `Send`",
+    );
     assert_eq!(diags.lines().count(), 10, "{diags}");
 }
 
 #[test]
 fn promises_and_refusals() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Slot<T> { ptr: *T }
 unchecked impl<T: Send> Send for Slot<T> {}
 
@@ -100,31 +115,44 @@ fn main() {
     send(&stats);
     send(stats);
 }
-"#);
-    has(&diags, "src/main.ebe:16: Error: `Slot<*i32>` is not `Send`, which `send` asks of `T`: it holds a `*i32`, which is not `Send`");
+"#,
+    );
+    has(
+        &diags,
+        "src/main.ebe:16: Error: `Slot<*i32>` is not `Send`, which `send` asks of `T`: it holds a `*i32`, which is not `Send`",
+    );
     has(
         &diags,
         "src/main.ebe:18: Error: `Stats` is not `Sync`, which `sync` asks of `T`: its field `hits` holds a \
          `Cell<i32>`, which is not `Sync`: it is declared `!Sync`",
     );
-    has(&diags, "src/main.ebe:19: Error: `&Stats` is not `Send`, which `send` asks of `T`: its field `hits` holds a `Cell<i32>`");
+    has(
+        &diags,
+        "src/main.ebe:19: Error: `&Stats` is not `Send`, which `send` asks of `T`: its field `hits` holds a `Cell<i32>`",
+    );
     assert_eq!(diags.lines().count(), 3, "{diags}");
 }
 
 #[test]
 fn a_trait_can_ask_for_send() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 trait Job: Send { fn run(&self) -> i32; }
 struct Raw { p: *i32 }
 impl Job for Raw { fn run(&self) -> i32 { 0 } }
 fn main() {}
-"#);
-    has(&diags, "src/main.ebe:4: Error: `Raw` is not `Send`, which every type that implements `Job` has to be: its field `p` holds a `*i32`");
+"#,
+    );
+    has(
+        &diags,
+        "src/main.ebe:4: Error: `Raw` is not `Send`, which every type that implements `Job` has to be: its field `p` holds a `*i32`",
+    );
 }
 
 #[test]
 fn how_the_impls_are_written() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Plain { n: i32 }
 struct Cell<T> { value: T }
 struct Both { n: i32 }
@@ -140,14 +168,30 @@ unchecked impl Sync for Both {}
 impl !Sync for Both {}
 
 fn main() {}
-"#);
-    has(&diags, "src/main.ebe:6: Error: a type is `Send` by itself when everything it is made of is");
-    has(&diags, "src/main.ebe:7: Error: `unchecked impl` is for `Send` and `Sync`");
-    has(&diags, "src/main.ebe:8: Error: only `Send` and `Sync` can be said not to hold for a type");
-    has(&diags, "src/main.ebe:9: Error: `Send` is implemented where the type is declared, for the type as a whole");
+"#,
+    );
+    has(
+        &diags,
+        "src/main.ebe:6: Error: a type is `Send` by itself when everything it is made of is",
+    );
+    has(&diags, "src/main.ebe:7: Error: `unchecked impl` is for `Send`, `Sync` and `Plain`");
+    has(
+        &diags,
+        "src/main.ebe:8: Error: only `Send`, `Sync` and `Plain` can be said not to hold for a type",
+    );
+    has(
+        &diags,
+        "src/main.ebe:9: Error: `Send` is implemented where the type is declared, for the type as a whole",
+    );
     has(&diags, "src/main.ebe:10: Error: `impl !Sync` takes nothing on trust; remove `unchecked`");
-    has(&diags, "src/main.ebe:11: Error: `impl !Send` is for the type whatever its type parameters are");
-    has(&diags, "src/main.ebe:12: Error: `unchecked impl` and `impl !` are for the traits `Send` and `Sync`");
+    has(
+        &diags,
+        "src/main.ebe:11: Error: `impl !Send` is for the type whatever its type parameters are",
+    );
+    has(
+        &diags,
+        "src/main.ebe:12: Error: `unchecked impl` and `impl !` are for the traits `Send`, `Sync` and `Plain`",
+    );
     has(&diags, "src/main.ebe:14: Error: conflicting implementations of `Sync` for `Both`");
     assert_eq!(diags.matches("Error:").count(), 8, "{diags}");
 }

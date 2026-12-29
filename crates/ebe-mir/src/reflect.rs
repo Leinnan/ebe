@@ -66,10 +66,12 @@ struct MapLang {
 impl ReflectLang {
     pub fn find(env: &Env) -> Result<ReflectLang, String> {
         let ty = |name: &str| {
-            env.reflect_type(name).ok_or_else(|| format!("the core library is missing `reflect::{name}`"))
+            env.reflect_type(name)
+                .ok_or_else(|| format!("the core library is missing `reflect::{name}`"))
         };
         let f = |name: &str| {
-            env.reflect_fn(name).ok_or_else(|| format!("the core library is missing `reflect::{name}`"))
+            env.reflect_fn(name)
+                .ok_or_else(|| format!("the core library is missing `reflect::{name}`"))
         };
         // the functions of one kind of list are named alike: `op_deque_new`, `op_deque_len`, ..
         let list = |name: &str, prefix: &str, side_by_side: bool| -> Result<ListLang, String> {
@@ -129,6 +131,7 @@ pub fn references(value: &ConstValue, out: &mut Vec<Instance>) {
         ConstValue::SchemaInfo(ty) => out.push(Instance::SchemaInfo(ty.clone())),
         ConstValue::ApiInfo(id) => out.push(Instance::ApiInfo(*id)),
         ConstValue::FnAddr(inst) => out.push(inst.clone()),
+        ConstValue::Vtable(ty, dynamic) => out.push(Instance::Vtable(ty.clone(), dynamic.clone())),
         ConstValue::Slice(values) | ConstValue::Struct(values) | ConstValue::Variant(_, values) => {
             values.iter().for_each(|v| references(v, out))
         }
@@ -196,7 +199,9 @@ impl Cx<'_> {
         for attr in attrs {
             let mut args = Vec::new();
             for (key, value) in &attr.args {
-                args.push(self.record(self.lang.arg, vec![("key", text(key)), ("value", text(value))])?);
+                args.push(
+                    self.record(self.lang.arg, vec![("key", text(key)), ("value", text(value))])?,
+                );
             }
             out.push(self.record(
                 self.lang.attr,
@@ -315,7 +320,14 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
                 let shape = match &adt.kind {
                     AdtKind::Struct(fields) => Shape {
                         fields: cx.fields(ty, targs, None, fields)?,
-                        ..plain(if env.tuple_elems(ty).is_some() { "Tuple" } else { "Struct" }, targs.clone())
+                        ..plain(
+                            if adt.tuple || env.tuple_elems(ty).is_some() {
+                                "Tuple"
+                            } else {
+                                "Struct"
+                            },
+                            targs.clone(),
+                        )
                     },
                     AdtKind::Enum(_) => Shape {
                         variants: cx.variants(ty, targs, adt)?,
@@ -325,7 +337,7 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
                 Shape { doc: doc(&adt.doc), attrs: cx.attrs(&adt.attrs)?, ..shape }
             }
         }
-        Ty::Param(_) | Ty::Infer(_) | Ty::Proj(_) | Ty::Dyn(_) | Ty::Error => {
+        Ty::Param(_) | Ty::Infer(_) | Ty::Proj(_) | Ty::Opaque(_) | Ty::Dyn(_) | Ty::Error => {
             return Err("internal error: description of a type that is not known".into());
         }
     };

@@ -178,6 +178,7 @@ struct literal (see [below](#cfg-inside-a-function-body)).
 | `arch = "aarch64"` | arm64 processors |
 | `arch = "x86_64"` | x86-64 processors |
 | `arch = "wasm32"` | WebAssembly, in the browser |
+| `threads` | every system, and the browser only in a build with [threads](../packages-and-native/shipping.md#threads-in-the-browser) |
 | `feature = "name"` | a build with that feature of the package's `ebe.toml` turned on (see [Features](../packages-and-native/dependencies.md#features-features)) |
 
 * `os = "macos"` and `os = "linux"` are false on a phone (see

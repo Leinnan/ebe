@@ -1,0 +1,308 @@
+//! How a bot plays: it sees what is near and has no wall in front of it, takes a moment to
+//! notice, and shoots while it steps aside or closes in, as its weapon asks. With nobody in
+//! sight it walks a path to where it last saw someone, or to anywhere. It buys where it may,
+//! and throws a grenade after an enemy that has just gone behind cover. Its [Orders] say where
+//! it walks: a guard stays by its post until it hears something, one of a squad follows its
+//! leader, and one sent ahead makes for the objectives.
+
+use core::math3d::Vec2;
+use core::rand::Rng;
+use game::{ARMOR, DT, Intent, Item, Map, RADIUS, SIGHT, Sim, Weapon};
+use world::Entity;
+
+/// Seconds between seeing an enemy and firing at it.
+const REACTION: f32 = 0.45;
+/// How far off a guard hears the other side.
+const HEARING: f32 = 14.0;
+
+/// Where a bot walks when it has no enemy in sight.
+#[copy]
+pub enum Orders {
+    /// Anywhere.
+    Roam,
+    /// About a post, and to where the other side is heard.
+    Guard(Vec2),
+    /// From one objective of the mission to the next.
+    Advance,
+    /// After another soldier.
+    Follow(Entity),
+}
+
+pub struct Brain {
+    pub me: Entity,
+    rng: Rng,
+    /// How long the enemy it looks at has been in sight.
+    noticed: f32,
+    /// The way to where it is walking when it sees nobody, and the point it is making for.
+    path: Vec<Vec2>,
+    next: usize,
+    /// Where it last saw an enemy, when it has not been there since.
+    lost: Option<Vec2>,
+    /// Seconds it has barely moved while walking.
+    stuck: f32,
+    /// Which way it steps while it shoots, and for how long still.
+    side: f32,
+    side_left: f32,
+    /// The gun it saves up for.
+    favorite: Weapon,
+    /// Whether it had an enemy in sight on the last tick.
+    saw: bool,
+    orders: Orders,
+    reaction: f32,
+    /// Where it is making for.
+    goal: Vec2,
+    /// The last noise it went to see about.
+    heard: Option<Vec2>,
+}
+
+/// Whether a soldier can walk straight from `from` to `to`: both of their sides are clear.
+fn clear(map: &Map, from: Vec2, to: Vec2) -> bool {
+    let side = (to - from).normalize_or_zero().perp() * RADIUS;
+    map.grid.has_line_of_sight(from + side, to + side) && map.grid.has_line_of_sight(from - side, to - side)
+}
+
+impl Brain {
+    pub fn new(me: Entity, seed: u64) -> Brain {
+        let mut rng = Rng::new(seed);
+        let favorite = match rng.index(4) {
+            0 => Weapon::Smg,
+            1 => Weapon::Shotgun,
+            _ => Weapon::Rifle,
+        };
+        Brain { me, rng, noticed: 0.0, path: Vec::new(), next: 0, lost: None, stuck: 0.0, side: 1.0, side_left: 0.0, favorite, saw: false, orders: Orders::Roam, reaction: REACTION, goal: Vec2::ZERO, heard: None }
+    }
+
+    pub fn with_orders(self, orders: Orders) -> Brain {
+        Brain { orders, ..self }
+    }
+
+    /// Takes `reaction` seconds to fire at an enemy it has seen.
+    pub fn with_reaction(self, reaction: f32) -> Brain {
+        Brain { reaction, ..self }
+    }
+
+    /// What the bot does on the next tick of `sim`.
+    pub fn think(&mut self, sim: &mut Sim) -> Intent {
+        let Some(me) = sim.place(self.me) else { return Intent::idle() };
+        if !sim.is_alive(self.me) {
+            // it comes back somewhere else, with nothing on its mind
+            self.path.clear();
+            self.lost = None;
+            self.noticed = 0.0;
+            self.saw = false;
+            return Intent::idle();
+        }
+        let Some(gun) = sim.gun(self.me) else { return Intent::idle() };
+        let team = sim.team(self.me);
+        let mut enemy: Option<Vec2> = None;
+        let mut nearest = SIGHT;
+        for other in sim.soldiers().iter() {
+            if sim.team(*other) == team || !sim.is_alive(*other) {
+                continue;
+            }
+            let Some(there) = sim.place(*other) else { continue };
+            let distance = me.at.distance(there.at);
+            if distance <= nearest && sim.sees(self.me, *other) {
+                nearest = distance;
+                enemy = Some(there.at);
+            }
+        }
+        let arm = gun.weapon.arm();
+        let buy = self.wanted(sim);
+        let intent = match enemy {
+            Some(at) => {
+                self.noticed += DT;
+                self.side_left -= DT;
+                if self.side_left <= 0.0 {
+                    self.side = -self.side;
+                    self.side_left = self.rng.range_f32(0.4, 1.2);
+                }
+                let aim = (at - me.at).normalize_or_zero();
+                // how near it wants to be before it stops closing in
+                let near = match gun.weapon {
+                    Weapon::Shotgun => 5.0,
+                    Weapon::Smg => 9.0,
+                    Weapon::Pistol | Weapon::Rifle => SIGHT,
+                };
+                let walk = if nearest > near { aim } else { aim.perp() * self.side * 0.6 };
+                // once lost from sight, it goes to where it last saw the enemy
+                self.lost = Some(at);
+                self.path.clear();
+                let fire = self.noticed >= self.reaction && nearest <= arm.range;
+                Intent { walk, aim, fire, buy, ..Intent::idle() }
+            }
+            None => {
+                self.noticed = 0.0;
+                self.listen(sim, me.at);
+                let reload = gun.ammo < arm.magazine / 3;
+                match self.throw_at(sim, me.at) {
+                    Some(aim) => Intent { aim, throw_grenade: true, reload, buy, ..Intent::idle() },
+                    None => {
+                        let walk = self.walk(sim, me.at, me.velocity);
+                        Intent { walk: walk * 0.7, aim: walk, reload, buy, ..Intent::idle() }
+                    }
+                }
+            }
+        };
+        self.saw = enemy.is_some();
+        intent
+    }
+
+    /// A guard goes to see about a noise near enough.
+    fn listen(&mut self, sim: &Sim, at: Vec2) {
+        let Orders::Guard(_) = self.orders else { return };
+        let Some(noise) = sim.alarm else { return };
+        if noise.distance(at) > HEARING || self.heard.map_or(false, |before| before.distance(noise) <= 2.0) {
+            return;
+        }
+        self.heard = Some(noise);
+        self.lost = Some(noise);
+        self.path.clear();
+    }
+
+    /// The way to throw a grenade, when an enemy has just gone out of sight at a distance a
+    /// grenade is good for.
+    fn throw_at(&mut self, sim: &Sim, at: Vec2) -> Option<Vec2> {
+        if !self.saw || sim.purse(self.me).grenades == 0 {
+            return None;
+        }
+        let seen = self.lost?;
+        let distance = at.distance(seen);
+        if distance < 4.0 || distance > 10.0 { None } else { Some((seen - at).normalize_or_zero()) }
+    }
+
+    /// What it would buy now: its gun first, then armor, then a grenade.
+    fn wanted(&self, sim: &Sim) -> Option<Item> {
+        if !sim.can_buy(self.me) {
+            return None;
+        }
+        let purse = sim.purse(self.me);
+        let pistol = match sim.gun(self.me)?.weapon {
+            Weapon::Pistol => true,
+            _ => false,
+        };
+        if pistol {
+            for weapon in [self.favorite, Weapon::Smg].iter() {
+                let item = Item::Gun(*weapon);
+                if item.price() <= purse.money {
+                    return Some(item);
+                }
+            }
+        }
+        if sim.armor(self.me) < ARMOR / 2 && Item::Armor.price() <= purse.money {
+            return Some(Item::Armor);
+        }
+        if purse.grenades == 0 && Item::Grenade.price() <= purse.money {
+            return Some(Item::Grenade);
+        }
+        None
+    }
+
+    /// The direction of the next step towards where its orders send it. The path is laid anew
+    /// when it has ended, the goal has moved, or the bot has not been getting anywhere.
+    fn walk(&mut self, sim: &Sim, at: Vec2, velocity: Vec2) -> Vec2 {
+        let map = &sim.map;
+        self.stuck = if velocity.length() < 0.5 { self.stuck + DT } else { 0.0 };
+        if self.stuck > 0.5 {
+            self.path.clear();
+            self.stuck = 0.0;
+        }
+        if self.next >= self.path.len() {
+            self.path.clear();
+        }
+        match self.orders {
+            Orders::Roam => {
+                if self.path.is_empty() {
+                    let goal = match self.lost.take() {
+                        Some(seen) => seen,
+                        None => self.anywhere(map),
+                    };
+                    self.goal = map.beside(goal);
+                }
+            }
+            Orders::Guard(post) => {
+                if self.path.is_empty() {
+                    let goal = match self.lost.take() {
+                        Some(seen) => seen,
+                        None => self.about(map, post),
+                    };
+                    self.goal = map.beside(goal);
+                }
+            }
+            Orders::Advance | Orders::Follow(_) => {
+                let Some(goal) = self.target(sim, at) else {
+                    self.path.clear();
+                    self.stuck = 0.0;
+                    return Vec2::ZERO;
+                };
+                if goal.distance(self.goal) > 1.0 {
+                    self.path.clear();
+                    self.goal = goal;
+                }
+                // the last steps go straight there
+                if at.distance(goal) < 1.5 && clear(map, at, goal) {
+                    return (goal - at).normalize_or_zero();
+                }
+            }
+        }
+        if self.path.is_empty() {
+            self.next = 1;
+            if let Some(path) = map.grid.find_path(at, self.goal) {
+                self.path = path;
+            }
+        }
+        // cut the corner when the point after is already in the clear
+        while self.next + 1 < self.path.len() && clear(map, at, self.path[self.next + 1]) {
+            self.next += 1;
+        }
+        if self.next < self.path.len() && at.distance(self.path[self.next]) < 0.3 {
+            self.next += 1;
+        }
+        if self.next < self.path.len() { (self.path[self.next] - at).normalize_or_zero() } else { Vec2::ZERO }
+    }
+
+    // where one that advances or follows is to be, when it is not there
+    fn target(&self, sim: &Sim, at: Vec2) -> Option<Vec2> {
+        match self.orders {
+            Orders::Follow(leader) => {
+                let there = sim.place(leader)?.at;
+                if at.distance(there) < 2.5 { None } else { Some(there) }
+            }
+            Orders::Advance => {
+                let open = sim.exit_is_open();
+                for objective in sim.objectives.iter() {
+                    if !objective.done && (open || !objective.goal.is_exit()) {
+                        let stand = sim.map.beside(objective.at);
+                        return if at.distance(stand) < 0.3 { None } else { Some(stand) };
+                    }
+                }
+                None
+            }
+            Orders::Roam | Orders::Guard(_) => None,
+        }
+    }
+
+    /// The middle of an open cell.
+    fn anywhere(&mut self, map: &Map) -> Vec2 {
+        for _ in 0..32 {
+            let at = Vec2::new(self.rng.range_f32(0.0, map.size.x), self.rng.range_f32(0.0, map.size.y));
+            if map.is_open(at) {
+                let (x, y) = map.grid.world_to_cell(at);
+                return map.grid.cell_center(x, y);
+            }
+        }
+        map.starts[0][0]
+    }
+
+    /// The middle of an open cell a few metres from `post`.
+    fn about(&mut self, map: &Map, post: Vec2) -> Vec2 {
+        for _ in 0..16 {
+            let at = post + Vec2::new(self.rng.range_f32(-3.0, 3.0), self.rng.range_f32(-3.0, 3.0));
+            if map.is_open(at) && clear(map, post, at) {
+                let (x, y) = map.grid.world_to_cell(at);
+                return map.grid.cell_center(x, y);
+            }
+        }
+        post
+    }
+}

@@ -1,0 +1,696 @@
+//! The rules, at a fixed rate. It needs no window: a test, a bot match and a server run the
+//! same code as the game on screen.
+
+use core::reflect;
+use collide2d::{BodyId, Filter, Layers, Physics2d, RigidBodyDesc, Shape};
+use core::math3d::Vec2;
+use core::rand::Rng;
+use world::{Entity, World};
+
+/// Ticks a second.
+pub const RATE: f32 = 60.0;
+pub const DT: f32 = 1.0 / 60.0;
+
+/// How wide a soldier is, from its middle.
+pub const RADIUS: f32 = 0.4;
+pub const SPEED: f32 = 4.5;
+pub const HEALTH: i32 = 100;
+/// How far a soldier sees.
+pub const SIGHT: f32 = 16.0;
+/// Seconds between two throws.
+const THROW_EVERY: f32 = 0.8;
+
+const WALL: u32 = 1;
+const ACTOR: u32 = 2;
+
+/// Something that happened on the last tick, for the view and the mission rules.
+#[reflect]
+#[copy]
+pub enum Event {
+    Shot { by: Entity, from: Vec2, to: Vec2 },
+    Hit { victim: Entity, by: Entity },
+    Died { victim: Entity, by: Entity },
+    Respawned { who: Entity },
+    Reload { by: Entity },
+    Bought { by: Entity, item: Item },
+    Thrown { by: Entity },
+    Exploded { at: Vec2 },
+    Done { goal: Goal, by: Entity },
+}
+
+/// A grenade on its way.
+#[copy]
+pub struct Grenade {
+    pub by: Entity,
+    pub at: Vec2,
+    pub velocity: Vec2,
+    /// Seconds until it goes off.
+    pub fuse: f32,
+}
+
+struct Seat {
+    entity: Entity,
+    body: BodyId,
+    intent: Intent,
+    tally: Tally,
+    /// Seconds until a fallen soldier comes back.
+    wait: f32,
+    throw_wait: f32,
+}
+
+pub struct Sim {
+    pub world: World,
+    pub map: Map,
+    pub mode: Mode,
+    /// What the last [Sim::step] did.
+    pub events: Vec<Event>,
+    /// Ticks run so far.
+    pub tick: u64,
+    pub grenades: Vec<Grenade>,
+    /// The kills of team 0 and of team 1, in a team deathmatch.
+    pub team_kills: [i32; 2],
+    /// What the first team has to do in a mission.
+    pub objectives: Vec<Objective>,
+    /// The seconds a mission may take, when it is timed.
+    pub limit: Option<f32>,
+    /// Where the guards of a mission last heard the first team.
+    pub alarm: Option<Vec2>,
+    outcome: Option<Outcome>,
+    /// In a mirror, the most kills of another soldier, as the server says.
+    best_rival: Option<i32>,
+    physics: Physics2d,
+    seats: Vec<Seat>,
+    rng: Rng,
+}
+
+impl Sim {
+    /// A match on `map` with nobody in it, in which nobody comes back. The same `seed` and the
+    /// same intents give the same match.
+    pub fn new(map: Map, seed: u64) -> Sim {
+        let mut physics = Physics2d::new(2.0, Vec2::ZERO);
+        for wall in map.walls.iter().chain(map.crates.iter()).chain(map.terminals.iter()) {
+            let shape = Shape::rect(wall.half.x * 2.0, wall.half.y * 2.0);
+            physics.add(RigidBodyDesc::static_body(shape).at(wall.center).with_layers(Layers::new(WALL, ACTOR)));
+        }
+        if let Some(solid) = map.reactor {
+            physics.add(RigidBodyDesc::static_body(Shape::rect(1.0, 1.0)).at(solid.center).with_layers(Layers::new(WALL, ACTOR)));
+        }
+        let mut objectives: Vec<Objective> = Vec::new();
+        for terminal in map.terminals.iter() {
+            objectives.push(Objective::new(Goal::Hack, terminal.center));
+        }
+        if let Some(solid) = map.reactor {
+            objectives.push(Objective::new(Goal::Defuse, solid.center));
+        }
+        if let Some(at) = map.exit {
+            objectives.push(Objective::new(Goal::Exit, at));
+        }
+        Sim {
+            world: World::new(),
+            map,
+            mode: Mode::Elimination,
+            events: Vec::new(),
+            tick: 0,
+            grenades: Vec::new(),
+            team_kills: [0, 0],
+            objectives,
+            limit: None,
+            alarm: None,
+            outcome: None,
+            best_rival: None,
+            physics,
+            seats: Vec::new(),
+            rng: Rng::new(seed),
+        }
+    }
+
+    /// Puts a soldier of `team` at `at`. In a deathmatch each soldier needs a team of its own.
+    pub fn spawn(&mut self, team: u8, at: Vec2) -> Entity {
+        let entity = self.world.spawn();
+        self.world.insert(entity, Soldier { team });
+        self.world.insert(entity, Purse { money: START_MONEY, grenades: 0 });
+        let layers = Layers::new(ACTOR, WALL | ACTOR);
+        let body = self.physics.add(RigidBodyDesc::kinematic(Shape::circle(RADIUS)).at(at).with_layers(layers));
+        self.seats.push(Seat { entity, body, intent: Intent::idle(), tally: Tally { kills: 0, deaths: 0 }, wait: 0.0, throw_wait: 0.0 });
+        self.outfit(entity, at);
+        entity
+    }
+
+    // what a soldier comes into the match with, and comes back with
+    fn outfit(&mut self, entity: Entity, at: Vec2) {
+        let facing = Vec2::new(if at.x < self.map.size.x * 0.5 { 1.0 } else { -1.0 }, 0.0);
+        self.world.insert(entity, Place { at, facing, velocity: Vec2::ZERO });
+        self.world.insert(entity, Health { hp: HEALTH });
+        self.world.insert(entity, Armor { points: 0 });
+        self.world.insert(entity, Gun { weapon: Weapon::Pistol, ammo: Weapon::Pistol.arm().magazine, cooldown: 0.0, reload: 0.0 });
+    }
+
+    /// The soldiers, in the order they were spawned.
+    pub fn soldiers(&self) -> Vec<Entity> {
+        self.seats.iter().map(|s| s.entity).collect()
+    }
+
+    /// What `who` is to do from the next tick on.
+    pub fn set_intent(&mut self, who: Entity, intent: Intent) {
+        for seat in self.seats.iter_mut() {
+            if seat.entity == who {
+                seat.intent = intent;
+            }
+        }
+    }
+
+    pub fn place(&self, who: Entity) -> Option<Place> {
+        self.world.component::<Place>(who)
+    }
+
+    pub fn gun(&self, who: Entity) -> Option<Gun> {
+        self.world.component::<Gun>(who)
+    }
+
+    pub fn purse(&self, who: Entity) -> Purse {
+        self.world.component::<Purse>(who).unwrap_or(Purse { money: 0, grenades: 0 })
+    }
+
+    pub fn armor(&self, who: Entity) -> i32 {
+        self.world.component::<Armor>(who).map_or(0, |a| a.points)
+    }
+
+    pub fn team(&self, who: Entity) -> u8 {
+        self.world.component::<Soldier>(who).map_or(0, |s| s.team)
+    }
+
+    pub fn health(&self, who: Entity) -> i32 {
+        self.world.component::<Health>(who).map_or(0, |h| h.hp)
+    }
+
+    pub fn is_alive(&self, who: Entity) -> bool {
+        self.health(who) > 0
+    }
+
+    pub fn tally(&self, who: Entity) -> Tally {
+        self.seats.iter().find(|s| s.entity == who).map_or(Tally { kills: 0, deaths: 0 }, |s| s.tally)
+    }
+
+    /// Who has won, once the match is decided.
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    /// Whether the way out of a mission is open: everything else is done.
+    pub fn exit_is_open(&self) -> bool {
+        self.objectives.iter().all(|o| o.done || o.goal.is_exit())
+    }
+
+    /// The seconds a timed mission has left.
+    pub fn time_left(&self) -> Option<f32> {
+        self.limit.map(|limit| (limit - self.tick as f32 * DT).max(0.0))
+    }
+
+    /// Whether `who` is standing near enough to a starting place of its side to buy.
+    pub fn can_buy(&self, who: Entity) -> bool {
+        let Some(place) = self.place(who) else { return false };
+        if !self.is_alive(who) {
+            return false;
+        }
+        self.homes(self.team(who)).iter().any(|at| at.distance(place.at) <= BUY_RADIUS)
+    }
+
+    // where the soldiers of `team` start and come back to
+    fn homes(&self, team: u8) -> Vec<Vec2> {
+        let places = match self.mode {
+            Mode::Deathmatch => &self.map.spawns,
+            Mode::Elimination | Mode::TeamDeathmatch | Mode::Mission => &self.map.starts[(team as usize).min(1)],
+        };
+        places.iter().map(|at| *at).collect()
+    }
+
+    /// Whether `from` has a clear line to `to`: no wall between their middles.
+    pub fn sees(&mut self, from: Entity, to: Entity) -> bool {
+        let (Some(a), Some(b)) = (self.place(from), self.place(to)) else { return false };
+        let way = b.at - a.at;
+        let distance = way.length();
+        if distance < 0.001 {
+            return true;
+        }
+        let walls = Filter::mask(WALL);
+        self.physics.space_mut().cast_ray(a.at, way * (1.0 / distance), distance, &walls).is_none()
+    }
+
+    /// Whether anyone of `team` who is standing has `who` in view: near enough, and no wall or
+    /// crate before the middle or a side of them. The team always has its own in view.
+    pub fn in_view(&self, team: u8, who: Entity) -> bool {
+        if self.team(who) == team {
+            return true;
+        }
+        let Some(there) = self.place(who) else { return false };
+        for seat in self.seats.iter() {
+            if self.team(seat.entity) != team || !self.is_alive(seat.entity) {
+                continue;
+            }
+            let Some(eye) = self.place(seat.entity) else { continue };
+            let way = there.at - eye.at;
+            if way.length() > SIGHT + RADIUS {
+                continue;
+            }
+            let side = way.normalize_or_zero().perp() * (RADIUS * 0.9);
+            let grid = &self.map.grid;
+            if grid.has_line_of_sight(eye.at, there.at) || grid.has_line_of_sight(eye.at, there.at + side) || grid.has_line_of_sight(eye.at, there.at - side) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The copy of a match that another machine runs. It has the map, and the soldiers that
+    /// [Sim::adopt] gives it. It runs no rules but the walking of one's own soldier.
+    pub fn mirror(map: Map, mode: Mode) -> Sim {
+        let mut sim = Sim::new(map, 0);
+        sim.mode = mode;
+        sim
+    }
+
+    /// Makes `soldiers`, which are in the world, the soldiers of a mirror, in this order and
+    /// each with its tally.
+    pub fn adopt(&mut self, soldiers: [(Entity, Tally)]) {
+        let mut seats: Vec<Seat> = Vec::new();
+        for one in soldiers.iter() {
+            let (entity, tally) = (one.0, one.1);
+            let Some(place) = self.place(entity) else { continue };
+            let body = match self.seats.iter().find(|s| s.entity == entity) {
+                Some(seat) => seat.body,
+                None => {
+                    let layers = Layers::new(ACTOR, WALL | ACTOR);
+                    self.physics.add(RigidBodyDesc::kinematic(Shape::circle(RADIUS)).at(place.at).with_layers(layers))
+                }
+            };
+            self.physics.set_position(body, place.at);
+            // the others are where they were a moment ago, and a walker that met one there
+            // would be put right again and again: only walls stop what is predicted
+            self.physics.space_mut().set_enabled(body, false);
+            seats.push(Seat { entity, body, intent: Intent::idle(), tally, wait: 0.0, throw_wait: 0.0 });
+        }
+        for old in self.seats.iter() {
+            if !seats.iter().any(|s| s.body == old.body) {
+                self.physics.remove(old.body);
+            }
+        }
+        self.seats = seats;
+    }
+
+    /// Walks `who` by one tick of `intent`, as [Sim::step] does. A client predicts its own
+    /// soldier with it.
+    pub fn walk_ahead(&mut self, who: Entity, intent: Intent) {
+        for i in 0..self.seats.len() {
+            if self.seats[i].entity != who {
+                continue;
+            }
+            self.seats[i].intent = intent;
+            let Some(place) = self.place(who) else { continue };
+            let body = self.seats[i].body;
+            self.physics.set_position(body, place.at);
+            self.physics.space_mut().set_enabled(body, true);
+            self.walk(i);
+            self.physics.space_mut().set_enabled(body, false);
+        }
+    }
+
+    /// Takes what the server says of the winner, and of the most kills of another soldier.
+    pub fn hear_standing(&mut self, outcome: Option<Outcome>, best_rival: i32) {
+        self.outcome = outcome;
+        self.best_rival = Some(best_rival);
+    }
+
+    /// The most kills of a soldier other than `who`.
+    pub fn best_rival(&self, who: Entity) -> i32 {
+        if let Some(kills) = self.best_rival {
+            return kills;
+        }
+        let mut best = 0;
+        for seat in self.seats.iter() {
+            if seat.entity != who {
+                best = best.max(seat.tally.kills);
+            }
+        }
+        best
+    }
+
+    /// Runs one tick. A match that is decided stays as it is.
+    pub fn step(&mut self) {
+        self.events.clear();
+        if self.outcome.is_some() {
+            return;
+        }
+        self.tick += 1;
+        for i in 0..self.seats.len() {
+            self.come_back(i);
+            self.buy(i);
+            self.walk(i);
+        }
+        for i in 0..self.seats.len() {
+            self.shoot(i);
+            self.throw_grenade(i);
+        }
+        self.fly();
+        if let Mode::Mission = self.mode {
+            self.work();
+        }
+        self.decide();
+    }
+
+    fn come_back(&mut self, i: usize) {
+        let entity = self.seats[i].entity;
+        if !self.mode.respawns() || self.is_alive(entity) {
+            return;
+        }
+        self.seats[i].wait -= DT;
+        if self.seats[i].wait > 0.0 {
+            return;
+        }
+        // the place farthest from any enemy who is standing
+        let team = self.team(entity);
+        let mut best = Vec2::ZERO;
+        let mut far = -1.0f32;
+        for at in self.homes(team).iter() {
+            let mut nearest = f32::MAX;
+            for seat in self.seats.iter() {
+                if self.team(seat.entity) != team && self.is_alive(seat.entity) {
+                    let Some(there) = self.place(seat.entity) else { continue };
+                    nearest = nearest.min(there.at.distance(*at));
+                }
+            }
+            // a little chance, so that the same place is not always the answer
+            let score = nearest.min(1000.0) + self.rng.range_f32(0.0, 3.0);
+            if score > far {
+                far = score;
+                best = *at;
+            }
+        }
+        let body = self.seats[i].body;
+        self.physics.set_position(body, best);
+        self.physics.space_mut().set_enabled(body, true);
+        self.outfit(entity, best);
+        self.events.push(Event::Respawned { who: entity });
+    }
+
+    fn buy(&mut self, i: usize) {
+        let entity = self.seats[i].entity;
+        let Some(item) = self.seats[i].intent.buy else { return };
+        let mut purse = self.purse(entity);
+        if purse.money < item.price() || !self.can_buy(entity) {
+            return;
+        }
+        match item {
+            Item::Gun(weapon) => {
+                let Some(gun) = self.gun(entity) else { return };
+                if gun.weapon as i32 == weapon as i32 {
+                    return;
+                }
+                self.world.insert(entity, Gun { weapon, ammo: weapon.arm().magazine, cooldown: 0.0, reload: 0.0 });
+            }
+            Item::Armor => {
+                if self.armor(entity) >= ARMOR {
+                    return;
+                }
+                self.world.insert(entity, Armor { points: ARMOR });
+            }
+            Item::Grenade => {
+                if purse.grenades >= GRENADES {
+                    return;
+                }
+                purse.grenades += 1;
+            }
+        }
+        purse.money -= item.price();
+        self.world.insert(entity, purse);
+        self.events.push(Event::Bought { by: entity, item });
+    }
+
+    fn walk(&mut self, i: usize) {
+        let entity = self.seats[i].entity;
+        if !self.is_alive(entity) {
+            return;
+        }
+        let intent = self.seats[i].intent;
+        let Some(mut place) = self.place(entity) else { return };
+        let walk = if intent.walk.length() > 1.0 { intent.walk.normalize_or_zero() } else { intent.walk };
+        if intent.aim.length() > 0.001 {
+            place.facing = intent.aim.normalize_or_zero();
+        }
+        let before = place.at;
+        let slid = self.physics.move_and_slide(self.seats[i].body, walk * SPEED, DT, Vec2::ZERO);
+        place.at = slid.position;
+        place.velocity = (slid.position - before) * RATE;
+        self.world.insert(entity, place);
+    }
+
+    fn shoot(&mut self, i: usize) {
+        let entity = self.seats[i].entity;
+        if !self.is_alive(entity) {
+            return;
+        }
+        let intent = self.seats[i].intent;
+        let (Some(mut gun), Some(place)) = (self.gun(entity), self.place(entity)) else { return };
+        let arm = gun.weapon.arm();
+        gun.cooldown = (gun.cooldown - DT).max(0.0);
+        if gun.reload > 0.0 {
+            gun.reload -= DT;
+            if gun.reload <= 0.0 {
+                gun.reload = 0.0;
+                gun.ammo = arm.magazine;
+            }
+        } else if (intent.reload && gun.ammo < arm.magazine) || (intent.fire && gun.ammo == 0) {
+            gun.reload = arm.reload;
+            self.events.push(Event::Reload { by: entity });
+        } else if intent.fire && gun.cooldown <= 0.0 {
+            gun.cooldown = arm.every;
+            gun.ammo -= 1;
+            if self.team(entity) == 0 {
+                self.alarm = Some(place.at);
+            }
+            for _ in 0..arm.pellets {
+                self.fire(i, place, arm);
+            }
+        }
+        self.world.insert(entity, gun);
+    }
+
+    /// One bullet from the soldier of seat `i`, which lands at once.
+    fn fire(&mut self, i: usize, place: Place, arm: Arm) {
+        let by = self.seats[i].entity;
+        let way = place.facing.rotate(Vec2::from_angle(self.rng.range_f32(-arm.spread, arm.spread)));
+        let others = Filter::mask(WALL | ACTOR).excluding(self.seats[i].body);
+        let hit = self.physics.space_mut().cast_ray(place.at, way, arm.range, &others);
+        let to = hit.map_or(place.at + way * arm.range, |h| h.point);
+        self.events.push(Event::Shot { by, from: place.at + way * RADIUS, to });
+        let Some(hit) = hit else { return };
+        for s in 0..self.seats.len() {
+            // a bullet stops at a soldier of the same team and does nothing to them
+            if self.seats[s].body == hit.body && self.team(self.seats[s].entity) != self.team(by) {
+                self.hurt(s, by, arm.damage);
+            }
+        }
+    }
+
+    fn hurt(&mut self, seat: usize, by: Entity, damage: i32) {
+        let victim = self.seats[seat].entity;
+        if !self.is_alive(victim) {
+            return;
+        }
+        let armor = self.armor(victim);
+        let taken = (damage / 2).min(armor);
+        self.world.insert(victim, Armor { points: armor - taken });
+        let hp = (self.health(victim) - (damage - taken)).max(0);
+        self.world.insert(victim, Health { hp });
+        self.events.push(Event::Hit { victim, by });
+        if hp == 0 {
+            self.fall(seat, by);
+        }
+    }
+
+    fn fall(&mut self, seat: usize, by: Entity) {
+        let victim = self.seats[seat].entity;
+        // a body stops bullets and soldiers no longer
+        self.physics.space_mut().set_enabled(self.seats[seat].body, false);
+        self.seats[seat].tally.deaths += 1;
+        self.seats[seat].wait = RESPAWN;
+        self.world.insert(victim, Purse { grenades: 0, ..self.purse(victim) });
+        self.events.push(Event::Died { victim, by });
+        if by == victim {
+            return;
+        }
+        let team = self.team(by);
+        for s in self.seats.iter_mut() {
+            if s.entity == by {
+                s.tally.kills += 1;
+            }
+        }
+        if let Mode::TeamDeathmatch = self.mode {
+            self.team_kills[(team as usize).min(1)] += 1;
+        }
+        let purse = self.purse(by);
+        self.world.insert(by, Purse { money: (purse.money + KILL_MONEY).min(MOST_MONEY), ..purse });
+    }
+
+    fn throw_grenade(&mut self, i: usize) {
+        let entity = self.seats[i].entity;
+        self.seats[i].throw_wait = (self.seats[i].throw_wait - DT).max(0.0);
+        if !self.seats[i].intent.throw_grenade || self.seats[i].throw_wait > 0.0 || !self.is_alive(entity) {
+            return;
+        }
+        let purse = self.purse(entity);
+        if purse.grenades == 0 {
+            return;
+        }
+        let Some(place) = self.place(entity) else { return };
+        self.world.insert(entity, Purse { grenades: purse.grenades - 1, ..purse });
+        self.seats[i].throw_wait = THROW_EVERY;
+        self.grenades.push(Grenade { by: entity, at: place.at, velocity: place.facing * THROW_SPEED, fuse: FUSE });
+        self.events.push(Event::Thrown { by: entity });
+    }
+
+    // moves the grenades, which bounce off walls and crates, and sets off those whose time
+    // has come
+    fn fly(&mut self) {
+        let mut off: Vec<Grenade> = Vec::new();
+        for grenade in self.grenades.iter_mut() {
+            grenade.fuse -= DT;
+            let across = Vec2::new(grenade.at.x + grenade.velocity.x * DT, grenade.at.y);
+            if self.map.is_open(across) {
+                grenade.at = across;
+            } else {
+                grenade.velocity.x *= -0.5;
+            }
+            let down = Vec2::new(grenade.at.x, grenade.at.y + grenade.velocity.y * DT);
+            if self.map.is_open(down) {
+                grenade.at = down;
+            } else {
+                grenade.velocity.y *= -0.5;
+            }
+            grenade.velocity *= 0.97;
+            if grenade.fuse <= 0.0 {
+                off.push(*grenade);
+            }
+        }
+        self.grenades.retain(|g| g.fuse > 0.0);
+        for grenade in off.iter() {
+            self.explode(*grenade);
+        }
+    }
+
+    // hurts whoever is near and not behind cover: the thrower too, the rest of its team not
+    fn explode(&mut self, grenade: Grenade) {
+        self.events.push(Event::Exploded { at: grenade.at });
+        let team = self.team(grenade.by);
+        for s in 0..self.seats.len() {
+            let who = self.seats[s].entity;
+            let Some(place) = self.place(who) else { continue };
+            let distance = place.at.distance(grenade.at);
+            if distance > BLAST_RADIUS || (who != grenade.by && self.team(who) == team) || !self.map.grid.has_line_of_sight(grenade.at, place.at) {
+                continue;
+            }
+            let damage = (BLAST_DAMAGE as f32 * (1.0 - distance / BLAST_RADIUS * 0.6)) as i32;
+            self.hurt(s, grenade.by, damage);
+        }
+    }
+
+    // moves on what a soldier of the first team is standing at
+    fn work(&mut self) {
+        let unlocked = self.exit_is_open();
+        for i in 0..self.objectives.len() {
+            let mut objective = self.objectives[i];
+            if objective.done || (objective.goal.is_exit() && !unlocked) {
+                continue;
+            }
+            let mut worker: Option<Entity> = None;
+            for seat in self.seats.iter() {
+                let Some(place) = self.place(seat.entity) else { continue };
+                if self.team(seat.entity) == 0 && self.is_alive(seat.entity) && place.at.distance(objective.at) <= objective.goal.reach() {
+                    worker = Some(seat.entity);
+                }
+            }
+            let Some(by) = worker else { continue };
+            // the guards hear of it as it begins
+            if objective.progress <= 0.0 {
+                self.alarm = Some(objective.at);
+            }
+            let seconds = objective.goal.seconds();
+            objective.progress = if seconds > 0.0 { objective.progress + DT / seconds } else { 1.0 };
+            if objective.progress >= 1.0 {
+                objective.progress = 1.0;
+                objective.done = true;
+                let purse = self.purse(by);
+                self.world.insert(by, Purse { money: (purse.money + OBJECTIVE_MONEY).min(MOST_MONEY), ..purse });
+                self.events.push(Event::Done { goal: objective.goal, by });
+            }
+            self.objectives[i] = objective;
+        }
+    }
+
+    fn decide(&mut self) {
+        let timed_out = self.tick >= (TIME_LIMIT * RATE) as u64;
+        self.outcome = match self.mode {
+            Mode::Elimination => {
+                // with one side only there is nothing to decide
+                let Some(first) = self.seats.first() else { return };
+                let side = self.team(first.entity);
+                if self.seats.iter().all(|s| self.team(s.entity) == side) {
+                    return;
+                }
+                let mut standing: Option<u8> = None;
+                for seat in self.seats.iter() {
+                    if !self.is_alive(seat.entity) {
+                        continue;
+                    }
+                    let team = self.team(seat.entity);
+                    match standing {
+                        Some(other) if other != team => return,
+                        _ => standing = Some(team),
+                    }
+                }
+                match standing {
+                    Some(team) => Some(Outcome::Team(team)),
+                    None => Some(Outcome::Draw),
+                }
+            }
+            Mode::TeamDeathmatch => {
+                let blue = self.team_kills[0];
+                let red = self.team_kills[1];
+                if blue.max(red) < self.mode.kill_limit() && !timed_out {
+                    return;
+                }
+                if blue == red { Some(Outcome::Draw) } else { Some(Outcome::Team(if blue > red { 0 } else { 1 })) }
+            }
+            Mode::Mission => {
+                if !self.objectives.is_empty() && self.objectives.iter().all(|o| o.done) {
+                    Some(Outcome::Team(0))
+                } else if !self.seats.iter().any(|s| self.team(s.entity) == 0 && self.is_alive(s.entity)) {
+                    Some(Outcome::Team(1))
+                } else if self.limit.map_or(false, |limit| self.tick >= (limit * RATE) as u64) {
+                    Some(Outcome::Team(1))
+                } else {
+                    None
+                }
+            }
+            Mode::Deathmatch => {
+                let mut most = -1;
+                let mut leader = Outcome::Draw;
+                for seat in self.seats.iter() {
+                    if seat.tally.kills > most {
+                        most = seat.tally.kills;
+                        leader = Outcome::Soldier(seat.entity);
+                    } else if seat.tally.kills == most {
+                        leader = Outcome::Draw;
+                    }
+                }
+                if most < self.mode.kill_limit() && !timed_out {
+                    return;
+                }
+                Some(leader)
+            }
+        };
+    }
+}

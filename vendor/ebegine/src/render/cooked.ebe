@@ -1,0 +1,261 @@
+// Cooked models: the vertices and triangles of a glTF file in the layout the GPU reads, beside
+// the rest of the file. A tool cooks a model once, and a game loads it without working out
+// each vertex again.
+//
+// The file is words of four bytes, little-endian:
+//
+//     magic "EMDL", version, bytes of the document, meshes
+//     the document: a .glb whose meshes have no vertices, padded to a whole word
+//     a row of 16 words for each mesh (see [ROW])
+//     the morph weights of each mesh in turn
+//     for each mesh in turn: vertices, indices, skin, morph deltas
+
+use core::bytes;
+use core::math3d::{Aabb3, Affine3A, Vec2, Vec3, Vec4};
+use ebegine::assets::COOKED_FORMAT;
+use ebegine::gpu;
+use ebegine::gpu::{BufferDesc, Gpu};
+use gfx_core::Color;
+use gltf;
+use gltf::Document;
+
+const MAGIC: u32 = 0x4c444d45;
+// node, material, flags, weights, vertex words, indices, skin words, morph words, morph
+// targets, the box's least and greatest corner, and how far the morph targets reach
+const ROW: usize = 16;
+// the vertex shader computes tangents for a mesh with a normal map
+const HAS_TANGENTS: u32 = 1;
+
+/// Returns whether `bytes` are a model that [cook_model] wrote.
+pub fn is_cooked_model(bytes: [u8]) -> bool {
+    bytes.len() >= 16 && bytes[0] == b'E' && bytes[1] == b'M' && bytes[2] == b'D' && bytes[3] == b'L'
+}
+
+/// Returns `document` as a cooked model, which [Model::from_glb] and [Model::from_source] read
+/// much faster than the glTF file. The vertices and triangles of its meshes are stored as the
+/// GPU reads them. Materials, textures, the skeleton and animations stay unchanged, so a tool
+/// compresses the images before it cooks the model (`ebegine_bake` does).
+///
+/// The cooked file is for the version of ebegine that wrote it, so cook it again when the game
+/// is built. [Model::document] of a model loaded from it has no vertices.
+///
+/// ```ebe
+/// use gltf::Document;
+///
+/// let empty = Document::from_gltf("{\"asset\": {\"version\": \"2.0\"}}", |uri: str| -> Result<Vec<u8>, String> { Err(String::from(uri)) })?;
+/// is_cooked_model(cook_model(empty).as_slice())     // => true
+/// ```
+pub fn cook_model(mut document: Document) -> Vec<u8> {
+    let mut rows: Vec<u32> = Vec::new();
+    let mut weights: Vec<u32> = Vec::new();
+    let mut blobs: Vec<u32> = Vec::new();
+    let mut meshes = 0u32;
+    for n in 0..document.nodes.len() {
+        let Some(m) = document.nodes[n].mesh else { continue };
+        if m >= document.meshes.len() {
+            continue;
+        }
+        let affine = Affine3A::from_mat4(document.world(n));
+        let normal_matrix = affine.normal_matrix();
+        for prim in document.meshes[m].primitives.iter() {
+            if prim.mode != 4 || prim.positions.is_empty() {
+                continue;
+            }
+            // 0 is the default material, then the file's in their order
+            let material = match prim.material {
+                Some(i) if i < document.materials.len() => i + 1,
+                _ => 0,
+            };
+            let mut built = primitive_builder(prim, affine, normal_matrix);
+            if material > 0 && bumped(&document.materials[material - 1]) && built.tangents.is_empty() {
+                built.use_tangents = true;
+            }
+            let vertices = built.packed_vertices();
+            let skin = built.packed_skin();
+            let mut reach = 0.0f32;
+            for shape in built.morphs.iter() {
+                for p in shape.positions.iter() {
+                    reach = reach.max(p.abs().max_element());
+                }
+            }
+            let morphs = built.packed_morphs();
+            let around = built.bounds().unwrap_or(Aabb3::new(Vec3::ZERO, Vec3::ZERO));
+            let shared = &document.meshes[m].weights;
+            rows.extend_from_slice([n as u32, material as u32, if built.use_tangents { HAS_TANGENTS } else { 0 }, shared.len() as u32].as_slice());
+            rows.extend_from_slice([vertices.len() as u32, built.indices.len() as u32, skin.len() as u32, morphs.len() as u32, built.morphs.len() as u32].as_slice());
+            rows.extend_from_slice([around.min.x.to_bits(), around.min.y.to_bits(), around.min.z.to_bits()].as_slice());
+            rows.extend_from_slice([around.max.x.to_bits(), around.max.y.to_bits(), around.max.z.to_bits()].as_slice());
+            rows.push(reach.to_bits());
+            for w in shared.iter() {
+                weights.push(w.to_bits());
+            }
+            blobs.extend_from_slice(vertices.as_slice());
+            blobs.extend_from_slice(built.indices.as_slice());
+            blobs.extend_from_slice(skin.as_slice());
+            for number in morphs.iter() {
+                blobs.push(number.to_bits());
+            }
+            meshes += 1;
+        }
+    }
+    // the vertices go to the mesh table, and the rest of the file stays a glTF file
+    for i in 0..document.meshes.len() {
+        for j in 0..document.meshes[i].primitives.len() {
+            let prim = &mut document.meshes[i].primitives[j];
+            prim.positions = Vec::new();
+            prim.normals = Vec::new();
+            prim.tangents = Vec::new();
+            prim.uvs = Vec::new();
+            prim.uvs1 = Vec::new();
+            prim.colors = Vec::new();
+            prim.joints = Vec::new();
+            prim.weights = Vec::new();
+            prim.indices = Vec::new();
+            prim.targets = Vec::new();
+        }
+    }
+    let slim = document.to_glb("ebegine");
+    let header = [MAGIC, COOKED_FORMAT, slim.len() as u32, meshes];
+    let mut out: Vec<u8> = Vec::with_capacity(16 + slim.len() + 4 + (rows.len() + weights.len() + blobs.len()) * 4);
+    out.extend_from_slice(bytes::bytes_of(header.as_slice()));
+    out.extend_from_slice(slim.as_slice());
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(bytes::bytes_of(rows.as_slice()));
+    out.extend_from_slice(bytes::bytes_of(weights.as_slice()));
+    out.extend_from_slice(bytes::bytes_of(blobs.as_slice()));
+    out
+}
+
+// whether `material` uses a normal map, which needs tangents
+fn bumped(material: &gltf::Material) -> bool {
+    !material.unlit && material.normal_texture.is_some() && material.normal_scale != 0.0
+}
+
+// One mesh of a cooked model, its data still in the file's words.
+struct CookedMesh {
+    node: usize,
+    material: usize,
+    tangents: bool,
+    weights: Vec<f32>,
+    vertices: [u32],
+    indices: [u32],
+    skin: [u32],
+    morphs: [u32],
+    morph_targets: u32,
+    bounds: Aabb3,
+    reach: f32,
+}
+
+// Returns the `count` words at `*at`, and moves `*at` past them.
+fn take(words: [u32], at: &mut usize, count: usize) -> Result<[u32], String> {
+    if count > words.len() - *at {
+        return Err(String::from("the cooked model is cut short"));
+    }
+    let taken = words[*at..*at + count];
+    *at += count;
+    Ok(taken)
+}
+
+fn cooked_meshes(words: [u32], doc_len: usize) -> Result<Vec<CookedMesh>, String> {
+    let count = words[3] as usize;
+    let mut at = 4 + (doc_len + 3) / 4;
+    if at > words.len() || count > (words.len() - at) / ROW {
+        return Err(String::from("the cooked model is cut short"));
+    }
+    let rows = take(words, &mut at, count * ROW)?;
+    let mut shared: Vec<Vec<f32>> = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut weights: Vec<f32> = Vec::new();
+        for w in take(words, &mut at, rows[i * ROW + 3] as usize)?.iter() {
+            weights.push(f32::from_bits(*w));
+        }
+        shared.push(weights);
+    }
+    let mut meshes: Vec<CookedMesh> = Vec::with_capacity(count);
+    for (i, weights) in shared.into_iter().enumerate() {
+        let row = rows[i * ROW..(i + 1) * ROW];
+        let corner = |at: usize| -> Vec3 { Vec3::new(f32::from_bits(row[at]), f32::from_bits(row[at + 1]), f32::from_bits(row[at + 2])) };
+        let bounds = Aabb3::new(corner(9), corner(12));
+        let vertices = take(words, &mut at, row[4] as usize)?;
+        let indices = take(words, &mut at, row[5] as usize)?;
+        let skin = take(words, &mut at, row[6] as usize)?;
+        let morphs = take(words, &mut at, row[7] as usize)?;
+        let n = vertices.len() / VERTEX_WORDS;
+        if vertices.len() % VERTEX_WORDS != 0 || (skin.len() != 0 && skin.len() != n * 6) || morphs.len() != n * 8 * row[8] as usize {
+            return Err(String::from("the sizes of a cooked mesh do not agree"));
+        }
+        meshes.push(CookedMesh {
+            node: row[0] as usize,
+            material: row[1] as usize,
+            tangents: (row[2] & HAS_TANGENTS) != 0,
+            weights,
+            vertices,
+            indices,
+            skin,
+            morphs,
+            morph_targets: row[8],
+            bounds,
+            reach: f32::from_bits(row[15]),
+        });
+    }
+    Ok(meshes)
+}
+
+impl CookedMesh {
+    // the mesh on the GPU
+    fn upload(&self, gpu: &Gpu, label: str) -> Mesh {
+        let mesh = if self.skin.len() > 0 {
+            Mesh::from_packed_skinned(gpu, label, self.vertices, self.indices, self.bounds, self.skin)
+        } else {
+            Mesh::from_packed(gpu, label, self.vertices, self.indices, self.bounds)
+        };
+        if self.morph_targets == 0 || self.vertices.len() == 0 {
+            return mesh;
+        }
+        // what it may be moved to: the box grown by the farthest any target moves a vertex
+        let grown = Aabb3::from_center_half_size(self.bounds.center(), self.bounds.half_size() + Vec3::splat(self.reach));
+        let morph = gpu.buffer_of(&BufferDesc::storage(label, self.morphs.len() as u64 * 4));
+        gpu.write_buffer(&morph, 0, gpu::bytes_of(self.morphs));
+        Mesh { morph: Some(morph), morph_targets: self.morph_targets, bounds: grown, ..mesh }
+    }
+
+    // the vertices and triangles as the code that reads them on the CPU expects them
+    fn unpack(&self) -> MeshBuilder {
+        let n = self.vertices.len() / VERTEX_WORDS;
+        let mut b = MeshBuilder::new();
+        b.use_tangents = self.tangents;
+        b.positions.reserve(n);
+        b.normals.reserve(n);
+        b.uvs.reserve(n);
+        b.colors.reserve(n);
+        b.tangents.reserve(n);
+        b.uvs1.reserve(n);
+        for i in 0..n {
+            let v = self.vertices[i * VERTEX_WORDS..(i + 1) * VERTEX_WORDS];
+            b.positions.push(Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])));
+            b.normals.push(Vec3::new(f32::from_bits(v[3]), f32::from_bits(v[4]), f32::from_bits(v[5])));
+            b.uvs.push(Vec2::new(f32::from_bits(v[6]), f32::from_bits(v[7])));
+            b.colors.push(Color::rgba((v[8] & 255) as u8, ((v[8] >> 8) & 255) as u8, ((v[8] >> 16) & 255) as u8, (v[8] >> 24) as u8));
+            b.tangents.push(Vec4::new(f32::from_bits(v[9]), f32::from_bits(v[10]), f32::from_bits(v[11]), f32::from_bits(v[12])));
+            b.uvs1.push(Vec2::new(f32::from_bits(v[13]), f32::from_bits(v[14])));
+        }
+        b.indices.extend_from_slice(self.indices);
+        for i in 0..self.skin.len() / 6 {
+            let s = self.skin[i * 6..(i + 1) * 6];
+            b.joints.push([(s[0] & 0xffff) as u16, (s[0] >> 16) as u16, (s[1] & 0xffff) as u16, (s[1] >> 16) as u16]);
+            b.weights.push(Vec4::new(f32::from_bits(s[2]), f32::from_bits(s[3]), f32::from_bits(s[4]), f32::from_bits(s[5])));
+        }
+        for t in 0..self.morph_targets as usize {
+            let mut shape = MorphShape { positions: Vec::with_capacity(n), normals: Vec::with_capacity(n) };
+            for i in 0..n {
+                let d = self.morphs[(t * n + i) * 8..(t * n + i + 1) * 8];
+                shape.positions.push(Vec3::new(f32::from_bits(d[0]), f32::from_bits(d[1]), f32::from_bits(d[2])));
+                shape.normals.push(Vec3::new(f32::from_bits(d[4]), f32::from_bits(d[5]), f32::from_bits(d[6])));
+            }
+            b.morphs.push(shape);
+        }
+        b
+    }
+}

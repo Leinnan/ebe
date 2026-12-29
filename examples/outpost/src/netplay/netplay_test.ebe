@@ -1,0 +1,200 @@
+// A host and its clients, over a network in this process and over UDP.
+
+use core::math3d::Vec2;
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::time::{Duration, sleep};
+use game::{ARMOR, Armor, Intent, Item, Mode, Outcome, Purse};
+use netcode::{Conditions, LoopbackNet};
+
+struct Table {
+    net: LoopbackNet,
+    host: Host,
+    client: Joined,
+}
+
+impl Table {
+    fn new(mode: Mode, conditions: Conditions) -> Table {
+        let net = LoopbackNet::new(conditions, 5);
+        let server_end = net.endpoint();
+        let server = server_end.id();
+        let host = Host::new(Box::new(server_end), mode, 11, true);
+        let client = Joined::new(Box::new(net.endpoint()), server);
+        Table { net, host, client }
+    }
+
+    fn run(&mut self, ticks: u32, intent: Intent) {
+        for _ in 0..ticks {
+            self.host.update(None);
+            self.client.update(intent);
+        }
+    }
+}
+
+#[test]
+fn a_client_takes_the_soldier_a_bot_had() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::delayed(0.03));
+    t.run(60, Intent::idle());
+    assert(t.client.is_in());
+    assert_eq(t.host.players(), 2);
+    let soldiers = t.host.sim.soldiers();
+    // the host has the first soldier, and the first to join the second, of the other side
+    assert(t.host.sim.team(soldiers[1]) == 1);
+    assert(t.client.sim.team(t.client.player) == 1);
+    let there = t.host.sim.place(soldiers[1]).unwrap().at;
+    let here = t.client.sim.place(t.client.player).unwrap().at;
+    assert(there.distance(here) < 0.1, "the client has its soldier at ({:.2}, {:.2}), the server at ({:.2}, {:.2})", here.x, here.y, there.x, there.y);
+}
+
+#[test]
+fn a_clients_soldier_walks_at_once_and_the_server_agrees() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::delayed(0.05));
+    t.run(60, Intent::idle());
+    let soldier = t.host.sim.soldiers()[1];
+    let from = t.client.sim.place(t.client.player).unwrap().at;
+    let east = Intent { walk: Vec2::new(-1.0, 0.0), ..Intent::idle() };
+    t.run(2, east);
+    // before the server can have said anything about it
+    assert(t.client.sim.place(t.client.player).unwrap().at.distance(from) > 0.05);
+    assert(t.host.sim.place(soldier).unwrap().at.distance(from) < 0.01);
+    t.run(30, east);
+    t.run(60, Intent::idle());
+    let there = t.host.sim.place(soldier).unwrap().at;
+    let here = t.client.sim.place(t.client.player).unwrap().at;
+    assert(there.distance(from) > 1.0);
+    assert(there.distance(here) < 0.1, "the client is {:.2} metres from the server", there.distance(here));
+    assert(t.host.heard() > 0);
+}
+
+#[test]
+fn a_client_among_others_is_seldom_put_right() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::delayed(0.02));
+    t.client.set_autopilot(3);
+    // the side starts together and walks together
+    t.run(600, Intent::idle());
+    assert(t.client.rollbacks() < 10, "{} corrections in ten seconds", t.client.rollbacks());
+}
+
+#[test]
+fn a_client_is_not_told_of_enemies_out_of_view() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::delayed(0.02));
+    t.run(30, Intent::idle());
+    // at the start the two sides are at the ends of the yard
+    let mine = t.client.sim.soldiers();
+    assert_eq(mine.len(), 4);
+    for who in mine.iter() {
+        assert_eq(t.client.sim.team(*who), 1);
+    }
+    // the bots go looking for each other, and the client hears of those it meets
+    let mut met = false;
+    for _ in 0..3600 {
+        t.run(1, Intent::idle());
+        met = met || t.client.sim.soldiers().len() > 4;
+    }
+    assert(met);
+}
+
+#[test]
+fn a_client_buys_and_the_server_takes_the_money() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::delayed(0.03));
+    t.run(40, Intent::idle());
+    let soldier = t.host.sim.soldiers()[1];
+    // whatever the bot had bought before the client came
+    t.host.sim.world.insert(soldier, Armor { points: 0 });
+    t.host.sim.world.insert(soldier, Purse { money: 800, grenades: 0 });
+    t.run(20, Intent::idle());
+    assert_eq(t.client.sim.purse(t.client.player).money, 800);
+    t.run(1, Intent { buy: Some(Item::Armor), ..Intent::idle() });
+    t.run(40, Intent::idle());
+    assert_eq(t.host.sim.armor(soldier), ARMOR);
+    assert_eq(t.client.sim.armor(t.client.player), ARMOR);
+    assert_eq(t.client.sim.purse(t.client.player).money, 800 - Item::Armor.price());
+}
+
+#[test]
+fn a_match_ends_for_both() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::delayed(0.03));
+    t.run(40, Intent::idle());
+    t.host.sim.team_kills = [3, 25];
+    t.run(40, Intent::idle());
+    for sim in [&t.host.sim, &t.client.sim].iter() {
+        let team = match sim.outcome() {
+            Some(Outcome::Team(team)) => team,
+            _ => panic("the match is not decided"),
+        };
+        assert_eq(team, 1);
+        assert_eq(sim.team_kills, [3, 25]);
+    }
+}
+
+#[test]
+fn a_client_hears_who_fell_and_how_everybody_stands() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::delayed(0.02));
+    let mut heard = 0;
+    let mut kills = 0;
+    for _ in 0..1800 {
+        t.run(1, Intent::idle());
+        heard += t.client.falls.len();
+    }
+    for rank in t.client.ranks.iter() {
+        kills += rank.kills;
+    }
+    assert(heard > 0, "nobody was heard to fall in half a minute of bots");
+    assert_eq(t.client.ranks.len(), 8);
+    assert(kills > 0);
+    assert_eq(t.client.slot, Some(1u8));
+}
+
+#[test]
+fn a_bot_takes_over_from_a_client_that_leaves() {
+    let mut t = Table::new(Mode::Deathmatch, Conditions::delayed(0.02));
+    t.run(30, Intent::idle());
+    assert_eq(t.host.players(), 2);
+    t.client.leave();
+    for _ in 0..30 {
+        t.host.update(None);
+    }
+    assert_eq(t.host.players(), 1);
+    let soldier = t.host.sim.soldiers()[1];
+    let from = t.host.sim.place(soldier).unwrap().at;
+    for _ in 0..180 {
+        t.host.update(None);
+    }
+    assert(t.host.sim.place(soldier).unwrap().at.distance(from) > 0.5);
+}
+
+#[test]
+fn a_match_is_played_over_a_poor_network() {
+    let mut t = Table::new(Mode::TeamDeathmatch, Conditions::poor());
+    t.client.set_autopilot(3);
+    let mut in_for = 0;
+    for _ in 0..3600 {
+        t.run(1, Intent::idle());
+        if t.client.is_in() {
+            in_for += 1;
+        }
+    }
+    assert(t.client.lost().is_none());
+    assert(in_for > 3000, "the client was in the match for {} ticks", in_for);
+    let soldier = t.host.sim.soldiers()[1];
+    assert_eq(t.client.sim.tally(t.client.player).deaths, t.host.sim.tally(soldier).deaths);
+    let (sent, lost) = t.net.counts();
+    assert(sent > 0 && lost > 0);
+}
+
+#[test]
+fn a_host_on_udp_takes_a_client() {
+    let mut host = Host::open(Mode::Deathmatch, 0, 4, true).unwrap();
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::localhost()), host.port());
+    let mut client = Joined::open(address).unwrap();
+    let mut ticks = 0;
+    while !client.is_in() && ticks < 600 {
+        host.update(None);
+        client.update(Intent::idle());
+        sleep(Duration::from_millis(2));
+        ticks += 1;
+    }
+    assert(client.is_in(), "not in after {} ticks", ticks);
+    assert_eq(host.players(), 2);
+    client.leave();
+    host.shutdown();
+}

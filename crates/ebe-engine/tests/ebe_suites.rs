@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{Workspace, render};
-use ebe_engine::{BuildOptions, Engine, TestScope};
 use ebe_engine::runner::{self, Collect, RunOptions};
+use ebe_engine::{BuildOptions, Engine, TestScope};
 
 /// Copy a project's sources, leaving out what the compiler made in it.
 fn copy_project(from: &Path, to: &Path) {
@@ -28,13 +28,21 @@ fn copy_project(from: &Path, to: &Path) {
     }
 }
 
-/// The build configurations every Ebe test must pass in.
+/// The build configurations every Ebe test must pass in. An optimised Cranelift build is one
+/// of them: it inlines and takes structs apart itself.
 fn configurations() -> Vec<BuildOptions> {
     #[allow(unused_mut)]
-    let mut all = vec![BuildOptions::default()];
+    let mut all = vec![
+        BuildOptions::default(),
+        BuildOptions { profile: ebe_engine::BuildProfile::Release, ..BuildOptions::default() },
+    ];
     #[cfg(feature = "llvm")]
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        all.push(BuildOptions { backend: ebe_engine::Backend::Llvm, profile, ..BuildOptions::default() });
+        all.push(BuildOptions {
+            backend: ebe_engine::Backend::Llvm,
+            profile,
+            ..BuildOptions::default()
+        });
     }
     all
 }
@@ -74,9 +82,13 @@ fn language_tests() {
 
 #[test]
 fn core_tests() {
-    let ws = Workspace::new(&[("src/main.ebe", "fn main() {}
-")]);
-    let engine = Engine::open_scoped(&ws.root, &ebe_engine::build_id(&ws.root), TestScope::Core).unwrap();
+    let ws = Workspace::new(&[(
+        "src/main.ebe",
+        "fn main() {}
+",
+    )]);
+    let engine =
+        Engine::open_scoped(&ws.root, &ebe_engine::build_id(&ws.root), TestScope::Core).unwrap();
     run_suite(&ws, &engine, "core");
 }
 
@@ -84,7 +96,8 @@ fn core_tests() {
 fn a_project_leaves_the_tests_of_core_out() {
     let ws = Workspace::new(&[("src/main.ebe", "fn main() {}\n")]);
     let project = ws.engine();
-    let core = Engine::open_scoped(&ws.root, &ebe_engine::build_id(&ws.root), TestScope::Core).unwrap();
+    let core =
+        Engine::open_scoped(&ws.root, &ebe_engine::build_id(&ws.root), TestScope::Core).unwrap();
     // a test of core that does not compile troubles only what tests core
     let broken = ws.own().join("core").join("broken_test.ebe");
     std::fs::write(&broken, "#[test]\nfn broken() {\n    let x: i32 = \"no\";\n}\n").unwrap();
@@ -92,23 +105,47 @@ fn a_project_leaves_the_tests_of_core_out() {
     assert!(built.output.is_some(), "{}", render(&ws.root, &built));
     assert!(project.build_tests(BuildOptions::default()).output.is_some());
     let tested = core.build_tests(BuildOptions::default());
-    assert!(render(&ws.root, &tested).contains("broken_test.ebe:3: Error: mismatched types"), "{}", render(&ws.root, &tested));
+    assert!(
+        render(&ws.root, &tested).contains("broken_test.ebe:3: Error: mismatched types"),
+        "{}",
+        render(&ws.root, &tested)
+    );
 }
 
 /// The vendored packages whose tests run here, where they are (their dependencies are
 /// other vendored packages, by relative path).
-const VENDOR_SUITES: &[&str] = &["basisu", "box3d_canvas", "canvas", "collide2d", "engine3d_sdl", "flecs", "gamekit_sdl", "gfx_core", "gltf", "i18n", "lua", "mcp", "meshopt", "nav", "netcode", "netcode_box3d", "netcode_world", "phosphor", "sdl3", "texenc", "ufbx", "world", "world_imgui", "yarn", "zstd"];
+const VENDOR_SUITES: &[&str] = &[
+    "basisu",
+    "collide2d",
+    "flecs",
+    "gfx_core",
+    "gltf",
+    "i18n",
+    "input_sim",
+    "lua",
+    "mcp",
+    "meshopt",
+    "nav",
+    "netcode",
+    "netcode_box3d",
+    "netcode_world",
+    "phosphor",
+    "raven",
+    "sdl3",
+    "texenc",
+    "ufbx",
+    "world",
+    "world_imgui",
+    "yarn",
+    "zstd",
+];
 
 /// Vendored packages with tests that are left out: they build Rust with cargo, which takes
 /// minutes the first time. Run them with `vendor_suites_built_with_cargo`.
-const VENDOR_SUITES_WITH_CARGO: &[&str] = &["netcode_iroh"];
+const VENDOR_SUITES_WITH_CARGO: &[&str] = &["box3d_ragdoll", "netcode_iroh"];
 
 /// Suites that build wgpu with Cargo. The headless renderer tests need a graphics adapter.
 const VENDOR_SUITES_WITH_WGPU: &[&str] = &["ebegine_bake", "ebegine_dev", "ebegine_world"];
-
-/// Vendored packages with tests that are left out: they build raylib from source, which needs
-/// the system's windowing libraries. Run them with `vendor_suites_built_with_raylib`.
-const VENDOR_SUITES_WITH_RAYLIB: &[&str] = &["box3d_ragdoll", "engine3d", "gamekit"];
 
 fn has_tests(dir: &Path) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
@@ -118,7 +155,9 @@ fn has_tests(dir: &Path) -> bool {
 }
 
 fn vendor_suite(name: &str) {
-    let root = dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor").join(name)).unwrap();
+    let root =
+        dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor").join(name))
+            .unwrap();
     let engine = Engine::open(&root).unwrap();
     run_suite_at(&root, &engine, name);
 }
@@ -133,8 +172,7 @@ fn vendor_suites() {
             assert!(
                 VENDOR_SUITES.contains(&name.as_str())
                     || VENDOR_SUITES_WITH_CARGO.contains(&name.as_str())
-                    || VENDOR_SUITES_WITH_WGPU.contains(&name.as_str())
-                    || VENDOR_SUITES_WITH_RAYLIB.contains(&name.as_str()),
+                    || VENDOR_SUITES_WITH_WGPU.contains(&name.as_str()),
                 "vendor/{name} has tests: add it to VENDOR_SUITES"
             );
         }
@@ -146,7 +184,7 @@ fn vendor_suites() {
 
 /// `EBE_CARGO_TARGET_DIR=target/iroh-cargo cargo test -p ebe-engine --test ebe_suites -- --ignored`
 #[test]
-#[ignore = "builds iroh with cargo"]
+#[ignore = "builds iroh and wgpu with cargo"]
 fn vendor_suites_built_with_cargo() {
     for name in VENDOR_SUITES_WITH_CARGO {
         vendor_suite(name);
@@ -158,15 +196,6 @@ fn vendor_suites_built_with_cargo() {
 #[ignore = "builds wgpu with Cargo and needs a graphics adapter"]
 fn vendor_suites_with_wgpu() {
     for name in VENDOR_SUITES_WITH_WGPU {
-        vendor_suite(name);
-    }
-}
-
-/// `cargo test -p ebe-engine --test ebe_suites -- --ignored vendor_suites_built_with_raylib`
-#[test]
-#[ignore = "builds raylib from source; needs the system's windowing libraries"]
-fn vendor_suites_built_with_raylib() {
-    for name in VENDOR_SUITES_WITH_RAYLIB {
         vendor_suite(name);
     }
 }

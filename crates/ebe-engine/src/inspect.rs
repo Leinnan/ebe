@@ -6,16 +6,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use ebe_inspect_model::{
-    AnalysisDiagnostic, AnalysisStatus, CallEdge, CallKind, EntryKind, EntryPoint, ErrorFlowEdge, ErrorFlowGraph, ErrorFlowKind, ErrorFlowNode, FileNode,
-    FunctionFlow, HotspotEntry, InspectScope, PackageEdge, PackageNode, RuleViolation,
-    SliceDirection, SliceResult, SymbolKind, SymbolNode, SymbolOccurrence, TypeEdge, TypeEdgeKind,
-    WorkspaceGraph, WorkspaceMetrics,
+    AnalysisDiagnostic, AnalysisStatus, CallEdge, CallKind, EntryKind, EntryPoint, ErrorFlowEdge,
+    ErrorFlowGraph, ErrorFlowKind, ErrorFlowNode, FileNode, FunctionFlow, HotspotEntry,
+    InspectScope, PackageEdge, PackageNode, RuleViolation, SliceDirection, SliceResult, SymbolKind,
+    SymbolNode, SymbolOccurrence, TypeEdge, TypeEdgeKind, WorkspaceGraph, WorkspaceMetrics,
 };
 use ebe_mir as mir;
-use ebe_mir::inspect::{body_error_events, cyclomatic_complexity, fallible_error_type, function_flow, slice_local};
+use ebe_mir::inspect::{
+    body_error_events, cyclomatic_complexity, fallible_error_type, function_flow, slice_local,
+};
 use ebe_mir::mono::needs_drop;
 use ebe_sema::Symbol;
-use ebe_sema::scope::{AdtKind, Env, FnSig, HeadKey, PackageScope, head_key, is_core_package};
+use ebe_sema::scope::{AdtKind, Env, HeadKey, PackageScope, head_key, is_core_package};
 use ebe_sema::ty::{DefId, FileId, Ty};
 use serde::{Deserialize, Serialize};
 
@@ -228,7 +230,11 @@ fn entry_points(
         if let Some(id) = mains.get(package.trim_matches('/'))
             && !entries.iter().any(|entry| &entry.symbol_id == id)
         {
-            entries.push(EntryPoint { symbol_id: id.clone(), kind: EntryKind::Bin { name: name.clone() }, primary: false });
+            entries.push(EntryPoint {
+                symbol_id: id.clone(),
+                kind: EntryKind::Bin { name: name.clone() },
+                primary: false,
+            });
         }
     }
     exports.sort();
@@ -248,7 +254,7 @@ fn entry_points(
 /// `Vec<i32>::Total::total` and `Money::From<i64>::from`. `full` names a type and a trait
 /// of another package by that package, for the impls of one package that would otherwise
 /// share a name: `other::Money::Total::total`.
-fn impl_method_name(env: &Env, imp: &ebe_sema::scope::ImplDef, sig: &FnSig, full: bool) -> String {
+fn impl_method_name(env: &Env, imp: &ebe_sema::scope::ImplDef, name: &str, full: bool) -> String {
     let package = |path: &str| {
         if full && path != imp.package { format!("{}::", pkg_prefix(path)) } else { String::new() }
     };
@@ -256,7 +262,8 @@ fn impl_method_name(env: &Env, imp: &ebe_sema::scope::ImplDef, sig: &FnSig, full
         Ty::Adt(id, args) if env.closure_kind(&imp.self_ty).is_none() => match env.adt(*id) {
             Some(adt) => {
                 // `impl<T> Shape for Wrapper<T>` is the impl for `Wrapper`, as its own methods are
-                let own_params = args.iter().enumerate().all(|(i, arg)| *arg == Ty::Param(i as u32));
+                let own_params =
+                    args.iter().enumerate().all(|(i, arg)| *arg == Ty::Param(i as u32));
                 if own_params {
                     format!("{}{}", package(&adt.package), adt.name)
                 } else {
@@ -268,10 +275,12 @@ fn impl_method_name(env: &Env, imp: &ebe_sema::scope::ImplDef, sig: &FnSig, full
         other => env.display(other, &imp.generics),
     };
     let tr = match env.trait_def(imp.trait_ref.trait_id) {
-        Some(def) => format!("{}{}", package(&def.package), env.display_trait(&imp.trait_ref, &imp.generics)),
+        Some(def) => {
+            format!("{}{}", package(&def.package), env.display_trait(&imp.trait_ref, &imp.generics))
+        }
         None => env.display_trait(&imp.trait_ref, &imp.generics),
     };
-    format!("{ty}::{tr}::{}", sig.name)
+    format!("{ty}::{tr}::{name}")
 }
 
 /// Build deterministic, position-independent stable semantic IDs for all definitions in `env`.
@@ -296,7 +305,8 @@ pub(crate) fn build_symbol_ids(env: &Env) -> HashMap<DefId, (String, String)> {
         for (&id, sig) in &scope.fns {
             let base = if let Some(parent) = sig.parent.and_then(|p| env.adt(p)) {
                 if let Some(tr_id) = sig.trait_decl.or_else(|| {
-                    sig.trait_impl.and_then(|imp| scope.impls.get(&imp).map(|i| i.trait_ref.trait_id))
+                    sig.trait_impl
+                        .and_then(|imp| scope.impls.get(&imp).map(|i| i.trait_ref.trait_id))
                 }) && let Some(tr) = env.trait_def(tr_id)
                 {
                     format!("{prefix}::{}::{}::{}", parent.name, tr.name, sig.name)
@@ -306,8 +316,11 @@ pub(crate) fn build_symbol_ids(env: &Env) -> HashMap<DefId, (String, String)> {
             } else if let Some(prim) = &sig.prim_self {
                 format!("{prefix}::{}::{}", env.display(prim, &[]), sig.name)
             } else if let Some(imp) = sig.trait_impl.and_then(|imp| scope.impls.get(&imp)) {
-                impl_methods.insert(id, format!("{prefix}::{}", impl_method_name(env, imp, sig, true)));
-                format!("{prefix}::{}", impl_method_name(env, imp, sig, false))
+                impl_methods.insert(
+                    id,
+                    format!("{prefix}::{}", impl_method_name(env, imp, &sig.name, true)),
+                );
+                format!("{prefix}::{}", impl_method_name(env, imp, &sig.name, false))
             } else if let Some(tr_id) = sig.trait_decl
                 && let Some(tr) = env.trait_def(tr_id)
             {
@@ -319,7 +332,22 @@ pub(crate) fn build_symbol_ids(env: &Env) -> HashMap<DefId, (String, String)> {
             raw.push((id, base, qualified));
         }
         for (&id, c) in &scope.consts {
-            let q = format!("{prefix}::{}", c.name);
+            // one that an impl takes from the trait's default is written nowhere
+            if c.of_trait.is_some() && !scope.def_info.contains_key(&id) {
+                continue;
+            }
+            let written = scope.impls.values().find(|imp| imp.consts.get(&c.name) == Some(&id));
+            let q = match (c.of_trait.and_then(|t| env.trait_def(t)), written) {
+                (Some(_), Some(imp)) => {
+                    impl_methods.insert(
+                        id,
+                        format!("{prefix}::{}", impl_method_name(env, imp, &c.name, true)),
+                    );
+                    format!("{prefix}::{}", impl_method_name(env, imp, &c.name, false))
+                }
+                (Some(tr), None) => format!("{prefix}::{}::{}", tr.name, c.name),
+                (None, _) => format!("{prefix}::{}", c.name),
+            };
             raw.push((id, q.clone(), q));
         }
         for (&id, s) in &scope.statics {
@@ -386,11 +414,7 @@ fn tarjan_scc(nodes: &[String], edges: &[(String, String)]) -> Vec<Vec<String>> 
         on_stack: HashSet<&'a str>,
         sccs: Vec<Vec<String>>,
     }
-    fn strongconnect<'a>(
-        v: &'a str,
-        adj: &BTreeMap<&'a str, Vec<&'a str>>,
-        st: &mut State<'a>,
-    ) {
+    fn strongconnect<'a>(v: &'a str, adj: &BTreeMap<&'a str, Vec<&'a str>>, st: &mut State<'a>) {
         st.indices.insert(v, st.index);
         st.lowlink.insert(v, st.index);
         st.index += 1;
@@ -447,7 +471,9 @@ fn package_layers(
     edges: &[(String, String)],
     components: &[Vec<String>],
 ) -> HashMap<String, usize> {
-    let component_of: HashMap<_, _> = components.iter().enumerate()
+    let component_of: HashMap<_, _> = components
+        .iter()
+        .enumerate()
         .flat_map(|(id, packages)| packages.iter().map(move |pkg| (pkg.as_str(), id)))
         .collect();
     let mut dependencies = vec![BTreeSet::new(); components.len()];
@@ -485,27 +511,25 @@ impl Session<'_> {
             let mut hash = ebe_cache::Fingerprint::new("inspect editor buffers");
             for path in self.paths() {
                 if let Some(text) = self.overlay(&path) {
-                    hash.hash(&ebe_cache::hash(path.as_bytes())).hash(&ebe_cache::hash(text.as_bytes()));
+                    hash.hash(&ebe_cache::hash(path.as_bytes()))
+                        .hash(&ebe_cache::hash(text.as_bytes()));
                 }
             }
             hash.finish()
         });
         if self.speculative.is_none()
             && let Some(entry) = self.st.inspect_graphs.iter().find(|entry| {
-                entry.view == self.view && entry.scope == scope && entry.occurrences == with_occurrences
-                    && entry.revision == revision && entry.overlays == overlays
+                entry.view == self.view
+                    && entry.scope == scope
+                    && entry.occurrences == with_occurrences
+                    && entry.revision == revision
+                    && entry.overlays == overlays
             })
         {
             return entry.graph.clone();
         }
         let project_name = self.ws.manifest.package.name.clone();
-        let rules = self
-            .ws
-            .manifest
-            .inspect
-            .as_ref()
-            .map(|c| c.rules.clone())
-            .unwrap_or_default();
+        let rules = self.ws.manifest.inspect.as_ref().map(|c| c.rules.clone()).unwrap_or_default();
 
         let packages = self.packages();
         let env = packages.env.clone();
@@ -542,12 +566,20 @@ impl Session<'_> {
         scoped_pkgs.sort_by(|a, b| a.0.path.cmp(&b.0.path));
 
         // The name a definition keeps when it is moved, for the hashes a diff compares.
-        let static_inits: HashMap<DefId, String> = env.scopes()
+        let static_inits: HashMap<DefId, String> = env
+            .scopes()
             .flat_map(|pkg| pkg.statics.values())
-            .filter_map(|s| symbol_ids.get(&s.id).map(|(id, _)| (s.init.id, format!("{id}::<init>"))))
+            .filter_map(|s| {
+                symbol_ids.get(&s.id).map(|(id, _)| (s.init.id, format!("{id}::<init>")))
+            })
             .collect();
         let def_name = |def: DefId| -> Option<String> {
-            let named = |def: DefId| symbol_ids.get(&def).map(|(id, _)| id.clone()).or_else(|| static_inits.get(&def).cloned());
+            let named = |def: DefId| {
+                symbol_ids
+                    .get(&def)
+                    .map(|(id, _)| id.clone())
+                    .or_else(|| static_inits.get(&def).cloned())
+            };
             named(def).or_else(|| {
                 let owner = named(ebe_sema::hir::closure_owner(def)?)?;
                 Some(format!("{owner}::<closure {}>", def.index & 0x3ff))
@@ -573,12 +605,22 @@ impl Session<'_> {
                 let doc = parse.as_ref().and_then(|p| p.parse.tree().module_doc());
                 file_docs.insert(*fid, doc);
                 if let Some(parse) = parse {
-                    file_regions.insert(*fid, crate::inspect_calls::control_regions(&parse.parse.syntax(), &text));
-                    file_decisions.insert(*fid, crate::inspect_calls::decision_points(&parse.parse.syntax()));
-                    unchecked_blocks.insert(*fid, parse.parse.syntax().descendants()
-                        .filter(|node| node.kind() == ebe_syntax::SyntaxKind::UNCHECKED_EXPR)
-                        .map(|node| node.text_range().start().into())
-                        .collect());
+                    file_regions.insert(
+                        *fid,
+                        crate::inspect_calls::control_regions(&parse.parse.syntax(), &text),
+                    );
+                    file_decisions
+                        .insert(*fid, crate::inspect_calls::decision_points(&parse.parse.syntax()));
+                    unchecked_blocks.insert(
+                        *fid,
+                        parse
+                            .parse
+                            .syntax()
+                            .descendants()
+                            .filter(|node| node.kind() == ebe_syntax::SyntaxKind::UNCHECKED_EXPR)
+                            .map(|node| node.text_range().start().into())
+                            .collect(),
+                    );
                 }
                 file_nodes.push(FileNode {
                     path: logical.clone(),
@@ -593,7 +635,10 @@ impl Session<'_> {
                     for body in &checked.mir {
                         let hash_hex = crate::inspect_hash::behavior_hash(body, &def_name);
                         if let Some(owner) = ebe_sema::hir::closure_owner(body.def) {
-                            closures_by_owner.entry(owner).or_default().push((body.clone(), hash_hex.clone()));
+                            closures_by_owner
+                                .entry(owner)
+                                .or_default()
+                                .push((body.clone(), hash_hex.clone()));
                         }
                         mir_by_def.insert(body.def, (body.clone(), hash_hex));
                     }
@@ -639,8 +684,16 @@ impl Session<'_> {
                         let target_pkg = imp
                             .package
                             .clone()
-                            .or_else(|| imp.ty.and_then(|d| env.adt(d).map(|a| a.package.clone()).or_else(|| env.trait_def(d).map(|t| t.package.clone()))))
-                            .or_else(|| imp.value.and_then(|d| env.fn_sig(d).map(|f| f.package.clone())));
+                            .or_else(|| {
+                                imp.ty.and_then(|d| {
+                                    env.adt(d)
+                                        .map(|a| a.package.clone())
+                                        .or_else(|| env.trait_def(d).map(|t| t.package.clone()))
+                                })
+                            })
+                            .or_else(|| {
+                                imp.value.and_then(|d| env.fn_sig(d).map(|f| f.package.clone()))
+                            });
                         if let Some(to) = target_pkg
                             && to != pkg.path
                             && pkg_set.contains(&to)
@@ -673,32 +726,87 @@ impl Session<'_> {
                     format!("<{}>", adt.generics.join(", "))
                 };
                 let kw = if adt.is_enum() { "enum" } else { "struct" };
-                let fields = |fields: &[ebe_sema::scope::FieldDef]| fields.iter().map(|field| {
-                    format!("{}{}: {}", if field.is_pub { "pub " } else { "" }, field.name, env.display(&field.ty, &adt.generics))
-                }).collect::<Vec<_>>().join(", ");
+                let fields = |fields: &[ebe_sema::scope::FieldDef]| {
+                    fields
+                        .iter()
+                        .map(|field| {
+                            format!(
+                                "{}{}: {}",
+                                if field.is_pub { "pub " } else { "" },
+                                field.name,
+                                env.display(&field.ty, &adt.generics)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 let members = match &adt.kind {
                     AdtKind::Struct(members) => fields(members),
                     // as the source writes them: `Parse(ParseError)`, `Moved { by: i32 }`, and
                     // `= n` where the number is not the one counting gives
                     AdtKind::Enum(variants) => {
                         let mut next = 0;
-                        variants.iter().map(|variant| {
-                            let types = || variant.fields.iter().map(|field| env.display(&field.ty, &adt.generics)).collect::<Vec<_>>().join(", ");
-                            let named = || variant.fields.iter().map(|field| format!("{}: {}", field.name, env.display(&field.ty, &adt.generics))).collect::<Vec<_>>().join(", ");
-                            let mut text = match variant.kind {
-                                ebe_sema::item_tree::VariantKind::Unit => variant.name.clone(),
-                                ebe_sema::item_tree::VariantKind::Tuple => format!("{}({})", variant.name, types()),
-                                ebe_sema::item_tree::VariantKind::Record => format!("{} {{ {} }}", variant.name, named()),
-                            };
-                            if variant.value != next {
-                                text.push_str(&format!(" = {}", variant.value));
-                            }
-                            next = variant.value + 1;
-                            text
-                        }).collect::<Vec<_>>().join(", ")
+                        variants
+                            .iter()
+                            .map(|variant| {
+                                let types = || {
+                                    variant
+                                        .fields
+                                        .iter()
+                                        .map(|field| env.display(&field.ty, &adt.generics))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                let named = || {
+                                    variant
+                                        .fields
+                                        .iter()
+                                        .map(|field| {
+                                            format!(
+                                                "{}: {}",
+                                                field.name,
+                                                env.display(&field.ty, &adt.generics)
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                let mut text = match variant.kind {
+                                    ebe_sema::item_tree::VariantKind::Unit => variant.name.clone(),
+                                    ebe_sema::item_tree::VariantKind::Tuple => {
+                                        format!("{}({})", variant.name, types())
+                                    }
+                                    ebe_sema::item_tree::VariantKind::Record => {
+                                        format!("{} {{ {} }}", variant.name, named())
+                                    }
+                                };
+                                if variant.value != next {
+                                    text.push_str(&format!(" = {}", variant.value));
+                                }
+                                next = variant.value + 1;
+                                text
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     }
                 };
-                let signature = format!("{}{kw} {}{generics_s} {{ {members} }}", if adt.is_pub { "pub " } else { "" }, adt.name);
+                let members = if adt.tuple {
+                    let types = adt.struct_fields().iter().map(|field| {
+                        format!(
+                            "{}{}",
+                            if field.is_pub { "pub " } else { "" },
+                            env.display(&field.ty, &adt.generics)
+                        )
+                    });
+                    format!("({})", types.collect::<Vec<_>>().join(", "))
+                } else {
+                    format!(" {{ {members} }}")
+                };
+                let signature = format!(
+                    "{}{kw} {}{generics_s}{members}",
+                    if adt.is_pub { "pub " } else { "" },
+                    adt.name
+                );
                 let adt_ty = Ty::Adt(def, (0..adt.generics.len() as u32).map(Ty::Param).collect());
                 let idx = symbols.len();
                 *file_symbol_counts.entry(file.clone()).or_default() += 1;
@@ -787,19 +895,31 @@ impl Session<'_> {
                 let Some((id, qualified)) = symbol_ids.get(&def).cloned() else { continue };
                 let span = span_of(def);
                 let (file, start_line, end_line) = lines_for(def, span);
-                let mut signature = format!("{}trait {}", if tr.is_pub { "pub " } else { "" }, tr.name);
+                let mut signature =
+                    format!("{}trait {}", if tr.is_pub { "pub " } else { "" }, tr.name);
                 if tr.generics.len() > 1 {
                     signature.push_str(&format!("<{}>", tr.generics[1..].join(", ")));
                 }
                 if !tr.supertraits.is_empty() {
-                    let bounds = tr.supertraits.iter().map(|bound| env.display_trait(bound, &tr.generics))
-                        .collect::<Vec<_>>().join(" + ");
+                    let bounds = tr
+                        .supertraits
+                        .iter()
+                        .map(|bound| env.display_trait(bound, &tr.generics))
+                        .collect::<Vec<_>>()
+                        .join(" + ");
                     signature.push_str(&format!(": {bounds}"));
                 }
                 let associated = tr.assoc_types.iter().enumerate().map(|(index, name)| {
-                    format!("type {name}{}", if tr.assoc_unsized.contains(&(index as u32)) { ": ?Sized" } else { "" })
+                    format!(
+                        "type {name}{}",
+                        if tr.assoc_unsized.contains(&(index as u32)) { ": ?Sized" } else { "" }
+                    )
                 });
-                let methods = tr.method_order.iter().filter_map(|&def| env.fn_sig(def)).map(|sig| env.display_sig(sig));
+                let methods = tr
+                    .method_order
+                    .iter()
+                    .filter_map(|&def| env.fn_sig(def))
+                    .map(|sig| env.display_sig(sig));
                 let members = associated.chain(methods).collect::<Vec<_>>().join("; ");
                 signature.push_str(&format!(" {{ {members} }}"));
                 let idx = symbols.len();
@@ -863,10 +983,13 @@ impl Session<'_> {
                 let Some(tr) = env.trait_def(imp.trait_ref.trait_id) else { continue };
                 for (name, &method) in &imp.methods {
                     let Some(decl) = tr.methods.get(name) else { continue };
-                    let (Some((from_id, _)), Some((to_id, _))) = (symbol_ids.get(decl), symbol_ids.get(&method)) else {
+                    let (Some((from_id, _)), Some((to_id, _))) =
+                        (symbol_ids.get(decl), symbol_ids.get(&method))
+                    else {
                         continue;
                     };
-                    let span = mir_by_def.get(&method).map_or_else(|| span_of(method), |(b, _)| b.span);
+                    let span =
+                        mir_by_def.get(&method).map_or_else(|| span_of(method), |(b, _)| b.span);
                     let (file, line, _) = lines_for(method, span);
                     call_edges.push(CallEdge {
                         from: from_id.clone(),
@@ -884,62 +1007,88 @@ impl Session<'_> {
 
             // The call edges of a body and of the closures written in it, from the symbol `from`:
             // a function, or a static for the body that makes its value.
-            let mut emit_calls = |from: &str, file: &str, def_file: FileId, is_test: bool, body: &mir::Body, closures: &[(mir::Body, String)]| {
-                let regions = file_regions.get(&def_file).map_or(&[][..], Vec::as_slice);
-                let bodies = std::iter::once((body, false)).chain(closures.iter().map(|(b, _)| (b, true)));
-                for (b, in_closure) in bodies {
-                    // a function passed where a closure is taken is compiled as a closure
-                    // that calls it: the function is used as a value, as one passed as a
-                    // function pointer is, and nothing is written in a closure
-                    let passed = in_closure && !crate::inspect_calls::written_closure(regions, b.span);
-                    let in_closure = in_closure && !passed;
-                    let mut edge = |to: String, kind: CallKind, span: (u32, u32)| {
-                        let (loop_depth, conditional) = crate::inspect_calls::site_context(regions, span.0);
-                        call_edges.push(CallEdge {
-                            from: from.to_string(),
-                            to,
-                            kind,
-                            file: file.to_string(),
-                            line: b.lines.line_of(span.0),
-                            span,
-                            loop_depth,
-                            conditional,
-                            in_closure,
-                        });
-                    };
-                    for (target, span) in crate::inspect_calls::body_calls(b, &env) {
-                        let (to, kind) = match target {
-                            crate::inspect_calls::CallTarget::Def(target_def, kind) => {
-                                let Some((to_id, _)) = symbol_ids.get(&target_def) else { continue };
-                                if matches!(kind, CallKind::Direct | CallKind::ExternC)
-                                    && !is_test
-                                    && let Some(target_sig) = env.fn_sig(target_def)
-                                    && target_sig.package != pkg.path
-                                    && pkg_set.contains(&target_sig.package)
-                                {
-                                    let key = (pkg.path.clone(), target_sig.package.clone());
-                                    package_edge_sites.entry(key.clone()).or_insert_with(|| (file.to_string(), b.lines.line_of(span.0)));
-                                    pkg_edge_stats.entry(key).or_default().1 += 1;
-                                }
-                                (to_id.clone(), if passed && kind == CallKind::Direct { CallKind::FnValue } else { kind })
-                            }
-                            crate::inspect_calls::CallTarget::Indirect => ("<indirect>".to_string(), CallKind::ClosureOrDyn),
-                            crate::inspect_calls::CallTarget::Glue(name) => (name, CallKind::DerivedGlue),
+            let mut emit_calls =
+                |from: &str,
+                 file: &str,
+                 def_file: FileId,
+                 is_test: bool,
+                 body: &mir::Body,
+                 closures: &[(mir::Body, String)]| {
+                    let regions = file_regions.get(&def_file).map_or(&[][..], Vec::as_slice);
+                    let bodies = std::iter::once((body, false))
+                        .chain(closures.iter().map(|(b, _)| (b, true)));
+                    for (b, in_closure) in bodies {
+                        // a function passed where a closure is taken is compiled as a closure
+                        // that calls it: the function is used as a value, as one passed as a
+                        // function pointer is, and nothing is written in a closure
+                        let passed =
+                            in_closure && !crate::inspect_calls::written_closure(regions, b.span);
+                        let in_closure = in_closure && !passed;
+                        let mut edge = |to: String, kind: CallKind, span: (u32, u32)| {
+                            let (loop_depth, conditional) =
+                                crate::inspect_calls::site_context(regions, span.0);
+                            call_edges.push(CallEdge {
+                                from: from.to_string(),
+                                to,
+                                kind,
+                                file: file.to_string(),
+                                line: b.lines.line_of(span.0),
+                                span,
+                                loop_depth,
+                                conditional,
+                                in_closure,
+                            });
                         };
-                        edge(to, kind, span);
-                    }
-                    for (target, kind, span) in crate::inspect_calls::body_uses(b, &env) {
-                        // every function drops strings and vectors: only the destructors a
-                        // reader of this graph can look at are worth an edge
-                        if kind == CallKind::ImplicitDrop && !file_to_logical.contains_key(&target.file) {
-                            continue;
+                        for (target, span) in crate::inspect_calls::body_calls(b, &env) {
+                            let (to, kind) = match target {
+                                crate::inspect_calls::CallTarget::Def(target_def, kind) => {
+                                    let Some((to_id, _)) = symbol_ids.get(&target_def) else {
+                                        continue;
+                                    };
+                                    if matches!(kind, CallKind::Direct | CallKind::ExternC)
+                                        && !is_test
+                                        && let Some(target_sig) = env.fn_sig(target_def)
+                                        && target_sig.package != pkg.path
+                                        && pkg_set.contains(&target_sig.package)
+                                    {
+                                        let key = (pkg.path.clone(), target_sig.package.clone());
+                                        package_edge_sites.entry(key.clone()).or_insert_with(
+                                            || (file.to_string(), b.lines.line_of(span.0)),
+                                        );
+                                        pkg_edge_stats.entry(key).or_default().1 += 1;
+                                    }
+                                    (
+                                        to_id.clone(),
+                                        if passed && kind == CallKind::Direct {
+                                            CallKind::FnValue
+                                        } else {
+                                            kind
+                                        },
+                                    )
+                                }
+                                crate::inspect_calls::CallTarget::Indirect => {
+                                    ("<indirect>".to_string(), CallKind::ClosureOrDyn)
+                                }
+                                crate::inspect_calls::CallTarget::Glue(name) => {
+                                    (name, CallKind::DerivedGlue)
+                                }
+                            };
+                            edge(to, kind, span);
                         }
-                        if let Some((to_id, _)) = symbol_ids.get(&target) {
-                            edge(to_id.clone(), kind, span);
+                        for (target, kind, span) in crate::inspect_calls::body_uses(b, &env) {
+                            // every function drops strings and vectors: only the destructors a
+                            // reader of this graph can look at are worth an edge
+                            if kind == CallKind::ImplicitDrop
+                                && !file_to_logical.contains_key(&target.file)
+                            {
+                                continue;
+                            }
+                            if let Some((to_id, _)) = symbol_ids.get(&target) {
+                                edge(to_id.clone(), kind, span);
+                            }
                         }
                     }
-                }
-            };
+                };
 
             // Functions, methods, extern fns
             for (&def, sig) in &pkg.fns {
@@ -968,7 +1117,9 @@ impl Session<'_> {
                     None => cyclomatic_complexity(body),
                 };
                 let (blocks, cyclomatic, mir_hash) = match body_info {
-                    Some((body, hash_hex)) if closures.is_empty() => (body.blocks.len(), complexity(body), Some(hash_hex.clone())),
+                    Some((body, hash_hex)) if closures.is_empty() => {
+                        (body.blocks.len(), complexity(body), Some(hash_hex.clone()))
+                    }
                     // A change inside a closure is a change of the function it is written in.
                     Some((body, hash_hex)) => {
                         let mut all = hash_hex.clone();
@@ -978,12 +1129,19 @@ impl Session<'_> {
                             all.push(':');
                             all.push_str(h);
                         }
-                        (body.blocks.len(), complexity(body), Some(ebe_cache::hex(&ebe_cache::hash(all.as_bytes()))))
+                        (
+                            body.blocks.len(),
+                            complexity(body),
+                            Some(ebe_cache::hex(&ebe_cache::hash(all.as_bytes()))),
+                        )
                     }
                     None => (0, if sig.has_body { 1 } else { 0 }, None),
                 };
                 let unchecked_count = body_info.map_or(0, |(body, _)| {
-                    unchecked_blocks.get(&def.file).into_iter().flatten()
+                    unchecked_blocks
+                        .get(&def.file)
+                        .into_iter()
+                        .flatten()
                         .filter(|&&start| body.span.0 <= start && start < body.span.1)
                         .count()
                 });
@@ -1004,7 +1162,8 @@ impl Session<'_> {
                     }
                 }
                 let is_entry = false;
-                let signature = format!("{}{}", if sig.is_pub { "pub " } else { "" }, env.display_sig(sig));
+                let signature =
+                    format!("{}{}", if sig.is_pub { "pub " } else { "" }, env.display_sig(sig));
 
                 let idx = symbols.len();
                 *file_symbol_counts.entry(file.clone()).or_default() += 1;
@@ -1122,7 +1281,10 @@ impl Session<'_> {
                     cyclomatic: 0,
                     fan_in: 0,
                     fan_out: 0,
-                    mir_hash: Some(crate::inspect_hash::stable_hash(&(&c.value, &c.aggregate), &def_name)),
+                    mir_hash: Some(crate::inspect_hash::stable_hash(
+                        &(&c.value, &c.aggregate),
+                        &def_name,
+                    )),
                     identifier_span: span_of(def),
                 });
             }
@@ -1177,7 +1339,14 @@ impl Session<'_> {
                 // what the code that makes the static's value calls, the static calls
                 if let Some((body, _)) = mir_by_def.get(&s.init.id) {
                     let closures = closures_by_owner.get(&s.init.id).map_or(&[][..], Vec::as_slice);
-                    emit_calls(&id, &file, def.file, pkg.test_files.contains(&def.file), body, closures);
+                    emit_calls(
+                        &id,
+                        &file,
+                        def.file,
+                        pkg.test_files.contains(&def.file),
+                        body,
+                        closures,
+                    );
                 }
             }
             for (&def, a) in &pkg.aliases {
@@ -1266,7 +1435,10 @@ impl Session<'_> {
         let mut fan_out_sets: HashMap<&str, HashSet<&str>> = HashMap::new();
         for edge in &call_edges {
             // an impl is not a call site of the method its trait declares
-            if matches!(edge.kind, CallKind::DerivedGlue | CallKind::ClosureOrDyn | CallKind::TraitImpl) {
+            if matches!(
+                edge.kind,
+                CallKind::DerivedGlue | CallKind::ClosureOrDyn | CallKind::TraitImpl
+            ) {
                 continue;
             }
             fan_out_sets.entry(edge.from.as_str()).or_default().insert(edge.to.as_str());
@@ -1298,7 +1470,8 @@ impl Session<'_> {
 
         for ((from, to), (import_count, call_count)) in &pkg_edge_stats {
             let in_cycle = components.get(from).is_some_and(|id| Some(id) == components.get(to));
-            let (file, line) = package_edge_sites.get(&(from.clone(), to.clone()))
+            let (file, line) = package_edge_sites
+                .get(&(from.clone(), to.clone()))
                 .map_or((None, None), |(file, line)| (Some(file.clone()), Some(*line)));
             *pkg_fan_out.entry(from.clone()).or_default() += 1;
             *pkg_fan_in.entry(to.clone()).or_default() += 1;
@@ -1321,7 +1494,8 @@ impl Session<'_> {
             for deny in &rules.deny {
                 if names_package(&deny.from, from) && names_package(&deny.to, to) {
                     violates = true;
-                    let reason = deny.reason.as_deref().unwrap_or("forbidden by [inspect.rules.deny]");
+                    let reason =
+                        deny.reason.as_deref().unwrap_or("forbidden by [inspect.rules.deny]");
                     violations.push(RuleViolation {
                         rule: format!("deny({} -> {})", deny.from, deny.to),
                         message: format!(
@@ -1353,7 +1527,8 @@ impl Session<'_> {
             for (side, pattern) in [("from", &deny.from), ("to", &deny.to)] {
                 // the packages of the core library are only all loaded for `--scope all`
                 let first = pattern.replace("::", "/");
-                let core = glob_match(first.trim_matches('/').split('/').next().unwrap_or(""), "core");
+                let core =
+                    glob_match(first.trim_matches('/').split('/').next().unwrap_or(""), "core");
                 if !core && !env.scopes().any(|pkg| names_package(pattern, &pkg.path)) {
                     violations.push(RuleViolation {
                         rule: format!("deny({} -> {})", deny.from, deny.to),
@@ -1399,19 +1574,13 @@ impl Session<'_> {
                 symbols.iter().filter(|s| s.package == pkg.path).collect();
             let total_complexity: usize = pkg_syms.iter().map(|s| s.cyclomatic).sum();
             let max_complexity: usize = pkg_syms.iter().map(|s| s.cyclomatic).max().unwrap_or(0);
-            let lines: usize = files
-                .iter()
-                .map(|(fid, _, _)| line_indices.get(fid).map_or(0, |l| l.lines))
-                .sum();
+            let lines: usize =
+                files.iter().map(|(fid, _, _)| line_indices.get(fid).map_or(0, |l| l.lines)).sum();
             let has_unchecked = pkg_syms.iter().any(|s| s.has_unchecked);
-            let doc = files
-                .iter()
-                .find_map(|(fid, _, _)| file_docs.get(fid).and_then(|d| d.clone()));
-            let owner = if is_core_package(&pkg.path) {
-                "core".to_string()
-            } else {
-                pkg.owner.clone()
-            };
+            let doc =
+                files.iter().find_map(|(fid, _, _)| file_docs.get(fid).and_then(|d| d.clone()));
+            let owner =
+                if is_core_package(&pkg.path) { "core".to_string() } else { pkg.owner.clone() };
             package_nodes.push(PackageNode {
                 path: pkg.path.clone(),
                 owner,
@@ -1457,7 +1626,9 @@ impl Session<'_> {
             symbol_count: symbols.len(),
             function_count: symbols
                 .iter()
-                .filter(|s| matches!(s.kind, SymbolKind::Fn | SymbolKind::Method | SymbolKind::ExternFn))
+                .filter(|s| {
+                    matches!(s.kind, SymbolKind::Fn | SymbolKind::Method | SymbolKind::ExternFn)
+                })
                 .count(),
             total_lines: file_nodes.iter().map(|f| f.lines).sum(),
             cycle_count,
@@ -1531,13 +1702,16 @@ impl Session<'_> {
         if let Some(limit) = rules.max_function_complexity {
             active_rules.push(format!("max_function_complexity({limit})"));
         }
-        active_rules.extend(rules.deny.iter().map(|deny| format!("deny({} -> {})", deny.from, deny.to)));
+        active_rules
+            .extend(rules.deny.iter().map(|deny| format!("deny({} -> {})", deny.from, deny.to)));
         if let Some(limit) = rules.max_avoidable_padding {
             active_rules.push(format!("max_avoidable_padding({limit})"));
         }
-        active_rules.extend(rules.size.iter().map(|size| format!("size({} <= {})", size.ty, size.max)));
+        active_rules
+            .extend(rules.size.iter().map(|size| format!("size({} <= {})", size.ty, size.max)));
         let diagnostics = self.analysis_diagnostics(scope);
-        let analysis = AnalysisStatus { scope, complete: diagnostics.is_empty(), active_rules, diagnostics };
+        let analysis =
+            AnalysisStatus { scope, complete: diagnostics.is_empty(), active_rules, diagnostics };
         let graph = WorkspaceGraph {
             name: project_name,
             revision,
@@ -1556,10 +1730,17 @@ impl Session<'_> {
         if self.speculative.is_none() {
             self.st.inspect_graphs.retain(|entry| {
                 entry.revision == revision
-                    && (entry.view != self.view || entry.scope != scope || entry.occurrences != with_occurrences)
+                    && (entry.view != self.view
+                        || entry.scope != scope
+                        || entry.occurrences != with_occurrences)
             });
             self.st.inspect_graphs.push(CachedGraph {
-                view: self.view, scope, occurrences: with_occurrences, revision, overlays, graph: graph.clone(),
+                view: self.view,
+                scope,
+                occurrences: with_occurrences,
+                revision,
+                overlays,
+                graph: graph.clone(),
             });
         }
         graph
@@ -1570,26 +1751,37 @@ impl Session<'_> {
     fn analysis_diagnostics(&mut self, scope: InspectScope) -> Vec<AnalysisDiagnostic> {
         let mut diagnostics = Vec::new();
         for (path, problems) in self.manifest_diagnostics() {
-            let file = path.strip_prefix(self.engine.root()).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let file = path
+                .strip_prefix(self.engine.root())
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             diagnostics.extend(problems.into_iter().map(|problem| AnalysisDiagnostic {
-                file: file.clone(), line: 1, message: problem.message,
+                file: file.clone(),
+                line: 1,
+                message: problem.message,
             }));
         }
         for path in self.paths().into_iter().filter(|path| scope.wants(path)) {
             let index = self.text(&path).map(|(text, _)| LineIndex::new(&text));
-            diagnostics.extend(self.file_diagnostics(&path).into_iter()
-                .filter(|d| d.severity == crate::Severity::Error)
-                .map(|d| AnalysisDiagnostic {
-                    file: path.clone(),
-                    line: index.as_ref().map_or(1, |index| index.line_of(d.span.0)),
-                    message: d.message,
-                }));
+            diagnostics.extend(
+                self.file_diagnostics(&path).into_iter().filter(|d| d.is_broken()).map(|d| {
+                    AnalysisDiagnostic {
+                        file: path.clone(),
+                        line: index.as_ref().map_or(1, |index| index.line_of(d.span.0)),
+                        message: d.message,
+                    }
+                }),
+            );
         }
         diagnostics
     }
 
     /// Resolve a user-provided symbol name/id to its `(DefId, stable_id, qualified, logical_file)`.
-    pub(crate) fn resolve_symbol(&mut self, query: &str) -> Result<(DefId, String, String, String), String> {
+    pub(crate) fn resolve_symbol(
+        &mut self,
+        query: &str,
+    ) -> Result<(DefId, String, String, String), String> {
         let packages = self.packages();
         let env = packages.env.clone();
         let symbol_ids = build_symbol_ids(&env);
@@ -1619,7 +1811,8 @@ impl Session<'_> {
             1 => Ok(matches.remove(0)),
             _ => {
                 // Prefer project's own files over core/deps when unambiguous in project.
-                let own: Vec<_> = matches.iter().filter(|m| m.3.starts_with("src/")).cloned().collect();
+                let own: Vec<_> =
+                    matches.iter().filter(|m| m.3.starts_with("src/")).cloned().collect();
                 if own.len() == 1 {
                     return Ok(own[0].clone());
                 }
@@ -1634,9 +1827,8 @@ impl Session<'_> {
         let (def, stable_id, qualified, logical) = self.resolve_symbol(symbol)?;
         let packages = self.packages();
         let env = packages.env.clone();
-        let (checked, _) = self
-            .checked(&logical)
-            .ok_or_else(|| format!("cannot type-check `{logical}`"))?;
+        let (checked, _) =
+            self.checked(&logical).ok_or_else(|| format!("cannot type-check `{logical}`"))?;
         let body = checked
             .mir
             .iter()
@@ -1644,12 +1836,25 @@ impl Session<'_> {
             .ok_or_else(|| format!("function `{qualified}` has no MIR body"))?;
         let mut flow = function_flow(body, &stable_id, &qualified, &env);
         if let Some(info) = self.ide_info(&logical) {
-            let locals: HashSet<_> = body.locals.iter().filter(|local| local.name.is_some()).map(|local| local.span).collect();
-            flow.local_occurrences = info.refs.iter().filter_map(|reference| {
-                let Symbol::Local { decl, .. } = reference.symbol else { return None };
-                (locals.contains(&decl) && body.span.0 <= reference.span.0 && reference.span.1 <= body.span.1)
-                    .then_some(reference.span)
-            }).collect::<BTreeSet<_>>().into_iter().collect();
+            let locals: HashSet<_> = body
+                .locals
+                .iter()
+                .filter(|local| local.name.is_some())
+                .map(|local| local.span)
+                .collect();
+            flow.local_occurrences = info
+                .refs
+                .iter()
+                .filter_map(|reference| {
+                    let Symbol::Local { decl, .. } = reference.symbol else { return None };
+                    (locals.contains(&decl)
+                        && body.span.0 <= reference.span.0
+                        && reference.span.1 <= body.span.1)
+                        .then_some(reference.span)
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
         }
         Ok(flow)
     }
@@ -1665,10 +1870,11 @@ impl Session<'_> {
         let packages = self.packages();
         let env = packages.env.clone();
         let symbol_ids = build_symbol_ids(&env);
-        let (checked, _) = self
-            .checked(&logical)
-            .ok_or_else(|| format!("cannot inspect file `{logical}`"))?;
-        let body = checked.mir.iter()
+        let (checked, _) =
+            self.checked(&logical).ok_or_else(|| format!("cannot inspect file `{logical}`"))?;
+        let body = checked
+            .mir
+            .iter()
             .filter(|body| body.span.0 <= offset && offset < body.span.1)
             .min_by_key(|body| body.span.1 - body.span.0)
             .ok_or_else(|| format!("no function body at byte offset {offset} in `{logical}`"))?;
@@ -1676,8 +1882,11 @@ impl Session<'_> {
         let selection = info.as_ref().and_then(|info| {
             let mut candidates = info.refs.iter().filter_map(|reference| {
                 let Symbol::Local { decl, .. } = reference.symbol else { return None };
-                (reference.span.0 <= offset && offset < reference.span.1)
-                    .then_some((decl, reference.span, reference.decl))
+                (reference.span.0 <= offset && offset < reference.span.1).then_some((
+                    decl,
+                    reference.span,
+                    reference.decl,
+                ))
             });
             let one = candidates.next()?;
             candidates.all(|candidate| candidate == one).then_some(one)
@@ -1685,10 +1894,13 @@ impl Session<'_> {
         let Some((decl, occurrence, declaration)) = selection else {
             return Err(format!("select a local variable at byte offset {offset} in `{logical}`"));
         };
-        let local = body.locals.iter().position(|local| local.name.is_some() && local.span == decl)
+        let local = body
+            .locals
+            .iter()
+            .position(|local| local.name.is_some() && local.span == decl)
             .ok_or_else(|| "selected variable has no MIR local in this function".to_string())?;
-        let stable_id = symbol_ids.get(&body.def)
-            .map_or_else(|| body.name.clone(), |(id, _)| id.clone());
+        let stable_id =
+            symbol_ids.get(&body.def).map_or_else(|| body.name.clone(), |(id, _)| id.clone());
         slice_local(body, &stable_id, local as u32, occurrence, declaration, direction, &env)
             .ok_or_else(|| "no dataflow evidence for this variable occurrence".to_string())
     }
@@ -1721,12 +1933,15 @@ impl Session<'_> {
             let Some((checked, _)) = self.checked(&logical) else { continue };
             let parse = self.parse(&logical);
             let spans_of = |kind: ebe_syntax::SyntaxKind| -> BTreeSet<(u32, u32)> {
-                parse.iter().flat_map(|parse| parse.parse.syntax().descendants())
+                parse
+                    .iter()
+                    .flat_map(|parse| parse.parse.syntax().descendants())
                     .filter(|node| node.kind() == kind)
                     .map(|node| {
                         let range = node.text_range();
                         (range.start().into(), range.end().into())
-                    }).collect()
+                    })
+                    .collect()
             };
             let try_spans = spans_of(ebe_syntax::SyntaxKind::TRY_EXPR);
             let for_spans = spans_of(ebe_syntax::SyntaxKind::FOR_EXPR);
@@ -1744,14 +1959,20 @@ impl Session<'_> {
                     continue;
                 }
                 let line = body.lines.line_of(body.span.0);
-                nodes_map.insert(from_id.clone(), ErrorFlowNode {
-                    symbol_id: from_id.clone(),
-                    qualified: from_q.clone(),
-                    package: pkg_path.clone(),
-                    file: logical.clone(),
-                    line,
-                    error_type: summary.return_error_type.clone().unwrap_or_else(|| "handled".into()),
-                });
+                nodes_map.insert(
+                    from_id.clone(),
+                    ErrorFlowNode {
+                        symbol_id: from_id.clone(),
+                        qualified: from_q.clone(),
+                        package: pkg_path.clone(),
+                        file: logical.clone(),
+                        line,
+                        error_type: summary
+                            .return_error_type
+                            .clone()
+                            .unwrap_or_else(|| "handled".into()),
+                    },
+                );
                 for (err_ty, err_line) in summary.constructs {
                     edges.push(ErrorFlowEdge {
                         from: from_id.clone(),
@@ -1764,7 +1985,8 @@ impl Session<'_> {
                 }
                 for (callee_def, err_ty, call_line) in summary.propagates {
                     if let Some((to_id, to_q)) = symbol_ids.get(&callee_def).cloned() {
-                        let to_pkg = env.fn_sig(callee_def).map_or_else(String::new, |s| s.package.clone());
+                        let to_pkg =
+                            env.fn_sig(callee_def).map_or_else(String::new, |s| s.package.clone());
                         let to_file = self.logical_of(callee_def.file).unwrap_or_default();
                         nodes_map.entry(to_id.clone()).or_insert_with(|| ErrorFlowNode {
                             symbol_id: to_id.clone(),
@@ -1784,13 +2006,23 @@ impl Session<'_> {
                         });
                     }
                 }
-                for (kind, (callee_def, err_ty, call_line)) in summary.handles.into_iter()
+                for (kind, (callee_def, err_ty, call_line)) in summary
+                    .handles
+                    .into_iter()
                     .map(|event| (ErrorFlowKind::Handles, event))
-                    .chain(summary.discards.into_iter().map(|event| (ErrorFlowKind::Discards, event)))
-                    .chain(summary.unresolved.into_iter().map(|event| (ErrorFlowKind::Unresolved, event)))
+                    .chain(
+                        summary.discards.into_iter().map(|event| (ErrorFlowKind::Discards, event)),
+                    )
+                    .chain(
+                        summary
+                            .unresolved
+                            .into_iter()
+                            .map(|event| (ErrorFlowKind::Unresolved, event)),
+                    )
                 {
                     if let Some((to_id, to_q)) = symbol_ids.get(&callee_def).cloned() {
-                        let to_pkg = env.fn_sig(callee_def).map_or_else(String::new, |s| s.package.clone());
+                        let to_pkg =
+                            env.fn_sig(callee_def).map_or_else(String::new, |s| s.package.clone());
                         let to_file = self.logical_of(callee_def.file).unwrap_or_default();
                         nodes_map.entry(to_id.clone()).or_insert_with(|| ErrorFlowNode {
                             symbol_id: to_id.clone(),
@@ -1814,15 +2046,17 @@ impl Session<'_> {
         }
 
         edges.sort_by(|a, b| {
-            a.from
-                .cmp(&b.from)
-                .then_with(|| a.to.cmp(&b.to))
-                .then_with(|| a.line.cmp(&b.line))
+            a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)).then_with(|| a.line.cmp(&b.line))
         });
         edges.dedup();
 
         let diagnostics = self.analysis_diagnostics(scope);
-        ErrorFlowGraph { nodes: nodes_map.into_values().collect(), edges, fallible_functions, diagnostics }
+        ErrorFlowGraph {
+            nodes: nodes_map.into_values().collect(),
+            edges,
+            fallible_functions,
+            diagnostics,
+        }
     }
 
     /// Return the source text for a logical or absolute workspace file path.
@@ -1845,7 +2079,12 @@ impl Session<'_> {
 }
 
 impl Engine {
-    pub fn inspect_graph(&self, view: View, scope: InspectScope, with_occurrences: bool) -> WorkspaceGraph {
+    pub fn inspect_graph(
+        &self,
+        view: View,
+        scope: InspectScope,
+        with_occurrences: bool,
+    ) -> WorkspaceGraph {
         let mut s = self.session(view);
         let out = s.inspect_graph(scope, with_occurrences);
         s.flush();
@@ -1860,7 +2099,12 @@ impl Engine {
     }
 
     /// The calls of the function `symbol`, nested in its loops, branches and closures.
-    pub fn inspect_call_outline(&self, view: View, symbol: &str, scope: InspectScope) -> Result<ebe_inspect_model::CallOutline, String> {
+    pub fn inspect_call_outline(
+        &self,
+        view: View,
+        symbol: &str,
+        scope: InspectScope,
+    ) -> Result<ebe_inspect_model::CallOutline, String> {
         let mut s = self.session(view);
         let out = s.inspect_call_outline(symbol, scope);
         s.flush();
@@ -1920,6 +2164,8 @@ mod tests {
             ("c".into(), "d".into()),
         ];
         let sccs = tarjan_scc(&nodes, &edges);
-        assert!(sccs.iter().any(|c| c.len() == 2 && c.contains(&"a".into()) && c.contains(&"b".into())));
+        assert!(
+            sccs.iter().any(|c| c.len() == 2 && c.contains(&"a".into()) && c.contains(&"b".into()))
+        );
     }
 }

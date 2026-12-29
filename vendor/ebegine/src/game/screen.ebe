@@ -1,29 +1,33 @@
 //! A stack of game screens: title screens, gameplay, pause overlays and modal dialogs. Each screen
 //! can block the update or the drawing of the screens under it. The design follows the
 //! `ScreenManager` of XNA and MonoGame.
+//!
+//! Settings, sounds or a UI that several screens use belong in one value of the game's own type
+//! `S`. The stack owns it and passes it to each call, as MonoGame screens reach
+//! the services of their `Game`. A game whose screens share nothing uses `()`.
 
 use ebegine::app::{AppDesc, Frame};
 
 /// Navigation action returned by [Screen::update].
-pub enum ScreenAction {
+pub enum ScreenAction<S> {
     /// Keep the stack unchanged.
     None,
     /// Push a new screen on top of the stack.
-    Push(Box<dyn Screen>),
+    Push(Box<dyn Screen<S>>),
     /// Pop the top screen off the stack.
     Pop,
     /// Replace the top screen with another.
-    Replace(Box<dyn Screen>),
+    Replace(Box<dyn Screen<S>>),
     /// Clear the whole stack and push a single screen.
-    ClearTo(Box<dyn Screen>),
+    ClearTo(Box<dyn Screen<S>>),
 }
 
 /// One screen on a [ScreenStack] (menu, gameplay, pause overlay, dialog).
-pub trait Screen {
+pub trait Screen<S> {
     /// Called when the screen enters the stack.
-    fn on_enter(&mut self, _ctx: &mut GameCtx) {}
+    fn on_enter(&mut self, _shared: &mut S, _ctx: &mut GameCtx) {}
     /// Called when the screen leaves the stack.
-    fn on_exit(&mut self, _ctx: &mut GameCtx) {}
+    fn on_exit(&mut self, _shared: &mut S, _ctx: &mut GameCtx) {}
     /// When true (default), screens below this one are not updated.
     fn blocks_update(&self) -> bool {
         true
@@ -34,26 +38,28 @@ pub trait Screen {
         true
     }
     /// Updates the screen for one tick. Returns a [ScreenAction] that is applied immediately.
-    fn update(&mut self, ctx: &mut GameCtx, time: GameTime) -> ScreenAction;
+    fn update(&mut self, shared: &mut S, ctx: &mut GameCtx, time: GameTime) -> ScreenAction<S>;
     /// Per-frame draw.
-    fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime);
+    fn draw(&mut self, shared: &mut S, ctx: &mut GameCtx, frame: &Frame, time: GameTime);
 }
 
 /// A stack of [Screen]s with overlay-aware updating (top-down until blocked) and drawing
 /// (bottom-up from the topmost opaque screen).
-pub struct ScreenStack {
-    screens: Vec<Box<dyn Screen>>,
+pub struct ScreenStack<S> {
+    /// The value that the screens share.
+    pub shared: S,
+    screens: Vec<Box<dyn Screen<S>>>,
 }
 
-impl ScreenStack {
-    /// An empty stack.
-    pub fn new() -> ScreenStack {
-        ScreenStack { screens: Vec::new() }
+impl<S> ScreenStack<S> {
+    /// An empty stack whose screens share `shared`.
+    pub fn new(shared: S) -> ScreenStack<S> {
+        ScreenStack { shared, screens: Vec::new() }
     }
 
     /// Pushes `screen` onto the top of the stack and calls [Screen::on_enter].
-    pub fn push(&mut self, mut screen: Box<dyn Screen>, ctx: &mut GameCtx) {
-        screen.on_enter(ctx);
+    pub fn push(&mut self, mut screen: Box<dyn Screen<S>>, ctx: &mut GameCtx) {
+        screen.on_enter(&mut self.shared, ctx);
         self.screens.push(screen);
     }
 
@@ -61,7 +67,7 @@ impl ScreenStack {
     pub fn pop(&mut self, ctx: &mut GameCtx) -> bool {
         match self.screens.pop() {
             Some(mut s) => {
-                s.on_exit(ctx);
+                s.on_exit(&mut self.shared, ctx);
                 true
             }
             None => false,
@@ -69,7 +75,7 @@ impl ScreenStack {
     }
 
     /// Replaces the top screen with `screen`.
-    pub fn replace(&mut self, screen: Box<dyn Screen>, ctx: &mut GameCtx) {
+    pub fn replace(&mut self, screen: Box<dyn Screen<S>>, ctx: &mut GameCtx) {
         let _ = self.pop(ctx);
         self.push(screen, ctx);
     }
@@ -104,7 +110,7 @@ impl ScreenStack {
         let mut i = self.screens.len();
         while i > first {
             i -= 1;
-            let next = self.screens[i].update(ctx, time);
+            let next = self.screens[i].update(&mut self.shared, ctx, time);
             match next {
                 ScreenAction::None => {}
                 other => {
@@ -139,18 +145,18 @@ impl ScreenStack {
         }
         let mut i = first;
         while i < self.screens.len() {
-            self.screens[i].draw(ctx, frame, time);
+            self.screens[i].draw(&mut self.shared, ctx, frame, time);
             i += 1;
         }
     }
 }
 
-struct ScreenGame {
-    initial: Option<Box<dyn Screen>>,
-    stack: ScreenStack,
+struct ScreenGame<S> {
+    initial: Option<Box<dyn Screen<S>>>,
+    stack: ScreenStack<S>,
 }
 
-impl Game for ScreenGame {
+impl<S> Game for ScreenGame<S> {
     fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String> {
         if let Some(screen) = self.initial.take() {
             self.stack.push(screen, ctx);
@@ -174,8 +180,9 @@ impl Game for ScreenGame {
     }
 }
 
-/// Runs a screen stack starting with `initial_screen`. Popping the last screen quits.
-pub fn run_screens(desc: &AppDesc, config: &GameConfig, initial_screen: Box<dyn Screen>) -> Result<(), GameError> {
-    let mut game = ScreenGame { initial: Some(initial_screen), stack: ScreenStack::new() };
+/// Runs a screen stack starting with `initial_screen`, whose screens share `shared`. Popping the
+/// last screen quits.
+pub fn run_screens<S>(desc: &AppDesc, config: &GameConfig, shared: S, initial_screen: Box<dyn Screen<S>>) -> Result<(), GameError> {
+    let mut game = ScreenGame { initial: Some(initial_screen), stack: ScreenStack::new(shared) };
     run_game(desc, config, &mut game)
 }

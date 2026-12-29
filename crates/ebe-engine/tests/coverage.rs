@@ -63,10 +63,19 @@ fn coverage(backend: Backend) -> BuildOptions {
 
 /// Run `exe` with `args`, writing coverage to a fresh file, and give what it printed and the
 /// counters of each function by its name.
-fn run_counting(ws: &Workspace, exe: &std::path::Path, args: &[&str]) -> (String, BTreeMap<String, Vec<u64>>) {
+fn run_counting(
+    ws: &Workspace,
+    exe: &std::path::Path,
+    args: &[&str],
+) -> (String, BTreeMap<String, Vec<u64>>) {
     let file = ws.path("counted.cov");
     let _ = std::fs::remove_file(&file);
-    let out = Command::new(exe).args(args).current_dir(&ws.root).env("EBE_COVERAGE_FILE", &file).output().unwrap();
+    let out = Command::new(exe)
+        .args(args)
+        .current_dir(&ws.root)
+        .env("EBE_COVERAGE_FILE", &file)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = std::fs::read_to_string(&file).unwrap_or_default();
     let mut counts = BTreeMap::new();
@@ -91,9 +100,9 @@ fn named<'a>(counts: &'a BTreeMap<String, Vec<u64>>, part: &str) -> Option<&'a V
 fn the_projects_own_functions_count_their_blocks() {
     let ws = project();
     // release builds too: LLVM copies small functions into the units that call them
-    let builds = backends()
-        .into_iter()
-        .flat_map(|backend| [BuildProfile::Dev, BuildProfile::Release].map(|profile| (backend, profile)));
+    let builds = backends().into_iter().flat_map(|backend| {
+        [BuildProfile::Dev, BuildProfile::Release].map(|profile| (backend, profile))
+    });
     for (backend, profile) in builds {
         let what = format!("{backend:?} {profile:?}");
         let result = ws.engine().build_with(BuildOptions { profile, ..coverage(backend) });
@@ -127,7 +136,8 @@ fn a_build_without_coverage_writes_nothing_and_keeps_its_objects() {
 
     // a build that counts goes to directories of its own, and leaves the plain one built
     let counted = engine.build_with(coverage(Backend::Cranelift));
-    let counted_exe = counted.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &counted)));
+    let counted_exe =
+        counted.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &counted)));
     assert_ne!(exe, counted_exe);
     engine.reset_counters();
     let again = engine.build();
@@ -142,8 +152,12 @@ fn a_test_executable_writes_what_its_test_ran() {
         let result = ws.engine().build_tests(coverage(backend));
         let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
         let (_, counts) = run_counting(&ws, &exe, &["0"]);
-        let classify = named(&counts, "classify").unwrap_or_else(|| panic!("{backend:?}: {counts:?}"));
+        let classify =
+            named(&counts, "classify").unwrap_or_else(|| panic!("{backend:?}: {counts:?}"));
         assert_eq!(classify[0], 1, "{backend:?}: {classify:?}");
-        assert!(named(&counts, "classifies_zero").is_none(), "{backend:?}: tests are not counted: {counts:?}");
+        assert!(
+            named(&counts, "classifies_zero").is_none(),
+            "{backend:?}: tests are not counted: {counts:?}"
+        );
     }
 }

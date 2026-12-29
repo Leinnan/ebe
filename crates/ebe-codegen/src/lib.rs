@@ -12,6 +12,7 @@ mod data;
 pub mod debug;
 mod layout;
 mod ld;
+mod lines;
 #[cfg(feature = "llvm")]
 mod llvm;
 mod lower;
@@ -26,8 +27,8 @@ use ebe_sema::scope::Env;
 use ebe_sema::ty::Ty;
 use serde::{Deserialize, Serialize};
 
-pub use layout::{Layout, Layouts};
 pub use ebe_mir::passes::{FnConfig, Instrument, OptLevel};
+pub use layout::{Layout, Layouts};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,7 +142,9 @@ impl ProfileName {
     pub fn new(name: &str) -> Result<Self, String> {
         let well_formed = name.len() <= Self::MAX
             && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
         if !well_formed {
             return Err(format!(
                 "`{name}` cannot name a profile: a profile's name is a lowercase letter, then at most {} more \
@@ -256,7 +259,10 @@ impl Lanes {
             Some(Ty::Float(FloatTy::F32)) => Ok(Lanes::F32),
             Some(Ty::Int(IntTy::I32)) => Ok(Lanes::I32),
             Some(Ty::Int(IntTy::U32)) => Ok(Lanes::U32),
-            _ => Err(format!("internal error: a SIMD operation on `{}`, which is not a `#[simd]` struct", env.display(ty, &[]))),
+            _ => Err(format!(
+                "internal error: a SIMD operation on `{}`, which is not a `#[simd]` struct",
+                env.display(ty, &[])
+            )),
         }
     }
 }
@@ -264,6 +270,10 @@ impl Lanes {
 pub(crate) fn verify_ir() -> bool {
     cfg!(debug_assertions) || std::env::var_os("EBE_VERIFY_IR").is_some()
 }
+
+/// The alignment of the contents of a file included with `include_bytes`, so that they can be
+/// viewed as values of any sized number or vector without a copy.
+pub(crate) const INCLUDED_ALIGN: u32 = 16;
 
 /// The contents of the files that `include_str` and `include_bytes` put in the program,
 /// which the code refers to by their hash.
@@ -288,8 +298,8 @@ pub struct UnitFn<'a> {
     /// Called through a slot that a patch can change (see [HOT_BODY]).
     pub patchable: bool,
     /// A copy of a function another unit defines, there for the optimiser to inline: LLVM
-    /// compiles it `available_externally` and drops what is not inlined. Cranelift, which
-    /// does not inline, leaves it out.
+    /// compiles it `available_externally` and drops what is not inlined. For Cranelift, which
+    /// does not inline, [ebe_mir::inline] copies it into its callers, and then it is left out.
     pub import: bool,
     /// How it is built: optimised or not, with which checks.
     pub config: FnConfig,
@@ -311,7 +321,16 @@ pub fn compile_unit(
     env: &Env,
     lang: &GlueLang,
 ) -> Result<Vec<u8>, String> {
-    compile_unit_with(BuildOptions::default(), name, fns, statics, env, lang, None, &NothingIncluded)
+    compile_unit_with(
+        BuildOptions::default(),
+        name,
+        fns,
+        statics,
+        env,
+        lang,
+        None,
+        &NothingIncluded,
+    )
 }
 
 /// Compile the functions of a unit into an object file, with debug information when `paths`
@@ -329,12 +348,37 @@ pub fn compile_unit_with(
 ) -> Result<Vec<u8>, String> {
     let paths = paths.filter(|_| debug::enabled());
     // each body as its configuration builds it
-    let prepared: Vec<std::borrow::Cow<Body>> =
-        fns.iter().map(|f| ebe_mir::passes::prepare(f.body, f.symbol, &f.config, lang)).collect();
-    let fns: Vec<UnitFn> = fns.iter().zip(&prepared).map(|(f, body)| UnitFn { body, ..*f }).collect();
+    let prepared: Vec<std::borrow::Cow<Body>> = fns
+        .iter()
+        .map(|f| ebe_mir::passes::prepare(f.body, f.symbol, &f.config, lang, env))
+        .collect();
+    let fns: Vec<UnitFn> =
+        fns.iter().zip(&prepared).map(|(f, body)| UnitFn { body, ..*f }).collect();
+    let fns = fns.as_slice();
+    // Cranelift does not inline, so optimised functions get small ones copied in here. A hot
+    // build's calls stay calls, for a patch to reach them.
+    let inlined: Vec<std::borrow::Cow<Body>> =
+        if options.backend == Backend::Cranelift && !options.hot {
+            let mut callees = ebe_mir::inline::Callees::default();
+            for f in fns {
+                callees.add(f.symbol, f.body, f.config, env);
+            }
+            fns.iter()
+                .map(|f| match f.import {
+                    true => std::borrow::Cow::Borrowed(f.body),
+                    false => optimize(f, &callees, env),
+                })
+                .collect()
+        } else {
+            fns.iter().map(|f| std::borrow::Cow::Borrowed(f.body)).collect()
+        };
+    let fns: Vec<UnitFn> =
+        fns.iter().zip(&inlined).map(|(f, body)| UnitFn { body, ..*f }).collect();
     let fns = fns.as_slice();
     match options.backend {
-        Backend::Cranelift => lower::compile(options.profile, name, fns, statics, env, lang, paths, included),
+        Backend::Cranelift => {
+            lower::compile(options.profile, name, fns, statics, env, lang, paths, included)
+        }
         #[cfg(feature = "llvm")]
         Backend::Llvm => llvm::compile(options, name, fns, statics, env, lang, paths, included),
         #[cfg(not(feature = "llvm"))]
@@ -392,6 +436,8 @@ pub fn cc_target_args() -> Vec<String> {
         return kit.target_args.clone();
     }
     let args: &[&str] = match (target.os, target.arch) {
+        // compiled and linked for memory that web workers share
+        (Os::Emscripten, _) if target.has_threads() => &["-pthread"],
         (Os::Macos, Arch::Aarch64) => &["-arch", "arm64"],
         (Os::Macos, Arch::X86_64) => &["-arch", "x86_64"],
         _ => &[],
@@ -411,7 +457,8 @@ pub fn cc() -> String {
     if let Ok(Some(kit)) = toolchain::kit() {
         return kit.cc.to_string_lossy().into_owned();
     }
-    std::env::var("CC").unwrap_or_else(|_| if target.is_windows() { "clang" } else { "cc" }.to_string())
+    std::env::var("CC")
+        .unwrap_or_else(|_| if target.is_windows() { "clang" } else { "cc" }.to_string())
 }
 
 /// The archiver of the target's static libraries when it is not the host's own: Emscripten's
@@ -442,7 +489,8 @@ pub fn emscripten_tool(var: &str, name: &str) -> String {
 /// What every program for the browser is linked with, before what its packages add: memory
 /// that grows as needed, a stack big enough for Ebe's frames, and a runtime that ends with
 /// `main` so what was printed is flushed. `EBE_EMCC_FLAGS` adds more, separated by spaces.
-const EMSCRIPTEN_LINK: &[&str] = &["-sALLOW_MEMORY_GROWTH=1", "-sSTACK_SIZE=8MB", "-sEXIT_RUNTIME=1"];
+const EMSCRIPTEN_LINK: &[&str] =
+    &["-sALLOW_MEMORY_GROWTH=1", "-sSTACK_SIZE=8MB", "-sEXIT_RUNTIME=1"];
 
 /// What is linked besides the program's own object files.
 #[derive(Debug, Clone, Default)]
@@ -498,6 +546,11 @@ pub fn link_with(
     let mut driver: Vec<String> = cc_target_args();
     if wasm {
         driver.extend(EMSCRIPTEN_LINK.iter().map(|s| s.to_string()));
+        if target.has_threads() {
+            // workers that are there before `main` runs: a thread started by `main` and
+            // joined by it cannot wait for the browser to start one
+            driver.push("-sPTHREAD_POOL_SIZE=navigator.hardwareConcurrency".to_string());
+        }
         if let Ok(extra) = std::env::var("EBE_EMCC_FLAGS") {
             driver.extend(extra.split_whitespace().map(str::to_string));
         }
@@ -540,7 +593,9 @@ pub fn link_with(
     rest.extend(archive::whole_archive_args(&archived));
     // a patch takes the C code from the program, but needs the shared libraries it uses
     rest.extend(
-        inputs.archives.iter()
+        inputs
+            .archives
+            .iter()
             .filter(|a| !patch || a.extension().is_none_or(|e| e != "a" && e != "lib"))
             .map(|a| a.to_string_lossy().into_owned()),
     );
@@ -552,8 +607,11 @@ pub fn link_with(
         }
     }
     // Android's C library holds what other Linux systems keep in libraries of their own
-    let in_the_c_library = |lib: &str| target.is_android() && matches!(lib, "pthread" | "rt" | "util");
-    rest.extend(inputs.libs.iter().filter(|lib| !in_the_c_library(lib)).map(|lib| format!("-l{lib}")));
+    let in_the_c_library =
+        |lib: &str| target.is_android() && matches!(lib, "pthread" | "rt" | "util");
+    rest.extend(
+        inputs.libs.iter().filter(|lib| !in_the_c_library(lib)).map(|lib| format!("-l{lib}")),
+    );
     rest.extend(inputs.flags.iter().cloned());
     if target.is_apple() {
         for framework in &inputs.frameworks {
@@ -577,9 +635,14 @@ pub fn link_with(
     if target.is_windows() && windows_lld() {
         driver.push("-fuse-ld=lld".to_string());
     }
+    // Microsoft's linker links a build with debug information incrementally, which gives the
+    // address of a function as that of a jump to it: the line table would not find the code.
+    let gnu = Path::new(&cc).file_stem().is_some_and(|s| s.to_string_lossy().contains("gcc"));
+    if target.is_windows() && !gnu {
+        rest.push("-Wl,/INCREMENTAL:NO".to_string());
+    }
     if target.is_windows() && inputs.kind == LinkKind::Executable {
         // The main thread gets 8 MiB, as on Linux, instead of Windows' usual 1 MiB.
-        let gnu = Path::new(&cc).file_stem().is_some_and(|s| s.to_string_lossy().contains("gcc"));
         rest.push(if gnu { "-Wl,--stack,8388608" } else { "-Wl,/STACK:8388608" }.to_string());
     }
 
@@ -600,7 +663,9 @@ pub fn link_with(
         // `EBE_LINK_DRIVER=ld` shows what the linker said instead of asking the driver
         if std::env::var("EBE_LINK_DRIVER").is_ok_and(|v| v == "ld") {
             return Err(match out {
-                Ok(out) => format!("linking failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end()),
+                Ok(out) => {
+                    format!("linking failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end())
+                }
                 Err(e) => format!("could not run the linker: {e}"),
             });
         }
@@ -647,11 +712,16 @@ pub fn windows_lld() -> bool {
     static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DETECTED.get_or_init(|| {
         let driver = PathBuf::from(cc());
-        let clang = driver.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_ascii_lowercase().starts_with("clang"));
+        let clang = driver
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("clang"));
         if !clang {
             return false;
         }
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
         if let Some(dir) = driver.parent().filter(|d| !d.as_os_str().is_empty()) {
             dirs.insert(0, dir.to_path_buf());
         }
@@ -667,11 +737,30 @@ fn linux_fast_linker() -> Option<&'static str> {
     static DETECTED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
     *DETECTED.get_or_init(|| {
         let path = std::env::var_os("PATH")?;
-        for (bin, flag) in [("mold", "-fuse-ld=mold"), ("wild", "-fuse-ld=wild"), ("ld.lld", "-fuse-ld=lld")] {
+        for (bin, flag) in
+            [("mold", "-fuse-ld=mold"), ("wild", "-fuse-ld=wild"), ("ld.lld", "-fuse-ld=lld")]
+        {
             if std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()) {
                 return Some(flag);
             }
         }
         None
     })
+}
+
+/// What Cranelift does not do itself to a function that is to be optimised: put small
+/// callees in their callers, then keep the fields of the structs that are left in registers.
+fn optimize<'a>(
+    f: &UnitFn<'a>,
+    callees: &ebe_mir::inline::Callees,
+    env: &Env,
+) -> std::borrow::Cow<'a, Body> {
+    let body = ebe_mir::inline::inline_calls(f.body, f.symbol, &f.config, callees, env);
+    if f.config.opt == OptLevel::None || f.config.instrument != Instrument::None {
+        return body;
+    }
+    match ebe_mir::sroa::split_aggregates(&body, env) {
+        std::borrow::Cow::Owned(split) => std::borrow::Cow::Owned(split),
+        std::borrow::Cow::Borrowed(_) => body,
+    }
 }

@@ -3,8 +3,8 @@
 use std::process::{Command, Stdio};
 
 use crate::measure::{Repeat, timed};
-use crate::report::StageCounts;
 use crate::project::Project;
+use crate::report::StageCounts;
 use crate::tool::{Action, Lang, Tools, Variant};
 
 pub struct Scenario {
@@ -89,7 +89,11 @@ impl Session<'_> {
     }
 
     /// Measure every wanted scenario of one variant on one project, and leave nothing behind.
-    pub fn measure(&mut self, project: &mut Project, variant: &Variant) -> Result<Measured, String> {
+    pub fn measure(
+        &mut self,
+        project: &mut Project,
+        variant: &Variant,
+    ) -> Result<Measured, String> {
         let result = self.measure_inner(project, variant);
         let dir = project.side(variant.lang).dir.clone();
         let restored = project.side(variant.lang).restore();
@@ -100,7 +104,11 @@ impl Session<'_> {
         Ok(measured)
     }
 
-    fn measure_inner(&mut self, project: &mut Project, variant: &Variant) -> Result<Measured, String> {
+    fn measure_inner(
+        &mut self,
+        project: &mut Project,
+        variant: &Variant,
+    ) -> Result<Measured, String> {
         let tools = self.tools;
         let repeat = self.repeat;
         let dir = project.side(variant.lang).dir.clone();
@@ -118,7 +126,8 @@ impl Session<'_> {
 
         // Cold. Even when it is not recorded it is the way to a fully built project.
         let mut built = String::new();
-        let cold = if self.wants("cold", variant) { repeat } else { Repeat { runs: 1, budget: 0.0 } };
+        let cold =
+            if self.wants("cold", variant) { repeat } else { Repeat { runs: 1, budget: 0.0 } };
         let cold_samples = cold.collect(|| {
             tools.reset(variant.lang, &dir)?;
             let run = run()?;
@@ -169,7 +178,10 @@ impl Session<'_> {
             if let Some(path) = &program
                 && Some(output_of(path)?) == project.expected
             {
-                return Err("editing the marked function body did not change what the program prints".into());
+                return Err(
+                    "editing the marked function body did not change what the program prints"
+                        .into(),
+                );
             }
             let body = repeat.collect(|| {
                 let n = self.next_edit();
@@ -205,8 +217,12 @@ impl Session<'_> {
             let mut length = 2;
             side.edit_used_api(length)?;
             run()?;
-            if let Some(path) = &program && Some(output_of(path)?) != project.expected {
-                return Err("editing the called public function changed what the program prints".into());
+            if let Some(path) = &program
+                && Some(output_of(path)?) != project.expected
+            {
+                return Err(
+                    "editing the called public function changed what the program prints".into()
+                );
             }
             let mut counts = Vec::new();
             let api = repeat.collect(|| {

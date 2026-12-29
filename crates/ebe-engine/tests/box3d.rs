@@ -1,7 +1,7 @@
 //! The Box3D package (`vendor/box3d`).
 
-mod common;
 mod c_bindings;
+mod common;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -55,7 +55,10 @@ fn the_bindings_are_generated_from_the_api_description() {
             std::fs::write(path, text).unwrap();
             continue;
         }
-        assert!(read(path) == *text, "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test box3d`");
+        assert!(
+            read(path) == *text,
+            "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test box3d`"
+        );
     }
 }
 
@@ -63,18 +66,27 @@ fn the_bindings_are_generated_from_the_api_description() {
 /// `B3_FORCE_INLINE` or `B3_ID_INLINE`.
 fn header_functions() -> Vec<(String, String)> {
     let dir = repo("vendor/box3d/native/box3d/include/box3d");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
     files.sort();
     let mut out = Vec::new();
     for file in files {
         let header = file.file_name().unwrap().to_string_lossy().to_string();
         let text = std::fs::read_to_string(&file).unwrap();
         for line in text.lines().map(str::trim_start) {
-            let Some(rest) = ["B3_API ", "B3_INLINE ", "B3_FORCE_INLINE ", "B3_ID_INLINE "].iter().find_map(|m| line.strip_prefix(m)) else {
+            let Some(rest) = ["B3_API ", "B3_INLINE ", "B3_FORCE_INLINE ", "B3_ID_INLINE "]
+                .iter()
+                .find_map(|m| line.strip_prefix(m))
+            else {
                 continue;
             };
             let Some(open) = rest.find('(') else { continue };
-            let name: String = rest[..open].trim_end().chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let name: String = rest[..open]
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
             let name: String = name.chars().rev().collect();
             if name.starts_with("b3") {
                 out.push((name, header.clone()));
@@ -98,7 +110,8 @@ fn the_bindings_declare_every_function_of_the_headers() {
         .collect();
     assert!(missing.is_empty(), "declared in the headers but not bound: {missing:?}");
     let declared: BTreeSet<&str> = header.iter().map(|(n, _)| n.as_str()).collect();
-    let extra: Vec<&String> = bindings.functions.iter().filter(|n| !declared.contains(n.as_str())).collect();
+    let extra: Vec<&String> =
+        bindings.functions.iter().filter(|n| !declared.contains(n.as_str())).collect();
     assert!(extra.is_empty(), "bound but not declared in a header: {extra:?}");
     assert!(bindings.skipped.len() < 10, "{:?}", bindings.skipped);
 }
@@ -106,8 +119,15 @@ fn the_bindings_declare_every_function_of_the_headers() {
 /// Box3D's macros that are no constants of its API: what depends on the length unit, which
 /// a program sets (`b3SetLengthUnitsPerMeter`), and what depends on how it is compiled.
 const PLATFORM_MACROS: &[&str] = &[
-    "B3_HUGE", "B3_LINEAR_SLOP", "B3_MIN_CAPSULE_LENGTH", "B3_OVERLAP_SLOP", "B3_SPECULATIVE_DISTANCE",
-    "B3_MESH_REST_OFFSET", "B3_CONTACT_RECYCLE_DISTANCE", "B3_MAX_AABB_MARGIN", "B3_ENABLE_VALIDATION",
+    "B3_HUGE",
+    "B3_LINEAR_SLOP",
+    "B3_MIN_CAPSULE_LENGTH",
+    "B3_OVERLAP_SLOP",
+    "B3_SPECULATIVE_DISTANCE",
+    "B3_MESH_REST_OFFSET",
+    "B3_CONTACT_RECYCLE_DISTANCE",
+    "B3_MAX_AABB_MARGIN",
+    "B3_ENABLE_VALIDATION",
 ];
 
 /// Writes `native/api/box3d_api.json` from the headers. Needs clang, and runs on macOS when
@@ -141,7 +161,10 @@ fn dump_api() {
 fn manifest(name: &str, packages: &[&str]) -> String {
     let mut text = format!("[package]\nname = \"{name}\"\n\n[dependencies]\n");
     for package in packages {
-        text.push_str(&format!("{package} = {{ path = '{}' }}\n", repo(&format!("vendor/{package}")).display()));
+        text.push_str(&format!(
+            "{package} = {{ path = '{}' }}\n",
+            repo(&format!("vendor/{package}")).display()
+        ));
     }
     text
 }
@@ -155,9 +178,15 @@ fn layout_in_c(bindings: &c_bindings::Bindings) -> String {
     }
     c.push_str("int main(void) {\n");
     for s in &bindings.structs {
-        c.push_str(&format!("    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n", s.name));
+        c.push_str(&format!(
+            "    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n",
+            s.name
+        ));
         for (field, _, member) in &s.fields {
-            c.push_str(&format!("    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n", s.name));
+            c.push_str(&format!(
+                "    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n",
+                s.name
+            ));
         }
     }
     c.push_str("    return 0;\n}\n");
@@ -166,9 +195,14 @@ fn layout_in_c(bindings: &c_bindings::Bindings) -> String {
 
 /// The same, as Ebe sees the declarations in `sys/ffi.ebe`.
 fn layout_in_ebe(bindings: &c_bindings::Bindings) -> String {
-    let mut e = String::from("use core::{alloc, dealloc};\nuse box3d::sys;\n\nfn main() {\n    unchecked {\n");
+    let mut e = String::from(
+        "use core::{alloc, dealloc};\nuse box3d::sys;\n\nfn main() {\n    unchecked {\n",
+    );
     for s in &bindings.structs {
-        e.push_str(&format!("        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n", s.name));
+        e.push_str(&format!(
+            "        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n",
+            s.name
+        ));
         if s.fields.is_empty() {
             continue;
         }
@@ -208,11 +242,18 @@ fn the_structs_are_laid_out_as_in_c() {
     let _ = std::fs::remove_dir_all(&dir);
     let c = String::from_utf8_lossy(&c.stdout).replace("\r\n", "\n");
 
-    let ws = common::Workspace::with_manifest(&manifest("layout", &["box3d"]), &[("src/main.ebe", &layout_in_ebe(&bindings))]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("layout", &["box3d"]),
+        &[("src/main.ebe", &layout_in_ebe(&bindings))],
+    );
     let ebe = common::run_workspace(&ws);
     assert_eq!(ebe.code, 0, "{}", ebe.stderr);
-    let mismatches: Vec<String> =
-        c.lines().zip(ebe.stdout.lines()).filter(|(a, b)| a != b).map(|(a, b)| format!("C: {a}   Ebe: {b}")).collect();
+    let mismatches: Vec<String> = c
+        .lines()
+        .zip(ebe.stdout.lines())
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| format!("C: {a}   Ebe: {b}"))
+        .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(c.lines().count(), ebe.stdout.lines().count());
 }
@@ -234,7 +275,10 @@ fn the_manifest_lists_every_source() {
     for entry in std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.ends_with(".c") {
-            assert!(listed.contains(&format!("native/box3d/src/{name}")), "vendor/box3d does not list {name}");
+            assert!(
+                listed.contains(&format!("native/box3d/src/{name}")),
+                "vendor/box3d does not list {name}"
+            );
         }
     }
 }
@@ -247,7 +291,10 @@ fn the_manifest_lists_every_source() {
 #[test]
 #[ignore = "builds Box3D from source"]
 fn a_program_uses_the_safe_api() {
-    let ws = common::Workspace::with_manifest(&manifest("physics", &["box3d"]), &[("src/main.ebe", PROGRAM)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("physics", &["box3d"]),
+        &[("src/main.ebe", PROGRAM)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, EXPECTED, "{}", out.stderr);
@@ -484,7 +531,10 @@ fn main() {
 #[test]
 #[ignore = "builds Box3D from source"]
 fn debug_drawing_gives_the_triangles_of_meshes_and_height_fields() {
-    let ws = common::Workspace::with_manifest(&manifest("triangles", &["box3d"]), &[("src/main.ebe", TRIANGLES)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("triangles", &["box3d"]),
+        &[("src/main.ebe", TRIANGLES)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, TRIANGLES_EXPECTED, "{}", out.stderr);
@@ -628,7 +678,10 @@ fn main() {
 #[test]
 #[ignore = "builds Box3D from source"]
 fn level_geometry_is_made_of_grids_and_buffers() {
-    let ws = common::Workspace::with_manifest(&manifest("geometry", &["box3d"]), &[("src/main.ebe", GEOMETRY)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("geometry", &["box3d"]),
+        &[("src/main.ebe", GEOMETRY)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, GEOMETRY_EXPECTED, "{}", out.stderr);
@@ -775,10 +828,18 @@ fn main() {
 #[test]
 #[ignore = "builds Box3D from source"]
 fn contacts_are_seen_from_a_body() {
-    let ws = common::Workspace::with_manifest(&manifest("contacts", &["box3d"]), &[("src/main.ebe", CONTACTS)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("contacts", &["box3d"]),
+        &[("src/main.ebe", CONTACTS)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(out.stdout, "contacts 2, on the floor true, on the wall true\nfrom the floor: shape_a is the floor true, normal up true\npoints true\n", "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "contacts 2, on the floor true, on the wall true\nfrom the floor: shape_a is the floor true, normal up true\npoints true\n",
+        "{}",
+        out.stderr
+    );
 }
 
 const CONTACTS: &str = r#"use box3d;
@@ -848,7 +909,10 @@ fn main() {
 #[test]
 #[ignore = "builds Box3D from source"]
 fn a_body_state_is_captured_and_applied() {
-    let ws = common::Workspace::with_manifest(&manifest("state", &["box3d"]), &[("src/main.ebe", STATE)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("state", &["box3d"]),
+        &[("src/main.ebe", STATE)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, STATE_EXPECTED, "{}", out.stderr);
@@ -944,10 +1008,18 @@ fn main() {
 #[test]
 #[ignore = "builds Box3D from source"]
 fn the_math_converts_to_and_from_core_math3d() {
-    let ws = common::Workspace::with_manifest(&manifest("math", &["box3d"]), &[("src/main.ebe", MATH_PROGRAM)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("math", &["box3d"]),
+        &[("src/main.ebe", MATH_PROGRAM)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(out.stdout, "vec3 true\nquat true\nmat3 true\naabb true\nplaced 1.0 2.0 3.0, turned true, scale 1.0\n", "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "vec3 true\nquat true\nmat3 true\naabb true\nplaced 1.0 2.0 3.0, turned true, scale 1.0\n",
+        "{}",
+        out.stderr
+    );
 }
 
 const MATH_PROGRAM: &str = r#"use core::math3d;

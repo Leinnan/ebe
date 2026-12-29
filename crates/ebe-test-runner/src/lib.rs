@@ -66,6 +66,9 @@ pub enum Leaks {
     /// It fails.
     #[default]
     Fail,
+    /// It fails, and every test also reports the blocks that only a stack or a register refers
+    /// to, which fail nothing.
+    Strict,
     /// It passes, with a warning and the report of what it leaked.
     Warn,
     /// Leaks are not looked for.
@@ -115,7 +118,14 @@ impl Launcher {
                 };
                 // what an earlier run left is not this one's
                 let (files, scratch) = (format!("{remote}/root"), format!("{remote}/tmp"));
-                run(&["shell", &format!("rm -rf {0} {1} && mkdir -p {0} {1}", shell_quoted(&files), shell_quoted(&scratch))])?;
+                run(&[
+                    "shell",
+                    &format!(
+                        "rm -rf {0} {1} && mkdir -p {0} {1}",
+                        shell_quoted(&files),
+                        shell_quoted(&scratch)
+                    ),
+                ])?;
                 let there = self.program_there(program);
                 run(&["push", &program.to_string_lossy(), &there])?;
                 run(&["shell", "chmod", "755", &there])?;
@@ -137,7 +147,13 @@ impl Launcher {
         match self {
             Launcher::Simulator { .. } => program.to_string_lossy().into_owned(),
             Launcher::Adb { remote, .. } => {
-                format!("{remote}/{}", program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                format!(
+                    "{remote}/{}",
+                    program
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
             }
         }
     }
@@ -148,7 +164,10 @@ impl Launcher {
         match self {
             Launcher::Simulator { .. } => path.to_string_lossy().into_owned(),
             Launcher::Adb { remote, .. } => {
-                format!("{remote}/tmp/{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                format!(
+                    "{remote}/tmp/{}",
+                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                )
             }
         }
     }
@@ -160,20 +179,28 @@ impl Launcher {
         match self {
             Launcher::Simulator { .. } => Ok(()),
             Launcher::Adb { adb, serial, remote } => {
-                let script = format!("cat {}/*.cov 2>/dev/null", shell_quoted(&format!("{remote}/tmp")));
+                let script =
+                    format!("cat {}/*.cov 2>/dev/null", shell_quoted(&format!("{remote}/tmp")));
                 let out = Command::new(adb)
                     .args(["-s", serial, "exec-out", &script])
                     .output()
                     .map_err(|e| format!("could not run {}: {e}", adb.display()))?;
                 let file = counted.join("device.cov");
-                std::fs::write(&file, out.stdout).map_err(|e| format!("cannot write {}: {e}", file.display()))
+                std::fs::write(&file, out.stdout)
+                    .map_err(|e| format!("cannot write {}: {e}", file.display()))
             }
         }
     }
 
     /// The command that runs `program` with `args` and the variables `env` added to its
     /// environment, in the directory `dir` where the other machine has this one's files.
-    pub fn command(&self, program: &Path, dir: &Path, args: &[String], env: &[(String, String)]) -> Command {
+    pub fn command(
+        &self,
+        program: &Path,
+        dir: &Path,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Command {
         match self {
             Launcher::Simulator { device, dyld } => {
                 // `simctl spawn` starts programs in the device's own directory, so this
@@ -229,7 +256,12 @@ impl Launcher {
     /// `output` without what the starter added to it; the events of a test that came back
     /// in its output are written to `events`. A program a signal ended comes back as the
     /// exit code 128 + the signal, as from a shell.
-    pub fn relayed(&self, exit: ExitStatus, output: &mut String, events: Option<&Path>) -> ExitStatus {
+    pub fn relayed(
+        &self,
+        exit: ExitStatus,
+        output: &mut String,
+        events: Option<&Path>,
+    ) -> ExitStatus {
         match self {
             Launcher::Simulator { .. } => {
                 // `Child process terminated with signal 6: Abort trap`
@@ -242,7 +274,8 @@ impl Launcher {
             }
             Launcher::Adb { .. } => {
                 if let Some(at) = output.rfind(EVENTS_MARK) {
-                    let said = output[at + EVENTS_MARK.len()..].trim_start_matches('\n').to_string();
+                    let said =
+                        output[at + EVENTS_MARK.len()..].trim_start_matches('\n').to_string();
                     // the line break before the mark is the script's own
                     output.truncate(output[..at].strip_suffix('\n').map_or(at, str::len));
                     if let Some(events) = events
@@ -271,6 +304,15 @@ fn signalled(exit: ExitStatus) -> ExitStatus {
 #[cfg(windows)]
 fn signalled(exit: ExitStatus) -> ExitStatus {
     exit
+}
+
+/// The `EBE_ALLOC` a test on this machine runs with when the caller set none: guard pages for
+/// some of the blocks, so that a use after free can stop a test at the access. `None` also on a
+/// system without guard pages, where the program would print a warning.
+fn default_allocator() -> Option<(&'static str, &'static str)> {
+    let guard_pages = cfg!(any(unix, all(windows, target_arch = "x86_64")));
+    (guard_pages && std::env::var_os("EBE_ALLOC").is_none())
+        .then_some(("EBE_ALLOC", "guard-sample"))
 }
 
 #[derive(Debug, Clone)]
@@ -347,6 +389,12 @@ pub struct Outcome {
     /// For a test that passed and left memory allocated that nothing refers to: how many
     /// blocks, and how many bytes. A test that fails for it has it too.
     pub leaked: Option<(usize, usize)>,
+    /// With `Leaks::Strict`, for a test whose own code passed: the blocks, and their bytes,
+    /// that only a stack or a register refers to. They do not fail it.
+    pub possibly_leaked: Option<(usize, usize)>,
+    /// For a test that passed but whose leak check could not run: why, such as
+    /// `1 thread could not be stopped`.
+    pub leaks_unchecked: Option<String>,
 }
 
 /// What happened to a subtest.
@@ -368,6 +416,11 @@ pub struct Summary {
     pub filtered: usize,
     /// Tests that passed but leaked memory, with `Leaks::Warn`.
     pub leaked: usize,
+    /// Tests that passed with blocks only a stack or a register refers to, with
+    /// `Leaks::Strict`.
+    pub possibly_leaked: usize,
+    /// Tests that passed without the leak check they were to have.
+    pub leaks_unchecked: usize,
     pub duration: Duration,
 }
 
@@ -442,8 +495,10 @@ pub fn select<'a>(tests: &'a [TestInfo], options: &RunOptions) -> Vec<&'a TestIn
 /// project's own: where each keeps its `testdata`, and where tests that name a file by its
 /// path from the project look. For [`Launcher::prepare`].
 pub fn data_dirs(tests: &[TestInfo]) -> Vec<String> {
-    let mut dirs: Vec<String> =
-        tests.iter().map(|t| t.location.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string()).collect();
+    let mut dirs: Vec<String> = tests
+        .iter()
+        .map(|t| t.location.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string())
+        .collect();
     dirs.push(".".to_string());
     dirs.sort();
     dirs.dedup();
@@ -462,7 +517,8 @@ pub fn run(
     let started = Instant::now();
     let planned = plan(tests, options);
     let left_out = tests.iter().filter(|t| t.left_out).count();
-    let mut summary = Summary { filtered: tests.len() - left_out - planned.len(), ..Summary::default() };
+    let mut summary =
+        Summary { filtered: tests.len() - left_out - planned.len(), ..Summary::default() };
     reporter.start(planned.len(), summary.filtered);
     // scratch space for the tests: a directory each may use, and the file it reports to
     let scratch = root.join(".ebe").join("test-tmp").join(std::process::id().to_string());
@@ -496,6 +552,8 @@ pub fn run(
                             duration: Duration::ZERO,
                             subtests: Vec::new(),
                             leaked: None,
+                            possibly_leaked: None,
+                            leaks_unchecked: None,
                         }
                     };
                     if sender.send((i, outcome)).is_err() {
@@ -524,6 +582,12 @@ pub fn run(
         if outcome.status == Status::Passed && outcome.leaked.is_some() {
             summary.leaked += 1;
         }
+        if outcome.status == Status::Passed && outcome.possibly_leaked.is_some() {
+            summary.possibly_leaked += 1;
+        }
+        if outcome.leaks_unchecked.is_some() {
+            summary.leaks_unchecked += 1;
+        }
         match outcome.status {
             Status::Passed => summary.passed += 1,
             Status::Failed => summary.failed += 1,
@@ -537,7 +601,13 @@ pub fn run(
 }
 
 /// Run one test and decide what its exit means.
-fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions, scratch: &Path) -> Outcome {
+fn run_one(
+    root: &Path,
+    executable: &Path,
+    test: &Planned,
+    options: &RunOptions,
+    scratch: &Path,
+) -> Outcome {
     let started = Instant::now();
     let failed = |reason: String| Outcome {
         name: test.info.name.clone(),
@@ -547,6 +617,8 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
         duration: started.elapsed(),
         subtests: Vec::new(),
         leaked: None,
+        possibly_leaked: None,
+        leaks_unchecked: None,
     };
     // one pipe for both streams keeps what the test wrote in the order it wrote it
     let (reader, writer) = match std::io::pipe() {
@@ -577,6 +649,10 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
         Ok(asked) if launcher.is_some() => env.push(("EBE_BACKTRACE".into(), asked)),
         Ok(_) => {}
     }
+    // a test on another machine runs with the debug allocator's own default
+    if let (None, Some((name, value))) = (launcher, default_allocator()) {
+        env.push((name.into(), value.into()));
+    }
     // the directory of the test's package, where its `testdata` is
     let dir = test.info.location.rsplit_once('/').map_or(".", |(dir, _)| dir);
     env.push(("EBE_TEST_DIR".into(), dir.to_string()));
@@ -587,19 +663,30 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
     }
     // `core::testing` looks for leaks when the test passes
     let leaks = options.leaks != Leaks::Off && test.info.allow_leaks.is_none();
-    env.push(("EBE_TEST_LEAKS".into(), if leaks { "1" } else { "0" }.into()));
+    let asked = match options.leaks {
+        _ if !leaks => "0",
+        Leaks::Strict => "strict",
+        _ => "1",
+    };
+    env.push(("EBE_TEST_LEAKS".into(), asked.into()));
     if let Some(dir) = &options.coverage {
         env.push(("EBE_COVERAGE_FILE".into(), there(&dir.join(format!("{}.cov", test.index)))));
     }
     if let Some(trace_dir) = &options.trace {
-        env.push(("EBE_TRACE_FILE".into(), there(&trace_dir.join(format!("{}.ebetrace", test.index)))));
+        env.push((
+            "EBE_TRACE_FILE".into(),
+            there(&trace_dir.join(format!("{}.ebetrace", test.index))),
+        ));
         env.extend(options.trace_env.iter().cloned());
     }
     let mut command = match launcher {
         Some(launcher) => launcher.command(executable, root, &args, &env),
         None => {
             let mut command = Command::new(executable);
-            command.args(&args).envs(env.iter().map(|(name, value)| (name, value))).current_dir(root);
+            command
+                .args(&args)
+                .envs(env.iter().map(|(name, value)| (name, value)))
+                .current_dir(root);
             command
         }
     };
@@ -653,7 +740,8 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
     if reading.is_finished() {
         let _ = reading.join();
     }
-    let mut output = String::from_utf8_lossy(&buffer.lock().unwrap_or_else(|p| p.into_inner())).into_owned();
+    let mut output =
+        String::from_utf8_lossy(&buffer.lock().unwrap_or_else(|p| p.into_inner())).into_owned();
     // what started the test on the other machine tells of a signal in words and an exit code
     let exit = match launcher {
         Some(launcher) => exit.map(|exit| launcher.relayed(exit, &mut output, Some(&events))),
@@ -668,7 +756,8 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
     // a failure outweighs a skip: a test that skipped after one of its subtests failed, or
     // that did not exit cleanly, is not reported as skipped
     let skipped = reported.skipped.is_some();
-    let subtest_failed = reported.subtests.iter().any(|(_, ended)| matches!(ended, Some((Status::Failed, _))));
+    let subtest_failed =
+        reported.subtests.iter().any(|(_, ended)| matches!(ended, Some((Status::Failed, _))));
     if let Some(why) = reported.skipped
         && status == Status::Passed
     {
@@ -682,11 +771,21 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
     }
     let leaked = reported.leaked.filter(|_| status == Status::Passed);
     if let Some((blocks, bytes)) = leaked
-        && options.leaks == Leaks::Fail
+        && matches!(options.leaks, Leaks::Fail | Leaks::Strict)
     {
         status = Status::Failed;
         reason = Some(format!("leaked {} ({})", plural(blocks, "block"), plural(bytes, "byte")));
     }
+    // a test that fails for what it lost still has the other count
+    let possibly_leaked =
+        reported.possibly_leaked.filter(|_| status == Status::Passed || leaked.is_some());
+    let leaks_unchecked = reported.leaks_unchecked.filter(|_| status == Status::Passed).map(
+        |threads| match threads {
+            // why is not known
+            0 => "the other threads could not be stopped".to_string(),
+            _ => format!("{} could not be stopped", plural(threads, "thread")),
+        },
+    );
     // a subtest that started and never ended is where the test stopped: where it failed,
     // unless it stopped by skipping
     let subtests = reported
@@ -700,7 +799,17 @@ fn run_one(root: &Path, executable: &Path, test: &Planned, options: &RunOptions,
             Subtest { name, status, duration }
         })
         .collect();
-    Outcome { name: test.info.name.clone(), status, output, reason, duration, subtests, leaked }
+    Outcome {
+        name: test.info.name.clone(),
+        status,
+        output,
+        reason,
+        duration,
+        subtests,
+        leaked,
+        possibly_leaked,
+        leaks_unchecked,
+    }
 }
 
 /// A whole program to run as a test: a package's example that says what it prints.
@@ -719,7 +828,11 @@ pub struct ProgramRun {
 /// Run each program, `options.jobs` at a time, stopping those that take longer than
 /// `options.timeout`: one passes when it exits successfully having printed what it says it
 /// prints. Filters choose programs by name as they choose tests.
-pub fn run_programs(programs: &[ProgramRun], options: &RunOptions, reporter: &mut dyn Reporter) -> Summary {
+pub fn run_programs(
+    programs: &[ProgramRun],
+    options: &RunOptions,
+    reporter: &mut dyn Reporter,
+) -> Summary {
     let started = Instant::now();
     let chosen: Vec<&ProgramRun> = programs
         .iter()
@@ -730,11 +843,16 @@ pub fn run_programs(programs: &[ProgramRun], options: &RunOptions, reporter: &mu
         .collect();
     let mut summary = Summary { filtered: programs.len() - chosen.len(), ..Summary::default() };
     reporter.start(chosen.len(), summary.filtered);
-    let jobs = if options.jobs == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { options.jobs };
+    let jobs = if options.jobs == 0 {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        options.jobs
+    };
     let mut outcomes: Vec<Outcome> = Vec::new();
     for batch in chosen.chunks(jobs.max(1)) {
         let done: Vec<Outcome> = std::thread::scope(|scope| {
-            let running: Vec<_> = batch.iter().map(|p| scope.spawn(|| run_program(p, options.timeout))).collect();
+            let running: Vec<_> =
+                batch.iter().map(|p| scope.spawn(|| run_program(p, options.timeout))).collect();
             running.into_iter().map(|r| r.join().expect("a program's runner")).collect()
         });
         for outcome in done {
@@ -763,8 +881,11 @@ fn run_program(run: &ProgramRun, timeout: Option<Duration>) -> Outcome {
         duration: started.elapsed(),
         subtests: Vec::new(),
         leaked: None,
+        possibly_leaked: None,
+        leaks_unchecked: None,
     };
     let mut child = match Command::new(&run.program)
+        .envs(default_allocator())
         .current_dir(&run.dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -772,7 +893,13 @@ fn run_program(run: &ProgramRun, timeout: Option<Duration>) -> Outcome {
         .spawn()
     {
         Ok(child) => child,
-        Err(error) => return outcome(Status::Failed, String::new(), Some(format!("cannot run {}: {error}", run.program.display()))),
+        Err(error) => {
+            return outcome(
+                Status::Failed,
+                String::new(),
+                Some(format!("cannot run {}: {error}", run.program.display())),
+            );
+        }
     };
     let read = |stream: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -828,6 +955,11 @@ struct Events {
     skipped: Option<String>,
     /// Set when the test passed and left memory nothing refers to: blocks and bytes.
     leaked: Option<(usize, usize)>,
+    /// Set in a strict run when only a stack or a register refers to some blocks.
+    possibly_leaked: Option<(usize, usize)>,
+    /// Set when the test passed but could not be checked for leaks: how many threads could not
+    /// be stopped for it, or 0 where that is not known.
+    leaks_unchecked: Option<usize>,
 }
 
 impl Events {
@@ -840,16 +972,34 @@ impl Events {
             match event["event"].as_str() {
                 Some("start") => events.subtests.push((name, None)),
                 Some("end") => {
-                    let status = if event["status"] == "ok" { Status::Passed } else { Status::Failed };
-                    let duration = Duration::from_secs_f64(event["exec_time"].as_f64().unwrap_or(0.0).max(0.0));
-                    if let Some(entry) = events.subtests.iter_mut().rev().find(|(n, end)| *n == name && end.is_none()) {
+                    let status =
+                        if event["status"] == "ok" { Status::Passed } else { Status::Failed };
+                    let duration = Duration::from_secs_f64(
+                        event["exec_time"].as_f64().unwrap_or(0.0).max(0.0),
+                    );
+                    if let Some(entry) = events
+                        .subtests
+                        .iter_mut()
+                        .rev()
+                        .find(|(n, end)| *n == name && end.is_none())
+                    {
                         entry.1 = Some((status, duration));
                     }
                 }
-                Some("skip") => events.skipped = Some(event["reason"].as_str().unwrap_or_default().to_string()),
-                Some("leaks") => {
+                Some("skip") => {
+                    events.skipped = Some(event["reason"].as_str().unwrap_or_default().to_string())
+                }
+                Some(kind @ ("leaks" | "possible_leaks")) => {
                     let count = |key: &str| event[key].as_u64().unwrap_or(0) as usize;
-                    events.leaked = Some((count("blocks"), count("bytes")));
+                    let found = Some((count("blocks"), count("bytes")));
+                    if kind == "leaks" {
+                        events.leaked = found;
+                    } else {
+                        events.possibly_leaked = found;
+                    }
+                }
+                Some("leaks_unchecked") => {
+                    events.leaks_unchecked = Some(event["threads"].as_u64().unwrap_or(1) as usize)
                 }
                 _ => {}
             }
@@ -896,13 +1046,22 @@ fn verdict(info: &TestInfo, exit: ExitStatus, output: &str) -> (Status, Option<S
             return if message.contains(expected.as_str()) {
                 (Status::Passed, None)
             } else {
-                (Status::Failed, Some(format!("panicked, but the message does not contain `{expected}`")))
+                (
+                    Status::Failed,
+                    Some(format!("panicked, but the message does not contain `{expected}`")),
+                )
             };
         }
         if exit.success() {
-            return (Status::Failed, Some(format!("did not panic; it should have panicked with `{expected}`")));
+            return (
+                Status::Failed,
+                Some(format!("did not panic; it should have panicked with `{expected}`")),
+            );
         }
-        return (Status::Failed, Some(describe(exit, output).unwrap_or_else(|| "failed without panicking".into())));
+        return (
+            Status::Failed,
+            Some(describe(exit, output).unwrap_or_else(|| "failed without panicking".into())),
+        );
     }
     if exit.success() {
         match &info.expected_output {
@@ -918,7 +1077,8 @@ fn verdict(info: &TestInfo, exit: ExitStatus, output: &str) -> (Status, Option<S
 
 /// Why what a test printed is not what its `// Output:` comment says.
 fn output_difference(printed: &str, expected: &str) -> String {
-    let mut text = String::from("printed other lines than its `// Output:` comment says\n  expected:\n");
+    let mut text =
+        String::from("printed other lines than its `// Output:` comment says\n  expected:\n");
     for line in expected.lines() {
         text.push_str(&format!("    {line}\n"));
     }
@@ -948,9 +1108,13 @@ fn describe(exit: ExitStatus, output: &str) -> Option<String> {
     match exit.code() {
         Some(1) | None => None,
         #[cfg(windows)]
-        Some(code) if code as u32 == 0xC000_0005 => Some("crashed: access violation (0xC0000005)".into()),
+        Some(code) if code as u32 == 0xC000_0005 => {
+            Some("crashed: access violation (0xC0000005)".into())
+        }
         #[cfg(windows)]
-        Some(code) if code as u32 == 0xC000_00FD => Some("crashed: stack overflow (0xC00000FD)".into()),
+        Some(code) if code as u32 == 0xC000_00FD => {
+            Some("crashed: stack overflow (0xC00000FD)".into())
+        }
         #[cfg(windows)]
         Some(code) if code < 0 => Some(format!("exited with code {:#010X}", code as u32)),
         Some(code) => Some(format!("exited with code {code}")),
@@ -1039,12 +1203,28 @@ impl<W: Write> Reporter for Pretty<W> {
         };
         let reason = match (&outcome.status, &outcome.reason, outcome.leaked) {
             (Status::Ignored | Status::Skipped, Some(reason), _) => format!(", {reason}"),
-            (Status::Passed, _, Some((blocks, bytes))) => {
-                self.paint("33", &format!(", leaked {} ({})", plural(blocks, "block"), plural(bytes, "byte")))
-            }
+            (Status::Passed, _, Some((blocks, bytes))) => self.paint(
+                "33",
+                &format!(", leaked {} ({})", plural(blocks, "block"), plural(bytes, "byte")),
+            ),
+            (Status::Passed, ..) => match &outcome.leaks_unchecked {
+                Some(why) => self.paint("33", &format!(" (leaks not checked: {why})")),
+                None => String::new(),
+            },
             _ => String::new(),
         };
-        let _ = writeln!(self.out, "test {} ... {verdict}{reason}", outcome.name);
+        let possible = match outcome.possibly_leaked {
+            Some((blocks, bytes)) => self.paint(
+                "33",
+                &format!(
+                    ", possibly leaked {} ({})",
+                    plural(blocks, "block"),
+                    plural(bytes, "byte")
+                ),
+            ),
+            None => String::new(),
+        };
+        let _ = writeln!(self.out, "test {} ... {verdict}{reason}{possible}", outcome.name);
         // the subtests that failed, or all of them when output is shown
         for sub in &outcome.subtests {
             let shown = match sub.status {
@@ -1068,7 +1248,9 @@ impl<W: Write> Reporter for Pretty<W> {
             let shown = match outcome.status {
                 Status::Failed => true,
                 // the report of what leaked is in what it printed
-                Status::Passed if outcome.leaked.is_some() => true,
+                Status::Passed if outcome.leaked.is_some() || outcome.possibly_leaked.is_some() => {
+                    true
+                }
                 _ => self.show_output && !outcome.output.is_empty(),
             };
             if !shown {
@@ -1093,12 +1275,18 @@ impl<W: Write> Reporter for Pretty<W> {
                 );
             }
         }
-        let verdict = if summary.success() { self.paint("32", "ok") } else { self.paint("1;31", "FAILED") };
-        let mut line = format!("\ntest result: {verdict}. {} passed; {} failed", summary.passed, summary.failed);
+        let verdict =
+            if summary.success() { self.paint("32", "ok") } else { self.paint("1;31", "FAILED") };
+        let mut line = format!(
+            "\ntest result: {verdict}. {} passed; {} failed",
+            summary.passed, summary.failed
+        );
         for (count, what) in [
             (summary.ignored, "ignored"),
             (summary.skipped, "skipped"),
             (summary.leaked, "leaked"),
+            (summary.possibly_leaked, "possibly leaked"),
+            (summary.leaks_unchecked, "not checked for leaks"),
             (summary.filtered, "filtered out"),
         ] {
             if count > 0 {
@@ -1115,12 +1303,16 @@ impl<W: Write> Reporter for Pretty<W> {
 ///
 /// - `{"type":"suite","event":"started","test_count":N,"filtered_out":N}` first;
 /// - `{"type":"test","event":"ok"|"failed"|"ignored"|"skipped","name":..,"exec_time":secs}`
-///   per test, with `"output"` when it printed something, `"reason"` when there is one and
+///   per test, with `"output"` when it printed something, `"reason"` when there is one,
 ///   `"leaked":{"blocks":..,"bytes":..}` when it left memory nothing refers to,
+///   `"possibly_leaked":{"blocks":..,"bytes":..}` when a strict run found memory that only
+///   a stack or a register refers to, and
+///   `"leaks_unchecked":why` when it passed without being checked for that,
 ///   after a `{"type":"subtest","event":..,"name":"test/sub","exec_time":secs}` for each of
 ///   its subtests (`"skipped"` for one the test stopped before);
 /// - `{"type":"suite","event":"ok"|"failed","passed":..,"failed":..,"ignored":..,
-///   "skipped":..,"leaked":..,"filtered_out":..,"exec_time":secs}` last.
+///   "skipped":..,"leaked":..,"possibly_leaked":..,"leaks_unchecked":..,"filtered_out":..,
+///   "exec_time":secs}` last.
 ///
 /// Fields may be added; none will be removed or change meaning.
 pub struct JsonLines<W: Write> {
@@ -1168,6 +1360,12 @@ impl<W: Write> Reporter for JsonLines<W> {
         if let Some((blocks, bytes)) = outcome.leaked {
             value["leaked"] = serde_json::json!({ "blocks": blocks, "bytes": bytes });
         }
+        if let Some((blocks, bytes)) = outcome.possibly_leaked {
+            value["possibly_leaked"] = serde_json::json!({ "blocks": blocks, "bytes": bytes });
+        }
+        if let Some(why) = &outcome.leaks_unchecked {
+            value["leaks_unchecked"] = why.clone().into();
+        }
         self.line(value);
     }
 
@@ -1180,6 +1378,8 @@ impl<W: Write> Reporter for JsonLines<W> {
             "ignored": summary.ignored,
             "skipped": summary.skipped,
             "leaked": summary.leaked,
+            "possibly_leaked": summary.possibly_leaked,
+            "leaks_unchecked": summary.leaks_unchecked,
             "filtered_out": summary.filtered,
             "exec_time": summary.duration.as_secs_f64(),
         }));
@@ -1236,8 +1436,15 @@ mod tests {
 
     #[test]
     fn filters_choose_tests() {
-        let tests = [info("a::parse"), info("parse_all"), info("write"), TestInfo { ignore: Some(String::new()), ..info("slow") }];
-        let names = |options: &RunOptions| select(&tests, options).iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let tests = [
+            info("a::parse"),
+            info("parse_all"),
+            info("write"),
+            TestInfo { ignore: Some(String::new()), ..info("slow") },
+        ];
+        let names = |options: &RunOptions| {
+            select(&tests, options).iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+        };
         assert_eq!(names(&RunOptions::default()), ["a::parse", "parse_all", "write", "slow"]);
         let filters = RunOptions { filters: vec!["parse".into()], ..RunOptions::default() };
         assert_eq!(names(&filters), ["a::parse", "parse_all"]);
@@ -1263,20 +1470,38 @@ mod tests {
     #[test]
     fn a_simulator_takes_the_signal_out_of_what_started_the_program() {
         use std::os::unix::process::ExitStatusExt;
-        let simulator = Launcher::Simulator { device: "D".into(), dyld: vec![("DYLD_ROOT_PATH".into(), "/it's".into())] };
-        let command = simulator.command(Path::new("/p/test"), Path::new("/p"), &["3".into()], &[("EBE_X".into(), "1".into())]);
-        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let simulator = Launcher::Simulator {
+            device: "D".into(),
+            dyld: vec![("DYLD_ROOT_PATH".into(), "/it's".into())],
+        };
+        let command = simulator.command(
+            Path::new("/p/test"),
+            Path::new("/p"),
+            &["3".into()],
+            &[("EBE_X".into(), "1".into())],
+        );
+        let args: Vec<String> =
+            command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..5], ["simctl", "spawn", "D", "/bin/sh", "-c"]);
         assert_eq!(args[5], r#"cd "$0" && DYLD_ROOT_PATH='/it'\''s' exec "$@""#);
         assert_eq!(args[6..], ["/p", "/p/test", "3"]);
-        assert!(command.get_envs().any(|(name, value)| name == "SIMCTL_CHILD_EBE_X" && value == Some("1".as_ref())));
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "SIMCTL_CHILD_EBE_X" && value == Some("1".as_ref()))
+        );
         // exit code 134 is 128 + SIGABRT
-        let mut output = "panic at a.ebe:1: no\nChild process terminated with signal 6: Abort trap\n".to_string();
+        let mut output =
+            "panic at a.ebe:1: no\nChild process terminated with signal 6: Abort trap\n"
+                .to_string();
         let exit = simulator.relayed(ExitStatus::from_raw(134 << 8), &mut output, None);
         assert_eq!((exit.code(), exit.signal()), (None, Some(6)));
         assert_eq!(output, "panic at a.ebe:1: no\n");
         let mut output = "fine\n".to_string();
-        assert_eq!(simulator.relayed(ExitStatus::from_raw(3 << 8), &mut output, None).code(), Some(3));
+        assert_eq!(
+            simulator.relayed(ExitStatus::from_raw(3 << 8), &mut output, None).code(),
+            Some(3)
+        );
         assert_eq!(output, "fine\n");
     }
 
@@ -1284,21 +1509,41 @@ mod tests {
     #[test]
     fn an_android_device_sends_a_tests_events_after_its_output() {
         use std::os::unix::process::ExitStatusExt;
-        let device = Launcher::Adb { adb: "/sdk/adb".into(), serial: "emulator-5554".into(), remote: "/data/local/tmp/ebe/p".into() };
-        assert_eq!(device.there(Path::new("/p/.ebe/test-tmp/9/4.events")), "/data/local/tmp/ebe/p/tmp/4.events");
-        let run = device.command(Path::new("/p/.ebe/build/hello"), Path::new("/p"), &["a b".into()], &[]);
+        let device = Launcher::Adb {
+            adb: "/sdk/adb".into(),
+            serial: "emulator-5554".into(),
+            remote: "/data/local/tmp/ebe/p".into(),
+        };
+        assert_eq!(
+            device.there(Path::new("/p/.ebe/test-tmp/9/4.events")),
+            "/data/local/tmp/ebe/p/tmp/4.events"
+        );
+        let run =
+            device.command(Path::new("/p/.ebe/build/hello"), Path::new("/p"), &["a b".into()], &[]);
         let args: Vec<String> = run.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, ["-s", "emulator-5554", "shell", "cd '/data/local/tmp/ebe/p/root' && '/data/local/tmp/ebe/p/hello' 'a b'"]);
-        let env = [("EBE_TEST_EVENTS".to_string(), "/data/local/tmp/ebe/p/tmp/4.events".to_string())];
-        let test = device.command(Path::new("/p/.ebe/build/tests"), Path::new("/p"), &["4".into()], &env);
-        let script = test.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+        assert_eq!(
+            args,
+            [
+                "-s",
+                "emulator-5554",
+                "shell",
+                "cd '/data/local/tmp/ebe/p/root' && '/data/local/tmp/ebe/p/hello' 'a b'"
+            ]
+        );
+        let env =
+            [("EBE_TEST_EVENTS".to_string(), "/data/local/tmp/ebe/p/tmp/4.events".to_string())];
+        let test =
+            device.command(Path::new("/p/.ebe/build/tests"), Path::new("/p"), &["4".into()], &env);
+        let script =
+            test.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
         assert!(script.starts_with("sh -c '") && script.ends_with("' 2>/dev/null"), "{script}");
         assert!(script.contains("EBE_TEST_EVENTS="), "{script}");
 
         let dir = std::env::temp_dir().join(format!("ebe-runner-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let events = dir.join("4.events");
-        let mut output = format!("said\nmore\n{EVENTS_MARK}\n{{\"event\":\"skip\",\"reason\":\"why\"}}\n");
+        let mut output =
+            format!("said\nmore\n{EVENTS_MARK}\n{{\"event\":\"skip\",\"reason\":\"why\"}}\n");
         let exit = device.relayed(ExitStatus::from_raw(139 << 8), &mut output, Some(&events));
         assert_eq!(exit.signal(), Some(11));
         assert_eq!(output, "said\nmore");

@@ -76,7 +76,8 @@
 //! descriptor.mappedAtCreation           // => 0
 //! ```
 
-use core::{alloc, dealloc};
+use core::{alloc, dealloc, keep_reachable};
+use core::sync::Atomic;
 use wgpu::sys;
 
 /// The error of a failed request or call. Each variant carries the library's message.
@@ -300,7 +301,8 @@ fn flag(on: bool) -> u32 {
 /// The answer to a request that the C library gives through a callback. It lives on the
 /// heap, because in a browser the callback may come after the one who asked gave up.
 struct Pending {
-    done: bool,
+    /// Set last by the callback, which another thread's poll may run.
+    done: Atomic<bool>,
     status: i32,
     kind: i32,
     handle: *u8,
@@ -311,7 +313,7 @@ struct Pending {
 fn pending() -> *Pending {
     unchecked {
         let at = alloc::<Pending>(1);
-        at.write(Pending { done: false, status: 0, kind: 0, handle: null::<u8>(), message: String::new() });
+        at.write(Pending { done: Atomic::new(false), status: 0, kind: 0, handle: null::<u8>(), message: String::new() });
         at
     }
 }
@@ -324,7 +326,7 @@ fn answered(at: *u8, status: i32, kind: i32, handle: *u8, message: sys::WGPUStri
         (*at).kind = kind;
         (*at).handle = handle;
         (*at).message = text(message);
-        (*at).done = true;
+        (*at).done.store(true);
     }
 }
 
@@ -336,8 +338,12 @@ const TURNS: u32 = 20000;
 /// for the callback to write to, should it still come.
 fn settle(at: *Pending, device: *sys::WGPUDeviceImpl) -> Option<Pending> {
     let mut turns = 0u32;
-    while !unchecked { (*at).done } {
+    while !unchecked { (*at).done.load() } {
         if turns == TURNS {
+            // only the C library refers to the room now
+            unchecked {
+                keep_reachable(at as *u8);
+            }
             return None;
         }
         turn(device);

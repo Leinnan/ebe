@@ -76,10 +76,14 @@ impl Plist {
                 }
                 out.push_str(&format!("{tabs}</array>\n"));
             }
-            Plist::String(text) => out.push_str(&format!("{tabs}<string>{}</string>\n", escape(text))),
+            Plist::String(text) => {
+                out.push_str(&format!("{tabs}<string>{}</string>\n", escape(text)))
+            }
             Plist::Integer(number) => out.push_str(&format!("{tabs}<integer>{number}</integer>\n")),
             Plist::Bool(yes) => out.push_str(&format!("{tabs}<{yes}/>\n")),
-            Plist::Other(tag, text) => out.push_str(&format!("{tabs}<{tag}>{}</{tag}>\n", escape(text))),
+            Plist::Other(tag, text) => {
+                out.push_str(&format!("{tabs}<{tag}>{}</{tag}>\n", escape(text)))
+            }
         }
     }
 
@@ -184,7 +188,9 @@ impl Reader<'_> {
                                 entries.insert(key, self.value(tag)?);
                             }
                             Tag::Open(other) | Tag::Empty(other) => {
-                                return Err(format!("`<{other}>` stands where a `<key>` is expected"));
+                                return Err(format!(
+                                    "`<{other}>` stands where a `<key>` is expected"
+                                ));
                             }
                         }
                     }
@@ -201,7 +207,10 @@ impl Reader<'_> {
                 "string" => Ok(Plist::String(self.text("string")?)),
                 "integer" => {
                     let text = self.text("integer")?;
-                    text.trim().parse().map(Plist::Integer).map_err(|_| format!("`{text}` is not a whole number"))
+                    text.trim()
+                        .parse()
+                        .map(Plist::Integer)
+                        .map_err(|_| format!("`{text}` is not a whole number"))
                 }
                 "real" | "date" | "data" => Ok(Plist::Other(name.clone(), self.text(&name)?)),
                 _ => Err(format!("`<{name}>` is not a value of a property list")),
@@ -222,10 +231,19 @@ mod tests {
             ("UILaunchScreen", Plist::dict([])),
             ("LSRequiresIPhoneOS", Plist::Bool(true)),
             ("Scale", Plist::Other("real".into(), "1.5".into())),
-            ("Scene", Plist::dict([("Roles", Plist::Array(vec![Plist::dict([("Name", Plist::string("Default"))])]))])),
+            (
+                "Scene",
+                Plist::dict([(
+                    "Roles",
+                    Plist::Array(vec![Plist::dict([("Name", Plist::string("Default"))])]),
+                )]),
+            ),
         ]);
         let xml = list.to_xml();
-        assert!(xml.contains("\t<key>CFBundleName</key>\n\t<string>Rock &amp; &lt;Roll&gt;</string>\n"), "{xml}");
+        assert!(
+            xml.contains("\t<key>CFBundleName</key>\n\t<string>Rock &amp; &lt;Roll&gt;</string>\n"),
+            "{xml}"
+        );
         assert!(xml.contains("\t<key>UILaunchScreen</key>\n\t<dict/>\n"), "{xml}");
         assert_eq!(Plist::from_xml(&xml).unwrap(), list);
     }
@@ -256,7 +274,15 @@ mod tests {
     #[test]
     fn what_is_not_a_property_list_is_said() {
         assert!(Plist::from_xml("{}").is_err());
-        assert!(Plist::from_xml("<plist><dict><string>a</string></dict></plist>").unwrap_err().contains("`<key>`"));
-        assert!(Plist::from_xml("<plist><dict><key>a</key><integer>x</integer></dict></plist>").unwrap_err().contains("whole number"));
+        assert!(
+            Plist::from_xml("<plist><dict><string>a</string></dict></plist>")
+                .unwrap_err()
+                .contains("`<key>`")
+        );
+        assert!(
+            Plist::from_xml("<plist><dict><key>a</key><integer>x</integer></dict></plist>")
+                .unwrap_err()
+                .contains("whole number")
+        );
     }
 }

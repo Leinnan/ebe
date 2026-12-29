@@ -334,7 +334,7 @@ Small modules that do what their docs say. `hot::keep` restored a struct across 
 
 ### CORE-001: Float `%` gives wrong results for large quotients and infinite divisors
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Both back ends were run.
 - Severity: critical
 - Kind: bug
 - Feature: Float `%` operator
@@ -406,7 +406,7 @@ for `rem_euclid`) and to `frem` on LLVM; keep constant evaluation in step.
 
 ### CORE-002: CSV reader treats a quote inside an unquoted field as the start of a quoted part and merges rows
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: high
 - Kind: bug
 - Feature: `core::csv` reader
@@ -471,7 +471,7 @@ trimming when `Trim` asks for it); inside an unquoted field copy it through.
 
 ### CORE-003: `Test::skip` after a recorded failure reports the test as skipped and the run as passed
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: high
 - Kind: bug
 - Feature: `core::testing`
@@ -543,7 +543,7 @@ runner, let a `failed` subtest event outweigh a `skip` event.
 
 ### CORE-004: `glob::Pattern::matches` takes exponential time in the number of `*`
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: performance
 - Feature: `core::glob`
@@ -625,7 +625,7 @@ cross `/`. Cap the number of alternatives brace expansion may produce and return
 
 ### CORE-005: `glob::Pattern::new` crashes with a stack overflow on deeply nested braces
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: bug
 - Feature: `core::glob`
@@ -687,7 +687,7 @@ use 256), or expand iteratively.
 
 ### CORE-006: `core::json` has no pretty printer, no untyped value and no line numbers in errors
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. The 70 malformed inputs are not in the repository and were not run.
 - Severity: medium
 - Kind: missing capability
 - Feature: `core::json` writing; `core::json` without a type; `core::json` error reporting
@@ -765,7 +765,7 @@ column from the offset when an `Error` is made (the text is at hand).
 
 ### CORE-007: `Box`, `SortedMap` and `SortedSet` cannot be fields of a `#[reflect]` type; `Set`, `Deque` and `Heap` serialize as their private fields or not at all
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: missing capability
 - Feature: `core::reflect` (and every serializer built on it)
@@ -867,7 +867,7 @@ then, stop marking `Deque`/`Heap`/`Set` in a way that exposes their fields.
 
 ### CORE-008: JSON writes an `f32` with the digits of the `f64` it widens to
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: docs mismatch
 - Feature: `core::json` writing
@@ -921,7 +921,7 @@ Format an `f32` field with the `f32` shortest form, as `core::ron` does.
 
 ### CORE-009: `#[default]` on a field whose type has no `Default` is only reported when a document omits the field
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: usability
 - Feature: `Iterator` adapters, `Range`, `FromIterator`, `Default`/`One`; `core::ron`
@@ -980,7 +980,7 @@ processed; consider implementing `Default` for tuples and arrays of `Default` ty
 
 ### CORE-010: The debug allocator misses a write after free unless 32 MiB are freed afterwards
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: Debug allocator API
@@ -1052,7 +1052,7 @@ When `main` returns (where the leak report runs) and at the end of each test, ve
 
 ### CORE-011: `DateTime::format` prints unsupported strftime codes literally
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: missing capability
 - Feature: `core::time` formatting and parsing
@@ -1106,7 +1106,7 @@ consider a `try_format` that returns an error for an unknown code.
 
 ### CORE-012: `Rng::range_f64` and `range_f32` do not validate their bounds and can return a value outside them
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: `core::rand` (`Rng`)
@@ -1158,7 +1158,7 @@ overflows.
 
 ### CORE-013: The MessagePack example in `reflection.md` states the wrong size
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The example, now in `data-formats.md`, states 10 bytes.
 - Severity: low
 - Kind: docs mismatch
 - Feature: Docs: `docs/language/reflection.md`
@@ -1203,7 +1203,7 @@ as it does in doc comments.
 
 ### CORE-014: `sum()` does not accept the items of `iter()`, and `flatten()` does not accept `Vec` items
 
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. `sum` and `product` accept references. `flatten()` over `Vec` items still fails, and the error gives no rewrite.
 - Severity: low
 - Kind: usability
 - Feature: `Iterator` adapters, `Range`, `FromIterator`, `Default`/`One`
@@ -1261,7 +1261,7 @@ arrays).
 
 ### CORE-015: `parse_float` accepts C-only notations and `parse_uint` rejects a leading `+` that `parse_int` accepts
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. The 60,039-line corpus is not in the repository and was not run.
 - Severity: low
 - Kind: usability
 - Feature: Float printing and `parse_float`; Integer parsing and methods
@@ -1313,7 +1313,7 @@ buffer for short inputs); accept `+` in `parse_uint_radix`.
 
 ### CORE-016: Small inconsistencies in number handling across modules (`math::min` and NaN, out-of-range floats in CSV and MessagePack)
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: usability
 - Feature: `core::math` (free functions); `core::msgpack`; `core::csv` reader
@@ -1365,7 +1365,7 @@ check between the serializers.
 
 ### CORE-017: Typed TOML errors have no line or column
 
-- Status: open
+- Status: fixed on 2026-12-23. The reproduction was run again and passes. A `Table` keeps no positions, so `toml::from_value` still reports none.
 - Severity: low
 - Kind: usability
 - Feature: `core::toml` typed reading/writing and attributes
@@ -1420,7 +1420,7 @@ it when mapping to a type fails.
 
 ### CORE-018: `json::read_into` leaves the target half updated when the text is malformed
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. `ron::read_into` and `toml::read_into` were run too.
 - Severity: low
 - Kind: usability
 - Feature: `core::json` reading
@@ -1472,7 +1472,7 @@ apply.
 
 ### CORE-019: `Duration` saturates at about 584 years and `Date::from_days` prints nonsense years for large inputs
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: usability
 - Feature: `core::time` formatting and parsing
@@ -1525,7 +1525,7 @@ offsets to 23:59.
 **Related**: CORE-011
 
 ### CORE-101: `http::Server` stops answering while idle connections occupy its threads, and a slow request is never cut off
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `connections_that_send_nothing_take_no_thread`, `a_request_that_takes_too_long_to_arrive_is_closed` and `a_server_has_room_for_so_many_connections` pass.
 - Severity: high
 - Kind: bug
 - Feature: `http::Server`, `serve_connection`
@@ -1612,7 +1612,7 @@ Do not hold a worker for an idle connection: wait for the next request of kept c
 **Related**: CORE-111
 
 ### CORE-102: HTTP header values with line breaks are written as they are: response splitting in the server, header injection in the client
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `a_response_whose_headers_would_split_it_is_not_sent` and `a_request_whose_headers_would_split_it_is_not_sent` pass.
 - Severity: high
 - Kind: bug
 - Feature: `http::Server`, `http::Client` (`Headers`, `Response::header`, `Request::header`)
@@ -1721,7 +1721,7 @@ Validate where headers are written (`write_to`, used by `write_response` at `cor
 **Related**: none
 
 ### CORE-103: `fs::copy` of a file onto itself, or onto its hard link, empties the file and reports success
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: high
 - Kind: bug
 - Feature: `fs::copy`
@@ -1790,7 +1790,7 @@ After opening the source, `stat` the destination path if it exists and compare d
 **Related**: none
 
 ### CORE-104: `fs::write_atomic` replaces the target's permissions with 0600 and turns a symlink into a regular file
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: bug
 - Feature: `fs::write_atomic`
@@ -1862,7 +1862,7 @@ Before the rename: if the target exists, `fchmod` the temporary file to the targ
 **Related**: none
 
 ### CORE-105: A panic (or `process::exit`) while `RawMode` is alive leaves the user's terminal in raw mode
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `a_program_that_ends_in_raw_mode_puts_the_terminal_back` passes.
 - Severity: medium
 - Kind: bug
 - Feature: `term::RawMode`
@@ -1974,7 +1974,7 @@ Keep the saved settings of the active `RawMode` in a static (fd plus the termios
 **Related**: none
 
 ### CORE-106: `cli`: a command with a required positional can never reach its subcommands (the documentation's builder example)
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `a_subcommand_stands_in_for_required_positionals` and `a_derived_subcommand_beside_positionals` pass.
 - Severity: medium
 - Kind: bug
 - Feature: `cli` derive and builder
@@ -2062,7 +2062,7 @@ Decide the grammar and make the three places agree: skip the parent's required-p
 **Related**: none
 
 ### CORE-107: Threads that print while standard output is blocked spin at full CPU
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: performance
 - Feature: stdout buffering (`print`, `println`, `io::stdout`)
@@ -2131,7 +2131,7 @@ Use a real mutex for the buffer (a `pthread_mutex_t`/SRW lock in static storage;
 **Related**: CORE-108
 
 ### CORE-108: `print`/`println` drop write errors: a program whose output cannot be written exits 0
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: usability
 - Feature: stdout buffering (`print`, `println`, `io::stdout`)
@@ -2189,7 +2189,7 @@ Remember the first write error in the buffer's state; at exit, if one was record
 **Related**: CORE-107
 
 ### CORE-109: `io::Error` prints `failed (error N)` for every system code without an `ErrorKind`
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: usability
 - Feature: `io::Error` / `ErrorKind`
@@ -2270,7 +2270,7 @@ For `Other`, append `strerror_r(code)` (`FormatMessageW` on Windows) instead of 
 **Related**: none
 
 ### CORE-110: `Duration::from_secs`, `from_millis`, `from_micros` and `times` wrap around silently
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Test `durations_and_instants` covers it.
 - Severity: low
 - Kind: bug
 - Feature: `time::Duration`
@@ -2327,7 +2327,7 @@ Use `saturating_mul` in the four functions; say in the type's docs that the rang
 **Related**: none
 
 ### CORE-111: `http::Server` and `ws::WebSocket` lack what a long-lived service needs: streaming responses, shutdown, upgrade, and sending while receiving
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. `stop()` ends `serve`. A `Server` still cannot stream a response or upgrade to a WebSocket, and a `WebSocket` cannot send while it receives.
 - Severity: medium
 - Kind: missing capability
 - Feature: `http::Server`, `serve_connection`; `http::ws`
@@ -2378,7 +2378,7 @@ In order of value: (1) a writer half for `WebSocket` (`try_clone` on the underly
 **Related**: CORE-101
 
 ### CORE-112: `http::Client`: the redirect error names the wrong number, and there is no overall time limit
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. The redirect count and the `ftp:` error are fixed. There is still no time limit for a whole request.
 - Severity: low
 - Kind: docs mismatch
 - Feature: `http::Client`
@@ -2435,7 +2435,7 @@ Report `self.max_redirects` in the error. Add `Client::deadline(Duration)` (chec
 **Related**: CORE-102
 
 ### CORE-113: A request with a malformed chunk size is dropped without a 400
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `bad_requests_are_answered` passes.
 - Severity: low
 - Kind: bug
 - Feature: `http` parser / `serve_connection`
@@ -2484,7 +2484,7 @@ Have `read_body` turn an `io::Error` of kind `InvalidData` from the body reader 
 **Related**: none
 
 ### CORE-114: `core/term`, `core/signal` and `core/app` have no tests of their own
-- Status: open
+- Status: fixed on 2026-12-23. `core/term`, `core/signal` and `core/app` have tests of their own, and `decode_key` has a case for every `Key` variant. Tests of signals that end a program, and of `resource_dir` in each layout, are in the engine and command line tests. The command line test was run on macOS only, and the others on macOS and Linux. None was run on Windows.
 - Severity: low
 - Kind: test gap
 - Feature: `term`, `signal`, `app`

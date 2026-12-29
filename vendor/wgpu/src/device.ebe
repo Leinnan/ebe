@@ -1,24 +1,29 @@
 use core::{alloc, keep_reachable, replace};
+use core::sync::{Atomic, Mutex};
 use wgpu::sys;
 
 /// How many errors a device keeps for [Device::take_errors]. More are printed and counted.
 const KEPT: usize = 64;
 
 /// Where a device's callbacks store the messages they receive. It is never freed: an encoder or a
-/// queue can outlive every [Device] and still report through it.
+/// queue can outlive every [Device] and still report through it. The library calls back on the
+/// thread that made the mistake, so several threads can write here at once.
 struct Sink {
+    heard: Mutex<Heard>,
+    count: Atomic<u64>,
+    quiet: Atomic<bool>,
+}
+
+struct Heard {
     errors: Vec<Error>,
-    count: u64,
-    quiet: bool,
-    lost: bool,
-    lost_message: String,
+    lost: Option<String>,
 }
 
 impl Sink {
     fn new() -> *Sink {
         unchecked {
             let sink = alloc::<Sink>(1);
-            sink.write(Sink { errors: Vec::new(), count: 0, quiet: false, lost: false, lost_message: String::new() });
+            sink.write(Sink { heard: Mutex::new(Heard { errors: Vec::new(), lost: None }), count: Atomic::new(0), quiet: Atomic::new(false) });
             // only the C library's callbacks refer to it
             keep_reachable(sink as *u8);
             sink
@@ -30,12 +35,13 @@ fn on_uncaptured(_device: **sys::WGPUDeviceImpl, kind: i32, message: sys::WGPUSt
     let error = Error::of_type(kind, text(message));
     unchecked {
         let sink = sink as *Sink;
-        (*sink).count += 1;
-        if !(*sink).quiet {
+        let _ = (*sink).count.fetch_add(1);
+        if !(*sink).quiet.load() {
             eprintln("wgpu: {}", error.message());
         }
-        if (*sink).errors.len() < KEPT {
-            (*sink).errors.push(error);
+        let mut heard = (*sink).heard.lock();
+        if heard.errors.len() < KEPT {
+            heard.errors.push(error);
         }
     }
 }
@@ -46,11 +52,11 @@ fn on_lost(_device: **sys::WGPUDeviceImpl, reason: i32, message: sys::WGPUString
     }
     unchecked {
         let sink = sink as *Sink;
-        (*sink).lost = true;
-        (*sink).lost_message = text(message);
-        if !(*sink).quiet {
-            eprintln("wgpu: the device is lost: {}", (*sink).lost_message);
+        let why = text(message);
+        if !(*sink).quiet.load() {
+            eprintln("wgpu: the device is lost: {}", why);
         }
+        (*sink).heard.lock().lost = Some(why);
     }
 }
 
@@ -97,6 +103,13 @@ pub struct Device {
     raw: *sys::WGPUDeviceImpl,
     sink: *Sink,
 }
+
+// The handles of this package may be used from any thread: the C library counts their
+// references atomically and locks what it changes. In a browser there is one thread; threads
+// there would each need their own handles, since these are JavaScript objects.
+unchecked impl Send for Device {}
+
+unchecked impl Sync for Device {}
 
 impl Drop for Device {
     fn drop(&mut self) {
@@ -189,6 +202,15 @@ impl Device {
         }
     }
 
+    /// Waits until the device has run the submission with this number, which
+    /// [Queue::last_submission] gave, and all those before it. Not in a browser.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn wait_for(&self, submission: u64) {
+        unchecked {
+            sys::wgpuDevicePoll(self.raw, flag(true), &submission as *u64);
+        }
+    }
+
     /// Lets the device finish what it can and call back for it: a mapped buffer becomes
     /// ready here. With `wait` it first waits for all that was submitted. True when nothing
     /// submitted is left. In a browser the work goes on by itself: this lets the page's
@@ -269,32 +291,26 @@ impl Device {
     /// The errors no scope held back, oldest first, and forgets them. The device keeps the
     /// first 64 between two calls.
     pub fn take_errors(&self) -> Vec<Error> {
-        unchecked { replace(&mut (*self.sink).errors, Vec::new()) }
+        unchecked { replace(&mut (*self.sink).heard.lock().errors, Vec::new()) }
     }
 
     /// How many errors no scope held back since the device was made.
     pub fn error_count(&self) -> u64 {
-        unchecked { (*self.sink).count }
+        unchecked { (*self.sink).count.load() }
     }
 
     /// Whether the device prints each error no scope held back on the standard error as it
     /// comes. It does at first.
     pub fn set_errors_printed(&self, printed: bool) {
         unchecked {
-            (*self.sink).quiet = !printed;
+            (*self.sink).quiet.store(!printed);
         }
     }
 
     /// Why the device is gone, `None` while it works. A lost device makes nothing more: a
     /// program makes a new one of a new adapter.
     pub fn lost(&self) -> Option<String> {
-        unchecked {
-            if (*self.sink).lost {
-                Some((*self.sink).lost_message.clone())
-            } else {
-                None
-            }
-        }
+        unchecked { (*self.sink).heard.lock().lost.clone() }
     }
 
     /// Frees what the device holds now, and makes every later call with it or with what it
@@ -325,6 +341,10 @@ impl Device {
 pub struct Queue {
     raw: *sys::WGPUQueueImpl,
 }
+
+unchecked impl Send for Queue {}
+
+unchecked impl Sync for Queue {}
 
 impl Drop for Queue {
     fn drop(&mut self) {
@@ -360,6 +380,14 @@ impl Queue {
         unchecked {
             sys::wgpuQueueSubmit(self.raw, raws.len(), raws.as_ptr());
         }
+    }
+
+    /// Returns the number of the submission made last, for [Device::wait_for]. It submits no
+    /// commands, though the data written since then goes to the device with it. Not in a
+    /// browser.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn last_submission(&self) -> u64 {
+        unchecked { sys::wgpuQueueSubmitForIndex(self.raw, 0, null::<*sys::WGPUCommandBufferImpl>()) }
     }
 
     /// Copies bytes into a buffer made with `BUFFER_USAGE_COPY_DST`, before the commands

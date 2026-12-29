@@ -49,6 +49,8 @@ pub enum Env {
     Msvc,
     /// The iOS simulator of a Mac, not a phone.
     Simulator,
+    /// A browser build with threads, on shared memory.
+    Threads,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,16 +70,23 @@ static CURRENT: OnceLock<Target> = OnceLock::new();
 
 impl Target {
     /// WebAssembly in a browser (or node), through Emscripten.
-    pub const WASM32_EMSCRIPTEN: Target = Target { arch: Arch::Wasm32, os: Os::Emscripten, env: Env::None };
+    pub const WASM32_EMSCRIPTEN: Target =
+        Target { arch: Arch::Wasm32, os: Os::Emscripten, env: Env::None };
+    /// [`Target::WASM32_EMSCRIPTEN`] with threads: the program's memory is shared between
+    /// web workers. A project asks for it with `threads = true` in `[native.emscripten]`.
+    pub const WASM32_EMSCRIPTEN_THREADS: Target =
+        Target { arch: Arch::Wasm32, os: Os::Emscripten, env: Env::Threads };
     /// An iPhone or iPad.
     pub const IOS: Target = Target { arch: Arch::Aarch64, os: Os::Ios, env: Env::None };
     /// The iOS simulator of a Mac with Apple's processor.
-    pub const IOS_SIMULATOR: Target = Target { arch: Arch::Aarch64, os: Os::Ios, env: Env::Simulator };
+    pub const IOS_SIMULATOR: Target =
+        Target { arch: Arch::Aarch64, os: Os::Ios, env: Env::Simulator };
     /// A 64-bit ARM phone or tablet with Android.
     pub const ANDROID: Target = Target { arch: Arch::Aarch64, os: Os::Android, env: Env::None };
 
     /// The targets `--target` takes besides the host, under their first names.
-    pub const OTHERS: [Target; 4] = [Target::WASM32_EMSCRIPTEN, Target::IOS, Target::IOS_SIMULATOR, Target::ANDROID];
+    pub const OTHERS: [Target; 4] =
+        [Target::WASM32_EMSCRIPTEN, Target::IOS, Target::IOS_SIMULATOR, Target::ANDROID];
 
     /// The machine the compiler runs on. A compiler built for a machine not listed here
     /// would take itself for Linux on x86-64; none is built for one.
@@ -97,7 +106,20 @@ impl Target {
     /// The name `--target` takes and build directories carry: `host` for the machine the
     /// compiler runs on, the [triple](Target::triple) for another.
     pub fn name(self) -> &'static str {
-        if self.is_host() { "host" } else { self.triple() }
+        if self.is_host() {
+            "host"
+        } else if self == Target::WASM32_EMSCRIPTEN_THREADS {
+            // a name apart, so that its build directory and caches are too
+            "wasm32-emscripten-threads"
+        } else {
+            self.triple()
+        }
+    }
+
+    /// Whether programs for the target can start threads: every system can, and the browser
+    /// only in a build with shared memory.
+    pub fn has_threads(self) -> bool {
+        !self.is_wasm() || self.env == Env::Threads
     }
 
     /// The target written out, as `aarch64-apple-ios-sim`.
@@ -132,6 +154,7 @@ impl Target {
         match name {
             "host" => Some(host),
             "wasm32-unknown-emscripten" | "wasm" | "web" => Some(Target::WASM32_EMSCRIPTEN),
+            "wasm32-emscripten-threads" => Some(Target::WASM32_EMSCRIPTEN_THREADS),
             "ios" | "iphone" => Some(Target::IOS),
             "ios-sim" | "ios-simulator" => Some(Target::IOS_SIMULATOR),
             "android" => Some(Target::ANDROID),
@@ -280,6 +303,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_browser_build_with_threads_has_a_name_of_its_own() {
+        let threads = Target::WASM32_EMSCRIPTEN_THREADS;
+        assert_eq!(Target::parse(threads.name()), Some(threads));
+        assert_ne!(threads.name(), Target::WASM32_EMSCRIPTEN.name());
+        assert_eq!(threads.triple(), Target::WASM32_EMSCRIPTEN.triple());
+        assert!(threads.has_threads() && !Target::WASM32_EMSCRIPTEN.has_threads());
+        assert!(Target::host().has_threads());
+    }
+
+    #[test]
     fn names_are_read_back() {
         assert_eq!(Target::parse("host"), Some(Target::host()));
         assert_eq!(Target::parse(Target::host().triple()), Some(Target::host()));
@@ -303,7 +336,8 @@ mod tests {
 
     #[test]
     fn what_cfg_sees() {
-        let seen = |t: Target| (t.cfg_os(), t.cfg_family(), t.cfg_arch(), t.is_apple(), t.is_linux_like());
+        let seen =
+            |t: Target| (t.cfg_os(), t.cfg_family(), t.cfg_arch(), t.is_apple(), t.is_linux_like());
         assert_eq!(seen(Target::WASM32_EMSCRIPTEN), ("linux", "unix", "wasm32", false, true));
         assert_eq!(seen(Target::IOS), ("ios", "unix", "aarch64", true, false));
         assert_eq!(seen(Target::IOS_SIMULATOR), ("ios", "unix", "aarch64", true, false));

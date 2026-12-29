@@ -5,6 +5,7 @@ use wgpu;
 use ebegine::kit::LoadTimer;
 
 /// The shape of a texture.
+#[reflect]
 #[copy]
 pub enum TextureKind {
     /// One 2D image.
@@ -226,6 +227,32 @@ fn level_size(size: u32, mip: u32) -> u32 {
 }
 
 impl Texture {
+    /// Returns the number of bytes of the texture's texels, over all mip levels and layers. The
+    /// driver can take more for alignment.
+    ///
+    /// ```ebe no_run
+    /// use ebegine::gpu::{Gpu, Format, TextureDesc};
+    ///
+    /// # let gpu = Gpu::headless()?;
+    /// let texture = gpu.texture(&TextureDesc::new(16, 16, Format::Rgba8));
+    /// assert_eq(texture.byte_size(), 16 * 16 * 4);
+    /// ```
+    pub fn byte_size(&self) -> usize {
+        let (block_width, block_height, block_bytes) = self.format.block();
+        let mut total = 0usize;
+        for mip in 0..self.mips {
+            let across = (level_size(self.width, mip) + block_width - 1) / block_width;
+            let down = (level_size(self.height, mip) + block_height - 1) / block_height;
+            // the depth of a 3D texture halves with each level, and the layers of an array do not
+            let slices = match self.kind {
+                TextureKind::D3 => self.depth(mip),
+                _ => self.layers,
+            };
+            total += across as usize * down as usize * slices as usize * block_bytes as usize;
+        }
+        total * self.samples as usize
+    }
+
     /// Returns the width of the full-size level in texels.
     pub fn width(&self) -> u32 {
         self.width

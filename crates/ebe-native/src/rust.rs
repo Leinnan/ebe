@@ -16,8 +16,8 @@
 //! twice; so the crates are built without it, whatever their profiles ask for.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use ebe_target::Target;
 
-use crate::{ARCHIVE_EXT, Cargo, Event, NativeEnv, NativeLib, Watcher, archive_stamp, file_name_safe, shell_words, stamp};
+use crate::{
+    ARCHIVE_EXT, Cargo, Event, NativeEnv, NativeLib, Watcher, archive_stamp, file_name_safe,
+    shell_words, stamp,
+};
 
 /// What the Rust archive of a family was built from, and what it needs at link time.
 #[derive(Clone, Serialize, Deserialize)]
@@ -53,15 +56,20 @@ fn read_rust_inputs(path: &Path) -> Option<std::sync::Arc<RustInputs>> {
     {
         return Some(inputs.clone());
     }
-    let inputs = std::sync::Arc::new(postcard::from_bytes::<RustInputs>(&std::fs::read(path).ok()?).ok()?);
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), (stamp, inputs.clone()));
+    let inputs =
+        std::sync::Arc::new(postcard::from_bytes::<RustInputs>(&std::fs::read(path).ok()?).ok()?);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (stamp, inputs.clone()));
     Some(inputs)
 }
 
 fn write_rust_inputs(rust_dir: &Path, inputs: &RustInputs) -> Result<(), String> {
     let bytes = postcard::to_stdvec(inputs).map_err(|e| e.to_string())?;
     let pending = rust_dir.join(format!("inputs.{}", std::process::id()));
-    std::fs::write(&pending, bytes).map_err(|e| format!("cannot write {}: {e}", pending.display()))?;
+    std::fs::write(&pending, bytes)
+        .map_err(|e| format!("cannot write {}: {e}", pending.display()))?;
     std::fs::rename(&pending, rust_dir.join("inputs")).map_err(|e| e.to_string())
 }
 
@@ -86,10 +94,16 @@ pub(crate) fn ensure(
 ) -> Result<(), String> {
     let manifest = dir.join(&cargo.manifest);
     if !manifest.is_file() {
-        return Err(format!("the Cargo manifest `{}` of package `{package}` does not exist", cargo.manifest));
+        return Err(format!(
+            "the Cargo manifest `{}` of package `{package}` does not exist",
+            cargo.manifest
+        ));
     }
     if cargo.lib.is_empty() || !cargo.lib.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(format!("`{}` in `[native.cargo]` of package `{package}` is not a Rust library name", cargo.lib));
+        return Err(format!(
+            "`{}` in `[native.cargo]` of package `{package}` is not a Rust library name",
+            cargo.lib
+        ));
     }
     let crate_dir = manifest.parent().unwrap_or(dir).to_path_buf();
     if !crate_dir.join("Cargo.lock").is_file() {
@@ -98,9 +112,19 @@ pub(crate) fn ensure(
             cargo.manifest
         ));
     }
-    let hint = cargo.hint.clone().unwrap_or_else(|| "install Rust from https://rustup.rs".to_string());
+    // Rust's standard library for the browser is built without shared memory
+    if env.target.is_wasm() && env.target.has_threads() {
+        return Err(format!(
+            "package `{package}` builds a Rust library, which a browser build with threads cannot link: \
+             remove `threads = true` from `[native.emscripten]`"
+        ));
+    }
+    let hint =
+        cargo.hint.clone().unwrap_or_else(|| "install Rust from https://rustup.rs".to_string());
     let Some(triple) = rust_triple(env.target) else {
-        return Err(format!("package `{package}` builds a Rust library, which is not supported on this system"));
+        return Err(format!(
+            "package `{package}` builds a Rust library, which is not supported on this system"
+        ));
     };
     let Some((program, from_home)) = find_cargo() else {
         return Err(format!(
@@ -118,7 +142,12 @@ pub(crate) fn ensure(
     for feature in &cargo.features {
         fp.str(feature);
     }
-    for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "MACOSX_DEPLOYMENT_TARGET", "CARGO_PROFILE_RELEASE_DEBUG"] {
+    for var in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "CARGO_PROFILE_RELEASE_DEBUG",
+    ] {
         fp.str(var);
         if let Some(value) = std::env::var_os(var) {
             fp.bytes(value.as_encoded_bytes());
@@ -153,13 +182,20 @@ pub(crate) fn ensure(
 
     let rust_dir = family.join("rust");
     let metadata = rust_dir.join("inputs");
-    let archive_of = |key: &Hash| rust_dir.join(format!("lib{}-rust-{}.{ARCHIVE_EXT}", file_name_safe(package), &ebe_cache::hex(key)[..16]));
+    let archive_of = |key: &Hash| {
+        rust_dir.join(format!(
+            "lib{}-rust-{}.{ARCHIVE_EXT}",
+            file_name_safe(package),
+            &ebe_cache::hex(key)[..16]
+        ))
+    };
     if let Some(previous) = read_rust_inputs(&metadata)
         && archive_stamp(&archive_of(&previous.key)) == Some(previous.archive)
     {
         // the same bytes in files written again (the compiler installed again with its
         // vendor packages): the archive is kept, and cargo is not even asked
-        let same = previous.fingerprint == fingerprint || crate::content_fingerprint(&config, &files) == previous.content;
+        let same = previous.fingerprint == fingerprint
+            || crate::content_fingerprint(&config, &files) == previous.content;
         if same {
             if previous.fingerprint != fingerprint {
                 write_rust_inputs(&rust_dir, &RustInputs { fingerprint, ..(*previous).clone() })?;
@@ -197,7 +233,11 @@ pub(crate) fn ensure(
             flags: entry.flags.clone(),
         };
         write_rust_inputs(&rust_dir, &inputs)?;
-        add(lib, archive, LinkNeeds { libs: entry.libs, frameworks: entry.frameworks, flags: entry.flags });
+        add(
+            lib,
+            archive,
+            LinkNeeds { libs: entry.libs, frameworks: entry.frameworks, flags: entry.flags },
+        );
         lib.shared = true;
         return Ok(());
     }
@@ -221,14 +261,25 @@ pub(crate) fn ensure(
             .arg("rustc")
             .arg("--manifest-path")
             .arg(&manifest)
-            .args(["--lib", "--release", "--locked", "--crate-type", "staticlib", "--target", triple])
+            .args([
+                "--lib",
+                "--release",
+                "--locked",
+                "--crate-type",
+                "staticlib",
+                "--target",
+                triple,
+            ])
             .arg("--target-dir")
             .arg(&target_dir);
         if !cargo.features.is_empty() {
             command.arg("--features").arg(cargo.features.join(","));
         }
         command.args(["--", "--print", "native-static-libs"]);
-        command.env("CARGO_TERM_COLOR", "never").env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET");
+        command
+            .env("CARGO_TERM_COLOR", "never")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET");
         // see the top of this file: two archives made with link-time optimization cannot be
         // linked into one program
         command.env("CARGO_PROFILE_RELEASE_LTO", "false");
@@ -257,7 +308,10 @@ pub(crate) fn ensure(
         // What cargo says is read as it says it: a first build of a crate with many
         // dependencies takes minutes, and each line is the news there is of it.
         let failed = |e: std::io::Error| {
-            format!("package `{package}` builds a Rust library, but `{}` could not be run: {e}; {hint}", program.display())
+            format!(
+                "package `{package}` builds a Rust library, but `{}` could not be run: {e}; {hint}",
+                program.display()
+            )
         };
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let started = Instant::now();
@@ -281,11 +335,17 @@ pub(crate) fn ensure(
         if !status.success() {
             let lines: Vec<&str> = stderr.lines().collect();
             let tail = lines[lines.len().saturating_sub(40)..].join("\n");
-            return Err(format!("building the Rust library of package `{package}` with cargo failed:\n{tail}\n{hint}"));
+            return Err(format!(
+                "building the Rust library of package `{package}` with cargo failed:\n{tail}\n{hint}"
+            ));
         }
         Ok(stderr)
     };
-    let reported = |stderr: &str| stderr.lines().find_map(|line| line.split_once("native-static-libs:").map(|(_, libs)| libs.trim().to_string()));
+    let reported = |stderr: &str| {
+        stderr.lines().find_map(|line| {
+            line.split_once("native-static-libs:").map(|(_, libs)| libs.trim().to_string())
+        })
+    };
     // `rustc` reports the libraries when it makes the archive, and cargo says nothing of a
     // crate it finds up to date; so what it reported is kept next to the archive, for the
     // archive it was reported for. (Another project may have built it in a shared target
@@ -319,7 +379,9 @@ pub(crate) fn ensure(
         let text = format!("{stamp}\n{libs}");
         if std::fs::read_to_string(&report).ok().as_deref() != Some(text.as_str()) {
             let partial = report.with_extension(format!("ebe-libs.{}", std::process::id()));
-            if std::fs::write(&partial, &text).is_ok() && std::fs::rename(&partial, &report).is_err() {
+            if std::fs::write(&partial, &text).is_ok()
+                && std::fs::rename(&partial, &report).is_err()
+            {
                 let _ = std::fs::remove_file(&partial);
             }
         }
@@ -328,7 +390,8 @@ pub(crate) fn ensure(
     if !built.is_file() {
         return Err(format!("cargo did not make {} for package `{package}`", built.display()));
     }
-    std::fs::create_dir_all(&rust_dir).map_err(|e| format!("cannot create {}: {e}", rust_dir.display()))?;
+    std::fs::create_dir_all(&rust_dir)
+        .map_err(|e| format!("cannot create {}: {e}", rust_dir.display()))?;
     let partial = rust_dir.join(format!("partial.{ARCHIVE_EXT}"));
     std::fs::copy(&built, &partial).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     std::fs::rename(&partial, &archive).map_err(|e| e.to_string())?;
@@ -336,12 +399,17 @@ pub(crate) fn ensure(
     if let (Some(store), Some(key)) = (store, shared_key.as_ref())
         && store.store_file(crate::shared::CARGO, key, ARCHIVE_EXT, &archive).is_ok()
     {
-        let entry = crate::shared::CargoEntry { libs: needs.libs.clone(), frameworks: needs.frameworks.clone(), flags: needs.flags.clone() };
+        let entry = crate::shared::CargoEntry {
+            libs: needs.libs.clone(),
+            frameworks: needs.frameworks.clone(),
+            flags: needs.flags.clone(),
+        };
         if let Ok(bytes) = postcard::to_stdvec(&entry) {
             let _ = store.put_now(crate::shared::CARGO, key, &bytes);
         }
     }
-    let archive_stamp = archive_stamp(&archive).ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
+    let archive_stamp = archive_stamp(&archive)
+        .ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
     let inputs = RustInputs {
         fingerprint,
         content: crate::content_fingerprint(&config, &files),
@@ -394,9 +462,17 @@ fn built_stamp(path: &Path) -> Option<String> {
 /// Whether cargo sets `name` for the crates and build scripts it runs (`CARGO_PKG_NAME`,
 /// `OUT_DIR`, ...), rather than reading it as configuration.
 fn is_crate_variable(name: &str) -> bool {
-    const PREFIXES: [&str; 5] = ["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_CFG_", "CARGO_BIN_EXE_", "DEP_"];
-    const NAMES: [&str; 7] =
-        ["CARGO_CRATE_NAME", "CARGO_BIN_NAME", "CARGO_PRIMARY_PACKAGE", "CARGO_TARGET_TMPDIR", "CARGO_RUSTC_CURRENT_DIR", "OUT_DIR", "CARGO_MAKEFLAGS"];
+    const PREFIXES: [&str; 5] =
+        ["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_CFG_", "CARGO_BIN_EXE_", "DEP_"];
+    const NAMES: [&str; 7] = [
+        "CARGO_CRATE_NAME",
+        "CARGO_BIN_NAME",
+        "CARGO_PRIMARY_PACKAGE",
+        "CARGO_TARGET_TMPDIR",
+        "CARGO_RUSTC_CURRENT_DIR",
+        "OUT_DIR",
+        "CARGO_MAKEFLAGS",
+    ];
     PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name)
 }
 
@@ -440,16 +516,27 @@ fn kit_variables(env: &NativeEnv, triple: &str) -> Vec<(String, std::ffi::OsStri
             variables.push((format!("AR_{name}"), ar.into()));
         }
         // the NDK has a driver of each target and API level by name: `aarch64-linux-android28-clang`
-        let driver = env.cc_target_args.iter().find_map(|arg| arg.strip_prefix("--target=")).map(|target| {
-            cc.with_file_name(format!("{target}-clang{}", if cfg!(windows) { ".cmd" } else { "" }))
-        });
+        let driver =
+            env.cc_target_args.iter().find_map(|arg| arg.strip_prefix("--target=")).map(|target| {
+                cc.with_file_name(format!(
+                    "{target}-clang{}",
+                    if cfg!(windows) { ".cmd" } else { "" }
+                ))
+            });
         if let Some(driver) = driver.filter(|driver| driver.is_file()) {
-            variables.push((format!("CARGO_TARGET_{}_LINKER", name.to_ascii_uppercase()), driver.into()));
+            variables.push((
+                format!("CARGO_TARGET_{}_LINKER", name.to_ascii_uppercase()),
+                driver.into(),
+            ));
         }
         if let Some(sysroot) = &env.sysroot {
             // bindgen splits the value as a shell does
             let sysroot = sysroot.to_string_lossy().replace('\\', "/");
-            let arg = if sysroot.contains(' ') { format!("\"--sysroot={sysroot}\"") } else { format!("--sysroot={sysroot}") };
+            let arg = if sysroot.contains(' ') {
+                format!("\"--sysroot={sysroot}\"")
+            } else {
+                format!("--sysroot={sysroot}")
+            };
             variables.push((format!("BINDGEN_EXTRA_CLANG_ARGS_{name}"), arg.into()));
         }
     }
@@ -459,10 +546,12 @@ fn kit_variables(env: &NativeEnv, triple: &str) -> Vec<(String, std::ffi::OsStri
 /// `rustc` of the toolchain `cargo` belongs to: `$RUSTC`, or the one next to it, or the
 /// one on the `PATH`.
 fn rustc_of(cargo: &Path) -> PathBuf {
-    std::env::var_os("RUSTC").filter(|rustc| !rustc.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
-        let sibling = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-        if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
-    })
+    std::env::var_os("RUSTC").filter(|rustc| !rustc.is_empty()).map(PathBuf::from).unwrap_or_else(
+        || {
+            let sibling = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+            if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
+        },
+    )
 }
 
 /// Whether the toolchain that builds the crate in `crate_dir` has the standard library of
@@ -536,13 +625,15 @@ fn find_cargo() -> Option<(PathBuf, bool)> {
     } else {
         let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
         if let Some(path) = path_env
-            && let Some(found) = std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|file| file.is_file())
+            && let Some(found) =
+                std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|file| file.is_file())
         {
             Some((found, false))
         } else {
-            let home = std::env::var_os("CARGO_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo")));
+            let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .map(|h| PathBuf::from(h).join(".cargo"))
+            });
             home.map(|h| (h.join("bin").join(name), true)).filter(|(file, _)| file.is_file())
         }
     };
@@ -634,21 +725,39 @@ mod tests {
 
     #[test]
     fn link_needs_of_unix_and_windows_libraries() {
-        let mac = parse_link_needs(" -framework CoreFoundation -framework Security -liconv -lSystem -lc -lm -lc");
+        let mac = parse_link_needs(
+            " -framework CoreFoundation -framework Security -liconv -lSystem -lc -lm -lc",
+        );
         assert_eq!(mac.frameworks, ["CoreFoundation", "Security"]);
         assert_eq!(mac.libs, ["iconv", "System", "c", "m"]);
         assert!(mac.flags.is_empty());
-        let windows = parse_link_needs(" kernel32.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:msvcrt");
+        let windows = parse_link_needs(
+            " kernel32.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:msvcrt",
+        );
         assert_eq!(windows.libs, ["kernel32", "advapi32", "ntdll", "userenv", "ws2_32", "dbghelp"]);
         assert!(windows.flags.is_empty());
     }
 
     #[test]
     fn what_cargo_tells_a_crate_is_not_passed_on() {
-        for name in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "OUT_DIR", "CARGO_CFG_TARGET_OS", "CARGO_CRATE_NAME"] {
+        for name in [
+            "CARGO_PKG_NAME",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "OUT_DIR",
+            "CARGO_CFG_TARGET_OS",
+            "CARGO_CRATE_NAME",
+        ] {
             assert!(is_crate_variable(name), "{name}");
         }
-        for name in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_PROFILE_RELEASE_LTO", "CARGO_NET_OFFLINE", "PATH", "RUSTFLAGS"] {
+        for name in [
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_PROFILE_RELEASE_LTO",
+            "CARGO_NET_OFFLINE",
+            "PATH",
+            "RUSTFLAGS",
+        ] {
             assert!(!is_crate_variable(name), "{name}");
         }
     }
@@ -671,13 +780,20 @@ mod tests {
 
         let android = kit_variables(&env_of(Target::ANDROID), "aarch64-linux-android");
         let value = |name: &str| {
-            android.iter().find(|(n, _)| n == name).map(|(_, v)| v.to_string_lossy().into_owned()).unwrap_or_default()
+            android
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+                .unwrap_or_default()
         };
         assert_eq!(value("CC_aarch64_linux_android"), "/ndk/bin/clang");
         assert_eq!(value("CFLAGS_aarch64_linux_android"), "--target=aarch64-linux-android28");
         assert_eq!(value("AR_aarch64_linux_android"), "/ndk/bin/llvm-ar");
         // a path with a space is one word to bindgen
-        assert_eq!(value("BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android"), "\"--sysroot=/ndk/sys root\"");
+        assert_eq!(
+            value("BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android"),
+            "\"--sysroot=/ndk/sys root\""
+        );
         // the driver and the C++ compiler are named when the kit has them, and this one is not there
         assert_eq!(value("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"), "");
         assert_eq!(value("CXX_aarch64_linux_android"), "");
@@ -685,7 +801,10 @@ mod tests {
         let mut ios = env_of(Target::IOS_SIMULATOR);
         ios.minimum = "16.0".to_string();
         let ios = kit_variables(&ios, "aarch64-apple-ios-sim");
-        assert_eq!(ios, vec![("IPHONEOS_DEPLOYMENT_TARGET".to_string(), std::ffi::OsString::from("16.0"))]);
+        assert_eq!(
+            ios,
+            vec![("IPHONEOS_DEPLOYMENT_TARGET".to_string(), std::ffi::OsString::from("16.0"))]
+        );
     }
 
     #[test]
@@ -704,7 +823,10 @@ mod tests {
              [desktop.cargo]\nmanifest = \"b/Cargo.toml\"\nlib = \"b\"\nfeatures = [\"x\"]\n",
         )
         .unwrap();
-        assert_eq!(native.for_target(ebe_target::Target::WASM32_EMSCRIPTEN).cargo.unwrap().lib, "a");
+        assert_eq!(
+            native.for_target(ebe_target::Target::WASM32_EMSCRIPTEN).cargo.unwrap().lib,
+            "a"
+        );
         let desktop = native.for_target(ebe_target::Target::host()).cargo.unwrap();
         assert_eq!((desktop.lib.as_str(), desktop.features), ("b", vec!["x".to_string()]));
     }

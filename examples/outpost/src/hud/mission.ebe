@@ -1,0 +1,84 @@
+//! What a mission asks, as a list at the top of the screen.
+
+use chrome::{Align, Chrome};
+use chrome::{AMBER, DIM, FOE, GOOD, TEXT};
+use core::math3d::Vec2;
+use game::{Goal, Sim};
+use gfx_core::Rect;
+
+// the terminals that are hacked and that there are, and whether the reactor waits
+fn tasks(sim: &Sim) -> (i32, i32, i32) {
+    let (mut hacked, mut terminals, mut reactors) = (0, 0, 0);
+    for objective in sim.objectives.iter() {
+        match objective.goal {
+            Goal::Hack => {
+                terminals += 1;
+                if objective.done {
+                    hacked += 1;
+                }
+            }
+            Goal::Defuse => reactors += 1,
+            Goal::Exit => {}
+        }
+    }
+    (hacked, terminals, reactors)
+}
+
+fn defused(sim: &Sim) -> bool {
+    sim.objectives.iter().all(|o| match o.goal {
+        Goal::Defuse => o.done,
+        Goal::Hack | Goal::Exit => true,
+    })
+}
+
+/// The next thing to do.
+pub fn objective_hint(sim: &Sim) -> String {
+    let (hacked, terminals, _) = tasks(sim);
+    if hacked < terminals {
+        String::from("Hack the terminals, then get out")
+    } else if !defused(sim) {
+        match sim.time_left() {
+            Some(left) => format("Defuse the reactor in {}", clock(left)),
+            None => String::from("Defuse the reactor"),
+        }
+    } else {
+        String::from("Reach the way out")
+    }
+}
+
+/// The list of what is to be done, with the time that is left of a timed mission.
+pub fn mission_card(chrome: &mut Chrome, sim: &Sim, screen: Rect) {
+    let (hacked, terminals, reactors) = tasks(sim);
+    let mut lines: Vec<(String, bool)> = Vec::new();
+    if terminals > 0 {
+        lines.push((format("Hack the terminals  {}/{}", hacked, terminals), hacked == terminals));
+    }
+    if reactors > 0 {
+        lines.push((String::from("Defuse the reactor"), defused(sim)));
+    }
+    if sim.objectives.iter().any(|o| o.goal.is_exit()) {
+        lines.push((String::from("Reach the way out"), false));
+    }
+    let middle = screen.x + screen.width * 0.5;
+    let timed = sim.time_left();
+    let header = if timed.is_some() { 48.0 } else { 30.0 };
+    let card = Rect::new(middle - 150.0, screen.y + 14.0, 300.0, header + lines.len() as f32 * 24.0 + 10.0);
+    chrome.panel(card, 12.0);
+    match timed {
+        Some(left) => {
+            let hurry = left < 30.0;
+            chrome.title(clock(left).as_str(), Vec2::new(middle, card.y + 8.0), 30.0, if hurry { FOE } else { TEXT }, Align::Center, 2.0);
+        }
+        None => chrome.title("Objectives", Vec2::new(middle, card.y + 9.0), 16.0, AMBER, Align::Center, 3.0),
+    }
+    let mut current = true;
+    for i in 0..lines.len() {
+        let done = lines[i].1;
+        let y = card.y + header + i as f32 * 24.0;
+        let color = if done { GOOD } else if current { TEXT } else { DIM };
+        let mark = Vec2::new(card.x + 26.0, y + 11.0);
+        chrome.diamond(mark, 6.0, if done { GOOD } else if current { AMBER } else { DIM });
+        chrome.label(lines[i].0.as_str(), Vec2::new(card.x + 44.0, y), 18.0, color, Align::Left);
+        current = current && done;
+    }
+}

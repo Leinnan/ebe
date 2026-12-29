@@ -61,26 +61,10 @@ impl PendingSpans {
         }
         match marker {
             Marker::Stream { .. } => {}
-            Marker::FrameBegin {
-                stream,
-                number,
-                tick,
-                region,
-            } => {
-                self.frames.insert(
-                    (stream, number),
-                    FrameStart {
-                        tick,
-                        region: nonzero(region),
-                    },
-                );
+            Marker::FrameBegin { stream, number, tick, region } => {
+                self.frames.insert((stream, number), FrameStart { tick, region: nonzero(region) });
             }
-            Marker::FrameEnd {
-                stream,
-                number,
-                tick,
-                status,
-            } => {
+            Marker::FrameEnd { stream, number, tick, status } => {
                 let start = self.frames.remove(&(stream, number))?;
                 let (complete, memory) = match status {
                     FrameEnd::Incomplete => (false, None),
@@ -97,12 +81,7 @@ impl PendingSpans {
                     memory,
                 });
             }
-            Marker::RegionBegin {
-                id,
-                parent,
-                tick,
-                name,
-            } => {
+            Marker::RegionBegin { id, parent, tick, name } => {
                 let depth = self.regions.get(&parent).map_or(0, |p| p.depth + 1);
                 self.regions.insert(
                     id,
@@ -217,41 +196,20 @@ impl Structure {
         };
         let ns = |tick| segment.header.ticks_to_ns(tick);
         match span {
-            Span::Frame {
-                stream,
-                number,
-                region,
-                start,
-                end,
-                complete,
-                memory,
-            } => {
+            Span::Frame { stream, number, region, start, end, complete, memory } => {
                 self.heap_missing |= complete && memory.is_none();
-                segment
-                    .streams
-                    .entry(stream)
-                    .or_default()
-                    .frames
-                    .push(TraceFrame {
-                        segment: segment.index,
-                        stream_id: stream,
-                        number,
-                        region_id: region,
-                        start_ns: ns(start),
-                        end_ns: ns(end).max(ns(start)),
-                        complete,
-                        memory,
-                    });
+                segment.streams.entry(stream).or_default().frames.push(TraceFrame {
+                    segment: segment.index,
+                    stream_id: stream,
+                    number,
+                    region_id: region,
+                    start_ns: ns(start),
+                    end_ns: ns(end).max(ns(start)),
+                    complete,
+                    memory,
+                });
             }
-            Span::Region {
-                id,
-                parent,
-                name,
-                depth,
-                start,
-                end,
-                complete,
-            } => {
+            Span::Region { id, parent, name, depth, start, end, complete } => {
                 segment.regions.push(TraceRegion {
                     segment: segment.index,
                     id,
@@ -322,9 +280,7 @@ impl Structure {
     }
 
     pub fn frames(&self) -> impl Iterator<Item = &TraceFrame> {
-        self.segments
-            .iter()
-            .flat_map(|s| s.streams.values().flat_map(|stream| &stream.frames))
+        self.segments.iter().flat_map(|s| s.streams.values().flat_map(|stream| &stream.frames))
     }
 
     pub fn regions(&self) -> impl Iterator<Item = &TraceRegion> {
@@ -345,22 +301,16 @@ impl Structure {
             .ok_or_else(|| format!("no frame stream {stream}"))?
             .frames;
         let page = if let Some(region) = region {
-            let hits = segment
-                .region_frames
-                .get(&(region, stream))
-                .map_or(&[][..], Vec::as_slice);
+            let hits = segment.region_frames.get(&(region, stream)).map_or(&[][..], Vec::as_slice);
             let first = hits.partition_point(|&i| frames[i].end_ns < query.from);
             let last = hits.partition_point(|&i| frames[i].start_ns <= query.to);
-            query.page(
-                hits[first..last.max(first)].iter().map(|&i| &frames[i]),
-                |f| f.end_ns - f.start_ns,
-            )
+            query.page(hits[first..last.max(first)].iter().map(|&i| &frames[i]), |f| {
+                f.end_ns - f.start_ns
+            })
         } else {
             let first = frames.partition_point(|f| f.end_ns < query.from);
             let last = frames.partition_point(|f| f.start_ns <= query.to);
-            query.page(frames[first..last.max(first)].iter(), |f| {
-                f.end_ns - f.start_ns
-            })
+            query.page(frames[first..last.max(first)].iter(), |f| f.end_ns - f.start_ns)
         };
         Ok(page)
     }
@@ -380,9 +330,7 @@ impl Structure {
     }
 
     fn get(&self, segment: u32) -> Result<&Segment, String> {
-        self.segments
-            .get(segment as usize)
-            .ok_or_else(|| format!("no trace segment {segment}"))
+        self.segments.get(segment as usize).ok_or_else(|| format!("no trace segment {segment}"))
     }
 }
 
@@ -396,9 +344,7 @@ impl Segment {
         // Every parent precedes its child. Resolve ancestry once for each sample so a
         // region filter can jump straight to its frames even in a long recording.
         for (&id, stream) in &mut self.streams {
-            stream
-                .frames
-                .sort_unstable_by_key(|f| (f.start_ns, f.number));
+            stream.frames.sort_unstable_by_key(|f| (f.start_ns, f.number));
             stream.stats = Some(stats(id, stream.frames.iter()));
             for (i, frame) in stream.frames.iter().enumerate() {
                 let mut region = frame.region_id;
@@ -450,11 +396,7 @@ fn median(values: impl Iterator<Item = u64>) -> Option<u64> {
     }
     let even = values.len() % 2 == 0;
     let (lower, hi, _) = values.select_nth_unstable(mid);
-    let lo = if even {
-        lower.iter().copied().max().unwrap_or(*hi)
-    } else {
-        *hi
-    };
+    let lo = if even { lower.iter().copied().max().unwrap_or(*hi) } else { *hi };
     Some(lo + (*hi - lo) / 2)
 }
 

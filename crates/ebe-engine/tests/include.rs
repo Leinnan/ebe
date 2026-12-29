@@ -52,7 +52,12 @@ fn same_size_edits_with_preserved_mtime_rebuild_warm_and_after_restart() {
     let time = std::fs::metadata(&path).unwrap().modified().unwrap();
     let edit = |text: &str| {
         ws.write("data/text.txt", text);
-        File::options().write(true).open(&path).unwrap().set_times(FileTimes::new().set_modified(time)).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(time))
+            .unwrap();
     };
     let engine = ws.engine();
     assert_eq!(output(&engine, &ws), "aaa\n");
@@ -63,6 +68,32 @@ fn same_size_edits_with_preserved_mtime_rebuild_warm_and_after_restart() {
     assert_eq!(output(&ws.engine(), &ws), "ccc\n");
 }
 
+/// A project directory copied with its `.ebe` cache reads its own files, not those of the
+/// directory it was copied from.
+#[test]
+fn a_copied_project_includes_its_own_file() {
+    let ws = Workspace::new(&[("src/main.ebe", MAIN), ("data/text.txt", "one\n")]);
+    assert_eq!(output(&ws.engine(), &ws), "one\n");
+
+    let copy = Workspace::single("");
+    copy_tree(&ws.root, &copy.root);
+    copy.write("data/text.txt", "two\n");
+    assert_eq!(output(&copy.engine(), &copy), "two\n");
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_missing_file_is_an_error_until_it_is_made() {
     let ws = Workspace::single(MAIN);
@@ -70,7 +101,11 @@ fn a_missing_file_is_an_error_until_it_is_made() {
     let result = engine.build();
     assert!(result.output.is_none());
     let text = render(&ws.root, &result);
-    assert!(text.contains("src/main.ebe:1: Error: cannot find `") && text.contains("text.txt` to include"), "{text}");
+    assert!(
+        text.contains("src/main.ebe:1: Error: cannot find `")
+            && text.contains("text.txt` to include"),
+        "{text}"
+    );
 
     ws.write("data/text.txt", "made\n");
     assert_eq!(output(&engine, &ws), "made\n");
@@ -85,7 +120,10 @@ fn include_str_needs_utf8() {
     let text = render(&ws.root, &engine.build());
     assert!(text.contains("is not UTF-8 text, which a `str` must be"), "{text}");
     // the same file can be included as bytes
-    ws.write("src/main.ebe", "fn main() { println(\"{:?}\", include_bytes(\"../data/text.txt\")); }\n");
+    ws.write(
+        "src/main.ebe",
+        "fn main() { println(\"{:?}\", include_bytes(\"../data/text.txt\")); }\n",
+    );
     assert_eq!(output(&engine, &ws), "[255, 254]\n");
 }
 
@@ -125,7 +163,11 @@ fn hover_and_definition_name_the_file() {
     let main = ws.path("src/main.ebe");
     let at = MAIN.find("../data").unwrap() as u32 + 2;
     let hover = engine.hover(&main, at).expect("hover on the path");
-    assert!(hover.contents.contains("text.txt") && hover.contents.contains("4 bytes"), "{}", hover.contents);
+    assert!(
+        hover.contents.contains("text.txt") && hover.contents.contains("4 bytes"),
+        "{}",
+        hover.contents
+    );
     let target = engine.definition(&main, at).expect("definition of the path");
     assert_eq!(target.path, ws.path("data/text.txt"));
 }

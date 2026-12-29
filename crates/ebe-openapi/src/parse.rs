@@ -84,11 +84,8 @@ impl<'a> Cx<'a> {
         let security_schemes = self.parse_security_schemes();
 
         // Parse declared component schemas first so `$ref` targets are resolved deterministically.
-        if let Some(comp_schemas) = self
-            .root
-            .get("components")
-            .and_then(|c| c.get("schemas"))
-            .and_then(Node::as_object)
+        if let Some(comp_schemas) =
+            self.root.get("components").and_then(|c| c.get("schemas")).and_then(Node::as_object)
         {
             for (raw_name, key_span, schema_node) in comp_schemas {
                 let name = to_pascal_ident(raw_name);
@@ -112,7 +109,11 @@ impl<'a> Cx<'a> {
 
     fn parse_info(&self) -> ApiInfoIr {
         let Some(info) = self.root.get("info") else {
-            return ApiInfoIr { title: "Api".to_string(), version: "0.1.0".to_string(), description: None };
+            return ApiInfoIr {
+                title: "Api".to_string(),
+                version: "0.1.0".to_string(),
+                description: None,
+            };
         };
         ApiInfoIr {
             title: info.get("title").and_then(Node::as_str).unwrap_or("Api").to_string(),
@@ -122,7 +123,9 @@ impl<'a> Cx<'a> {
     }
 
     fn parse_servers(&self) -> Vec<ServerIr> {
-        let Some(arr) = self.root.get("servers").and_then(Node::as_array) else { return Vec::new() };
+        let Some(arr) = self.root.get("servers").and_then(Node::as_array) else {
+            return Vec::new();
+        };
         arr.iter()
             .filter_map(|s| {
                 let url = s.get("url").and_then(Node::as_str)?.to_string();
@@ -147,12 +150,18 @@ impl<'a> Cx<'a> {
             let desc = node.get("description").and_then(Node::as_str).map(str::to_string);
             match kind {
                 "http" => {
-                    let scheme = node.get("scheme").and_then(Node::as_str).unwrap_or("bearer").to_string();
-                    let bearer_format = node.get("bearerFormat").and_then(Node::as_str).map(str::to_string);
-                    out.insert(name.clone(), SecuritySchemeIr::Http { scheme, bearer_format, description: desc });
+                    let scheme =
+                        node.get("scheme").and_then(Node::as_str).unwrap_or("bearer").to_string();
+                    let bearer_format =
+                        node.get("bearerFormat").and_then(Node::as_str).map(str::to_string);
+                    out.insert(
+                        name.clone(),
+                        SecuritySchemeIr::Http { scheme, bearer_format, description: desc },
+                    );
                 }
                 "apiKey" => {
-                    let header_name = node.get("name").and_then(Node::as_str).unwrap_or("X-API-Key").to_string();
+                    let header_name =
+                        node.get("name").and_then(Node::as_str).unwrap_or("X-API-Key").to_string();
                     let loc = match node.get("in").and_then(Node::as_str).unwrap_or("header") {
                         "query" => ApiKeyLocation::Query,
                         "cookie" => ApiKeyLocation::Cookie,
@@ -160,7 +169,11 @@ impl<'a> Cx<'a> {
                     };
                     out.insert(
                         name.clone(),
-                        SecuritySchemeIr::ApiKey { name: header_name, location: loc, description: desc },
+                        SecuritySchemeIr::ApiKey {
+                            name: header_name,
+                            location: loc,
+                            description: desc,
+                        },
                     );
                 }
                 _ => {}
@@ -169,13 +182,16 @@ impl<'a> Cx<'a> {
         out
     }
 
-    fn parse_component_schema(&mut self, name: &str, span: Span, node: &'a Node) -> Result<(), ParseError> {
+    fn parse_component_schema(
+        &mut self,
+        name: &str,
+        span: Span,
+        node: &'a Node,
+    ) -> Result<(), ParseError> {
         self.visiting.push(name.to_string());
         let doc = node.get("description").and_then(Node::as_str).map(str::to_string);
-        let deprecated = node
-            .get("deprecated")
-            .and_then(Node::as_bool)
-            .and_then(|d| d.then(String::new));
+        let deprecated =
+            node.get("deprecated").and_then(Node::as_bool).and_then(|d| d.then(String::new));
         let constraints = self.parse_constraints(node)?;
         let kind = self.parse_named_kind(name, node)?;
         self.visiting.pop();
@@ -216,12 +232,17 @@ impl<'a> Cx<'a> {
                     None => SchemaTypeIr::plain(SchemaKindIr::Scalar(ScalarKindIr::JsonValue)),
                 };
                 Ok(SchemaKindIr::Newtype {
-                    inner: Box::new(SchemaTypeIr::plain(SchemaKindIr::Array { items: Box::new(items), fixed_len: None })),
+                    inner: Box::new(SchemaTypeIr::plain(SchemaKindIr::Array {
+                        items: Box::new(items),
+                        fixed_len: None,
+                    })),
                 })
             }
             Some(prim) => {
                 let scalar = map_primitive_type(prim, node.get("format").and_then(Node::as_str));
-                Ok(SchemaKindIr::Newtype { inner: Box::new(SchemaTypeIr::plain(SchemaKindIr::Scalar(scalar))) })
+                Ok(SchemaKindIr::Newtype {
+                    inner: Box::new(SchemaTypeIr::plain(SchemaKindIr::Scalar(scalar))),
+                })
             }
             None => Ok(SchemaKindIr::Newtype {
                 inner: Box::new(SchemaTypeIr::plain(SchemaKindIr::Scalar(ScalarKindIr::JsonValue))),
@@ -229,7 +250,11 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn parse_inline_type(&mut self, hint: &str, node: &'a Node) -> Result<SchemaTypeIr, ParseError> {
+    fn parse_inline_type(
+        &mut self,
+        hint: &str,
+        node: &'a Node,
+    ) -> Result<SchemaTypeIr, ParseError> {
         if let Some(ref_str) = node.get("$ref").and_then(Node::as_str) {
             let (target, boxed) = self.resolve_schema_ref(ref_str, node.span)?;
             let nullable = node.get("nullable").and_then(Node::as_bool).unwrap_or(false);
@@ -242,7 +267,9 @@ impl<'a> Cx<'a> {
         let constraints = self.parse_constraints(node)?;
 
         // OpenAPI 3.1 nullable union: `anyOf: [{ $ref: "..." }, { type: "null" }]` or `oneOf`
-        if let Some(variants) = node.get("anyOf").or_else(|| node.get("oneOf")).and_then(Node::as_array) {
+        if let Some(variants) =
+            node.get("anyOf").or_else(|| node.get("oneOf")).and_then(Node::as_array)
+        {
             let non_null: Vec<&Node> = variants
                 .iter()
                 .filter(|v| v.get("type").and_then(Node::as_str) != Some("null"))
@@ -292,7 +319,9 @@ impl<'a> Cx<'a> {
                         }
                         _ => Ok(SchemaTypeIr {
                             kind: SchemaKindIr::Map {
-                                values: Box::new(SchemaTypeIr::plain(SchemaKindIr::Scalar(ScalarKindIr::JsonValue))),
+                                values: Box::new(SchemaTypeIr::plain(SchemaKindIr::Scalar(
+                                    ScalarKindIr::JsonValue,
+                                ))),
                             },
                             nullable,
                             constraints,
@@ -343,7 +372,11 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn parse_object_kind(&mut self, hint: &str, node: &'a Node) -> Result<SchemaKindIr, ParseError> {
+    fn parse_object_kind(
+        &mut self,
+        hint: &str,
+        node: &'a Node,
+    ) -> Result<SchemaKindIr, ParseError> {
         let required: BTreeSet<String> = node
             .get("required")
             .and_then(Node::as_array)
@@ -396,7 +429,11 @@ impl<'a> Cx<'a> {
         Ok(SchemaKindIr::Object { fields, additional_properties, rename_all: None })
     }
 
-    fn parse_all_of_object(&mut self, hint: &str, members: &'a [Node]) -> Result<SchemaKindIr, ParseError> {
+    fn parse_all_of_object(
+        &mut self,
+        hint: &str,
+        members: &'a [Node],
+    ) -> Result<SchemaKindIr, ParseError> {
         let mut merged_fields: Vec<FieldIr> = Vec::new();
         let mut seen_names: BTreeSet<String> = BTreeSet::new();
         let mut additional_properties = AdditionalPropsIr::AllowAny;
@@ -466,12 +503,12 @@ impl<'a> Cx<'a> {
             }
             if let Some(tag_field) = disc_prop {
                 // Internally tagged discriminated union!
-                let (vname, wire_name, resolved) = if let Some(ref_str) = branch.get("$ref").and_then(Node::as_str) {
+                let (vname, wire_name, resolved) = if let Some(ref_str) =
+                    branch.get("$ref").and_then(Node::as_str)
+                {
                     let target_raw = ref_str.rsplit('/').next().unwrap_or("Variant");
-                    let wire = mapping_rev
-                        .get(ref_str)
-                        .cloned()
-                        .unwrap_or_else(|| target_raw.to_string());
+                    let wire =
+                        mapping_rev.get(ref_str).cloned().unwrap_or_else(|| target_raw.to_string());
                     let resolved = self.lookup_pointer(ref_str, branch.span)?;
                     (to_pascal_ident(target_raw), wire, resolved)
                 } else {
@@ -481,7 +518,8 @@ impl<'a> Cx<'a> {
                 if let SchemaKindIr::Object { fields, .. } =
                     self.parse_object_kind(&format!("{hint}{vname}"), resolved)?
                 {
-                    let filtered: Vec<FieldIr> = fields.into_iter().filter(|f| f.wire_name != tag_field).collect();
+                    let filtered: Vec<FieldIr> =
+                        fields.into_iter().filter(|f| f.wire_name != tag_field).collect();
                     variants.push(VariantIr {
                         name: vname,
                         wire_name,
@@ -562,7 +600,9 @@ impl<'a> Cx<'a> {
                 }
                 Err(err) => {
                     self.warnings.push(ParseError {
-                        message: format!("pattern `{pat}` cannot be compiled to linear-time NFA: {err}"),
+                        message: format!(
+                            "pattern `{pat}` cannot be compiled to linear-time NFA: {err}"
+                        ),
                         span: pat_node.span,
                     });
                     c.pattern = Some(pat.to_string());
@@ -614,7 +654,9 @@ impl<'a> Cx<'a> {
                     } else {
                         p
                     };
-                    let Some(wire_name) = resolved.get("name").and_then(Node::as_str) else { continue };
+                    let Some(wire_name) = resolved.get("name").and_then(Node::as_str) else {
+                        continue;
+                    };
                     let loc = match resolved.get("in").and_then(Node::as_str).unwrap_or("query") {
                         "path" => ParamIn::Path,
                         "header" => ParamIn::Header,
@@ -624,7 +666,10 @@ impl<'a> Cx<'a> {
                     let required = loc == ParamIn::Path
                         || resolved.get("required").and_then(Node::as_bool).unwrap_or(false);
                     let ty = match resolved.get("schema") {
-                        Some(sn) => self.parse_inline_type(&format!("{op_pascal}{}", to_pascal_ident(wire_name)), sn)?,
+                        Some(sn) => self.parse_inline_type(
+                            &format!("{op_pascal}{}", to_pascal_ident(wire_name)),
+                            sn,
+                        )?,
                         None => SchemaTypeIr::plain(SchemaKindIr::Scalar(ScalarKindIr::String)),
                     };
                     params.push(ParamIr {
@@ -651,12 +696,19 @@ impl<'a> Cx<'a> {
                     if let Some((ct, media)) = pick_json_media(resolved)
                         && let Some(schema_node) = media.get("schema")
                     {
-                        let ty = self.parse_inline_type(&format!("{op_pascal}Body"), schema_node)?;
+                        let ty =
+                            self.parse_inline_type(&format!("{op_pascal}Body"), schema_node)?;
                         Some(BodyIr {
                             ty,
                             content_type: ct.to_string(),
-                            required: resolved.get("required").and_then(Node::as_bool).unwrap_or(true),
-                            doc: resolved.get("description").and_then(Node::as_str).map(str::to_string),
+                            required: resolved
+                                .get("required")
+                                .and_then(Node::as_bool)
+                                .unwrap_or(true),
+                            doc: resolved
+                                .get("description")
+                                .and_then(Node::as_str)
+                                .map(str::to_string),
                             span: rb.span,
                         })
                     } else {
@@ -681,7 +733,8 @@ impl<'a> Cx<'a> {
                         } else {
                             rnode
                         };
-                        let (ty, content_type) = if let Some((ct, media)) = pick_json_media(resolved)
+                        let (ty, content_type) = if let Some((ct, media)) =
+                            pick_json_media(resolved)
                             && let Some(sn) = media.get("schema")
                         {
                             let hint = format!("{op_pascal}Response{}", status.as_key());
@@ -693,7 +746,10 @@ impl<'a> Cx<'a> {
                             status,
                             ty,
                             content_type,
-                            description: resolved.get("description").and_then(Node::as_str).map(str::to_string),
+                            description: resolved
+                                .get("description")
+                                .and_then(Node::as_str)
+                                .map(str::to_string),
                             span: *rspan,
                         });
                     }
@@ -736,7 +792,11 @@ impl<'a> Cx<'a> {
         Ok(ops)
     }
 
-    fn resolve_schema_ref(&mut self, ref_str: &str, span: Span) -> Result<(String, bool), ParseError> {
+    fn resolve_schema_ref(
+        &mut self,
+        ref_str: &str,
+        span: Span,
+    ) -> Result<(String, bool), ParseError> {
         if let Some(local) = ref_str.strip_prefix("#/components/schemas/") {
             let name = to_pascal_ident(local);
             if self.visiting.iter().any(|v| v == &name) {
@@ -755,7 +815,9 @@ impl<'a> Cx<'a> {
                 self.external_refs.push(ref_str.to_string());
             }
             return Err(ParseError {
-                message: format!("external `$ref` `{ref_str}` must be bundled or referenced as a local `#/components/schemas/...`"),
+                message: format!(
+                    "external `$ref` `{ref_str}` must be bundled or referenced as a local `#/components/schemas/...`"
+                ),
                 span,
             });
         }
@@ -764,7 +826,10 @@ impl<'a> Cx<'a> {
 
     fn lookup_pointer(&self, pointer: &str, span: Span) -> Result<&'a Node, ParseError> {
         let Some(rest) = pointer.strip_prefix("#/") else {
-            return Err(ParseError { message: format!("unsupported JSON Pointer `{pointer}`"), span });
+            return Err(ParseError {
+                message: format!("unsupported JSON Pointer `{pointer}`"),
+                span,
+            });
         };
         let mut cur = self.root;
         for part in rest.split('/') {
@@ -918,10 +983,10 @@ pub fn to_pascal_ident(raw: &str) -> String {
 
 fn escape_ebe_keyword(s: String) -> String {
     match s.as_str() {
-        "fn" | "let" | "mut" | "struct" | "enum" | "impl" | "const" | "static" | "use" | "pub" | "extern"
-        | "unchecked" | "if" | "else" | "match" | "while" | "loop" | "for" | "in" | "return" | "break"
-        | "continue" | "defer" | "as" | "true" | "false" | "trait" | "dyn" | "where" | "self" | "Self"
-        | "async" | "await" | "type" => format!("{s}_"),
+        "fn" | "let" | "mut" | "struct" | "enum" | "impl" | "const" | "static" | "use" | "pub"
+        | "extern" | "unchecked" | "if" | "else" | "match" | "while" | "loop" | "for" | "in"
+        | "return" | "break" | "continue" | "defer" | "as" | "true" | "false" | "trait" | "dyn"
+        | "where" | "self" | "Self" | "async" | "await" | "type" => format!("{s}_"),
         _ => s,
     }
 }

@@ -36,9 +36,9 @@
 //!
 //! # The portable profile
 //!
-//! The API keeps to what OpenGL ES 3.0 (WebGL 2) can also do, so that a second backend can
-//! implement it later without changes to the engine or to games. The profile has these
-//! limits:
+//! The portable profile is the part of the API that every backend supports, including the
+//! OpenGL and OpenGL ES backends that a device without a newer graphics API falls back to.
+//! The profile has these limits:
 //!
 //! - A pipeline has at most four bind groups and four color targets.
 //! - A shader stage reads at most 16 textures and 12 uniform buffers. A uniform buffer is
@@ -75,9 +75,8 @@
 //! decodes when it samples them. A window created with `srgb` encodes the colors that a
 //! render pass writes to it.
 
-use core::Cell;
 use core::env;
-use core::sync::Atomic;
+use core::sync::{Arc, Atomic, Mutex};
 use core::math3d::Vec4;
 use gfx_core::Color;
 use sdl3::Window;
@@ -279,6 +278,25 @@ struct MipBlit {
 ///
 /// A program usually has one device. `ebegine::app` creates it with the window, and
 /// [Gpu::headless] creates one without a window.
+///
+/// A clone is the same device. A job takes one to create textures, buffers, shaders and
+/// pipelines while the main thread draws. In a browser build with threads, only the main
+/// thread can do this, because WebGPU objects belong to it.
+///
+/// ```ebe no_run
+/// # use core::fs;
+/// # use core::thread;
+/// # use ebegine::gpu::Gpu;
+/// # use gfx_core::Image;
+/// # let device = Gpu::headless()?;
+/// let gpu = device.clone();
+/// let loading = thread::submit(|| {
+///     let image = Image::decode(fs::read("assets/hero.png").unwrap().as_slice()).unwrap();
+///     gpu.texture_from_rgba("hero", image.width as u32, image.height as u32, image.pixels.as_slice(), true, true)
+/// });
+/// // ... draw frames until `loading.is_done()` ...
+/// let hero = loading.wait().unwrap();
+/// ```
 pub struct Gpu {
     id: u64,
     instance: wgpu::Instance,
@@ -288,7 +306,25 @@ pub struct Gpu {
     caps: Caps,
     adapter: String,
     backend: String,
-    mips: Cell<Vec<MipBlit>>,
+    mips: Arc<Mutex<Vec<MipBlit>>>,
+    book: Arc<PipelineBook>,
+}
+
+impl Clone for Gpu {
+    fn clone(&self) -> Gpu {
+        Gpu {
+            id: self.id,
+            instance: self.instance.clone(),
+            adapter_raw: self.adapter_raw.clone(),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            caps: self.caps,
+            adapter: self.adapter.clone(),
+            backend: self.backend.clone(),
+            mips: self.mips.clone(),
+            book: self.book.clone(),
+        }
+    }
 }
 
 // the number of the next device made, for [Gpu::id]
@@ -467,6 +503,16 @@ fn request_core_features(_adapter: &wgpu::Adapter, _features: &mut Vec<wgpu::Fea
     true
 }
 
+// whether `device` takes arrays of cube textures, which wgpu does not say: the simulator of
+// an iPhone has the High tier's limits and not these
+fn takes_cube_arrays(device: &wgpu::Device) -> bool {
+    let wgsl = "@group(0) @binding(0) var maps: texture_cube_array<f32>; @fragment fn main() -> @location(0) vec4f { return vec4f(f32(textureNumLayers(maps))); }";
+    match device.create_shader_module("cube array probe", wgsl) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
 /// Opens a device on an adapter, with the optional features that the adapter supports and [Caps]
 /// reports.
 fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<Gpu, Error> {
@@ -504,7 +550,7 @@ fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<
     let (name, backend) = describe(&adapter);
     // wgpu's OpenGL backend is the one without compute at its lowest level
     let full = backend.as_str() != "OpenGL" && backend.as_str() != "OpenGL ES";
-    let high_limits = limits.max_storage_buffers_per_shader_stage >= HIGH_STORAGE_BUFFERS && limits.max_storage_textures_per_shader_stage >= HIGH_STORAGE_TEXTURES && core_features;
+    let high_limits = limits.max_storage_buffers_per_shader_stage >= HIGH_STORAGE_BUFFERS && limits.max_storage_textures_per_shader_stage >= HIGH_STORAGE_TEXTURES && core_features && takes_cube_arrays(&device);
     let mut tier = if full && high_limits && native.bindless { Tier::Ultra } else if full && high_limits { Tier::High } else { Tier::Baseline };
     tier = tier.at_most(desc.max_tier);
     match tier_of_environment() {
@@ -538,7 +584,7 @@ fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<
         wireframe: native.wireframe,
     };
     let queue = device.queue();
-    Ok(Gpu { id: NEXT_GPU_ID.fetch_add(1), instance: inst, adapter_raw: adapter, device, queue, caps, adapter: name, backend, mips: Cell::new(Vec::new()) })
+    Ok(Gpu { id: NEXT_GPU_ID.fetch_add(1), instance: inst, adapter_raw: adapter, device, queue, caps, adapter: name, backend, mips: Arc::new(Mutex::new(Vec::new())), book: Arc::new(PipelineBook::new()) })
 }
 
 impl Gpu {

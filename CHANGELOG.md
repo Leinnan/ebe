@@ -7,6 +7,33 @@ vendored packages, by month, newest first.
 
 ### Breaking
 
+- ebegine: `kit::WorkPool` is removed. Call `core::thread::par_chunks_mut`.
+- ebegine: `gpu::bytes_of` and `bytes_of_one` take only `Plain` types: numbers, and structs
+  and arrays of them without padding, whose fields are all `pub`. Make the fields of a
+  uniform struct `pub` and replace `bool`, `usize` and enum fields with sized integers.
+- Tools: `ebe test` runs tests and examples with `EBE_ALLOC=guard-sample` when the variable
+  is not set. A test that reads freed memory can now fail. Set `EBE_ALLOC=debug` for the
+  previous behavior. See [tests and documentation](docs/language/tests-and-docs.md#reads-of-freed-memory-fail-a-test).
+- `vendor/`: the packages `gamekit`, `engine3d`, `gamekit_sdl`, `engine3d_sdl`, `canvas`,
+  `box3d_canvas`, `gl` and `imgui_sdl3_gl` are removed. Move games to ebegine with
+  [Moving a game to ebegine](docs/ebegine.md). `raylib` and `sdl3` stay.
+- ebegine: `ScreenStack<S>`, `Screen<S>` and `ScreenAction<S>` have a type parameter for what
+  the screens share, such as settings or a UI. The stack owns the value and passes it to each
+  method. `ScreenStack::new` and `run_screens` take it. A game whose screens share nothing
+  uses `()`.
+- Language: a bound on a type parameter that nothing settles is an error when `()` does not
+  meet it, such as `S { v: None }.n()` for `impl<T: Named> S<T>`. It compiled before, with
+  `()` in the place of the type, or failed later with an error about `()`. Give the value a
+  type, or write it as in `f::<i32>()`.
+- Language: a closure passed to a method that calls it at most once, such as `Option::map`,
+  cannot return a reference into a value that it owns. It compiled before, and the reference
+  was dangling.
+- Language: integer overflow in a `const fn`, a `const` block or a constant of a generic impl
+  is an error while compiling. The value wrapped before. Use the `wrapping_` methods, which
+  are now `const fn`, where wrapping is meant.
+- Language: returning a reference into a local variable, a temporary or a by-value parameter
+  is an error. So is returning a value that holds such a reference. It compiled before, and
+  the reference was dangling.
 - Language: a method that changes the `self` it takes by value must declare `mut self`. A
   `let` that gets its value later can be assigned twice only with `mut`.
 - Language: writing through a `&` to a `&mut` is an error. So are two parameters, or two
@@ -110,6 +137,209 @@ vendored packages, by month, newest first.
 
 ### Added
 
+- Web: threads. With `threads = true` in `[native.emscripten]`, a browser build runs jobs,
+  parallel loops and `thread::spawn` on web workers that share memory. `#[cfg(threads)]`
+  holds where a program can start threads. `ebe run` sends the headers that make the page
+  cross-origin isolated. See
+  [threads in the browser](docs/packages-and-native/shipping.md#threads-in-the-browser).
+- ebegine: `AppDesc::splash` is a color that the window shows as soon as the GPU device is
+  ready.
+- ebegine: `ebegine::load::Loading` loads a level over several frames. Jobs read and decode,
+  and the main thread commits their results within a time budget. See
+  [loading a level](docs/ebegine.md#loading-a-level).
+- ebegine: `assets::TextureData` and `render::ModelData` decode a texture or a model on a
+  job, for the main thread to upload.
+- ebegine: `AssetCache::set_budget` keeps released textures on the GPU for a later load.
+  `release_texture`, `release_all`, `find_texture`, `insert_texture` and `memory_used` are
+  new, and so is `gpu::Texture::byte_size`.
+- ebegine records the pipelines a game makes and compiles them ahead on threads in the next
+  run: `Gpu::record_pipelines`, `Gpu::precache_pipelines`, `Gpu::pipeline_when_ready`, and the
+  `EBEGINE_RECORD_PIPELINES` variable for an `App`.
+- `Renderer::set_skip_unready_pipelines` leaves a mesh out of a frame instead of waiting for
+  its pipeline to compile.
+- ebegine: `Renderer::set_deferred_shaders` and `Renderer::prepare_within` compile the
+  shaders of materials a few at a time, so that a level can load while a menu is drawn.
+- Language: the marker trait `Plain` holds for types whose values are only their bytes. The
+  compiler derives it. See [plain data](docs/language/memory-layout.md#plain-data).
+- Core: `core::bytes` views bytes as a slice of a `Plain` type without copying, with `view`
+  and `view_mut`, and gives the bytes of a slice with `bytes_of`.
+- Language: the data of `include_bytes` starts at a multiple of 16.
+- ebegine: the load log records a timeline of the start, the time spent on worker threads
+  and the bytes read, and writes them as JSON when `EBEGINE_LOAD_REPORT` is set.
+  `App::interactive` marks the moment the player can act. `examples/loading` measures
+  loading with synthetic assets.
+- ebegine: `AssetCache::wait_texture` and `wait_image` finish one background load at once.
+- ebegine: `Renderer::warm` makes the pipelines of materials before they are drawn, and
+  `Renderer::compile_variants` compiles every shader of materials without features.
+- ebegine and sdl3_mixer: `load_sound_streamed` keeps a sound file and decodes it as it
+  plays.
+- Core: `fs::Mapping` maps a file, or a part of one, into memory, so that reading it copies
+  nothing. In the browser it reads the bytes.
+- ebegine: `Gpu` is `Clone`, and a clone is the same device, so a job can create textures,
+  buffers, shaders and pipelines. The handles of `vendor/wgpu` are `Send` and `Sync`.
+- vendor/wgpu: each thread has its own error scopes, so a shader that fails on one thread
+  does not fail a call on another.
+- ebegine: `Gpu::submitted` marks a point in the GPU's work, and `Gpu::wait_for` waits for
+  it.
+- CLI: `[assets] cook` in ebe.toml names an example that `ebe run` and `ebe bundle` run
+  before the build, to make the files the program loads. See
+  [cooking assets](docs/packages-and-native/shipping.md#cooking-assets-assets).
+- ebegine: cooked models. `render::cook_model` stores the vertices of a glTF file as the
+  GPU reads them, and `Model::from_glb` and `from_source` know such a file by its first
+  bytes.
+- ebegine_bake: the rule kinds `emodel`, `emodel_astc` and `emodel_plain` cook a GLB model
+  and compress its textures. `ktx2_color` and `ktx2_astc_color` give transparent texels the
+  color of their neighbors before making mipmaps.
+- ebegine: a bake manifest has `order`, a list of the pak's entries in the order the game
+  reads them, and the load report lists the files read.
+- Core: `zip::Writer::set_alignment` starts stored entries at a multiple of a number of
+  bytes, and `zip::Archive::data_range` returns the position and length of an entry's bytes.
+- Core: `core::thread::submit` runs a job on the program's shared threads, with priorities,
+  dependencies, groups with progress and cancellation, and a queue for the main thread. See
+  [jobs](docs/language/threads.md#jobs).
+- Core: `zip::Archive::open_ranged` indexes an archive and reads each entry when asked.
+- Profiles: `overflow_checks = true` makes integer `+`, `-`, `*` and negation panic on
+  overflow. It is off by default and can be set for one package. See [overflow
+  checks](docs/packages-and-native/dependencies.md#overflow-checks).
+- Examples: `examples/outpost` is a 3D shooter seen from above, built on ebegine. It has
+  two missions, deathmatch and team deathmatch against bots, and runs on desktop, web, iOS
+  and Android. On desktop and mobile, players on one local network can play together.
+- netcode: `join_address` reads the address that a player types, and `local_addresses`
+  lists the addresses of a host.
+- sdl3 and ebegine: `receive_broadcasts` lets an Android app that hosts a server receive the
+  broadcasts of players who look for it.
+- netcode_world: `NetServer::set_visible` hides an entity from one client, and
+  `NetClient::visual` eases a corrected prediction into place instead of letting it jump.
+- Language: tuple structs, such as `struct PlayerId(u32);`. The name constructs the value
+  and matches it in a pattern, and fields are read as `.0`. The data formats write and read
+  a tuple struct of one field as the value of its field. They were an error before.
+- Language: the type expected of `sum` or `product` over a range of numbers decides the type
+  of the numbers, as in `let n: i64 = (0..4).sum();`. It was a type mismatch before.
+- Language: `flatten` over items that are not iterators, such as `Vec`s, is an error at the
+  call, and the message suggests `flat_map`.
+- Tools: `ebe fmt` keeps the space between `>` and a `(` after it. It joined them before.
+- Vendor: `NavGrid::visibility_polygon` in `vendor/nav` returns the outline of what can be
+  seen from a point, within a range and a view angle. `NavGrid::ray_distance` returns how far
+  a ray goes before it meets a blocked cell.
+- Vendor: `ebegine::post::FogOfWar` darkens the ground outside outlines that the game passes,
+  such as the one from `NavGrid::visibility_polygon`. It works for a top-down view.
+- Tools: on Windows on x86-64, development builds record where each block was allocated.
+  Panics and heap errors show a backtrace with names, files and lines. `ebe run --leaks`,
+  `ebe test` and `--heap` report leaks and live memory, and `EBE_ALLOC=guard` and
+  `guard-sample` work. See [debugging memory](docs/language/debugging-memory.md).
+- Core: `signal::raise` no longer blocks on Windows when about 4096 signals are unread.
+- Core: a `toml::Error` for a value that does not fit its type has its line and column, from
+  `toml::from_str`, `read` and `read_into`. See [TOML](docs/language/data-formats.md#toml).
+- Language: bounds such as `I: Iterator<Item = T>` on an impl take part in inference, so
+  `Window { inner: it, prev: None }.collect()` finds `T`. See [generics and
+  traits](docs/language/generics-and-traits.md#inference-from-bounds).
+- Diagnostics: a type that nothing settles is reported as not inferred, with the field or
+  argument to give a type. Messages showed such a type as `()`.
+- Diagnostics: `<Type as Trait>::Name` and `Pairs<i32>::Name` each give one error. It
+  explains that an associated type is named through a type parameter.
+- Language: a `once |A| -> R` closure is called at most once, so its body can move out what
+  it captured. `send once |A| -> R` can also cross threads. See [closures that are called
+  once](docs/language/structs-enums-closures.md#closures-that-are-called-once).
+- Core: `thread::spawn`, `Pool::submit`, the `Option` and `Result` methods such as `map` and
+  `unwrap_or_else`, `Once::call` and `Arc::new_cyclic` take `once` closures. So
+  `thread::spawn(|| consume(name))` compiles.
+- Language: a function or inherent method can return `impl Trait`, such as
+  `-> impl Iterator<Item = i32>`. The compiler infers the hidden type from the body. See
+  [returning `impl Trait`](docs/language/generics-and-traits.md#returning-impl-trait).
+- Language: a trait can declare constants, such as `const SIDES: i32;`, with or without a
+  default. An impl gives the value, and `Square::SIDES` or `T::SIDES` reads it.
+- Language: a `dyn` value converts to a `dyn` value of a supertrait, for example
+  `Box<dyn Sub>` to `Box<dyn Super>`. See [converting to a
+  supertrait](docs/language/generics-and-traits.md#converting-to-a-supertrait).
+- CLI: `ebe run --heap` and `ebe watch --heap` report the live memory by allocation site,
+  and the peak, when the program ends. `EBE_HEAP_EVERY=<seconds>` also reports while it
+  runs. See [find memory that grows](docs/language/debugging-memory.md#find-memory-that-grows).
+- Core: `core::heap_snapshot()` returns the live blocks and bytes by allocation site.
+  `later.since(&earlier)` returns what each site gained and lost, so a cache that is never
+  emptied shows with its file and line.
+- Debugging: `EBE_ALLOC=guard-sample` (macOS, Linux) puts some blocks on their own pages, so
+  that a use after free of one traps at the access. It takes about 1.1 times as long as the
+  default. It samples the first block of each stack of calls, then one in
+  `EBE_ALLOC_SAMPLE` (1000). `EBE_ALLOC_SEED` repeats a choice. See [sampled guard
+  pages](docs/language/debugging-memory.md#sampled-guard-pages).
+- Debugging: a development build fills a local with `0xDD` when its scope ends, if the
+  program took its address. A reference left behind no longer reads the old value. See
+  [locals whose scope ended](docs/language/debugging-memory.md#locals-whose-scope-ended).
+- Language: the compiler warns about code that does nothing. `dead-code` is an item that
+  nothing uses, `unused-field` a field that nothing reads, and `unused-variant` a variant that
+  nothing constructs. `unused-assignment` is a value that nothing reads. See [code that is not
+  used](docs/language/tests-and-docs.md#code-that-is-not-used). A project that passes
+  `--deny-warnings` can fail.
+- Language: the warning `stale-reference` reports a reference into a collection that is used
+  after a call may have moved or freed its memory, such as `push` or `clear`. See
+  [references across a change](docs/language/ownership.md#references-across-a-change).
+- Language: Rust syntax that Ebe does not have, such as lifetimes, `x: impl Trait`, `Fn` traits,
+  `mod` and `name!(..)`, is one error with the Ebe form. See [syntax that does not
+  exist](docs/language/formatting-and-limits.md#syntax-that-does-not-exist).
+- Language: a `use` or a path of Rust's `std` is one error that names the `core` path.
+- Diagnostics: an operator on a reference is one error with the dereference to write, `**x`. A `&` in
+  front of a slice that is expected gets a quick fix.
+- Tools: editors offer a quick fix for such an error where the rewrite is mechanical, and
+  `ebe check --format json` lists the replacements in `fix`.
+- Core: `core::sync::Weak<T>` refers to the value of an `Arc` without owning it. `Arc` has
+  `downgrade`, `weak_count` and `new_cyclic`. Use a `Weak` for [parent
+  links](docs/language/ownership.md#parent-links-weak). The leak report suggests it for a cycle.
+- Core: `core::check_leaks(checkpoint)` returns a `LeakReport` with the blocks that are lost,
+  those that are possibly leaked, and why nothing was searched. A possibly leaked block is
+  one that only a stack slot or a register refers to. See [checking for leaks from
+  code](docs/language/debugging-memory.md#checking-for-leaks-from-code).
+- CLI: `--leaks strict`, for `ebe test`, `ebe run` and `ebe watch`, and `EBE_LEAKS=strict`
+  list the possibly leaked blocks. See [lost and possibly leaked
+  blocks](docs/language/debugging-memory.md#lost-and-possibly-leaked-blocks).
+- Tools: the leak check finds a value that was just moved out of or passed to `forget`. A
+  development build zeroes its stack slot, and the check leaves out its own stack frames.
+  `leaks_since` returned 0 for such a leak.
+- CLI: `ebe run --leaks fail` and `ebe watch --leaks fail` make a program that leaks, or that
+  cannot be checked, exit with status 1. A built program reads `EBE_LEAKS`. See [failing a
+  program that leaks](docs/language/debugging-memory.md#failing-a-program-that-leaks).
+- Core: `core::leak` keeps a value for the life of the program, and the leak check does not
+  report it. See [memory that stays allocated on
+  purpose](docs/language/debugging-memory.md#memory-that-stays-allocated-on-purpose).
+- Core: `Box::into_raw` and `Box::from_raw` pass a box to C and take it back. See [memory
+  that C holds](docs/language/debugging-memory.md#memory-that-c-holds).
+- Tools: a leak report lists the leaked blocks that no other leaked block refers to, and
+  counts what only they reach. It reports cycles, such as two `Arc` values that own each
+  other. See [leak reports](docs/language/debugging-memory.md#leak-reports).
+- Tools: leak reports and heap errors of a development build name the type in a block, such
+  as `Box<Node>` or `4 x Node`. A leak report writes the calls of a recursion once.
+- Core: `alloc_described` allocates a block and records its type for those reports. See [the
+  debug allocator](docs/language/debugging-memory.md#the-debug-allocator).
+- Tools: panics, heap errors, stack overflows and leak reports of a development build show
+  the file and line of each frame on macOS and Linux. Reports start at your code, and
+  `EBE_BACKTRACE=full` shows every frame. See [panics and
+  backtraces](docs/getting-started.md#panics-and-backtraces).
+- Language: a use of a reference after its value was moved, dropped or replaced is the
+  warning `dangling-reference`. The compiler reports only what the code proves. See
+  [dangling references](docs/language/ownership.md#dangling-references-that-the-compiler-reports).
+- Language: every warning has a code, and `#[allow(code, reason = "..")]` turns warnings off
+  for an item or a statement. See [warnings](docs/language/tests-and-docs.md#warnings).
+- CLI: `[lints]` in `ebe.toml` sets a warning to `allow`, `warn` or `deny`, and
+  `--deny-warnings` makes `check`, `build` and `test` fail on warnings. See
+  [lint levels](docs/language/tests-and-docs.md#lint-levels-lints).
+- Core: `sum` and `product` accept references to a copy type, so `v.iter().sum()` on a
+  `Vec<i32>` returns an `i32`. See
+  [sums and products](docs/language/generics-and-traits.md#sums-and-products).
+- Language: `==`, `!=` and the ordering operators compare the text of a `String` and a `str`,
+  so `args[1] == "exit"` compiles. See
+  [comparing text](docs/language/equality-and-formatting.md#comparing-a-string-with-a-str).
+- Core: a job of a `thread::Pool` can hold the last reference to the pool. Dropping it on one
+  of the pool's own threads ended the program with `a thread ended without a result`. The
+  captured values of a job given to `submit` are now dropped before `wait` returns.
+- Core: the leak check works while threads run. It stops them and searches their stacks and
+  registers, so a program or a test with a detached thread reports its leaks. Memory that a
+  running thread holds is no longer reported. See [programs with
+  threads](docs/language/debugging-memory.md#programs-with-threads).
+- Tooling: `ebe test` marks a passing test that could not be checked for leaks because a
+  thread could not be stopped, and counts such tests. `--format json` has the reason in
+  `leaks_unchecked`. See [tests](docs/language/tests-and-docs.md#leaked-memory-fails-a-test).
+- Core: in a development build, `process::exit` checks for writes to freed blocks and for
+  leaks, as a return from `main` does. See
+  [leak reports](docs/language/debugging-memory.md#leak-reports).
 - Core: the float methods, `core::math` and the angle-based constructors of
   `core::math3d` can run in `const fn` and constant initializers. Common math operations
   lower to hardware instructions or LLVM intrinsics at run time. See [`core::math`](docs/language/core-library.md#numbers).
@@ -485,6 +715,8 @@ vendored packages, by month, newest first.
 
 ### Changed
 
+- CLI: `TMPDIR` and `XDG_RUNTIME_DIR` no longer choose the directory of the daemon's socket
+  on macOS and Linux. Set `EBE_RUNTIME_DIR` to move it.
 - CLI: a program that ends with status 0 after a failed write to standard output exits with
   status 1 and prints an error.
 - CLI: `ebe test --coverage` counts only lines where a statement or the last expression of a
@@ -514,11 +746,93 @@ vendored packages, by month, newest first.
 
 ### Fixed
 
+- ebegine_bake: a `ktx2_*` rule reports a picture whose sides are not multiples of 4. It wrote a
+  texture that failed to load.
+- ebegine: `TextureOptions::max_size` also limits a KTX2 texture, by leaving out its mip levels
+  over the limit. It had no effect on KTX2 files.
+- ebegine: a two-channel (BC5) normal map, as `ktx2_normal` bakes it, lights a surface as
+  the full map does. The built-in materials read a blue channel that it does not have.
+- `core::os`: on Apple platforms, `memory_usage` no longer writes past a local variable. A dev
+  build made with the LLVM backend returned `None`.
+- Debugging: the backtrace of an LLVM release build ends at `main`. It also listed the C
+  runtime's `start` when `main` was inlined into the C entry point.
+- Debugging: on macOS, a debugger finds the lines and functions of a file whose first
+  function uses a string. It found nothing in such a file.
+- CLI: with the machine-wide cache, `include_str` and `include_bytes` could put another
+  project's file in a program. A copied project directory could also run the original's
+  executable.
+- `raven`: the package builds and links on Windows again.
+- ebegine: the examples that read fonts or models run from the repository again. They looked
+  for the files in the package's directory.
+- ebegine: a device without arrays of cube textures, such as the iOS Simulator, now gets the
+  Baseline tier. It got the High tier, and `Renderer::new` failed with a shader error.
+- sdl3: `orientations` in `[metadata]` now holds on Android. SDL replaced it with every
+  orientation when the window could be resized.
+- CLI: `ebe fmt` no longer puts a space before the bracket of an index on a tuple field, a
+  string literal or a `?`. It wrote `t.1 [0]`.
+- ebegine: `run_game` with a fixed time step hands each press to one `update`. A press in a
+  frame without an update was lost, and a frame with several updates reported it to each.
+  Typed text, mouse movement and gamepad presses follow the same rule. `draw` still sees what
+  the frame brought.
+- Core: when `signal::Signals::new` failed, a signal that it had not yet taken over lost the
+  setting from `signal::ignore` and got its default action.
+- CLI: a build could accept a `use` of an item after its package had removed `pub` from it. A
+  cold build rejected it.
+- CLI: the compiler daemon could accept a full path into a `core` package after its `use` was
+  removed.
+- Core: a `json::Error` for an unknown member, or for a missing field of an enum variant,
+  pointed at the blanks before it. It could name the previous line.
+- Language: `<`, `<=`, `>` and `>=` return `false` when the order of two structs, tuples, arrays or
+  other values depends on a NaN. `cmp` and sorting keep their
+  [total order](docs/language/equality-and-formatting.md#values-that-hold-a-nan).
+- Language: an array length that names a constant computed by a `const fn` or by `size_of` is
+  the value of that constant. It was 0 in some programs.
+- Build: editing a `const fn` updates all that calls it while compiling. A cached build could
+  keep the old value of a `const` block, a trait default or a constant of a generic impl.
+- Language: `const_assert` accepts a condition that calls a `const fn`.
+- Language: calling a trait function without `self` for a `dyn` type is a compile error. The
+  compiler reported an internal error.
+- Diagnostics: a constant that depends on itself, or whose array length is not known, is
+  reported once.
+- Language: printing or comparing `*p` no longer crashes when `p` is an `Arc<dyn ..>` or
+  a pointer type you wrote that derefs to a `dyn` value. The same applies to `&*p`.
+- Language: `dangling-reference` and `stale-reference` report a method call on a `dyn` value.
+- Language: a `Cell`, or another value that can change through a `&`, is not said to still
+  hold a reference that it held before. Returning a `Cell` after `set` gave it a reference
+  that lives long enough was an error.
+- Language: `dangling-reference` reports a use of a reference into a `Box` after that box
+  became a `Box<dyn ..>` and was moved or dropped. The move was lost in the conversion.
+- Language: returning `Box::new(..)` of a reference to a local, or of a value that holds one,
+  is an error. It compiled before, and the reference was dangling.
+- Language: a generic function that converts a `&T` or a `Box<T>` to a `dyn` value compiles
+  when `T` is a `dyn` type. It failed with an internal error.
+- `core::net`: on macOS and iOS, a socket for every address with port 0 no longer gets a port
+  that an IPv4 socket of another program has. Local connections went to that program.
+- Core: the debug allocator counts the headers of freed blocks against the size of its
+  quarantine. A program that made and dropped many small blocks could use gigabytes of memory
+  in a development build. The quarantine now takes up to 96 MiB. A freed block larger than
+  that no longer pushes the other blocks out.
+- `core::fs`: `disk_space` returns the right sizes on macOS and iOS. It returned the largest
+  `u64` for all three.
+- CLI: the leak check on Linux no longer misses lost blocks now and then. It read the line
+  table of the program, whose numbers can look like addresses of blocks.
+- `box3d`, `imgui`, `wgpu`: the leak check no longer reports memory that only the C library
+  refers to.
+- Language: `assert_eq` and `assert_ne` view a `String` as text after the second value has
+  run. A second value that grew the `String` made them read freed memory.
+- Language: moving a captured variable out of a closure names the variable and explains
+  that the closure owns it and may be called more than once. It reported a move "out of
+  borrowed content" or out of a field.
+- Language: a `let` combined with `&&` or `||` in a condition or in `let .. else` is one
+  error that suggests what to write. It reported several type errors.
 - CLI: `ebe clean` and `ebe daemon stop` stop a daemon whose socket they cannot reach,
   because it was started with another `TMPDIR` or `XDG_RUNTIME_DIR`, or because the socket
   file is gone. A daemon records its process and endpoint in `daemon.info`, and one that
   answers on neither endpoint stops on `SIGTERM`. See [how clients
   connect](docs/daemon-and-architecture.md#how-clients-connect).
+- CLI: `ebe clean` and `ebe daemon stop` stop a daemon whose socket they cannot reach. A
+  daemon records its process and endpoint in `daemon.info`, and one that answers on neither
+  endpoint stops on `SIGTERM`.
 - CLI: a daemon that does not stop within 20 seconds is reported with its process id and the
   path to its log, instead of only the instance name.
 - Language: `%` on floats returns the exact remainder, as C's `fmod` does. `1.0 % 0.1` was
@@ -588,6 +902,38 @@ vendored packages, by month, newest first.
 
 ### Faster
 
+- Tools: `ebe bundle` and `ebe run` store `.pak` and `.zip` resources without compression in
+  an Android package, so a game reads one in ranges without inflating it from the start.
+- ebegine: a model's pictures are decoded side by side.
+- A first launch, before the GPU driver has compiled anything, is up to three times faster.
+  The renderer compiles the pipelines of its effects on threads and waits only for those a
+  frame uses. `Renderer::warm` compiles a level's pipelines side by side.
+- Jobs of `Priority::Low` never occupy every shared thread, so work submitted later does not
+  wait behind them.
+- Core: the parallel loops run on threads that already exist instead of starting threads at
+  each call, and a loop inside a job or another loop is parallel too.
+- ebegine: an app without a window, or with a window that gets no frames, stays at most two
+  frames ahead of the GPU. It ran as far ahead as it could record, and a later frame waited
+  for all of that work, so loading screens in headless runs stalled for hundreds of
+  milliseconds.
+- vendor/wgpu: buffers and textures are placed in memory blocks of 32 to 128 MiB instead of
+  128 to 256 MiB. On integrated graphics the driver zeroes a block when it is first used, so
+  startup takes less time and the frames that need a new block stall for less.
+- ebegine: background loads unpack KTX2 files on the loading threads.
+- ebegine: background loads read files on the loading threads, one fewer than the
+  processors, and not on the main thread.
+- ebegine: a pak is indexed when added, and each file is read when asked for, so a pak takes
+  no memory of its size.
+- ebegine: a material kind compiles one shader when it is made and the others when first
+  drawn, which takes most of the time out of `Renderer::new`.
+- Core: `zip::Archive::find` looks a name up in an index instead of comparing every entry.
+- Builds: optimized code that Cranelift compiles runs faster. Ebe now inlines small
+  functions into it and keeps the fields of struct locals in registers. In the benchmarks of
+  `benchmarks/runtime`, vector math and the physics loop run about 4 times as fast. A cold
+  release build takes 30 to 40% longer, and its backtraces can list fewer functions.
+- CLI: programs that allocate a lot run faster in development builds. The debug allocator
+  adds 20 to 45% less time than before, and a leak check of many blocks takes about half as
+  long.
 - Core: matching in `core::glob` takes time proportional to the length of the pattern times
   the length of the name. Patterns with several `*` took exponential time.
 - Core: a thread that waits to print sleeps instead of spinning.
@@ -779,6 +1125,11 @@ individually.
 
 ### Fixed
 
+- CLI: a command reaches a daemon that was started with another `TMPDIR` or
+  `XDG_RUNTIME_DIR`, for example by a coding agent. It failed after two minutes with "could
+  not reach the Ebe daemon".
+- CLI: a command replaces a daemon whose socket file is gone. A command that cannot reach a
+  daemon reports its process id and the sockets that it tried. See [how clients
 - Language: an import cycle is one error at each `use` on it, showing the whole cycle.
 - Language: `add(1, 2)` with a `T::Output` return type is an `i32` at once.
 - CLI: code nested more than 512 levels deep is an error instead of a crash.

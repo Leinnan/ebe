@@ -1,0 +1,216 @@
+//! System tray icons and their menus. Requires SDL's video subsystem.
+
+use core::{alloc, keep_reachable};
+use sdl3::sys;
+
+/// A system tray icon. The tray owns its menus and entries.
+///
+/// Destroy the tray once when it is no longer needed.
+#[copy]
+pub struct Tray {
+    raw: *sys::SDL_Tray,
+}
+
+/// A menu owned by a [Tray].
+#[copy]
+pub struct TrayMenu {
+    raw: *sys::SDL_TrayMenu,
+}
+
+/// An entry owned by a [TrayMenu] or one of its submenus.
+#[copy]
+pub struct TrayEntry {
+    raw: *sys::SDL_TrayEntry,
+}
+
+/// The kind of a tray menu entry.
+pub enum TrayEntryKind {
+    /// A clickable menu item.
+    Button,
+    /// A checkable menu item, with its initial state.
+    Checkbox { checked: bool },
+    /// An entry that can own a submenu.
+    Submenu,
+}
+
+/// Moves a callback closure to the heap for SDL to retain.
+fn box_tray_callback<F>(f: F) -> *u8 {
+    unchecked {
+        let boxed = alloc::<F>(1);
+        boxed.write(f);
+        keep_reachable(boxed as *u8);
+        boxed as *u8
+    }
+}
+
+/// SDL's `void (*)(void *, SDL_TrayEntry *)` callback for a `|TrayEntry|`.
+fn call_tray_callback(data: *u8, raw: *sys::SDL_TrayEntry) {
+    unchecked {
+        (*(data as *|TrayEntry|))(TrayEntry { raw: raw });
+    }
+}
+
+impl Tray {
+    /// Creates a tray icon from `icon`, with the UTF-8 `tooltip`.
+    ///
+    /// Initialize SDL with [INIT_VIDEO] first. Returns SDL's error if the platform does not
+    /// support a tray icon or creation fails. Call on the main thread.
+    pub fn new(icon: Option<Surface>, tooltip: str) -> Result<Tray, String> {
+        let icon = match icon {
+            Some(surface) => surface.raw(),
+            None => null::<sys::SDL_Surface>(),
+        };
+        let raw = unchecked { sys::SDL_CreateTray(icon, cstr(tooltip)) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Tray { raw: raw }) }
+    }
+
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_Tray {
+        self.raw
+    }
+
+    /// Changes the tray icon. The surface only needs to live through this call.
+    pub fn set_icon(self, icon: Option<Surface>) {
+        let icon = match icon {
+            Some(surface) => surface.raw(),
+            None => null::<sys::SDL_Surface>(),
+        };
+        unchecked {
+            sys::SDL_SetTrayIcon(self.raw, icon);
+        }
+    }
+
+    /// Changes the UTF-8 tooltip.
+    pub fn set_tooltip(self, tooltip: str) {
+        unchecked {
+            sys::SDL_SetTrayTooltip(self.raw, cstr(tooltip));
+        }
+    }
+
+    /// Creates this tray's menu. SDL permits one top-level menu per tray.
+    pub fn create_menu(self) -> Result<TrayMenu, String> {
+        let raw = unchecked { sys::SDL_CreateTrayMenu(self.raw) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(TrayMenu { raw: raw }) }
+    }
+
+    /// Returns this tray's menu, if one has been created.
+    pub fn menu(self) -> Option<TrayMenu> {
+        let raw = unchecked { sys::SDL_GetTrayMenu(self.raw) };
+        if unchecked { raw.is_null() } { None } else { Some(TrayMenu { raw: raw }) }
+    }
+
+    /// Destroys this tray and its menus and entries. Call on the thread that created it.
+    pub fn destroy(self) {
+        unchecked {
+            sys::SDL_DestroyTray(self.raw);
+        }
+    }
+}
+
+impl TrayMenu {
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_TrayMenu {
+        self.raw
+    }
+
+    /// Inserts an entry at `position`. Use `-1` to append it.
+    pub fn insert(self, position: i32, label: str, kind: TrayEntryKind) -> Result<TrayEntry, String> {
+        let flags = match kind {
+            TrayEntryKind::Button => TRAYENTRY_BUTTON,
+            TrayEntryKind::Checkbox { checked } => {
+                if checked { TRAYENTRY_CHECKBOX | TRAYENTRY_CHECKED } else { TRAYENTRY_CHECKBOX }
+            }
+            TrayEntryKind::Submenu => TRAYENTRY_SUBMENU,
+        };
+        let raw = unchecked { sys::SDL_InsertTrayEntryAt(self.raw, position, cstr(label), flags) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(TrayEntry { raw: raw }) }
+    }
+
+    /// Inserts a separator at `position`. Use `-1` to append it.
+    pub fn insert_separator(self, position: i32) -> Result<TrayEntry, String> {
+        let raw = unchecked { sys::SDL_InsertTrayEntryAt(self.raw, position, null::<u8>(), 0) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(TrayEntry { raw: raw }) }
+    }
+}
+
+impl TrayEntry {
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_TrayEntry {
+        self.raw
+    }
+
+    /// The entry's label, or `None` for a separator.
+    pub fn label(self) -> Option<String> {
+        let raw = unchecked { sys::SDL_GetTrayEntryLabel(self.raw) };
+        if unchecked { raw.is_null() } { None } else { Some(from_c(raw)) }
+    }
+
+    /// Changes the label of a non-separator entry.
+    pub fn set_label(self, label: str) {
+        unchecked {
+            sys::SDL_SetTrayEntryLabel(self.raw, cstr(label));
+        }
+    }
+
+    /// Whether a checkbox is checked.
+    pub fn is_checked(self) -> bool {
+        unchecked { sys::SDL_GetTrayEntryChecked(self.raw) }
+    }
+
+    /// Checks or unchecks a checkbox entry.
+    pub fn set_checked(self, checked: bool) {
+        unchecked {
+            sys::SDL_SetTrayEntryChecked(self.raw, checked);
+        }
+    }
+
+    /// Whether the entry is enabled.
+    pub fn is_enabled(self) -> bool {
+        unchecked { sys::SDL_GetTrayEntryEnabled(self.raw) }
+    }
+
+    /// Enables or disables the entry.
+    pub fn set_enabled(self, enabled: bool) {
+        unchecked {
+            sys::SDL_SetTrayEntryEnabled(self.raw, enabled);
+        }
+    }
+
+    /// Creates a submenu for this entry.
+    pub fn create_submenu(self) -> Result<TrayMenu, String> {
+        let raw = unchecked { sys::SDL_CreateTraySubmenu(self.raw) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(TrayMenu { raw: raw }) }
+    }
+
+    /// Returns this entry's submenu, if one has been created.
+    pub fn submenu(self) -> Option<TrayMenu> {
+        let raw = unchecked { sys::SDL_GetTraySubmenu(self.raw) };
+        if unchecked { raw.is_null() } { None } else { Some(TrayMenu { raw: raw }) }
+    }
+
+    /// Calls `f` when the user selects this entry.
+    ///
+    /// SDL retains the callback until the tray is destroyed. The closure is therefore kept
+    /// alive for the lifetime of the program. Call on the thread that created the tray.
+    pub fn on_selected(self, f: |TrayEntry|) {
+        unchecked {
+            sys::SDL_SetTrayEntryCallback(self.raw, call_tray_callback, box_tray_callback(f));
+        }
+    }
+
+    /// Removes this entry from its menu.
+    pub fn remove(self) {
+        unchecked {
+            sys::SDL_RemoveTrayEntry(self.raw);
+        }
+    }
+}
+
+/// Updates trays when the application does not process SDL events.
+///
+/// SDL's event loop calls this automatically. Call on the main thread.
+pub fn update_trays() {
+    unchecked {
+        sys::SDL_UpdateTrays();
+    }
+}

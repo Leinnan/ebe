@@ -44,15 +44,32 @@
 //! | `ktx2_normal` | BC5 of the red and green channels of a tangent-space normal map |
 //! | `ktx2_astc_color` | ASTC 4×4 in sRGB, for phone GPUs |
 //! | `ktx2_astc_data` | ASTC 4×4 in linear color space, for phone GPUs |
+//! | `emodel` | a cooked model from a GLB file, its textures in BC7 and BC5 with mipmaps |
+//! | `emodel_astc` | a cooked model, its textures in ASTC 4×4, for phone GPUs |
+//! | `emodel_plain` | a cooked model, its textures unchanged |
 //! | `fbx_to_glb` | a GLB file converted from an FBX or OBJ file |
 //! | `glb_optimize` | the GLB file with its triangles reordered ([optimize_glb]) |
 //!
+//! A block-compressed texture needs sides that are multiples of 4, so a `ktx2_*` rule
+//! reports a picture whose sides are not.
+//!
 //! A rule's `quality` (`fastest`, `fast`, `default`, `slow` or `slowest`) sets the
-//! encoder's speed and quality for the KTX2 kinds.
+//! encoder's speed and quality for the KTX2 and cooked model kinds.
+//!
+//! A cooked file can keep the name of its source, without an `output_ext`: the engine knows a
+//! KTX2 file and a cooked model by their first bytes, so the game asks for one name in
+//! development and in a release. Set `deflate = false` for these kinds. A KTX2 file is
+//! compressed already, and a stored entry of the pak is read in place.
+//!
+//! A cooked model leaves a texture as it is when the engine reads its texels on the CPU, as for
+//! a material with a clear coat, or when a side is not a multiple of 4.
 
 use core::fs;
-use ebegine::assets::{BakeManifest, BakeReport, BakeRule, bake_manifest_for_target};
+use ebegine::assets::{BakeManifest, BakeReport, BakeRule, bake_manifest_for_target, is_ktx2};
+use ebegine::render::cook_model;
 use gfx_core::Image;
+use gltf;
+use gltf::Document;
 use texenc;
 use ufbx;
 use texenc::{Options, Quality};
@@ -94,6 +111,15 @@ fn process(rule: &BakeRule, bytes: [u8]) -> Result<Vec<u8>, String> {
         return optimize_glb(bytes);
     }
     let quality = if rule.quality.is_empty() { Quality::Default } else { parse_quality(rule.quality.as_str()) };
+    if kind == "emodel" {
+        return cook_glb(bytes, Some(Blocks::Bc), quality);
+    }
+    if kind == "emodel_astc" {
+        return cook_glb(bytes, Some(Blocks::Astc), quality);
+    }
+    if kind == "emodel_plain" {
+        return cook_glb(bytes, None, quality);
+    }
     let opts = if kind == "ktx2_color" {
         Options::color().with_quality(quality)
     } else if kind == "ktx2_data" {
@@ -107,8 +133,136 @@ fn process(rule: &BakeRule, bytes: [u8]) -> Result<Vec<u8>, String> {
     } else {
         return Err(format("ebegine_bake: unknown rule kind `{}`", kind));
     };
-    let img = Image::decode(bytes)?;
+    let mut img = Image::decode(bytes)?;
+    // a GPU takes no compressed texture whose sides are not whole blocks
+    if img.width % 4 != 0 || img.height % 4 != 0 {
+        return Err(format("ebegine_bake: a {}x{} picture cannot be block-compressed, whose sides must be multiples of 4; resize it or give it a `copy` rule", img.width, img.height));
+    }
+    if kind == "ktx2_color" || kind == "ktx2_astc_color" {
+        fill_edges(&mut img);
+    }
     texenc::encode_ktx2(img.width as u32, img.height as u32, img.pixels.as_slice(), &opts)
+}
+
+// The smaller levels average what transparent texels hold into what is seen, so they take the
+// colour of their neighbours first, as the engine does for a picture it decodes.
+fn fill_edges(img: &mut Image) {
+    if img.has_alpha() {
+        img.fill_transparent(4);
+    }
+}
+
+// the block formats of the GPUs a bake is for
+#[copy]
+enum Blocks {
+    Bc,
+    Astc,
+}
+
+// what a picture of a model is, which decides how it is compressed
+#[copy]
+enum Picture {
+    Unused,
+    Colour,
+    Data,
+    Normal,
+    // read by the engine on the CPU, or used in two ways: left as it is
+    Kept,
+}
+
+fn note(uses: &mut Vec<Picture>, document: &Document, at: Option<gltf::TextureRef>, as_: Picture) {
+    let Some(at) = at else { return };
+    if at.texture >= document.textures.len() {
+        return;
+    }
+    let Some(image) = document.textures[at.texture].image else { return };
+    if image >= uses.len() {
+        return;
+    }
+    let now = uses[image];
+    uses[image] = match (now, as_) {
+        (Picture::Unused, _) => as_,
+        (Picture::Colour, Picture::Colour) => now,
+        (Picture::Data, Picture::Data) => now,
+        (Picture::Normal, Picture::Normal) => now,
+        _ => Picture::Kept,
+    };
+}
+
+// how each image of `document` is used by its materials
+fn uses_of(document: &Document) -> Vec<Picture> {
+    let mut uses: Vec<Picture> = Vec::new();
+    for _ in 0..document.images.len() {
+        uses.push(Picture::Unused);
+    }
+    for m in document.materials.iter() {
+        // the engine puts the channels of a layered material's pictures together on the CPU
+        let packed = m.layered && !m.unlit;
+        let colour = if packed { Picture::Kept } else { Picture::Colour };
+        let data = if packed { Picture::Kept } else { Picture::Data };
+        let normal = if packed { Picture::Kept } else { Picture::Normal };
+        note(&mut uses, document, m.base_color_texture, colour);
+        note(&mut uses, document, m.emissive_texture, colour);
+        note(&mut uses, document, m.sheen_color_texture, colour);
+        note(&mut uses, document, m.normal_texture, normal);
+        note(&mut uses, document, m.metallic_roughness_texture, data);
+        note(&mut uses, document, m.occlusion_texture, data);
+        note(&mut uses, document, m.anisotropy_texture, data);
+        note(&mut uses, document, m.clearcoat_texture, Picture::Kept);
+        note(&mut uses, document, m.clearcoat_roughness_texture, Picture::Kept);
+        note(&mut uses, document, m.sheen_roughness_texture, Picture::Kept);
+        note(&mut uses, document, m.specular_texture, Picture::Kept);
+        note(&mut uses, document, m.transmission_texture, Picture::Kept);
+        note(&mut uses, document, m.thickness_texture, Picture::Kept);
+    }
+    uses
+}
+
+fn compress_images(document: &mut Document, blocks: Blocks, quality: Quality) -> Result<(), String> {
+    let uses = uses_of(document);
+    for i in 0..document.images.len() {
+        let as_ = uses[i];
+        let skip = match as_ {
+            Picture::Unused | Picture::Kept => true,
+            _ => false,
+        };
+        let bytes = document.images[i].bytes.as_slice();
+        if skip || bytes.is_empty() || is_ktx2(bytes) {
+            continue;
+        }
+        let mut img = Image::decode(bytes)?;
+        let (width, height) = (img.width as u32, img.height as u32);
+        // a texture in blocks of 4 by 4 has sides that are multiples of 4
+        if width % 4 != 0 || height % 4 != 0 {
+            continue;
+        }
+        let options = match (as_, blocks) {
+            (Picture::Colour, Blocks::Bc) => {
+                fill_edges(&mut img);
+                Options::color()
+            },
+            (Picture::Colour, Blocks::Astc) => {
+                fill_edges(&mut img);
+                Options::color_astc()
+            },
+            // a normal map with relief keeps its depth in alpha, which BC5 does not hold
+            (Picture::Normal, Blocks::Bc) => if img.has_alpha() { Options::data() } else { Options::normal() },
+            (_, Blocks::Bc) => Options::data(),
+            (_, Blocks::Astc) => Options::data_astc(),
+        };
+        let encoded = texenc::encode_ktx2(width, height, img.pixels.as_slice(), &options.with_quality(quality))?;
+        document.images[i].bytes = encoded;
+        document.images[i].mime_type = String::from("image/ktx2");
+    }
+    Ok(())
+}
+
+fn cook_glb(bytes: [u8], blocks: Option<Blocks>, quality: Quality) -> Result<Vec<u8>, String> {
+    let mut document = Document::from_glb(bytes)?;
+    if let Some(blocks) = blocks {
+        compress_images(&mut document, blocks, quality)?;
+    }
+    Ok(cook_model(document))
 }
 
 /// Loads `manifest_path` (an `assets.toml` file) and runs [bake] rooted at `root_dir`.

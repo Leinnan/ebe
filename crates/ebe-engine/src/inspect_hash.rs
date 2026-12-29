@@ -32,7 +32,10 @@ pub(crate) fn behavior_hash(body: &Body, name: &dyn Fn(DefId) -> Option<String>)
 }
 
 /// The hash of anything that mentions definitions, with each named as `name` says.
-pub(crate) fn stable_hash(value: &impl std::fmt::Debug, name: &dyn Fn(DefId) -> Option<String>) -> String {
+pub(crate) fn stable_hash(
+    value: &impl std::fmt::Debug,
+    name: &dyn Fn(DefId) -> Option<String>,
+) -> String {
     let text = name_definitions(&format!("{value:?}"), name);
     ebe_cache::hex(&ebe_cache::hash(text.as_bytes()))
 }
@@ -81,12 +84,19 @@ fn forget_locations(body: &mut Body) {
 
 fn for_each_operand(rvalue: &mut Rvalue, mut f: impl FnMut(&mut Operand)) {
     match rvalue {
-        Rvalue::Use(a) | Rvalue::UnOp(_, a) | Rvalue::Cast(a, _, _) | Rvalue::Repeat(a, _) | Rvalue::DataPtr(a) => f(a),
+        Rvalue::Use(a)
+        | Rvalue::UnOp(_, a)
+        | Rvalue::Cast(a, _, _)
+        | Rvalue::Repeat(a, _)
+        | Rvalue::DataPtr(a)
+        | Rvalue::Unsize(a, ..) => f(a),
         Rvalue::BinOp(_, a, b) => {
             f(a);
             f(b);
         }
-        Rvalue::Aggregate { fields: operands, .. } | Rvalue::Array(operands) => operands.iter_mut().for_each(f),
+        Rvalue::Aggregate { fields: operands, .. } | Rvalue::Array(operands) => {
+            operands.iter_mut().for_each(f)
+        }
         Rvalue::MakeSlice { ptr, len } => {
             f(ptr);
             f(len);
@@ -148,6 +158,9 @@ mod tests {
         let def = |file, index| DefId { file: FileId(file), index };
         let text = format!("{:?}", (def(3, 7), "between", def(4, 1), vec![def(3, 7)]));
         let named = name_definitions(&text, &|d| (d == def(3, 7)).then(|| "pkg::f".to_string()));
-        assert_eq!(named, "(Def(pkg::f), \"between\", DefId { file: FileId(4), index: 1 }, [Def(pkg::f)])");
+        assert_eq!(
+            named,
+            "(Def(pkg::f), \"between\", DefId { file: FileId(4), index: 1 }, [Def(pkg::f)])"
+        );
     }
 }

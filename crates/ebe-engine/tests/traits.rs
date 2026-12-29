@@ -39,10 +39,22 @@ impl Shape for Square {
 fn main() {}
 "#,
     );
-    assert_contains(&out, ":12: Error: `area` does not match the trait: `Shape` declares it as `fn area(&self) -> f64`");
-    assert_contains(&out, ":13: Error: `name` does not match the trait: `Shape` declares it as `fn name(&self) -> str`");
-    assert_contains(&out, ":14: Error: `grow` does not match the trait: `Shape` declares it as `fn grow<T>(&mut self, by: T)`");
-    assert_contains(&out, ":15: Error: `aera` is not a method of trait `Shape`; did you mean `area`?");
+    assert_contains(
+        &out,
+        ":12: Error: `area` does not match the trait: `Shape` declares it as `fn area(&self) -> f64`",
+    );
+    assert_contains(
+        &out,
+        ":13: Error: `name` does not match the trait: `Shape` declares it as `fn name(&self) -> str`",
+    );
+    assert_contains(
+        &out,
+        ":14: Error: `grow` does not match the trait: `Shape` declares it as `fn grow<T>(&mut self, by: T)`",
+    );
+    assert_contains(
+        &out,
+        ":15: Error: `aera` is not a method of trait `Shape`; did you mean `area`?",
+    );
     assert_contains(&out, ":18: Error: the impl of `Shape` for `Square` is missing `name`, `grow`");
 }
 
@@ -79,16 +91,28 @@ fn main() {
 "#,
     );
     assert_contains(&out, ":4: Error: method `area` is declared more than once");
-    assert_contains(&out, ":5: Error: a method of a trait is as visible as the trait; remove `pub`");
+    assert_contains(
+        &out,
+        ":5: Error: a method of a trait is as visible as the trait; remove `pub`",
+    );
     assert_contains(&out, ":12: Error: method `area` is defined more than once");
     assert_contains(&out, ":15: Error: `Circle` is a type, not a trait");
     assert_contains(&out, ":16: Error: cannot find trait `Missing`");
     assert_contains(&out, ":17: Error: a trait is implemented for one type at a time");
-    assert_contains(&out, ":18: Error: type parameter `T` does not appear in the type the impl is for");
-    assert_contains(&out, ":19: Error: a trait can be implemented for a struct, an enum, a built-in type");
+    assert_contains(
+        &out,
+        ":18: Error: type parameter `T` does not appear in the type the impl is for",
+    );
+    assert_contains(
+        &out,
+        ":19: Error: a trait can be implemented for a struct, an enum, a built-in type",
+    );
     assert_contains(&out, ":20: Error: trait `Shape` takes 0 type arguments but 1 was supplied");
     assert_contains(&out, ":22: Error: `Shape` is a trait, not a type");
-    assert_contains(&out, ":23: Error: `self` parameter is only allowed in methods inside an `impl` block or a trait");
+    assert_contains(
+        &out,
+        ":23: Error: `self` parameter is only allowed in methods inside an `impl` block or a trait",
+    );
     assert_contains(&out, ":26: Error: `Shape` is a trait, not a value");
 }
 
@@ -135,13 +159,19 @@ fn main() {
     assert_contains(&out, ":28: Error: no method `perimeter` found for type `Circle`");
     assert_contains(&out, ":29: Error: no method `area` found for type `f64`");
     assert_contains(&out, ":30: Error: `i32` does not implement `Shape`");
-    assert_contains(&out, ":31: Error: cannot tell which type's `unit` is meant; name the type, as in `Type::unit(..)`");
+    assert_contains(
+        &out,
+        ":31: Error: cannot tell which type's `unit` is meant; name the type, as in `Type::unit(..)`",
+    );
     assert_contains(&out, ":32: Error: trait `Shape` has no method named `volume`");
     assert_contains(
         &out,
         ":33: Error: `area` is a method of both `Shape` and `Solid` here; say which one, as in `Shape::area(..)`",
     );
-    assert_contains(&out, ":34: Error: `unit` is an associated function, not a method; call it as `Circle::unit(..)`");
+    assert_contains(
+        &out,
+        ":34: Error: `unit` is an associated function, not a method; call it as `Circle::unit(..)`",
+    );
 }
 
 #[test]
@@ -174,7 +204,10 @@ fn main() {
     assert_contains(&out, "src/main.ebe:6: Error: no method `area` found for type `Circle`");
 
     ws.write("src/main.ebe", "use shapes::Hidden;\nfn main() {}\n");
-    assert_contains(&workspace_errors(&ws), "src/main.ebe:1: Error: `Hidden` is private to package `shapes`");
+    assert_contains(
+        &workspace_errors(&ws),
+        "src/main.ebe:1: Error: `Hidden` is private to package `shapes`",
+    );
 }
 
 #[test]
@@ -195,7 +228,10 @@ impl Shape for Pair<u8, u8> { fn area(&self) -> f64 { 3.0 } }
 fn main() {}
 "#,
     );
-    assert_contains(&out, ":6: Error: conflicting implementations of `Shape` for `i32`\n  note at line 5: the other implementation");
+    assert_contains(
+        &out,
+        ":6: Error: conflicting implementations of `Shape` for `i32`\n  note at line 5: the other implementation",
+    );
     assert_contains(&out, ":8: Error: conflicting implementations of `Shape` for `Vec<i32>`");
     assert_contains(&out, ":10: Error: conflicting implementations of `Shape` for `Pair<bool, T>`");
     assert!(!out.contains(":11:"), "{out}");
@@ -301,13 +337,25 @@ fn main() {
 "#,
     );
     assert_contains(&out, ":4: Error: `Item` is declared more than once");
-    assert_contains(&out, ":9: Error: `I` has no associated type `Item`: no bound on `I` names a trait that declares one");
-    assert_contains(&out, ":13: Error: `Itme` is not an associated type of trait `Iter`; did you mean `Item`?");
+    assert_contains(
+        &out,
+        ":9: Error: `I` has no associated type `Item`: no bound on `I` names a trait that declares one",
+    );
+    assert_contains(
+        &out,
+        ":13: Error: `Itme` is not an associated type of trait `Iter`; did you mean `Item`?",
+    );
     assert_contains(&out, ":13: Error: the impl of `Iter` is missing `type Item = ..;`");
-    assert_contains(&out, ":14: Error: an impl says what an associated type is in its body: `type Item = ..;`");
+    assert_contains(
+        &out,
+        ":14: Error: an impl says what an associated type is in its body: `type Item = ..;`",
+    );
     assert_contains(&out, ":17: Error: trait `Scale` takes 1 type argument but 0 were supplied");
     assert_contains(&out, ":20: Error: `T` has no associated type `Item`");
-    assert_contains(&out, ":21: Error: trait `Iter` has no associated type `Itme`; did you mean `Item`?");
+    assert_contains(
+        &out,
+        ":21: Error: trait `Iter` has no associated type `Itme`; did you mean `Item`?",
+    );
     assert_contains(
         &out,
         ":25: Error: `Words` implements `Iter` with `Item = str`, not `Item = i32`, which `sum` asks of `I`",
@@ -317,7 +365,10 @@ fn main() {
         &out,
         ":27: Error: cannot tell which `Scale` of `Counter` is meant here: more than one fits; give the types involved",
     );
-    assert_contains(&out, ":28: Error: `Counter` does not implement `Scale<bool>`, which `scaled` asks of `T`");
+    assert_contains(
+        &out,
+        ":28: Error: `Counter` does not implement `Scale<bool>`, which `scaled` asks of `T`",
+    );
     assert_contains(&out, ":29: Error: mismatched types: expected `bool`, found `Option<i32>`");
 }
 
@@ -351,15 +402,36 @@ fn main() {
 }
 "#,
     );
-    assert_contains(&out, ":17: Error: `Blob` does not implement `Shape`, which `total` asks of `T`");
-    assert_contains(&out, ":18: Error: `Blob` does not implement `Shape`, which `area` asks of `T`");
-    assert_contains(&out, ":19: Error: `Vec<Blob>` does not implement `Shape`: `Blob` does not implement `Shape`");
-    assert_contains(&out, ":20: Error: `Circle` does not implement `Named`, which `both` asks of `T`");
+    assert_contains(
+        &out,
+        ":17: Error: `Blob` does not implement `Shape`, which `total` asks of `T`",
+    );
+    assert_contains(
+        &out,
+        ":18: Error: `Blob` does not implement `Shape`, which `area` asks of `T`",
+    );
+    assert_contains(
+        &out,
+        ":19: Error: `Vec<Blob>` does not implement `Shape`: `Blob` does not implement `Shape`",
+    );
+    assert_contains(
+        &out,
+        ":20: Error: `Circle` does not implement `Named`, which `both` asks of `T`",
+    );
     assert_contains(&out, ":20: Error: `i32` does not implement `Named`, which `both` asks of `U`");
     assert_contains(&out, ":21: Error: `i32` does not implement `Shape`, which `area` asks of `T`");
-    assert_contains(&out, ":22: Error: `i32` does not implement `Shape`, which `total` asks of `T`");
-    assert_contains(&out, ":23: Error: `Vec<Vec<Blob>>` does not implement `Shape`: `Blob` does not implement `Shape`");
-    assert_contains(&out, ":24: Error: `Blob` does not implement `Named`, which `name` asks of `T`");
+    assert_contains(
+        &out,
+        ":22: Error: `i32` does not implement `Shape`, which `total` asks of `T`",
+    );
+    assert_contains(
+        &out,
+        ":23: Error: `Vec<Vec<Blob>>` does not implement `Shape`: `Blob` does not implement `Shape`",
+    );
+    assert_contains(
+        &out,
+        ":24: Error: `Blob` does not implement `Named`, which `name` asks of `T`",
+    );
 }
 
 #[test]
@@ -385,18 +457,36 @@ fn unknown<T: Shape>() { T::missing(); }
 fn main() {}
 "#,
     );
-    assert_contains(&out, ":6: Error: no method `area` found for type `T`; add the bound `T: Shape`");
-    assert_contains(&out, ":7: Error: no function named `unit` found for type `T`; add the bound `T: Shape`");
-    assert_contains(&out, ":8: Error: `T` is not known to implement `Shape`; add the bound `T: Shape`");
-    assert_contains(&out, ":9: Error: no method `volume` found for type `T`; add the bound `T: Solid`");
+    assert_contains(
+        &out,
+        ":6: Error: no method `area` found for type `T`; add the bound `T: Shape`",
+    );
+    assert_contains(
+        &out,
+        ":7: Error: no function named `unit` found for type `T`; add the bound `T: Shape`",
+    );
+    assert_contains(
+        &out,
+        ":8: Error: `T` is not known to implement `Shape`; add the bound `T: Shape`",
+    );
+    assert_contains(
+        &out,
+        ":9: Error: no method `volume` found for type `T`; add the bound `T: Solid`",
+    );
     assert_contains(
         &out,
         ":10: Error: `area` is a method of both `Shape` and `Solid` here; say which one, as in `Shape::area(..)`",
     );
     assert!(!out.contains(":11:"), "{out}");
     assert_contains(&out, ":13: Error: `T` does not implement `Shape`, which `needs` asks of `T`");
-    assert_contains(&out, ":14: Error: `unit` is an associated function, not a method; call it as `T::unit(..)`");
-    assert_contains(&out, ":15: Error: a method of `Shape` cannot be used as a value for a type parameter");
+    assert_contains(
+        &out,
+        ":14: Error: `unit` is an associated function, not a method; call it as `T::unit(..)`",
+    );
+    assert_contains(
+        &out,
+        ":15: Error: a method of `Shape` cannot be used as a value for a type parameter",
+    );
     assert_contains(&out, ":16: Error: no function named `missing` found for type `T`");
 }
 
@@ -455,16 +545,26 @@ fn an_added_impl_rechecks_only_the_code_that_asked() {
              impl Shape for Circle { fn area(&self) -> i32 { self.r } }\n",
         ),
         ("src/shapes/more.ebe", "pub fn nothing() {}\n"),
-        ("src/a/a.ebe", "use shapes::{Circle, Shape};\npub fn circle() -> i32 { Circle { r: 2 }.area() }\n"),
+        (
+            "src/a/a.ebe",
+            "use shapes::{Circle, Shape};\npub fn circle() -> i32 { Circle { r: 2 }.area() }\n",
+        ),
         ("src/b/b.ebe", "use shapes::Shape;\npub fn number() -> i32 { 5.area() }\n"),
-        ("src/main.ebe", "use a;\nuse b;\nfn main() { println(\"{} {}\", a::circle(), b::number()); }\n"),
+        (
+            "src/main.ebe",
+            "use a;\nuse b;\nfn main() { println(\"{} {}\", a::circle(), b::number()); }\n",
+        ),
     ]);
     let engine = ws.engine();
     let first = engine.build();
-    assert_contains(&render(&ws.root, &first), "src/b/b.ebe:2: Error: no method `area` found for type `i32`");
+    assert_contains(
+        &render(&ws.root, &first),
+        "src/b/b.ebe:2: Error: no method `area` found for type `i32`",
+    );
 
     // the impl `b` was missing: `b` is looked at again, `a` and `main` are not
-    let for_i32 = "pub fn nothing() {}\nimpl Shape for i32 { fn area(&self) -> i32 { *self * 2 } }\n";
+    let for_i32 =
+        "pub fn nothing() {}\nimpl Shape for i32 { fn area(&self) -> i32 { *self * 2 } }\n";
     ws.write("src/shapes/more.ebe", for_i32);
     engine.reset_counters();
     let second = engine.build();
@@ -475,7 +575,10 @@ fn an_added_impl_rechecks_only_the_code_that_asked() {
     assert_eq!(run.stdout, b"2 10\n");
 
     // an impl nobody asked about
-    ws.write("src/shapes/more.ebe", &format!("{for_i32}impl Shape for bool {{ fn area(&self) -> i32 {{ 1 }} }}\n"));
+    ws.write(
+        "src/shapes/more.ebe",
+        &format!("{for_i32}impl Shape for bool {{ fn area(&self) -> i32 {{ 1 }} }}\n"),
+    );
     engine.reset_counters();
     let third = engine.build();
     assert!(!third.has_errors(), "{}", render(&ws.root, &third));
@@ -487,7 +590,10 @@ fn an_added_impl_rechecks_only_the_code_that_asked() {
     ws.write("src/shapes/more.ebe", "pub fn nothing() {}\n");
     engine.reset_counters();
     let fourth = engine.build();
-    assert_contains(&render(&ws.root, &fourth), "src/b/b.ebe:2: Error: no method `area` found for type `i32`");
+    assert_contains(
+        &render(&ws.root, &fourth),
+        "src/b/b.ebe:2: Error: no method `area` found for type `i32`",
+    );
     let c = engine.counters();
     assert_eq!((c.parse, c.checked), (1, 1), "{c:?}");
 }
@@ -495,7 +601,10 @@ fn an_added_impl_rechecks_only_the_code_that_asked() {
 #[test]
 fn an_import_used_only_for_its_methods_is_not_unused() {
     let ws = Workspace::new(&[
-        ("src/shapes/shapes.ebe", "pub trait Shape { fn area(&self) -> i32; }\nimpl Shape for i32 { fn area(&self) -> i32 { 1 } }\n"),
+        (
+            "src/shapes/shapes.ebe",
+            "pub trait Shape { fn area(&self) -> i32; }\nimpl Shape for i32 { fn area(&self) -> i32 { 1 } }\n",
+        ),
         ("src/main.ebe", "use shapes::Shape;\nfn main() { println(\"{}\", 4.area()); }\n"),
     ]);
     let result = ws.engine().build();
@@ -579,14 +688,20 @@ fn main() {}
         &out,
         ":7: Error: what `.clone()` does is given by an impl of `Clone`: `impl Clone for File { fn clone(&self) -> Self { .. } }`",
     );
-    assert_contains(&out, ":8: Error: the `str` a type can be seen as is given by an impl of `AsStr`");
+    assert_contains(
+        &out,
+        ":8: Error: the `str` a type can be seen as is given by an impl of `AsStr`",
+    );
     assert!(!out.contains(":10:"), "{out}");
     assert_contains(
         &out,
         ":13: Error: the view a type can be indexed and looped over as is given by an impl of `AsSlice`: \
          `impl<A, B> AsSlice for Pair<A, B> { type Item = ..; fn as_slice(&self) -> [Item] { .. } }`",
     );
-    assert_contains(&out, ":14: Error: what `.clone()` does is given by an impl of `Clone`: `impl<A, B> Clone for Pair<A, B>");
+    assert_contains(
+        &out,
+        ":14: Error: what `.clone()` does is given by an impl of `Clone`: `impl<A, B> Clone for Pair<A, B>",
+    );
 }
 
 #[test]
@@ -629,10 +744,19 @@ fn main() {
     assert_contains(&out, &format!(":11: Error: `Fmt` {rule}"));
     assert_contains(&out, &format!(":12: Error: `Eq` {rule}"));
     assert_contains(&out, &format!(":13: Error: `Eq` {rule}"));
-    assert_contains(&out, ":14: Error: `Drop` is implemented where the type is declared, for the type as a whole and without bounds");
-    assert_contains(&out, ":15: Error: `#[copy]` type `Small` is cloned by copying it and cannot implement `Clone`");
+    assert_contains(
+        &out,
+        ":14: Error: `Drop` is implemented where the type is declared, for the type as a whole and without bounds",
+    );
+    assert_contains(
+        &out,
+        ":15: Error: `#[copy]` type `Small` is cloned by copying it and cannot implement `Clone`",
+    );
     assert_contains(&out, ":16: Error: `#[copy]` type `Small` cannot have a destructor");
-    assert_contains(&out, ":19: Error: `cmp` does not match the trait: `Ord` declares it as `fn cmp(&self, other: &Self) -> Ordering`");
+    assert_contains(
+        &out,
+        ":19: Error: `cmp` does not match the trait: `Ord` declares it as `fn cmp(&self, other: &Self) -> Ordering`",
+    );
     assert_contains(&out, ":25: Error: the destructor of `Handle` cannot be called explicitly");
     assert_contains(&out, ":26: Error: a destructor cannot be called explicitly");
     assert_contains(
@@ -694,14 +818,20 @@ fn main() {
 }
 "#,
     );
-    assert_contains(&out, ":9: Error: `T` is not known to implement `Add<T>`; add the bound `T: Add<T>`");
+    assert_contains(
+        &out,
+        ":9: Error: `T` is not known to implement `Add<T>`; add the bound `T: Add<T>`",
+    );
     assert!(!out.contains(":9: Error: mismatched"), "{out}");
     assert_contains(&out, ":10: Error: mismatched types: expected `T`, found `T::Output`");
     // one impl of `Add` for `V`: its argument is what is expected
     assert_contains(&out, ":15: Error: mismatched types: expected `V`, found `f64`");
     assert_contains(&out, ":16: Error: `V` does not implement `Sub<V>`");
     assert_contains(&out, ":17: Error: `Grid` does not implement `Neg`");
-    assert_contains(&out, ":19: Error: this assigns the result back to a `V`, and `Mul::mul` gives a `f64` here");
+    assert_contains(
+        &out,
+        ":19: Error: this assigns the result back to a `V`, and `Mul::mul` gives a `f64` here",
+    );
     assert_contains(&out, ":20: Error: `Grid` does not implement `IndexMut<usize>`");
     assert_contains(&out, ":21: Error: mismatched types: expected `usize`, found `str`");
     assert_contains(&out, ":22: Error: `str` does not implement `Add<str>`");
@@ -732,11 +862,23 @@ fn main() {
 }
 "#,
     );
-    assert_contains(&out, ":11: Error: an iterator moves on as it is looped over: write `for x in &mut it`");
-    assert_contains(&out, ":12: Error: `Plain` cannot be iterated; expected a range, an array, a `[T]`, a type that implements `AsSlice`, or an `Iterator`");
-    assert_contains(&out, ":14: Error: no method `map` found for type `Vec<i32>`; it is a method of iterators: `.iter().map(..)`");
+    assert_contains(
+        &out,
+        ":11: Error: an iterator moves on as it is looped over: write `for x in &mut it`",
+    );
+    assert_contains(
+        &out,
+        ":12: Error: `Plain` cannot be iterated; expected a range, an array, a `[T]`, a type that implements `AsSlice`, or an `Iterator`",
+    );
+    assert_contains(
+        &out,
+        ":14: Error: no method `map` found for type `Vec<i32>`; it is a method of iterators: `.iter().map(..)`",
+    );
     assert!(!out.contains(":11: Error: cannot borrow"), "{out}");
-    assert_contains(&out, ":15: Error: mismatched pattern: expected `i32`, found a tuple of 2 elements");
+    assert_contains(
+        &out,
+        ":15: Error: mismatched pattern: expected `i32`, found a tuple of 2 elements",
+    );
     assert_contains(&out, ":17: Error: cannot borrow as mutable `fixed`: it is not declared `mut`");
 
     let out = errors(
@@ -788,23 +930,44 @@ fn main() {
     );
     assert_contains(&out, ":9: Error: parameter `p` of extern function `takes` must be");
     assert_contains(&out, "a pointer to a `dyn` value is two words, which C has no type for");
-    assert_contains(&out, ":11: Error: a `dyn` value has no size of its own: it lives behind a pointer, as in `&dyn Plain` or `Box<dyn Plain>`");
+    assert_contains(
+        &out,
+        ":11: Error: a `dyn` value has no size of its own: it lives behind a pointer, as in `&dyn Plain` or `Box<dyn Plain>`",
+    );
     assert_contains(&out, ":12: Error: a `dyn` value has no size of its own");
-    assert_contains(&out, ":13: Error: `dyn Iter` has to say what `Item` is: `dyn Iter<Item = ..>`");
+    assert_contains(
+        &out,
+        ":13: Error: `dyn Iter` has to say what `Item` is: `dyn Iter<Item = ..>`",
+    );
     assert_contains(
         &out,
         ":17: Error: `Shape` cannot be used as `dyn Shape`: method `copy` of `Shape` cannot be called on it: it speaks of `Self`, the type that is not known",
     );
-    assert_contains(&out, ":17: Error: `Circle` does not implement `Shape`, which it has to for a `dyn Shape`");
-    assert_contains(&out, ":18: Error: `Other` does not implement `Plain`, which it has to for a `dyn Plain`");
+    assert_contains(
+        &out,
+        ":17: Error: `Circle` does not implement `Shape`, which it has to for a `dyn Shape`",
+    );
+    assert_contains(
+        &out,
+        ":18: Error: `Other` does not implement `Plain`, which it has to for a `dyn Plain`",
+    );
     assert_contains(
         &out,
         ":20: Error: `double` cannot be called on a `dyn Plain`: it takes `self` by value, and the value has no known size",
     );
     assert_contains(&out, ":21: Error: no method `nothing` found for type `dyn Plain`");
-    assert_contains(&out, ":22: Error: mismatched types: expected `&mut dyn Plain`, found `&Circle`");
-    assert_contains(&out, ":23: Error: cannot compare values of type `&dyn Plain`: they hold a `dyn Plain`");
-    assert_contains(&out, ":24: Error: cannot hash a value of type `&dyn Plain`: it holds a `dyn Plain`");
+    assert_contains(
+        &out,
+        ":22: Error: mismatched types: expected `&mut dyn Plain`, found `&Circle`",
+    );
+    assert_contains(
+        &out,
+        ":23: Error: cannot compare values of type `&dyn Plain`: they hold a `dyn Plain`",
+    );
+    assert_contains(
+        &out,
+        ":24: Error: cannot hash a value of type `&dyn Plain`: it holds a `dyn Plain`",
+    );
 }
 
 #[test]
@@ -838,20 +1001,50 @@ fn main() {
 }
 "#,
     );
-    assert_contains(&out, ":8: Error: `T` may be a `dyn` type, which has no size of its own: `value` has to be behind a pointer, as in `&T`");
-    assert_contains(&out, ":9: Error: `T` may be a `dyn` type, which has no size of its own: the result has to be behind a pointer");
-    assert_contains(&out, ":10: Error: `T` has no size of its own and cannot be used for the size of a type here");
-    assert_contains(&out, ":11: Error: `copy` would be a value of type `T`, which may be a `dyn` type");
+    assert_contains(
+        &out,
+        ":8: Error: `T` may be a `dyn` type, which has no size of its own: `value` has to be behind a pointer, as in `&T`",
+    );
+    assert_contains(
+        &out,
+        ":9: Error: `T` may be a `dyn` type, which has no size of its own: the result has to be behind a pointer",
+    );
+    assert_contains(
+        &out,
+        ":10: Error: `T` has no size of its own and cannot be used for the size of a type here",
+    );
+    assert_contains(
+        &out,
+        ":11: Error: `copy` would be a value of type `T`, which may be a `dyn` type",
+    );
     assert_contains(&out, ":13: Error: `?` is only written in `T: ?Sized`");
-    assert_contains(&out, ":16: Error: `Other` does not implement `Shape`, which it has to for a `dyn Shape`");
-    assert_contains(&out, ":18: Error: cannot clone a value of type `Box<dyn Shape>`: it holds a `dyn Shape`");
-    assert_contains(&out, ":19: Error: cannot compare values of type `Box<dyn Shape>`: they hold a `dyn Shape`");
-    assert_contains(&out, ":20: Error: `dyn Shape` has no size of its own and cannot be used for `into_inner` here");
-    assert_contains(&out, ":21: Error: `dyn Shape` has no size of its own and cannot be used for `sized` here");
+    assert_contains(
+        &out,
+        ":16: Error: `Other` does not implement `Shape`, which it has to for a `dyn Shape`",
+    );
+    assert_contains(
+        &out,
+        ":18: Error: cannot clone a value of type `Box<dyn Shape>`: it holds a `dyn Shape`",
+    );
+    assert_contains(
+        &out,
+        ":19: Error: cannot compare values of type `Box<dyn Shape>`: they hold a `dyn Shape`",
+    );
+    assert_contains(
+        &out,
+        ":20: Error: `dyn Shape` has no size of its own and cannot be used for `into_inner` here",
+    );
+    assert_contains(
+        &out,
+        ":21: Error: `dyn Shape` has no size of its own and cannot be used for `sized` here",
+    );
     assert!(!out.contains(":8: Error: `value` would be"), "{out}");
     assert_contains(&out, ":22: Error: a `dyn` value has no size of its own");
     assert_contains(&out, ":23: Error: a `dyn` value has no size of its own");
-    assert_contains(&out, ":25: Error: `drop_in_place` is only allowed inside an `unchecked` block");
+    assert_contains(
+        &out,
+        ":25: Error: `drop_in_place` is only allowed inside an `unchecked` block",
+    );
 }
 
 #[test]
@@ -859,7 +1052,10 @@ fn trait_objects_inside_other_things() {
     let out = errors(
         "struct Holder<T: ?Sized> { value: T }\nstruct Fine<T: ?Sized> { value: *T }\nfn main() {}\n",
     );
-    assert_contains(&out, ":1: Error: `T` may be a `dyn` type, which has no size of its own: a field holds it behind a pointer, as in `*T`");
+    assert_contains(
+        &out,
+        ":1: Error: `T` may be a `dyn` type, which has no size of its own: a field holds it behind a pointer, as in `*T`",
+    );
     assert!(!out.contains(":2:"), "{out}");
 }
 
@@ -892,12 +1088,27 @@ fn main() {
 }
 "#,
     );
-    assert_contains(&out, ":10: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`");
-    assert_contains(&out, ":16: Error: `if` and `else` have incompatible types: `&Circle` and `&Square`");
-    assert_contains(&out, ":17: Error: match arms have incompatible types: `Option<&Circle>` and `Option<&Square>`");
+    assert_contains(
+        &out,
+        ":10: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`",
+    );
+    assert_contains(
+        &out,
+        ":16: Error: `if` and `else` have incompatible types: `&Circle` and `&Square`",
+    );
+    assert_contains(
+        &out,
+        ":17: Error: match arms have incompatible types: `Option<&Circle>` and `Option<&Square>`",
+    );
     assert_contains(&out, ":18: Error: mismatched types: expected `&Circle`, found `&Square`");
-    assert_contains(&out, ":19: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`");
-    assert_contains(&out, ":20: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`");
+    assert_contains(
+        &out,
+        ":19: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`",
+    );
+    assert_contains(
+        &out,
+        ":20: Error: `Plain` does not implement `Shape`, which it has to for a `dyn Shape`",
+    );
     assert_contains(
         &out,
         ":21: Error: mismatched types: expected `Option<Box<dyn Shape>>`, found `Option<Box<Circle>>`",
@@ -933,9 +1144,18 @@ fn main() {
     assert_contains(&out, ":10: Error: cannot cast `*Circle` to `*dyn Shape`");
     assert_contains(&out, ":11: Error: cannot cast `*dyn Shape` to `usize`");
     assert!(!out.contains(":9:") && !out.contains(":12:"), "{out}");
-    assert_contains(&out, ":14: Error: `value` would be a value of type `dyn Shape`, which has no size of its own");
-    assert_contains(&out, ":15: Error: `*dyn Shape` is a pointer to a value of a type that is only known when the program runs: it has no `is_null`");
-    assert_contains(&out, ":16: Error: `*dyn Shape` is a pointer to a value of a type that is only known when the program runs: it has no `add`");
+    assert_contains(
+        &out,
+        ":14: Error: `value` would be a value of type `dyn Shape`, which has no size of its own",
+    );
+    assert_contains(
+        &out,
+        ":15: Error: `*dyn Shape` is a pointer to a value of a type that is only known when the program runs: it has no `is_null`",
+    );
+    assert_contains(
+        &out,
+        ":16: Error: `*dyn Shape` is a pointer to a value of a type that is only known when the program runs: it has no `add`",
+    );
 }
 
 #[test]
@@ -1044,7 +1264,9 @@ fn main() {
 /// at; where it does give up, it says so and does not claim the type lacks the impl.
 #[test]
 fn a_bound_is_followed_through_deeply_nested_impls() {
-    let nested = |levels: usize, inner: &str| format!("{}{inner}{}", "W<".repeat(levels), ">".repeat(levels));
+    let nested = |levels: usize, inner: &str| {
+        format!("{}{inner}{}", "W<".repeat(levels), ">".repeat(levels))
+    };
     let program = |main: &str| {
         format!(
             "struct W<T> {{ t: T }}\n\
@@ -1066,7 +1288,12 @@ fn a_bound_is_followed_through_deeply_nested_impls() {
     let out = common::diagnostics(&program("    println(\"{}\", C::depth());"));
     assert_eq!(out.lines().count(), 1, "{out}");
     assert!(out.starts_with("src/main.ebe:11: Error: cannot tell whether `W<W<"), "{out}");
-    assert!(out.ends_with("implements `Depth`: the impls that say so are nested more than 256 levels deep\n"), "{out}");
+    assert!(
+        out.ends_with(
+            "implements `Depth`: the impls that say so are nested more than 256 levels deep\n"
+        ),
+        "{out}"
+    );
     // 34 adapters, each an impl that asks its inner iterator to be one
     let chain = format!(
         "fn main() {{\n    let v: Vec<i32> = (0..3){}.collect();\n    println(\"{{}}\", v);\n}}\n",
@@ -1109,4 +1336,61 @@ fn main() {
 "#,
     );
     assert_eq!(out.stdout, "1\n");
+}
+
+#[test]
+fn a_dyn_value_converts_to_a_supertrait_only() {
+    let out = errors(
+        r#"
+trait Named { fn name(&self) -> str; }
+trait Shape: Named { fn area(&self) -> f64; }
+
+fn down(x: &dyn Named) -> &dyn Shape { x }
+
+fn main() {}
+"#,
+    );
+    assert_eq!(out.matches("Error:").count(), 1, "{out}");
+    assert_contains(&out, ":5: Error: mismatched types: expected `&dyn Shape`, found `&dyn Named`");
+    assert_contains(
+        &out,
+        "`Shape` is not a supertrait of `Named`, and a `dyn Named` value does not keep its type",
+    );
+}
+
+#[test]
+fn a_boxed_dyn_value_does_not_convert_to_an_unrelated_trait() {
+    let out = errors(
+        r#"
+trait Named { fn name(&self) -> str; }
+trait Shape: Named { fn area(&self) -> f64; }
+trait Other {}
+
+fn side(x: Box<dyn Shape>) -> Box<dyn Other> { x }
+
+fn main() {}
+"#,
+    );
+    assert_eq!(out.matches("Error:").count(), 1, "{out}");
+    assert_contains(&out, "`Other` is not a supertrait of `Shape`");
+}
+
+#[test]
+fn a_supertrait_that_fits_twice_needs_its_type_arguments() {
+    let out = errors(
+        r#"
+trait Holds<T> { fn held(&self) -> T; }
+trait Both: Holds<i32> + Holds<str> {}
+
+fn take<T>(_h: &dyn Holds<T>) {}
+fn pass(b: &dyn Both) { take(b); }
+
+fn main() {}
+"#,
+    );
+    assert_eq!(out.matches("Error:").count(), 1, "{out}");
+    assert_contains(
+        &out,
+        "`Both` has more than one supertrait `Holds`, so write its type arguments",
+    );
 }

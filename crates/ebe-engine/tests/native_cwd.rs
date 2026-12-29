@@ -11,7 +11,10 @@ fn another_working_directory_reuses_the_archive() {
     let ws = Workspace::with_manifest(
         "[package]\nname = \"app\"\n\n[native]\nsources = [\"native/calc.c\"]\n",
         &[
-            ("src/main.ebe", "extern \"C\" {\n    fn calc(v: i32) -> i32;\n}\n\nfn main() {\n    println(\"{}\", unchecked { calc(5) });\n}\n"),
+            (
+                "src/main.ebe",
+                "extern \"C\" {\n    fn calc(v: i32) -> i32;\n}\n\nfn main() {\n    println(\"{}\", unchecked { calc(5) });\n}\n",
+            ),
             ("native/calc.c", "int calc(int v) { return v + 1; }\n"),
         ],
     );

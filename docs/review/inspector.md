@@ -310,7 +310,7 @@ hides ("N more nodes are hidden"); the hotspot table (top 20) and the CFG blocks
 
 ### INSP-001: Trait-impl methods get ids `pkg::name#N`; the diff then reports untouched methods as added and new ones as modified
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `trait_impl_methods_are_named_by_their_type_and_trait` and `diff_after_a_new_impl_lists_only_what_was_added` pass.
 - Severity: critical
 - Kind: bug
 - Feature: Symbol ids and name resolution; `inspect diff`
@@ -438,7 +438,7 @@ self type).
 
 ### INSP-002: Calls through traits and `dyn` never reach an impl, and `callers`/`path`/blast radius answer as if the graph were complete
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `calls_through_traits_and_dyn_lead_to_the_impls` and `queries_follow_trait_dispatch_and_say_what_they_could_not_follow` pass.
 - Severity: critical
 - Kind: bug
 - Feature: Graph model: trait static dispatch and `dyn` calls; `callers`, `path`, `diff` blast radius, MCP `inspect_path`
@@ -601,7 +601,7 @@ distinct status from `path` ("unknown" rather than "none").
 
 ### INSP-003: Implicit and by-reference uses produce no edge: `Drop`, static initializers, functions passed as pointers
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `drops_function_values_and_static_initializers_are_edges` and `destructors_function_values_and_statics_are_reached_from_main` pass.
 - Severity: high
 - Kind: missing capability
 - Feature: Graph model: implicit calls and function-pointer use
@@ -663,7 +663,7 @@ distinct `CallKind`s so the UI can hide them.
 
 ### INSP-004: Cyclomatic complexity drops by one for every early `return` and every `?`
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `complexity_counts_the_decisions_however_the_function_returns` passes.
 - Severity: high
 - Kind: bug
 - Feature: `inspect hotspots`; `inspect check`: `max_function_complexity`
@@ -768,7 +768,7 @@ block to one virtual exit. Decide and document whether compiler-inserted branche
 
 ### INSP-005: On a project with a compile error, queries answer from a partial graph with exit 0 and no warning
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `answers_made_from_code_with_errors_say_so_and_exit_with_2` passes.
 - Severity: high
 - Kind: bug
 - Feature: Behaviour on a project that does not compile; `callers`, `callees`, `path`, `hotspots`, `graph`, `errors`, MCP tools, `/api/graph`
@@ -856,7 +856,7 @@ callers/callees/path/hotspots and to the MCP results.
 
 ### INSP-006: A function moved to another file of its package is reported as a behavior change, and so are its unchanged callers
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `a_function_moved_within_its_package_or_its_file_is_not_a_change` passes.
 - Severity: medium
 - Kind: bug
 - Feature: `inspect diff`
@@ -929,7 +929,7 @@ For the diff hash, replace each `DefId` in the body by the stable symbol id from
 
 ### INSP-007: A `deny` rule that names `root`, or any package that does not exist, passes silently
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `check_reports_rules_that_can_never_be_violated` passes.
 - Severity: medium
 - Kind: usability
 - Feature: `inspect check`: `[[inspect.rules.deny]]`
@@ -1015,7 +1015,7 @@ Normalise `root` to `""` in `glob_match` callers; after evaluating rules, report
 
 ### INSP-008: `hotspots` never returns more than 50 entries and does not say so
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `commands_agree_on_names_bound_their_output_and_refuse_what_they_would_ignore` passes.
 - Severity: medium
 - Kind: bug
 - Feature: `inspect hotspots`; MCP `inspect_hotspots`
@@ -1066,7 +1066,7 @@ rather than from the pre-truncated `metrics.hotspots`.
 
 ### INSP-009: Mermaid and DOT call diagrams of the same graph have different edges; indirect calls are in neither
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: `inspect graph --format mermaid|dot --level calls`
@@ -1119,7 +1119,7 @@ kind) and render it in both formats; reject `--level` where it has no meaning.
 
 ### INSP-010: `--format scip` writes JSON that no SCIP consumer can read
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The format is now called `occurrences`, and the help and docs say that it is not a SCIP index.
 - Severity: medium
 - Kind: facade
 - Feature: `inspect graph --format scip`
@@ -1181,7 +1181,7 @@ as `ebe . <package> . <descriptors>` with `#`, `().`, `.` suffixes, `project_roo
 
 ### INSP-011: `no_package_cycles` can only fire on a project that already fails to compile
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The rule is gone from the docs and the help. Test `check_reports_rules_that_can_never_be_violated` passes.
 - Severity: low
 - Kind: facade
 - Feature: `inspect check`: `no_package_cycles`
@@ -1236,7 +1236,7 @@ B while B imports A), which needs INSP-002's edges.
 
 ### INSP-012: A name shared by two symbols with the same qualified name resolves silently to the first; type names are accepted as functions
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `commands_agree_on_names_bound_their_output_and_refuse_what_they_would_ignore` passes.
 - Severity: medium
 - Kind: bug
 - Feature: Symbol ids and name resolution; `callers`, `callees`, `path`
@@ -1287,7 +1287,7 @@ callers/callees/path to function kinds. Use one resolver for all subcommands.
 
 ### INSP-013: `inspect diff` errors are raw `git` messages, including for the default base on a one-commit repository
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: usability
 - Feature: `inspect diff`: refs, dirty tree, non-git
@@ -1335,7 +1335,7 @@ not exist; document that the head side is the working tree.
 
 ### INSP-014: Review-cluster priority and the hotspot score are unexplained weighted sums
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `review_clusters_have_titles_of_their_own_and_say_why_they_rank` passes.
 - Severity: low
 - Kind: facade
 - Feature: `inspect diff`: review clusters; `inspect hotspots`
@@ -1386,7 +1386,7 @@ priority instead of the sum; show clusters in the pretty format; document both f
 
 ### INSP-015: The CLI has no slice subcommand although the help advertises slices; global flags are accepted and ignored
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Test `tools_resolve_names_as_the_command_line_does_and_take_lines_and_columns` passes.
 - Severity: low
 - Kind: docs mismatch
 - Feature: Dataflow slice; `--scope`; `inspect graph --level`
@@ -1460,7 +1460,7 @@ name inside a function) to the offset; let MCP accept line/column too. Use clap
 
 ### INSP-016: `inspect errors` lists every `?` as a construction site and miscounts fallible functions
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `error_flow_counts_functions_and_has_only_what_is_written` passes.
 - Severity: medium
 - Kind: bug
 - Feature: `inspect errors`
@@ -1540,7 +1540,7 @@ as `try_spans`) or emit them as `Wraps` when the error type changes. Count nodes
 
 ### INSP-017: After `--trace-limit` is reached the program does not run "at full speed"
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. `inspect.md` states the cost after the limit and while paused.
 - Severity: low
 - Kind: docs mismatch
 - Feature: Trace recording
@@ -1600,7 +1600,7 @@ before any other work in `trace_enter`/`trace_exit` (`core/trace.ebe`).
 
 ### INSP-018: MCP results have no size bound, malformed input gets no reply, and tool descriptions hide the graph's blind spots
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The MCP tests pass, among them `every_line_gets_an_answer_that_names_what_is_wrong_with_it` and `long_lists_are_cut_and_say_so`.
 - Severity: medium
 - Kind: usability
 - Feature: `inspect mcp`
@@ -1671,7 +1671,7 @@ unparseable lines with `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,…}}`
 
 ### INSP-019: Writing to a closed pipe ends in a Rust panic
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `commands_agree_on_names_bound_their_output_and_refuse_what_they_would_ignore` passes.
 - Severity: low
 - Kind: bug
 - Feature: Broken pipe on stdout
@@ -1707,7 +1707,7 @@ normal end (or restore the default `SIGPIPE` disposition at start-up on Unix).
 
 ### INSP-020: `inspect diff` reports untouched functions as `behavior_changed` when lines above them move
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `lines_added_above_and_inside_functions_that_can_panic_change_nothing` passes.
 - Severity: high
 - Kind: bug
 - Feature: `inspect diff` (CLI, MCP, Semantic Diff view)
@@ -1789,7 +1789,7 @@ remaining span-like value.
 
 ### INSP-021: The coverage overlay draws one percentage and a package tint; per-line coverage is served but never shown
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The `viewer.test.cjs` cases for line marks and package coverage pass.
 - Severity: medium
 - Kind: facade
 - Feature: Coverage overlay (web UI)
@@ -1841,7 +1841,7 @@ for a list that supports a decision.
 
 ### INSP-022: The type and error-propagation diagrams draw straight lines through unrelated boxes
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The `viewer.test.cjs` routing cases and test `an_enum_is_printed_as_it_is_declared` pass.
 - Severity: medium
 - Kind: usability
 - Feature: Types & Traits relationship diagram; error propagation diagram
@@ -1896,7 +1896,7 @@ and a legend. Print the declaration text from the source span.
 
 ### INSP-023: The CFG diagram shows one statement per block and silently drops the rest
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The `viewer.test.cjs` case `a block shows every statement` passes.
 - Severity: medium
 - Kind: usability
 - Feature: Flow & Slice: CFG diagram
@@ -1958,7 +1958,7 @@ picture has one box per source-level branch.
 
 ### INSP-024: Trace tables show mangled symbol names, an inclusive time larger than the recording for recursion, and same-named functions without their type
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `a_trace_names_methods_by_their_type_and_generic_functions_by_their_arguments` and `the_time_of_a_recursive_edge_counts_nested_calls_once` pass.
 - Severity: low
 - Kind: usability
 - Feature: Trace: dynamic edges, functions table
@@ -2011,7 +2011,7 @@ all threads" and note that self time is wall-clock.
 
 ### INSP-025: The Semantic Diff view shows no source: not what changed, only that something did
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The `viewer.test.cjs` cases for base and new text pass.
 - Severity: medium
 - Kind: missing capability
 - Feature: Semantic Diff view
@@ -2055,7 +2055,7 @@ MIR statement's line as the reason.
 
 ### INSP-026: The Architecture tab does not scale past a few packages: scroll-only map, top-20 hotspots that rank popular helpers
 
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. Search and table sorting work. With 40 packages in a 1400 px window, the map stops at 20% zoom and shows only half of them.
 - Severity: low
 - Kind: usability
 - Feature: Architecture: package map, hotspot table
@@ -2104,7 +2104,7 @@ documented in a tooltip.
 
 ### INSP-027: Call Explorer details disagree with each other
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The `viewer.test.cjs` cases for fan-out, passed functions and filter counts pass.
 - Severity: low
 - Kind: usability
 - Feature: Call Explorer

@@ -1,0 +1,243 @@
+//! The server of a match, which is also where its host plays. It runs the rules as a match on
+//! one machine does, gives each client that joins a soldier a bot had, and sends each the
+//! soldiers it has in view.
+
+use bots::{Brain, Cast, muster};
+use core::math3d::Vec2;
+use game::{DT, Intent, Item, Mode, Outcome, Sim, falls, yard};
+use netcode::{ClientId, Delivery, InputQueue, LobbyInfo, Reader, Responder, Server, Tick, Transport, UdpTransport, Writer, new_session_id};
+use netcode_world::{FromClient, NetServer, NetServerEvent, Replicate, Target};
+use world::{Cursor, Entity};
+
+/// A client that plays.
+struct Guest {
+    client: ClientId,
+    slot: usize,
+    queue: InputQueue<Intent>,
+    /// What it asked to buy since the last tick.
+    buy: Option<Item>,
+}
+
+pub struct Host {
+    pub sim: Sim,
+    /// The soldier of the one who hosts.
+    pub player: Entity,
+    /// A bot for each soldier that nobody plays.
+    brains: Vec<Brain>,
+    net: NetServer,
+    guests: Vec<Guest>,
+    board: Entity,
+    /// Ticks run, which go on after the match is decided.
+    tick: Tick,
+    now: f64,
+    seed: u64,
+    asked: Cursor,
+    lobby: Option<Responder>,
+    port: u16,
+    session: u64,
+}
+
+impl Host {
+    /// A server of a match of `mode` over `transport`. With `autopilot` the host's soldier
+    /// has a bot too.
+    pub fn new(transport: Box<dyn Transport>, mode: Mode, seed: u64, autopilot: bool) -> Host {
+        let mut sim = Sim::new(yard(), seed);
+        sim.mode = mode;
+        let Cast { player, brains } = muster(&mut sim, 0, seed, autopilot);
+        let soldiers = sim.soldiers();
+        for i in 0..soldiers.len() {
+            sim.world.insert(soldiers[i], Slot { number: i as u8 });
+            sim.world.insert(soldiers[i], Replicate::interpolated());
+        }
+        let board = sim.world.spawn();
+        sim.world.insert(board, Replicate::all());
+        let mut config = protocol().config();
+        config.max_clients = soldiers.len() - 1;
+        let net = NetServer::new(Server::new(transport, config), protocol());
+        let mut host = Host { sim, player, brains, net, guests: Vec::new(), board, tick: 0, now: 0.0, seed, asked: Cursor::new(), lobby: None, port: 0, session: new_session_id() };
+        host.post();
+        host
+    }
+
+    /// A server on UDP `port`, or on a free one for 0, that answers players who look for a
+    /// game. The error says why there is none.
+    pub fn open(mode: Mode, port: u16, seed: u64, autopilot: bool) -> Result<Host, String> {
+        let udp = match UdpTransport::bind("0.0.0.0", port) {
+            Ok(udp) => udp,
+            Err(why) => return Err(format("Port {} cannot be used: {}", port, why)),
+        };
+        let port = udp.port();
+        let mut host = Host::new(Box::new(udp), mode, seed, autopilot);
+        host.port = port;
+        // without it the game is still joined by its address
+        host.lobby = Responder::bind(DISCOVERY_PORT, QUERY).ok();
+        Ok(host)
+    }
+
+    /// The UDP port the game is served on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// What tells this game from others that answer.
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// The people in the match, the host among them.
+    pub fn players(&self) -> usize {
+        self.guests.len() + 1
+    }
+
+    /// The inputs that have arrived from all clients.
+    pub fn heard(&self) -> u32 {
+        let mut all = 0;
+        for guest in self.guests.iter() {
+            all += guest.queue.received();
+        }
+        all
+    }
+
+    /// Runs one tick, with `intent` for the host's soldier.
+    pub fn update(&mut self, intent: Option<Intent>) {
+        self.now += DT as f64;
+        self.hear();
+        if let Some(intent) = intent {
+            self.sim.set_intent(self.player, intent);
+        }
+        for brain in self.brains.iter_mut() {
+            let chosen = brain.think(&mut self.sim);
+            self.sim.set_intent(brain.me, chosen);
+        }
+        self.tick += 1;
+        let soldiers = self.sim.soldiers();
+        for guest in self.guests.iter_mut() {
+            if let Some(intent) = guest.queue.take(self.tick) {
+                let buy = guest.buy;
+                guest.buy = None;
+                self.sim.set_intent(soldiers[guest.slot], Intent { buy, ..intent });
+            }
+        }
+        self.sim.step();
+        self.post();
+        if !self.sim.events.is_empty() && !self.guests.is_empty() {
+            let events = self.sim.events.iter().map(|e| *e).collect();
+            let fallen = falls(&self.sim);
+            self.net.send_message(&mut self.sim.world, Target::All, News { events, falls: fallen });
+        }
+        if self.tick % SNAPSHOT_EVERY == 0 {
+            self.send();
+        }
+        self.net.flush(self.now);
+        self.answer();
+    }
+
+    /// Tells the clients that the game is over.
+    pub fn shutdown(&mut self) {
+        self.net.shutdown(self.now);
+        self.net.flush(self.now);
+    }
+
+    fn hear(&mut self) {
+        self.net.update(&mut self.sim.world, self.now);
+        for event in self.net.events().into_iter() {
+            match event {
+                NetServerEvent::Connected(client, _) => self.seat(client),
+                NetServerEvent::Disconnected(client, _) => self.unseat(client),
+                NetServerEvent::Raw(client, bytes) => {
+                    for guest in self.guests.iter_mut() {
+                        if guest.client == client {
+                            let mut r = Reader::new(bytes.as_slice());
+                            let _ = guest.queue.read(&mut r, self.tick);
+                        }
+                    }
+                }
+            }
+        }
+        for asked in self.sim.world.read::<FromClient<Buy>>(&mut self.asked) {
+            for guest in self.guests.iter_mut() {
+                if guest.client == asked.client {
+                    guest.buy = Some(asked.message.item);
+                }
+            }
+        }
+    }
+
+    // gives a client the first soldier that a bot has, the host's aside
+    fn seat(&mut self, client: ClientId) {
+        let soldiers = self.sim.soldiers();
+        for slot in 1..soldiers.len() {
+            if self.guests.iter().any(|g| g.slot == slot) {
+                continue;
+            }
+            let who = soldiers[slot];
+            self.brains.retain(|b| b.me != who);
+            self.sim.set_intent(who, Intent::idle());
+            self.sim.world.insert(who, Replicate::predicted_by(client));
+            self.guests.push(Guest { client, slot, queue: InputQueue::new(), buy: None });
+            self.net.send_message(&mut self.sim.world, Target::Only(client), Welcome { slot: slot as u8, mode: self.sim.mode });
+            return;
+        }
+    }
+
+    // a bot takes the soldier of a client that is gone
+    fn unseat(&mut self, client: ClientId) {
+        let soldiers = self.sim.soldiers();
+        let Some(i) = self.guests.iter().position(|g| g.client == client) else { return };
+        let gone = self.guests.remove(i);
+        let who = soldiers[gone.slot];
+        self.brains.push(Brain::new(who, self.seed + 1 + gone.slot as u64));
+        self.sim.world.insert(who, Replicate::interpolated());
+    }
+
+    fn post(&mut self) {
+        let soldiers = self.sim.soldiers();
+        let winner = match self.sim.outcome() {
+            None => None,
+            Some(Outcome::Team(team)) => Some(Winner::Team(team)),
+            Some(Outcome::Soldier(who)) => soldiers.iter().position(|s| *s == who).map(|slot| Winner::Slot(slot as u8)),
+            Some(Outcome::Draw) => Some(Winner::Draw),
+        };
+        let mut scores: Vec<Score> = Vec::new();
+        for who in soldiers.iter() {
+            let tally = self.sim.tally(*who);
+            scores.push(Score { kills: tally.kills, deaths: tally.deaths });
+        }
+        let grenades: Vec<Vec2> = self.sim.grenades.iter().map(|g| g.at).collect();
+        let board = Board { tick: self.sim.tick, blue: self.sim.team_kills[0], red: self.sim.team_kills[1], winner, scores, grenades };
+        self.sim.world.insert(self.board, board);
+    }
+
+    // each client gets the soldiers its own side has in view, and no others
+    fn send(&mut self) {
+        let soldiers = self.sim.soldiers();
+        for guest in self.guests.iter() {
+            let team = self.sim.team(soldiers[guest.slot]);
+            for who in soldiers.iter() {
+                let seen = self.sim.in_view(team, *who);
+                self.net.set_visible(guest.client, *who, seen);
+            }
+        }
+        self.net.replicate(&mut self.sim.world, self.tick);
+        for guest in self.guests.iter() {
+            let mut w = Writer::new();
+            w.write_f32(guest.queue.lead() as f32);
+            let _ = self.net.send_raw(guest.client, Delivery::Unreliable, w.bytes());
+        }
+    }
+
+    fn answer(&mut self) {
+        let players = self.players() as u32;
+        let max_players = self.sim.soldiers().len() as u32;
+        let port = self.port;
+        let name = match self.sim.mode {
+            Mode::Deathmatch => "Deathmatch",
+            _ => "Team deathmatch",
+        };
+        let session = self.session;
+        let Some(lobby) = &mut self.lobby else { return };
+        let mut info = LobbyInfo { name: String::from(name), port, players, max_players, password: false, protocol: protocol().config().protocol_id, lobby: false, session: String::new(), away: Vec::new() };
+        info.set_session_id(session);
+        lobby.answer(info.to_json().as_str().bytes());
+    }
+}

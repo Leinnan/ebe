@@ -314,21 +314,31 @@ enum State {
     assert_eq!(fields[0].name().unwrap().text(), "name");
     assert_eq!(ast::doc_comment(fields[0].syntax()).as_deref(), Some("Shown on the scoreboard."));
     assert!(ast::is_pub(fields[0].syntax()));
-    let arg = |key: &str, value: &str| ast::AttrArg { key: key.to_string(), value: value.to_string() };
+    let arg =
+        |key: &str, value: &str| ast::AttrArg { key: key.to_string(), value: value.to_string() };
     let json = ast::attrs(fields[0].syntax()).next().unwrap();
     assert_eq!(json.name().as_deref(), Some("json"));
     assert_eq!(json.args(), Some(vec![arg("rename", "player_name")]));
     let on_hp: Vec<ast::Attr> = ast::attrs(fields[1].syntax()).collect();
     assert_eq!(
         on_hp[0].args(),
-        Some(vec![arg("min", "0"), arg("max", "100"), arg("", "-1.5"), arg("clamp", ""), arg("", "text")])
+        Some(vec![
+            arg("min", "0"),
+            arg("max", "100"),
+            arg("", "-1.5"),
+            arg("clamp", ""),
+            arg("", "text")
+        ])
     );
     assert_eq!(on_hp[1].args(), Some(Vec::new()));
 
     let ast::Item::Enum(state) = &items[1] else { panic!("expected enum") };
     let variants: Vec<ast::Variant> = state.variants().collect();
     assert_eq!(variants.len(), 2);
-    assert_eq!(ast::attrs(variants[0].syntax()).next().unwrap().args(), Some(vec![arg("", "resting")]));
+    assert_eq!(
+        ast::attrs(variants[0].syntax()).next().unwrap().args(),
+        Some(vec![arg("", "resting")])
+    );
     let dx = variants[1].record_fields().unwrap().fields().next().unwrap();
     assert!(ast::has_attr(dx.syntax(), "unit"));
 }
@@ -353,10 +363,12 @@ fn doc_comments_keep_the_layout_of_their_text() {
 
 #[test]
 fn attribute_arguments_that_are_not_data() {
-    let parsed = parse("struct S { #[a(b = c)] x: i32, #[a(1 + 2)] y: i32, #[a(,)] z: i32, #[a()] w: i32 }");
-    let ast::Item::Struct(s) = parsed.tree().items().next().unwrap() else { panic!("expected struct") };
-    let args: Vec<_> =
-        s.fields().map(|f| ast::attrs(f.syntax()).next().unwrap().args()).collect();
+    let parsed =
+        parse("struct S { #[a(b = c)] x: i32, #[a(1 + 2)] y: i32, #[a(,)] z: i32, #[a()] w: i32 }");
+    let ast::Item::Struct(s) = parsed.tree().items().next().unwrap() else {
+        panic!("expected struct")
+    };
+    let args: Vec<_> = s.fields().map(|f| ast::attrs(f.syntax()).next().unwrap().args()).collect();
     assert_eq!(args, vec![None, None, None, Some(Vec::new())]);
 }
 
@@ -558,11 +570,20 @@ fn trait_syntax_recovers() {
 /// in front of a type; between two operands it stays the logical operator.
 #[test]
 fn two_ampersands_before_an_expression_are_two_references() {
-    for src in ["fn f() { let a = &&x; }", "fn f() { let a = &&mut x; }", "fn f() { let a = &&&x; }", "fn f() { let a = b && &c; }"] {
+    for src in [
+        "fn f() { let a = &&x; }",
+        "fn f() { let a = &&mut x; }",
+        "fn f() { let a = &&&x; }",
+        "fn f() { let a = b && &c; }",
+    ] {
         assert_eq!(errors(src), Vec::<String>::new(), "{src}");
     }
     let refs = |src: &str| {
-        parse(src).syntax().descendants().filter(|n| n.kind() == crate::SyntaxKind::REF_EXPR).count()
+        parse(src)
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == crate::SyntaxKind::REF_EXPR)
+            .count()
     };
     assert_eq!(refs("fn f() { let a = &&x; }"), 2);
     assert_eq!(refs("fn f() { let a = &&mut x; }"), 2);
@@ -648,7 +669,8 @@ fn string_literals_normalize_crlf_line_endings_but_keep_escapes() {
 fn struct_update_base() {
     let src = "fn f() { let a = S { a: 1, ..base() }; let b = T { ..d }; if x == U { .. } {} }";
     let parsed = parse(src);
-    let exprs: Vec<ast::StructExpr> = parsed.syntax().descendants().filter_map(ast::StructExpr::cast).collect();
+    let exprs: Vec<ast::StructExpr> =
+        parsed.syntax().descendants().filter_map(ast::StructExpr::cast).collect();
     assert_eq!(exprs.len(), 2, "a struct literal cannot stand in an `if` header");
     assert_eq!(exprs[0].fields().count(), 1);
     let base = exprs[0].base().and_then(|b| b.expr()).unwrap();
@@ -664,15 +686,21 @@ fn struct_update_base() {
 
 #[test]
 fn type_alias_items() {
-    let parsed = parse("pub type Map2<V> = Map<String, V>;\ntype Meters = f32;\nfn type_of(type: i32) {}");
-    let aliases: Vec<ast::TypeAlias> = parsed.syntax().descendants().filter_map(ast::TypeAlias::cast).collect();
+    let parsed =
+        parse("pub type Map2<V> = Map<String, V>;\ntype Meters = f32;\nfn type_of(type: i32) {}");
+    let aliases: Vec<ast::TypeAlias> =
+        parsed.syntax().descendants().filter_map(ast::TypeAlias::cast).collect();
     assert_eq!(aliases.len(), 2);
     assert_eq!(aliases[0].name().unwrap().text(), "Map2");
     assert_eq!(aliases[0].generic_params().unwrap().syntax().text().to_string(), "<V>");
     assert_eq!(aliases[0].ty().unwrap().syntax().text().to_string(), "Map<String, V>");
     assert!(ast::is_pub(aliases[0].syntax()));
     assert_eq!(aliases[1].ty().unwrap().syntax().text().to_string(), "f32");
-    assert!(errors("type A = ;").iter().any(|e| e.contains("expected a type")), "{:?}", errors("type A = ;"));
+    assert!(
+        errors("type A = ;").iter().any(|e| e.contains("expected a type")),
+        "{:?}",
+        errors("type A = ;")
+    );
     assert!(!errors("type A i32;").is_empty());
 }
 

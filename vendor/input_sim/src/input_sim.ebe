@@ -1,0 +1,149 @@
+//! Input simulation: presses keys, keyboard shortcuts and media keys, and types text, as if
+//! the user did, in whichever program has the keyboard focus. Macro pads, launchers and
+//! test tools use it.
+//!
+//! The package uses each system's own interface: CoreGraphics events on macOS, `SendInput` on
+//! Windows, and the XTest extension of the X server on Linux. There is nothing to install.
+//!
+//! - [Shortcut::parse] reads a shortcut such as `"mod+shift+s"`, and [Shortcut::press] presses
+//!   it.
+//! - [tap], [key_down] and [key_up] press and release one [Key].
+//! - [type_text] types any Unicode text, whatever the keyboard layout.
+//! - [is_trusted] returns whether the system lets the program send input (macOS asks the
+//!   user first).
+//!
+//! ```ebe
+//! let save = Shortcut::parse("mod+s").unwrap();
+//! save.key == Key::Letter('s')           // => true
+//! save.modifiers().len()                 // => 1
+//! ```
+//!
+//! ## Permissions
+//!
+//! On macOS a program sends input only once the user allows the app that runs it (the
+//! program's bundle, or the terminal it runs in). The setting is the Accessibility list in
+//! the Privacy and Security section of System Settings. Until then, every function returns an
+//! error that names the setting.
+//! `is_trusted(true)` opens the system's request.
+//!
+//! On Windows, input does not reach a window of a program that runs as administrator unless
+//! this program does too.
+//!
+//! On Linux the package needs an X server: `libX11.so.6` and `libXtst.so.6` are loaded while
+//! the program runs. In a Wayland session, the input reaches only programs that run through
+//! XWayland.
+//!
+//! On iOS, Android and in the browser, every function returns an error.
+
+/// Presses `key` and keeps it down until [key_up].
+///
+/// Errors: the system refused the input, or the system has no such key.
+pub fn key_down(key: Key) -> Result<(), String> {
+    send_key(key, true)
+}
+
+/// Releases `key`.
+///
+/// Errors: as [key_down].
+pub fn key_up(key: Key) -> Result<(), String> {
+    send_key(key, false)
+}
+
+/// Presses and releases `key`.
+///
+/// Errors: as [key_down].
+pub fn tap(key: Key) -> Result<(), String> {
+    key_down(key)?;
+    key_up(key)
+}
+
+/// Types `text` in the program that has the keyboard focus. Every character arrives as
+/// itself (`"Grüße 👋"` too), whatever the keyboard layout and the modifiers held.
+///
+/// On Linux each character is put on one of 16 spare key codes of the X server, which keep
+/// their characters between calls. When a text needs more than 16 different characters, a
+/// spare that this call already used is changed after a 20 ms pause. The receiving program
+/// must read its events during that pause, or it translates the earlier key presses with the
+/// changed mapping.
+///
+/// Errors: the system refused the input.
+pub fn type_text(text: str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let code = unchecked { sys_text(text.bytes().ptr(), text.len()) };
+    if code < 0 { Err(last_error()) } else { Ok(()) }
+}
+
+/// Returns whether the system lets this program send input.
+///
+/// On macOS the user allows it per app in the Accessibility list of System Settings. With
+/// `prompt` set, macOS also shows the request that leads there, once per app. Other systems
+/// always return `true`.
+pub fn is_trusted(prompt: bool) -> bool {
+    unchecked { sys_trusted(if prompt { 1 } else { 0 }) == 1 }
+}
+
+fn send_key(key: Key, down: bool) -> Result<(), String> {
+    let id = match key.id() {
+        Some(id) => id,
+        None => return Err(format("{:?} is not a key", key)),
+    };
+    let code = unchecked { sys_key(id, if down { 1 } else { 0 }) };
+    if code < 0 { Err(last_error()) } else { Ok(()) }
+}
+
+#[cfg(any(os = "macos", os = "windows", os = "linux"))]
+fn last_error() -> String {
+    unchecked {
+        let text = ebe_input_sim_error();
+        let mut length = 0;
+        while text.add(length).read() != 0 {
+            length += 1;
+        }
+        String::from_utf8_lossy(slice_from_raw(text, length))
+    }
+}
+
+#[cfg(any(os = "macos", os = "windows", os = "linux"))]
+unchecked fn sys_key(id: i32, down: i32) -> i32 {
+    ebe_input_sim_key(id, down)
+}
+
+#[cfg(any(os = "macos", os = "windows", os = "linux"))]
+unchecked fn sys_text(text: *u8, length: usize) -> i32 {
+    ebe_input_sim_text(text, length)
+}
+
+#[cfg(any(os = "macos", os = "windows", os = "linux"))]
+unchecked fn sys_trusted(prompt: i32) -> i32 {
+    ebe_input_sim_trusted(prompt)
+}
+
+#[cfg(any(os = "macos", os = "windows", os = "linux"))]
+extern "C" {
+    fn ebe_input_sim_key(id: i32, down: i32) -> i32;
+    fn ebe_input_sim_text(utf8: *u8, length: usize) -> i32;
+    fn ebe_input_sim_trusted(prompt: i32) -> i32;
+    fn ebe_input_sim_error() -> *u8;
+}
+
+#[cfg(not(any(os = "macos", os = "windows", os = "linux")))]
+fn last_error() -> String {
+    "input simulation is not available on this system".to_string()
+}
+
+#[cfg(not(any(os = "macos", os = "windows", os = "linux")))]
+unchecked fn sys_key(id: i32, down: i32) -> i32 {
+    -1
+}
+
+#[cfg(not(any(os = "macos", os = "windows", os = "linux")))]
+unchecked fn sys_text(text: *u8, length: usize) -> i32 {
+    -1
+}
+
+#[cfg(not(any(os = "macos", os = "windows", os = "linux")))]
+unchecked fn sys_trusted(prompt: i32) -> i32 {
+    0
+}

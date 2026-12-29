@@ -8,8 +8,7 @@ use common::run;
 
 #[test]
 fn the_environment() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::env;
 use core::io;
 
@@ -28,10 +27,15 @@ fn main() -> Result<(), io::Error> {
     println("exe {}", env::current_exe()?.file_name());
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    let os = if cfg!(target_os = "macos") { "macos" } else if cfg!(windows) { "windows" } else { "linux" };
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    };
     let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
     let exe = format!("app{}", std::env::consts::EXE_SUFFIX);
     let expected = format!(
@@ -51,8 +55,7 @@ exe Some({exe})
 #[cfg(not(windows))]
 #[test]
 fn the_user_directories_follow_user_dirs_dirs() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::env;
 use core::fs;
 use core::io;
@@ -84,9 +87,12 @@ fn main() -> Result<(), io::Error> {
     fs::remove_dir_all(home.as_path())?;
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    let expected = if cfg!(target_os = "macos") { "Downloads Music Desktop Movies\n" } else { "Incoming /srv/music - -\n" };
+    let expected = if cfg!(target_os = "macos") {
+        "Downloads Music Desktop Movies\n"
+    } else {
+        "Incoming /srv/music - -\n"
+    };
     assert_eq!(out.stdout, expected);
 }

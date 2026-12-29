@@ -117,8 +117,7 @@ raylib draws with WebGL 2 there, and a `while !raylib::window_should_close()` lo
 on the desktop: the package links with Emscripten's ASYNCIFY, so each frame gives the
 browser its turn. Files the program loads go in with `--preload-file` in the project's
 `[native.emscripten]` section. GLSL for both sides needs its `#version` line chosen per
-target (`#version 330` on the desktop, `#version 300 es` with precisions in the browser),
-as gamekit's `light::glsl` does.
+target (`#version 330` on the desktop, `#version 300 es` with precisions in the browser).
 
 ## Handles
 

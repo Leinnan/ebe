@@ -39,7 +39,11 @@ fn rest_of_line(elements: &[Element], from: usize, text: &str) -> Option<(usize,
 /// on one line stays on one line. `None` when the list is laid out in a way this cannot
 /// take apart: two fields on a line of a list of several lines, a comment inside a list
 /// on one line, a field left out by `#[cfg]` (`order` does not name it).
-pub(crate) fn reorder_fields(text: &str, item: &ast::Struct, order: &[String]) -> Option<(Span, String)> {
+pub(crate) fn reorder_fields(
+    text: &str,
+    item: &ast::Struct,
+    order: &[String],
+) -> Option<(Span, String)> {
     let list = item.syntax().children().find(|c| c.kind() == SyntaxKind::FIELD_LIST)?;
     let elements: Vec<Element> = list.children_with_tokens().collect();
     let fields: Vec<(usize, String)> = elements
@@ -50,7 +54,10 @@ pub(crate) fn reorder_fields(text: &str, item: &ast::Struct, order: &[String]) -
             Some((at, field.name()?.text()))
         })
         .collect();
-    let places: Vec<usize> = order.iter().map(|name| fields.iter().position(|(_, n)| n == name)).collect::<Option<_>>()?;
+    let places: Vec<usize> = order
+        .iter()
+        .map(|name| fields.iter().position(|(_, n)| n == name))
+        .collect::<Option<_>>()?;
     let mut seen = places.clone();
     seen.sort_unstable();
     seen.dedup();
@@ -75,7 +82,10 @@ pub(crate) fn reorder_fields(text: &str, item: &ast::Struct, order: &[String]) -
         // from the last field on: a comma perhaps, and the brace
         let trailing_comma = elements[last + 1..].iter().any(|e| e.kind() == SyntaxKind::COMMA);
         let close = elements.last()?;
-        let after = elements[last + 1..].iter().rfind(|e| e.kind() == SyntaxKind::COMMA).map_or(end(&elements[last]), end);
+        let after = elements[last + 1..]
+            .iter()
+            .rfind(|e| e.kind() == SyntaxKind::COMMA)
+            .map_or(end(&elements[last]), end);
         let mut out = text[whole.0 as usize..start(&elements[first])].to_string();
         out.push_str(&places.iter().map(|place| field_text(*place)).collect::<Vec<_>>().join(", "));
         if trailing_comma {
@@ -98,7 +108,10 @@ pub(crate) fn reorder_fields(text: &str, item: &ast::Struct, order: &[String]) -
         let (to, comma) = rest_of_line(&elements, at + 1, text)?;
         let mut chunk = String::new();
         // without the blank lines above it
-        let mut lines = text[from..start(field)].split_inclusive('\n').skip_while(|line| line.trim().is_empty()).peekable();
+        let mut lines = text[from..start(field)]
+            .split_inclusive('\n')
+            .skip_while(|line| line.trim().is_empty())
+            .peekable();
         if lines.peek().is_none() {
             // the indentation of the field itself
             chunk.push_str(text[from..start(field)].rsplit('\n').next().unwrap_or(""));
@@ -186,7 +199,11 @@ pub struct Sample { // what it holds
     #[test]
     fn a_list_on_one_line_stays_on_one_line() {
         assert_eq!(
-            reordered("struct Sample { flag: bool, next: *u8, small: u8 }\n", &["next", "flag", "small"]).unwrap(),
+            reordered(
+                "struct Sample { flag: bool, next: *u8, small: u8 }\n",
+                &["next", "flag", "small"]
+            )
+            .unwrap(),
             "struct Sample { next: *u8, flag: bool, small: u8 }\n"
         );
         assert_eq!(
@@ -198,7 +215,8 @@ pub struct Sample { // what it holds
     #[test]
     fn line_endings_and_blank_lines() {
         assert_eq!(
-            reordered("struct Sample {\r\n    a: u8,\r\n\r\n    b: u64\r\n}\r\n", &["b", "a"]).unwrap(),
+            reordered("struct Sample {\r\n    a: u8,\r\n\r\n    b: u64\r\n}\r\n", &["b", "a"])
+                .unwrap(),
             "struct Sample {\r\n    b: u64,\r\n    a: u8,\r\n}\r\n"
         );
     }
@@ -206,15 +224,27 @@ pub struct Sample { // what it holds
     #[test]
     fn a_list_that_cannot_be_taken_apart_is_left() {
         // two fields on a line of a list of several lines
-        assert_eq!(reordered("struct Sample {\n    a: u8, b: u64,\n    c: u8,\n}\n", &["b", "a", "c"]), None);
+        assert_eq!(
+            reordered("struct Sample {\n    a: u8, b: u64,\n    c: u8,\n}\n", &["b", "a", "c"]),
+            None
+        );
         assert_eq!(reordered("struct Sample { a: u8,\n    b: u64,\n}\n", &["b", "a"]), None);
         assert_eq!(reordered("struct Sample {\n    a: u8,\n    b: u64 }\n", &["b", "a"]), None);
         // a comment in a list on one line
         assert_eq!(reordered("struct Sample { a: u8, /* wide */ b: u64 }\n", &["b", "a"]), None);
         // a comment that runs over the end of a field's line
-        assert_eq!(reordered("struct Sample {\n    a: u8, /* one\n    two */\n    b: u64,\n}\n", &["b", "a"]), None);
+        assert_eq!(
+            reordered(
+                "struct Sample {\n    a: u8, /* one\n    two */\n    b: u64,\n}\n",
+                &["b", "a"]
+            ),
+            None
+        );
         // the order does not name every field, or names one that is not there
-        assert_eq!(reordered("struct Sample {\n    a: u8,\n    b: u64,\n    c: u8,\n}\n", &["b", "a"]), None);
+        assert_eq!(
+            reordered("struct Sample {\n    a: u8,\n    b: u64,\n    c: u8,\n}\n", &["b", "a"]),
+            None
+        );
         assert_eq!(reordered("struct Sample {\n    a: u8,\n    b: u64,\n}\n", &["b", "x"]), None);
         // nothing to do
         assert_eq!(reordered("struct Sample {\n    a: u8,\n    b: u64,\n}\n", &["a", "b"]), None);

@@ -1,6 +1,6 @@
 // Tests of an `Arc` shared by threads; `core/sync/arc_test.ebe` has those on one thread.
 
-use core::sync::{Arc, Mutex};
+use core::sync::{Arc, Atomic, Mutex, Sender, Weak, bounded};
 
 struct Config {
     name: String,
@@ -47,3 +47,66 @@ fn threads_change_what_an_arc_holds_through_a_mutex() {
     }
     assert_eq(*counter.lock(), 4000);
 }
+
+/// The word a live value holds.
+const ARC_ALIVE: u64 = 0x5AFE_5AFE_5AFE_5AFE;
+
+struct Raced {
+    word: Atomic<u64>,
+    dropped: Arc<Atomic<usize>>,
+}
+
+impl Drop for Raced {
+    fn drop(&mut self) {
+        self.word.store(0);
+        self.dropped.fetch_add(1);
+    }
+}
+
+#[test]
+fn weaks_upgrade_while_the_last_arcs_are_dropped() {
+    const ROUNDS: usize = 5000;
+    let dropped = Arc::new(Atomic::new(0usize));
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut to_upgraders: Vec<Sender<Weak<Raced>>> = Vec::new();
+    for _ in 0..3 {
+        let (send, receive) = bounded::<Weak<Raced>>(1);
+        to_upgraders.push(send);
+        workers.push(spawn_with(receive, |receive| {
+            for weak in receive {
+                // until the last `Arc` is gone, which the droppers see to
+                while let Some(value) = weak.upgrade() {
+                    assert_eq(value.word.load(), ARC_ALIVE);
+                }
+                assert(weak.upgrade().is_none());
+            }
+        }));
+    }
+    let mut to_droppers: Vec<Sender<Arc<Raced>>> = Vec::new();
+    for _ in 0..2 {
+        let (send, receive) = bounded::<Arc<Raced>>(1);
+        to_droppers.push(send);
+        workers.push(spawn_with(receive, |receive| {
+            for value in receive {
+                assert_eq(value.word.load(), ARC_ALIVE);
+            }
+        }));
+    }
+    for _ in 0..ROUNDS {
+        let value = Arc::new(Raced { word: Atomic::new(ARC_ALIVE), dropped: dropped.clone() });
+        for send in &to_upgraders {
+            assert(send.send(value.downgrade()).is_ok());
+        }
+        for send in &to_droppers {
+            assert(send.send(value.clone()).is_ok());
+        }
+    }
+    drop_senders(to_upgraders, to_droppers);
+    for worker in workers.into_iter() {
+        worker.join();
+    }
+    assert_eq(dropped.load(), ROUNDS);
+    assert_eq(dropped.strong_count(), 1);
+}
+
+fn drop_senders(_upgraders: Vec<Sender<Weak<Raced>>>, _droppers: Vec<Sender<Arc<Raced>>>) {}

@@ -6,7 +6,7 @@
 // heap, together with the value it guards, since a lock of the system must stay where it
 // was made while the `Mutex` that owns it is moved about like any value.
 
-use core::{alloc, dealloc};
+use core::{alloc, alloc_described, dealloc};
 use core::time;
 use core::time::Duration;
 
@@ -180,7 +180,7 @@ const RWLOCK_WORDS: usize = 32;
 
 /// The heap allocation that a `Mutex` owns.
 struct Guarded<T> {
-    lock: [u64; 8],
+    lock: [u64; MUTEX_WORDS],
     value: T,
 }
 
@@ -205,11 +205,17 @@ pub struct Mutex<T> {
     inner: *Guarded<T>,
 }
 
+/// Describes the block of a `Mutex<T>` for the reports of the debug allocator.
+fn mutex_of<T>() -> (str, str, usize) {
+    ("Mutex", type_name::<T>(), size_of::<Guarded<T>>())
+}
+
 impl<T> Mutex<T> {
     /// A lock around `value`, which it owns from now on, held by no thread.
     pub fn new(value: T) -> Mutex<T> {
         unchecked {
-            let inner = alloc::<Guarded<T>>(1);
+            let room = alloc_described(size_of::<Guarded<T>>(), align_of::<Guarded<T>>(), mutex_of::<T>);
+            let inner = room as *Guarded<T>;
             inner.write(Guarded { lock: [0; 8], value });
             pthread_mutex_init(inner as *u8, null());
             Mutex { inner }
@@ -234,7 +240,7 @@ impl<T> Mutex<T> {
     }
 
     /// Takes the lock, calls `f` with the value, and releases the lock again.
-    pub fn with<R>(&self, f: |&mut T| -> R) -> R {
+    pub fn with<R>(&self, f: once |&mut T| -> R) -> R {
         let mut guard = self.lock();
         f(&mut *guard)
     }
@@ -394,7 +400,7 @@ unchecked impl Sync for Condvar {}
 
 /// The heap allocation that an `RwLock` owns.
 struct Shared<T> {
-    lock: [u64; 32],
+    lock: [u64; RWLOCK_WORDS],
     value: T,
 }
 
@@ -405,11 +411,17 @@ pub struct RwLock<T> {
     inner: *Shared<T>,
 }
 
+/// Describes the block of a `RwLock<T>` for the reports of the debug allocator.
+fn rw_lock_of<T>() -> (str, str, usize) {
+    ("RwLock", type_name::<T>(), size_of::<Shared<T>>())
+}
+
 impl<T> RwLock<T> {
     /// A read/write lock around `value`, which it owns from now on, held by no thread.
     pub fn new(value: T) -> RwLock<T> {
         unchecked {
-            let inner = alloc::<Shared<T>>(1);
+            let room = alloc_described(size_of::<Shared<T>>(), align_of::<Shared<T>>(), rw_lock_of::<T>);
+            let inner = room as *Shared<T>;
             inner.write(Shared { lock: [0; 32], value });
             pthread_rwlock_init(inner as *u8, null());
             RwLock { inner }
@@ -525,7 +537,7 @@ impl Once {
 
     /// Calls `f` unless it was called through this `Once` before. When this returns, the
     /// call has finished, on this thread or on another.
-    pub fn call(&self, f: ||) {
+    pub fn call(&self, f: once ||) {
         if self.state.load() == ONCE_DONE {
             return;
         }

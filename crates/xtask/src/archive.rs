@@ -31,7 +31,10 @@ fn entries(dir: &Path) -> Result<Vec<(PathBuf, bool)>> {
 }
 
 fn unix_name(path: &Path) -> String {
-    path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(unix)]
@@ -47,7 +50,8 @@ fn is_executable(path: &Path) -> bool {
 
 /// Pack `dir` as `<top>/...` into a gzipped tar file.
 pub fn write_tar_gz(dir: &Path, top: &str, out: &Path, mtime: u64) -> Result<()> {
-    let file = std::fs::File::create(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    let file =
+        std::fs::File::create(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     let gz = flate2::GzBuilder::new().mtime(0).write(file, flate2::Compression::best());
     let mut tar = tar::Builder::new(gz);
     tar.mode(tar::HeaderMode::Deterministic);
@@ -62,15 +66,18 @@ pub fn write_tar_gz(dir: &Path, top: &str, out: &Path, mtime: u64) -> Result<()>
         h
     };
     let mut top_header = header(0, 0o755, tar::EntryType::Directory);
-    tar.append_data(&mut top_header, format!("{top}/"), std::io::empty()).map_err(|e| e.to_string())?;
+    tar.append_data(&mut top_header, format!("{top}/"), std::io::empty())
+        .map_err(|e| e.to_string())?;
     for (relative, is_dir) in entries(dir)? {
         let name = format!("{top}/{}", unix_name(&relative));
         let path = dir.join(&relative);
         if is_dir {
             let mut h = header(0, 0o755, tar::EntryType::Directory);
-            tar.append_data(&mut h, format!("{name}/"), std::io::empty()).map_err(|e| e.to_string())?;
+            tar.append_data(&mut h, format!("{name}/"), std::io::empty())
+                .map_err(|e| e.to_string())?;
         } else {
-            let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file =
+                std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let size = file.metadata().map_err(|e| e.to_string())?.len();
             let mode = if is_executable(&path) { 0o755 } else { 0o644 };
             let mut h = header(size, mode, tar::EntryType::Regular);
@@ -84,23 +91,27 @@ pub fn write_tar_gz(dir: &Path, top: &str, out: &Path, mtime: u64) -> Result<()>
 /// Pack `dir` as `<top>/...` into a zip file.
 pub fn write_zip(dir: &Path, top: &str, out: &Path) -> Result<()> {
     use zip::write::SimpleFileOptions;
-    let file = std::fs::File::create(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    let file =
+        std::fs::File::create(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     let mut zip = zip::ZipWriter::new(file);
     // the oldest time zip knows, the same for every file
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .compression_level(Some(9))
         .last_modified_time(zip::DateTime::default());
-    zip.add_directory(format!("{top}/"), options.unix_permissions(0o755)).map_err(|e| e.to_string())?;
+    zip.add_directory(format!("{top}/"), options.unix_permissions(0o755))
+        .map_err(|e| e.to_string())?;
     for (relative, is_dir) in entries(dir)? {
         let name = format!("{top}/{}", unix_name(&relative));
         if is_dir {
-            zip.add_directory(format!("{name}/"), options.unix_permissions(0o755)).map_err(|e| e.to_string())?;
+            zip.add_directory(format!("{name}/"), options.unix_permissions(0o755))
+                .map_err(|e| e.to_string())?;
         } else {
             let path = dir.join(&relative);
             let mode = if is_executable(&path) { 0o755 } else { 0o644 };
             zip.start_file(&name, options.unix_permissions(mode)).map_err(|e| e.to_string())?;
-            let mut file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut file =
+                std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             std::io::copy(&mut file, &mut zip).map_err(|e| format!("{name}: {e}"))?;
         }
     }

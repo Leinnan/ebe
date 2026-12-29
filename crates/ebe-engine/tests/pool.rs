@@ -10,7 +10,8 @@ fn has(diags: &str, needle: &str) {
 
 #[test]
 fn what_a_parallel_loop_may_use() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 use core::thread;
 use core::Cell;
 
@@ -26,10 +27,17 @@ fn main() {
     thread::par_for_each(cells.as_slice(), |c| { c.set(2); });
     println("{} {}", doubled, total);
 }
-"#);
+"#,
+    );
     has(&diags, "src/main.ebe:8: Error: cannot assign to `total` in a `sync` closure");
-    has(&diags, "src/main.ebe:10: Error: `Cell<i32>` is not `Sync`, which a `sync` closure asks of `seen`");
+    has(
+        &diags,
+        "src/main.ebe:10: Error: `Cell<i32>` is not `Sync`, which a `sync` closure asks of `seen`",
+    );
     has(&diags, "src/main.ebe:12: Error: cannot borrow as mutable `log` in a `sync` closure");
-    has(&diags, "src/main.ebe:14: Error: `Cell<i32>` is not `Sync`, which `par_for_each` asks of `T`");
+    has(
+        &diags,
+        "src/main.ebe:14: Error: `Cell<i32>` is not `Sync`, which `par_for_each` asks of `T`",
+    );
     assert_eq!(diags.matches("Error:").count(), 4, "{diags}");
 }

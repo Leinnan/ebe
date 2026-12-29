@@ -5,15 +5,15 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    self, AbiParam, ArgumentPurpose, AtomicRmwOp, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
-    TrapCode,
-    Type, Value, types,
+    self, AbiParam, ArgumentPurpose, AtomicRmwOp, InstBuilder, MemFlagsData, Signature,
+    StackSlotData, StackSlotKind, TrapCode, Type, Value, types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{
-    DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget, default_libcall_names,
+    DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget,
+    default_libcall_names,
 };
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use ebe_mir::{
@@ -24,10 +24,10 @@ use ebe_sema::hir::{AtomicOp, BinOp, IntOp, SimdOp, UnOp};
 use ebe_sema::scope::Env;
 use ebe_sema::ty::{FloatTy, IntTy, Ty};
 
-use crate::{BuildProfile, FnConfig, Lanes, OptLevel, UnitFn, body_sig, step_ty};
 use crate::cabi::{self, ArgAbi, CSig, CTarget, CTy, Piece, RetAbi};
 use crate::data::{self, Blob, Target};
-use crate::layout::{Flatten, Layouts, ptr_size};
+use crate::layout::{DEAD_BYTE, Flatten, Layouts, pointer_parts, ptr_size};
+use crate::{BuildProfile, FnConfig, Lanes, OptLevel, UnitFn, body_sig, step_ty};
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     format!("code generation failed: {e}")
@@ -59,6 +59,9 @@ struct Unit<'a> {
     c_target: Option<CTarget>,
     /// Where the files of the functions are, when debug information is written.
     paths: Option<&'a crate::debug::SourcePaths>,
+    /// The data to write once the functions are compiled. The code has to be the first section
+    /// of a Mach-O object: the addresses that `debug` writes there count from its start.
+    data: Vec<(DataId, DataDescription)>,
     /// The lines of each function compiled so far, for the debug information.
     lines: Vec<(FuncId, Pending)>,
     /// The code of each patchable function, by the function's symbol, which `funcs` gives
@@ -83,6 +86,8 @@ struct Pending {
     size: u64,
     rows: Vec<(u32, u32)>,
     locals: Vec<crate::debug::LocalVar>,
+    /// The program is a development one, which carries its line table.
+    development: bool,
 }
 
 enum Pass {
@@ -96,8 +101,8 @@ enum Pass {
 /// What code is generated for, at each level of optimisation. It is the same for every unit
 /// of a build, and a large build has hundreds of units, so it is worked out once.
 fn target_isa(opt: OptLevel) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
-    static TARGETS: [std::sync::OnceLock<Result<cranelift_codegen::isa::OwnedTargetIsa, String>>; 3] =
-        [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    static TARGETS: [std::sync::OnceLock<Result<cranelift_codegen::isa::OwnedTargetIsa, String>>;
+        3] = [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     TARGETS[opt as usize].get_or_init(|| new_target_isa(opt)).clone()
 }
 
@@ -120,10 +125,7 @@ fn new_target_isa(opt: OptLevel) -> Result<cranelift_codegen::isa::OwnedTargetIs
     // every function sets up a frame pointer, so that a backtrace can walk the stack
     flags.set("preserve_frame_pointers", "true").map_err(err)?;
     flags.set("enable_verifier", if crate::verify_ir() { "true" } else { "false" }).map_err(err)?;
-    cranelift_native::builder()
-        .map_err(err)?
-        .finish(settings::Flags::new(flags))
-        .map_err(err)
+    cranelift_native::builder().map_err(err)?.finish(settings::Flags::new(flags)).map_err(err)
 }
 
 pub fn target_identity() -> Result<String, String> {
@@ -143,7 +145,7 @@ pub fn compile(
     paths: Option<&crate::debug::SourcePaths>,
     included: &dyn crate::Included,
 ) -> Result<Vec<u8>, String> {
-    // copies of other units' functions are for an optimiser that inlines, which this is not
+    // the copies of other units' functions have been inlined by now (see `ebe_mir::inline`)
     let own: Vec<UnitFn> = fns.iter().filter(|f| !f.import).copied().collect();
     let fns = own.as_slice();
     let opt = profile.fn_config().opt;
@@ -183,6 +185,7 @@ pub fn compile(
         c_target,
         paths,
         lines: Vec::new(),
+        data: Vec::new(),
         bodies: HashMap::new(),
         unwind: own_unwind.then(Vec::new),
     };
@@ -232,13 +235,36 @@ pub fn compile(
         });
     }
     compile_res?;
+    for (id, desc) in std::mem::take(&mut unit.data) {
+        unit.module.define_data(id, &desc).map_err(err)?;
+    }
     let Unit { module, lines, paths, mut layouts, env, unwind, .. } = unit;
     let mut product = module.finish();
     if let Some(unwind) = unwind {
-        let fns: Vec<_> = unwind.into_iter().map(|(func, info)| (product.function_symbol(func), info)).collect();
+        let fns: Vec<_> =
+            unwind.into_iter().map(|(func, info)| (product.function_symbol(func), info)).collect();
         crate::unwind::write(&mut product.object, &*target_isa(opt)?, &fns)?;
     }
     if let Some(paths) = paths {
+        // a development build also carries the lines in the program, for its reports
+        let target = ebe_sema::target::current();
+        let windows = target.is_windows();
+        if target.is_apple() || target.is_linux() || windows {
+            // a release build on Windows names its functions, and has no lines
+            let table: Vec<crate::lines::Function> = lines
+                .iter()
+                .filter(|(_, p)| p.development || windows)
+                .map(|(func, p)| crate::lines::Function {
+                    symbol: product.function_symbol(*func),
+                    name: &p.linkage_name,
+                    file: &p.file,
+                    line: if p.development { p.line } else { 0 },
+                    size: p.size,
+                    rows: &p.rows,
+                })
+                .collect();
+            crate::lines::emit(&mut product.object, &table)?;
+        }
         let fns: Vec<crate::debug::FnLines> = lines
             .into_iter()
             .map(|(func, p)| crate::debug::FnLines {
@@ -252,7 +278,14 @@ pub fn compile(
                 locals: p.locals,
             })
             .collect();
-        crate::debug::emit(&mut product.object, paths.package_dir(name), name, &fns, &mut layouts, env)?;
+        crate::debug::emit(
+            &mut product.object,
+            paths.package_dir(name),
+            name,
+            &fns,
+            &mut layouts,
+            env,
+        )?;
     }
     product.emit().map_err(err)
 }
@@ -262,7 +295,11 @@ pub fn compile(
 fn scalar_param(ty: &Ty, t: Type) -> AbiParam {
     match ty {
         Ty::Int(i) if i.bits() < 32 => {
-            if i.signed() { AbiParam::new(t).sext() } else { AbiParam::new(t).uext() }
+            if i.signed() {
+                AbiParam::new(t).sext()
+            } else {
+                AbiParam::new(t).uext()
+            }
         }
         Ty::Bool => AbiParam::new(t).uext(),
         _ => AbiParam::new(t),
@@ -418,7 +455,7 @@ impl<'a> Unit<'a> {
         let mut desc = DataDescription::new();
         let contents = if bytes.is_empty() { vec![0u8] } else { bytes.to_vec() };
         desc.define(contents.into_boxed_slice());
-        self.module.define_data(id, &desc).map_err(err)?;
+        self.data.push((id, desc));
         self.strings.insert(bytes.to_vec(), id);
         Ok(id)
     }
@@ -433,7 +470,8 @@ impl<'a> Unit<'a> {
         let mut desc = DataDescription::new();
         let contents = if bytes.is_empty() { vec![0u8] } else { bytes.to_vec() };
         desc.define(contents.into_boxed_slice());
-        self.module.define_data(id, &desc).map_err(err)?;
+        desc.set_align(crate::INCLUDED_ALIGN.into());
+        self.data.push((id, desc));
         self.included_data.insert(*hash, id);
         Ok(id)
     }
@@ -475,7 +513,8 @@ impl<'a> Unit<'a> {
             let data = self.module.declare_data_in_data(data, &mut desc);
             desc.write_data_addr(*offset as u32, data, 0);
         }
-        self.module.define_data(id, &desc).map_err(err)
+        self.data.push((id, desc));
+        Ok(())
     }
 
     fn define_static(&mut self, data: &Static) -> Result<(), String> {
@@ -501,7 +540,7 @@ impl<'a> Unit<'a> {
         desc.set_align(8);
         let body = self.module.declare_func_in_data(self.bodies[symbol], &mut desc);
         desc.write_function_addr(0, body);
-        self.module.define_data(slot, &desc).map_err(err)?;
+        self.data.push((slot, desc));
         let target = ModuleRelocTarget::from(slot);
         let reloc = |offset: u32, kind: Reloc, addend: i64| ModuleReloc {
             offset,
@@ -512,8 +551,14 @@ impl<'a> Unit<'a> {
         let (code, relocs): (Vec<u8>, Vec<ModuleReloc>) = match self.module.isa().name() {
             // adrp x16, slot@GOTPAGE; ldr x16, [x16, slot@GOTPAGEOFF]; ldr x16, [x16]; br x16
             "aarch64" => (
-                [0x9000_0010u32, 0xF940_0210, 0xF940_0210, 0xD61F_0200].iter().flat_map(|i| i.to_le_bytes()).collect(),
-                vec![reloc(0, Reloc::Aarch64AdrGotPage21, 0), reloc(4, Reloc::Aarch64Ld64GotLo12Nc, 0)],
+                [0x9000_0010u32, 0xF940_0210, 0xF940_0210, 0xD61F_0200]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect(),
+                vec![
+                    reloc(0, Reloc::Aarch64AdrGotPage21, 0),
+                    reloc(4, Reloc::Aarch64Ld64GotLo12Nc, 0),
+                ],
             ),
             // mov r11, [rip + slot@GOTPCREL]; jmp [r11]
             "x64" => (
@@ -599,7 +644,9 @@ impl<'a> Unit<'a> {
             cx.b.finalize(config);
             slots = cx.slots;
         }
-        let failed = |e: &dyn std::fmt::Debug| format!("code generation failed for `{}`: {e:?}", f.body.name);
+        let failed = |e: &dyn std::fmt::Debug| {
+            format!("code generation failed for `{}`: {e:?}", f.body.name)
+        };
         // A function built at another level than the module's is compiled with a target of
         // that level, and its code handed to the module as bytes with its relocations.
         let own_isa = (f.config.opt != self.opt).then(|| target_isa(f.config.opt)).transpose()?;
@@ -614,19 +661,23 @@ impl<'a> Unit<'a> {
                 .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, func_id))
                 .collect();
             let bytes = compiled.buffer.data().to_vec();
-            self.module.define_function_bytes(func_id, alignment, &bytes, &relocs).map_err(|e| failed(&e))?;
+            self.module
+                .define_function_bytes(func_id, alignment, &bytes, &relocs)
+                .map_err(|e| failed(&e))?;
         } else {
             self.module.define_function(func_id, ctx).map_err(|e| failed(&e))?;
         }
         let isa = own_isa.as_deref().unwrap_or(self.module.isa());
         if self.unwind.is_some()
             && let Some(code) = ctx.compiled_code()
-            && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(info))) = code.create_unwind_info(isa)
+            && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(info))) =
+                code.create_unwind_info(isa)
             && let Some(unwind) = &mut self.unwind
         {
             unwind.push((func_id, info));
         }
-        if self.paths.is_some() && !f.body.lines.starts.is_empty()
+        if self.paths.is_some()
+            && !f.body.lines.starts.is_empty()
             && let Some(code) = ctx.compiled_code()
         {
             let base = ctx.func.params.base_srcloc();
@@ -634,7 +685,12 @@ impl<'a> Unit<'a> {
                 .buffer
                 .get_srclocs_sorted()
                 .iter()
-                .map(|s| (s.start, if s.loc.is_rel() { s.loc.as_rel().expand(base) } else { s.loc.as_abs() }))
+                .map(|s| {
+                    (
+                        s.start,
+                        if s.loc.is_rel() { s.loc.as_rel().expand(base) } else { s.loc.as_abs() },
+                    )
+                })
                 .filter(|(_, loc)| !loc.is_default())
                 .map(|(start, loc)| (start, loc.bits()))
                 .collect();
@@ -642,11 +698,15 @@ impl<'a> Unit<'a> {
             let mut locals = Vec::new();
             if let Some(frame) = code.buffer.frame_layout() {
                 for (i, local) in f.body.locals.iter().enumerate() {
-                    let (Some(name), Some(&LocalStorage::Slot(slot))) = (&local.name, slots.get(i)) else { continue };
+                    let (Some(name), Some(&LocalStorage::Slot(slot))) = (&local.name, slots.get(i))
+                    else {
+                        continue;
+                    };
                     if name.starts_with('_') || self.layouts.of(&local.ty).size == 0 {
                         continue;
                     }
-                    let offset = frame.stackslots[slot].offset as i64 - frame.frame_to_fp_offset as i64;
+                    let offset =
+                        frame.stackslots[slot].offset as i64 - frame.frame_to_fp_offset as i64;
                     locals.push(crate::debug::LocalVar {
                         name: name.clone(),
                         ty: local.ty.clone(),
@@ -656,15 +716,19 @@ impl<'a> Unit<'a> {
                     });
                 }
             }
-            self.lines.push((func_id, Pending {
-                name: f.body.name.clone(),
-                linkage_name: f.symbol.to_string(),
-                file: f.body.lines.file.clone(),
-                line: f.body.lines.line_of(f.body.span.0),
-                size: code.buffer.total_size() as u64,
-                rows,
-                locals,
-            }));
+            self.lines.push((
+                func_id,
+                Pending {
+                    name: f.body.name.clone(),
+                    linkage_name: f.symbol.to_string(),
+                    file: f.body.lines.file.clone(),
+                    line: f.body.lines.line_of(f.body.span.0),
+                    size: code.buffer.total_size() as u64,
+                    rows,
+                    locals,
+                    development: f.config.development,
+                },
+            ));
         }
         Ok(())
     }
@@ -707,10 +771,13 @@ fn compute_addr_taken(body: &Body, is_c_entry: bool) -> Vec<bool> {
             if let Stmt::Assign(dest, rv) = stmt {
                 mark_place(&mut needs_slot, dest, false);
                 match rv {
-                    Rvalue::Use(op) | Rvalue::UnOp(_, op) | Rvalue::Cast(op, _, _) | Rvalue::Repeat(op, _) => {
+                    Rvalue::Use(op)
+                    | Rvalue::UnOp(_, op)
+                    | Rvalue::Cast(op, _, _)
+                    | Rvalue::Repeat(op, _) => {
                         mark_op(&mut needs_slot, op);
                     }
-                    Rvalue::DataPtr(op) => {
+                    Rvalue::DataPtr(op) | Rvalue::Unsize(op, ..) => {
                         if let Operand::Copy(p) | Operand::Move(p) = op {
                             mark_place(&mut needs_slot, p, true);
                         }
@@ -872,9 +939,15 @@ impl FnCx<'_, '_, '_> {
                 let var = self.b.declare_var(clif_ty);
                 let zero = match clif_ty {
                     types::I8 => *zero_i8.get_or_insert_with(|| self.b.ins().iconst(types::I8, 0)),
-                    types::I16 => *zero_i16.get_or_insert_with(|| self.b.ins().iconst(types::I16, 0)),
-                    types::I32 => *zero_i32.get_or_insert_with(|| self.b.ins().iconst(types::I32, 0)),
-                    types::I64 => *zero_i64.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0)),
+                    types::I16 => {
+                        *zero_i16.get_or_insert_with(|| self.b.ins().iconst(types::I16, 0))
+                    }
+                    types::I32 => {
+                        *zero_i32.get_or_insert_with(|| self.b.ins().iconst(types::I32, 0))
+                    }
+                    types::I64 => {
+                        *zero_i64.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0))
+                    }
                     types::F32 => *zero_f32.get_or_insert_with(|| self.b.ins().f32const(0.0)),
                     types::F64 => *zero_f64.get_or_insert_with(|| self.b.ins().f64const(0.0)),
                     other => self.b.ins().iconst(other, 0),
@@ -925,8 +998,18 @@ impl FnCx<'_, '_, '_> {
                 if lines {
                     self.b.set_srcloc(ir::SourceLoc::new(self.body.lines.line_of(span.0)));
                 }
-                if let Stmt::Assign(place, rvalue) = stmt {
-                    self.assign(place, rvalue)?;
+                match stmt {
+                    Stmt::Assign(place, rvalue) => self.assign(place, rvalue)?,
+                    // a frame that is about to go needs no filling, unless a reference into it stays
+                    Stmt::StorageDead(local) => {
+                        if self.body.refs_may_leave || !self.body.only_returns_after(i as u32) {
+                            self.poison(*local);
+                        }
+                    }
+                    Stmt::Forget(_) => {}
+                }
+                if !self.body.only_returns_after(i as u32) {
+                    stmt.for_each_moved_out(|local| self.scrub(local));
                 }
             }
             if lines {
@@ -980,7 +1063,8 @@ impl FnCx<'_, '_, '_> {
             }
             RetAbi::Direct(pieces) => {
                 let src = self.local_addr(0);
-                let values: Vec<Value> = pieces.iter().map(|piece| self.load_piece(src, piece)).collect();
+                let values: Vec<Value> =
+                    pieces.iter().map(|piece| self.load_piece(src, piece)).collect();
                 self.b.ins().return_(&values);
             }
             RetAbi::Sret => {
@@ -1022,10 +1106,75 @@ impl FnCx<'_, '_, '_> {
         self.b.call_memcpy(config, dst, src, n);
     }
 
+    /// Zeroes the storage of a local that was moved out of, in a development build. The leak
+    /// check reads the stack, and would take the pointers left there for references.
+    fn scrub(&mut self, local: u32) {
+        let LocalStorage::Slot(slot) = self.slots[local as usize] else { return };
+        if !self.config.development {
+            return;
+        }
+        let parts = pointer_parts(&mut self.unit.layouts, &self.body.locals[local as usize].ty);
+        let mut zeros: [Option<Value>; 4] = [None; 4];
+        for (start, size) in parts {
+            if size > 64 {
+                let config = self.unit.module.target_config();
+                let addr = self.local_addr(local);
+                let addr = self.offset(addr, start);
+                let zero = self.iconst(types::I8, 0);
+                let n = self.b.ins().iconst(self.unit.ptr, size as i64);
+                self.b.call_memset(config, addr, zero, n);
+                continue;
+            }
+            let mut off = 0u64;
+            for (i, (width, ty)) in
+                [(8, types::I64), (4, types::I32), (2, types::I16), (1, types::I8)]
+                    .into_iter()
+                    .enumerate()
+            {
+                while size - off >= width {
+                    let zero = *zeros[i].get_or_insert_with(|| self.b.ins().iconst(ty, 0));
+                    self.b.ins().stack_store(self.unit.ptr, zero, slot, (start + off) as i32);
+                    off += width;
+                }
+            }
+        }
+    }
+
+    /// Fills the storage of a local whose scope ended, in a development build, so that a
+    /// reference into it reads the same every time, rather than the old value.
+    fn poison(&mut self, local: u32) {
+        let LocalStorage::Slot(slot) = self.slots[local as usize] else { return };
+        if !self.config.development {
+            return;
+        }
+        let size = self.unit.layouts.of(&self.body.locals[local as usize].ty).size;
+        if size > 64 {
+            let config = self.unit.module.target_config();
+            let addr = self.local_addr(local);
+            let byte = self.iconst(types::I8, i128::from(DEAD_BYTE));
+            let n = self.b.ins().iconst(self.unit.ptr, size as i64);
+            self.b.call_memset(config, addr, byte, n);
+            return;
+        }
+        let mut off = 0u64;
+        for (width, ty) in [(8, types::I64), (4, types::I32), (2, types::I16), (1, types::I8)] {
+            let mut fill = None;
+            while size - off >= width {
+                // `iconst` keeps the bytes that the width has
+                let value = *fill
+                    .get_or_insert_with(|| self.iconst(ty, i128::from_ne_bytes([DEAD_BYTE; 16])));
+                self.b.ins().stack_store(self.unit.ptr, value, slot, off as i32);
+                off += width;
+            }
+        }
+    }
+
     fn local_addr(&mut self, local: u32) -> Value {
         match self.slots[local as usize] {
             LocalStorage::Slot(slot) => self.b.ins().stack_addr(self.unit.ptr, slot, 0),
-            LocalStorage::Var(..) => unreachable!("promoted SSA temporary cannot have its address taken"),
+            LocalStorage::Var(..) => {
+                unreachable!("promoted SSA temporary cannot have its address taken")
+            }
         }
     }
 
@@ -1060,9 +1209,10 @@ impl FnCx<'_, '_, '_> {
                     let idx = self.load_local(*l, types::I64);
                     let (base, elem) = match &ty {
                         Ty::Array(elem, _) => (addr, (**elem).clone()),
-                        Ty::Slice(elem, _) => {
-                            (self.b.ins().load(self.unit.ptr, Self::flags(), addr, 0), (**elem).clone())
-                        }
+                        Ty::Slice(elem, _) => (
+                            self.b.ins().load(self.unit.ptr, Self::flags(), addr, 0),
+                            (**elem).clone(),
+                        ),
                         _ => (self.b.ins().load(self.unit.ptr, Self::flags(), addr, 0), Ty::U8),
                     };
                     let size = self.unit.layouts.of(&elem).size;
@@ -1101,7 +1251,9 @@ impl FnCx<'_, '_, '_> {
     fn const_bytes(&mut self, op: &Operand) -> Result<Option<(Value, u64)>, String> {
         let (id, len) = match op {
             Operand::Const(Const::Str(s)) => (self.unit.string_data(s.as_bytes())?, s.len() as u64),
-            Operand::Const(Const::Include { hash, len, .. }) => (self.unit.included_data(hash)?, *len),
+            Operand::Const(Const::Include { hash, len, .. }) => {
+                (self.unit.included_data(hash)?, *len)
+            }
             _ => return Ok(None),
         };
         let gv = self.data_gv(id);
@@ -1142,13 +1294,19 @@ impl FnCx<'_, '_, '_> {
                     }
                 }
                 Const::Bool(v) => Ok(self.b.ins().iconst(types::I8, *v as i64)),
-                Const::DebugAssertions => Ok(self.b.ins().iconst(types::I8, self.config.debug_assertions as i64)),
-                Const::DevelopmentBuild => Ok(self.b.ins().iconst(types::I8, self.config.development as i64)),
+                Const::DebugAssertions => {
+                    Ok(self.b.ins().iconst(types::I8, self.config.debug_assertions as i64))
+                }
+                Const::DevelopmentBuild => {
+                    Ok(self.b.ins().iconst(types::I8, self.config.development as i64))
+                }
                 // folded by monomorphisation; the answers that are always safe otherwise
                 Const::NeedsDrop(_) => Ok(self.b.ins().iconst(types::I8, 1)),
                 Const::IsCopy(_) => Ok(self.b.ins().iconst(types::I8, 0)),
                 // always folded by monomorphisation, which knows every type by now
-                Const::TypeId(_) | Const::TypeName(_) => Err("type_id/type_name of a type not known when compiled".into()),
+                Const::TypeId(_) | Const::TypeName(_) => {
+                    Err("type_id/type_name of a type not known when compiled".into())
+                }
                 Const::Char(c) => Ok(self.b.ins().iconst(types::I32, *c as i64)),
                 Const::Null(_) => Ok(self.b.ins().iconst(self.unit.ptr, 0)),
                 Const::SizeOf(ty) => {
@@ -1206,7 +1364,8 @@ impl FnCx<'_, '_, '_> {
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
                 Const::Vtable(ty, dynamic) => {
-                    let symbol = Instance::Vtable(ty.clone(), dynamic.clone()).symbol(self.unit.env);
+                    let symbol =
+                        Instance::Vtable(ty.clone(), dynamic.clone()).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
                     let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
@@ -1229,7 +1388,8 @@ impl FnCx<'_, '_, '_> {
                     ret: ret.clone(),
                 }),
                 Const::VariantCtor(adt, targs, v) => {
-                    let inst = ebe_mir::fn_value(Instance::Ctor(*adt, targs.clone(), *v), self.unit.env);
+                    let inst =
+                        ebe_mir::fn_value(Instance::Ctor(*adt, targs.clone(), *v), self.unit.env);
                     self.func_addr(&inst)
                 }
                 Const::CStr(s) => {
@@ -1439,6 +1599,22 @@ impl FnCx<'_, '_, '_> {
                 Dest::Addr(daddr) => self.write(daddr, op)?,
             },
             Rvalue::Ref(place) => {
+                // `&*p` of a pointer to a `dyn` value is that pointer: the address alone
+                // would leave the table behind
+                if let Some((Proj::Deref, before)) = place.proj.split_last() {
+                    let pointer = Place { local: place.local, proj: before.to_vec() };
+                    // (a thin pointer may have no address: it can be in a register)
+                    if ebe_mir::mir::place_ty(&self.body.locals, &pointer, self.unit.env)
+                        .is_fat_pointer()
+                    {
+                        let (from, _) = self.place_addr(&pointer);
+                        let Dest::Addr(daddr) = target else {
+                            unreachable!("a pointer to a `dyn` value must be in memory");
+                        };
+                        self.copy_bytes(daddr, from, 2 * ptr_size() as u64);
+                        return Ok(());
+                    }
+                }
                 let (addr, _) = self.place_addr(place);
                 store(self, addr);
             }
@@ -1550,6 +1726,40 @@ impl FnCx<'_, '_, '_> {
                 };
                 store(self, v);
             }
+            Rvalue::Unsize(op, from, to) => {
+                let Dest::Addr(daddr) = target else {
+                    unreachable!("a pointer to a `dyn` value must be in memory");
+                };
+                let (data, table) = match (from, to) {
+                    // the value has a table already, and that names the one of the supertrait
+                    (Ty::Dyn(source), Ty::Dyn(dynamic)) => {
+                        let slot =
+                            ebe_mir::dynamic::supertrait_slot(self.unit.env, source, dynamic)?;
+                        let addr = self.aggregate_addr(op)?;
+                        let data = self.b.ins().load(self.unit.ptr, Self::flags(), addr, 0);
+                        let held = self.b.ins().load(
+                            self.unit.ptr,
+                            Self::flags(),
+                            addr,
+                            ptr_size() as i32,
+                        );
+                        let table = match slot {
+                            Some(slot) => {
+                                let at = (slot as u64 * ptr_size() as u64) as i32;
+                                self.b.ins().load(self.unit.ptr, Self::flags(), held, at)
+                            }
+                            None => held,
+                        };
+                        (data, table)
+                    }
+                    _ => {
+                        let table = Operand::Const(Const::Vtable(from.clone(), to.clone()));
+                        (self.scalar(op)?, self.scalar(&table)?)
+                    }
+                };
+                self.b.ins().store(Self::flags(), data, daddr, 0);
+                self.b.ins().store(Self::flags(), table, daddr, ptr_size() as i32);
+            }
             Rvalue::MakeSlice { ptr, len } => {
                 let Dest::Addr(daddr) = target else {
                     unreachable!("slice destination must be in memory");
@@ -1569,7 +1779,9 @@ impl FnCx<'_, '_, '_> {
             }
             Rvalue::Atomic { op, ty, ptr, args } => {
                 let Some(mem) = self.unit.scalar_type(ty).filter(|t| t.is_int()) else {
-                    return Err("internal error: atomic operation on a value that is not an integer".into());
+                    return Err(
+                        "internal error: atomic operation on a value that is not an integer".into(),
+                    );
                 };
                 let p = self.scalar(ptr)?;
                 let mut values = Vec::with_capacity(args.len());
@@ -1601,7 +1813,10 @@ impl FnCx<'_, '_, '_> {
             }
             Rvalue::Int { op, ty, args } => {
                 let Ty::Int(int) = ty else {
-                    return Err("internal error: an integer operation on a value that is not an integer".into());
+                    return Err(
+                        "internal error: an integer operation on a value that is not an integer"
+                            .into(),
+                    );
                 };
                 let a = self.scalar(&args[0])?;
                 let b = match args.get(1) {
@@ -1629,7 +1844,13 @@ impl FnCx<'_, '_, '_> {
     /// A SIMD operation on values of the `#[simd]` struct `ty`, giving a vector to store in a
     /// value of type `rty`. Operands are loaded from memory as vectors: a `#[simd]` struct
     /// is four lanes side by side.
-    fn simd_op(&mut self, op: SimdOp, ty: &Ty, rty: &Ty, args: &[Operand]) -> Result<Value, String> {
+    fn simd_op(
+        &mut self,
+        op: SimdOp,
+        ty: &Ty,
+        rty: &Ty,
+        args: &[Operand],
+    ) -> Result<Value, String> {
         let lanes = Lanes::of(self.unit.env, ty)?;
         let vty = if lanes == Lanes::F32 { types::F32X4 } else { types::I32X4 };
         let load = |cx: &mut Self, op: &Operand, t: Type| -> Result<Value, String> {
@@ -1701,7 +1922,9 @@ impl FnCx<'_, '_, '_> {
                 let product = ins.fmul(a, vs[1]);
                 self.b.ins().fadd(product, vs[2])
             }
-            SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge if float => {
+            SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge
+                if float =>
+            {
                 let cc = match op {
                     SimdOp::Eq => FloatCC::Equal,
                     SimdOp::Ne => FloatCC::NotEqual,
@@ -1750,9 +1973,16 @@ impl FnCx<'_, '_, '_> {
         };
         let flag = |cx: &mut Self, overflowed: Value| {
             // a `bool` is a byte
-            if cx.b.func.dfg.value_type(overflowed) == types::I8 { overflowed } else { cx.b.ins().ireduce(types::I8, overflowed) }
+            if cx.b.func.dfg.value_type(overflowed) == types::I8 {
+                overflowed
+            } else {
+                cx.b.ins().ireduce(types::I8, overflowed)
+            }
         };
         match op {
+            IntOp::WrappingAdd => self.b.ins().iadd(a, b.expect("two operands")),
+            IntOp::WrappingSub => self.b.ins().isub(a, b.expect("two operands")),
+            IntOp::WrappingMul => self.b.ins().imul(a, b.expect("two operands")),
             IntOp::AddOverflows | IntOp::SubOverflows | IntOp::MulOverflows => {
                 let b = b.expect("two operands");
                 if bits >= 64 {
@@ -1781,7 +2011,11 @@ impl FnCx<'_, '_, '_> {
             IntOp::MulHigh => {
                 let b = b.expect("two operands");
                 if bits >= 64 {
-                    return if signed { self.b.ins().smulhi(a, b) } else { self.b.ins().umulhi(a, b) };
+                    return if signed {
+                        self.b.ins().smulhi(a, b)
+                    } else {
+                        self.b.ins().umulhi(a, b)
+                    };
                 }
                 let (wa, wb) = (widen(self, a), widen(self, b));
                 let product = self.b.ins().imul(wa, wb);
@@ -1802,7 +2036,11 @@ impl FnCx<'_, '_, '_> {
                     }
                     IntOp::TrailingZeros => {
                         // a bit just past the top: a zero has as many trailing zeros as bits
-                        let capped = if bits >= 64 { wide } else { self.b.ins().bor_imm_u(wide, 1i64 << bits) };
+                        let capped = if bits >= 64 {
+                            wide
+                        } else {
+                            self.b.ins().bor_imm_u(wide, 1i64 << bits)
+                        };
                         self.b.ins().ctz(capped)
                     }
                     _ => self.b.ins().popcnt(wide),
@@ -1812,7 +2050,13 @@ impl FnCx<'_, '_, '_> {
             IntOp::RotateLeft | IntOp::RotateRight => {
                 let n = b.expect("two operands");
                 // shifts mask their amount to the width, so `n` and `bits - n` are taken modulo it
-                let amount = if narrow == types::I32 { n } else if narrow.bits() > 32 { self.b.ins().uextend(narrow, n) } else { self.b.ins().ireduce(narrow, n) };
+                let amount = if narrow == types::I32 {
+                    n
+                } else if narrow.bits() > 32 {
+                    self.b.ins().uextend(narrow, n)
+                } else {
+                    self.b.ins().ireduce(narrow, n)
+                };
                 let mask = self.b.ins().iconst(narrow, (bits as i64) - 1);
                 let amount = self.b.ins().band(amount, mask);
                 let width = self.b.ins().iconst(narrow, bits as i64);
@@ -1826,7 +2070,11 @@ impl FnCx<'_, '_, '_> {
                 self.b.ins().bor(first, second)
             }
             IntOp::SwapBytes => {
-                if bits == 8 { a } else { self.b.ins().bswap(a) }
+                if bits == 8 {
+                    a
+                } else {
+                    self.b.ins().bswap(a)
+                }
             }
         }
     }
@@ -1913,9 +2161,11 @@ impl FnCx<'_, '_, '_> {
     fn scratch_addr(&mut self, index: usize, size: u32) -> Value {
         let fits = self.scratch.get(index).is_some_and(|(_, have)| *have >= size);
         if !fits {
-            let slot = self
-                .b
-                .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+            let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                size,
+                3,
+            ));
             if index < self.scratch.len() {
                 self.scratch[index] = (slot, size);
             } else {
@@ -1943,7 +2193,14 @@ impl FnCx<'_, '_, '_> {
     }
 
     /// Call through a pointer of a C-shaped type, following C's calling convention.
-    fn call_c_pointer(&mut self, f: &Operand, params: &[Ty], ret: &Ty, args: &[Operand], dest: Dest) -> Result<(), String> {
+    fn call_c_pointer(
+        &mut self,
+        f: &Operand,
+        params: &[Ty],
+        ret: &Ty,
+        args: &[Operand],
+        dest: Dest,
+    ) -> Result<(), String> {
         let sig = self.unit.extern_sig(params, ret)?;
         let values = self.c_args(&sig, args, dest)?;
         let call_conv = self.unit.module.isa().default_call_conv();
@@ -2047,7 +2304,8 @@ impl FnCx<'_, '_, '_> {
             let value = self.scalar(arg)?;
             let ty = self.b.func.dfg.value_type(value);
             if ty.is_float() {
-                let f64_val = if ty == types::F32 { self.b.ins().fpromote(types::F64, value) } else { value };
+                let f64_val =
+                    if ty == types::F32 { self.b.ins().fpromote(types::F64, value) } else { value };
                 if apple_arm64 {
                     // On Darwin ARM64, variadic arguments are placed in 8-byte stack slots
                     // after the 8 GP register slots, so pass the IEEE-754 bits as I64.
@@ -2072,7 +2330,8 @@ impl FnCx<'_, '_, '_> {
         }
         let callee = match self.unit.c_target {
             Some(CTarget::X64SysV) => {
-                let xmm_count = call_sig.params.iter().filter(|p| p.value_type.is_float()).count().min(8) as u8;
+                let xmm_count =
+                    call_sig.params.iter().filter(|p| p.value_type.is_float()).count().min(8) as u8;
                 self.unit.variadic_thunk(callee, X64Varargs::SysV { xmm_count })?
             }
             Some(CTarget::X64Win) => {
@@ -2082,7 +2341,11 @@ impl FnCx<'_, '_, '_> {
                         xmm_mask |= 1 << slot;
                     }
                 }
-                if xmm_mask == 0 { callee } else { self.unit.variadic_thunk(callee, X64Varargs::Windows { xmm_mask })? }
+                if xmm_mask == 0 {
+                    callee
+                } else {
+                    self.unit.variadic_thunk(callee, X64Varargs::Windows { xmm_mask })?
+                }
             }
             _ => callee,
         };
@@ -2095,7 +2358,12 @@ impl FnCx<'_, '_, '_> {
     /// Lower a compiler-known scalar math operation to a machine instruction when the
     /// Cranelift instruction has exactly the operation's meaning. Other math operations stay
     /// C calls so their rounding and special-value behavior matches the C library.
-    fn try_math_instruction(&mut self, inst: &Instance, args: &[Operand], dest: Dest) -> Result<bool, String> {
+    fn try_math_instruction(
+        &mut self,
+        inst: &Instance,
+        args: &[Operand],
+        dest: Dest,
+    ) -> Result<bool, String> {
         let Instance::Fn(id, targs) = inst else { return Ok(false) };
         if !targs.is_empty() {
             return Ok(false);
@@ -2126,7 +2394,12 @@ impl FnCx<'_, '_, '_> {
         Ok(true)
     }
 
-    fn call_instance(&mut self, inst: &Instance, args: &[Operand], dest: Dest) -> Result<(), String> {
+    fn call_instance(
+        &mut self,
+        inst: &Instance,
+        args: &[Operand],
+        dest: Dest,
+    ) -> Result<(), String> {
         if self.try_math_instruction(inst, args, dest)? {
             return Ok(());
         }
@@ -2196,9 +2469,14 @@ impl FnCx<'_, '_, '_> {
                         self.call_instance(&Instance::Glue(*kind, ty.clone()), args, call_dest)?;
                     }
                     Callee::TraitFn(..) => {
-                        return Err("internal error: a call of a trait method was left undecided".into());
+                        return Err(
+                            "internal error: a call of a trait method was left undecided".into()
+                        );
                     }
-                    Callee::ConstAssert => {
+                    Callee::Order(..) => {
+                        return Err("internal error: a comparison was left undecided".into());
+                    }
+                    Callee::ConstAssert(_) => {
                         if let Some(t) = target {
                             self.b.ins().jump(self.blocks[*t as usize], &[]);
                         } else {
@@ -2210,7 +2488,9 @@ impl FnCx<'_, '_, '_> {
                         let Ty::FnPtr(params, fret) = self.op_ty(f) else {
                             return Err("internal error: call through a non-function value".into());
                         };
-                        if matches!(callee, Callee::Value(_)) && ebe_sema::scope::c_shaped(self.unit.env, &params, &fret) {
+                        if matches!(callee, Callee::Value(_))
+                            && ebe_sema::scope::c_shaped(self.unit.env, &params, &fret)
+                        {
                             self.call_c_pointer(f, &params, &fret, args, call_dest)?;
                             match target {
                                 Some(t) => {
@@ -2230,6 +2510,12 @@ impl FnCx<'_, '_, '_> {
                 }
                 match target {
                     Some(t) => {
+                        // not before the call: a value passed in memory is read from there
+                        if !self.body.only_returns_after(*t) {
+                            for a in args {
+                                a.moved_out(dest.local, &mut |local| self.scrub(local));
+                            }
+                        }
                         self.b.ins().jump(self.blocks[*t as usize], &[]);
                     }
                     None => self.trap(),

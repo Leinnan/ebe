@@ -1,0 +1,650 @@
+//! What is drawn over the match: health, the weapon, the score or the objective, a map of the
+//! floor, who fell, what is where, and the menu that things are bought from.
+
+use chrome::{Align, Chrome, Device, Icon, entered};
+use chrome::{AMBER, ALLY, DIM, EDGE, FOE, GOOD, INK, MUTED, PANEL_BOTTOM, PANEL_TOP, TEXT, TRACK};
+use core::math3d::{Vec2, Vec3};
+use ebegine::draw2d::Facing;
+use ebegine::render::{Camera, Viewport};
+use ebegine::ui::{Focus, Nav};
+use game::{ARMOR, DT, Event, Fall, Goal, HEALTH, How, Item, Mode, RESPAWN, Rank, Sim, TIME_LIMIT, Weapon, call_sign};
+use gfx_core::{Color, Rect};
+use world::Entity;
+
+/// What the buy menu offers, in the order of the keys that buy.
+pub const SHOP: [Item; 6] = [Item::Gun(Weapon::Pistol), Item::Gun(Weapon::Smg), Item::Gun(Weapon::Rifle), Item::Gun(Weapon::Shotgun), Item::Armor, Item::Grenade];
+
+/// Seconds a line of who fell stays, and how many lines there are at most.
+const TOLD: f32 = 5.0;
+const LINES: usize = 5;
+
+pub fn weapon_name(weapon: Weapon) -> str {
+    match weapon {
+        Weapon::Pistol => "Pistol",
+        Weapon::Smg => "SMG",
+        Weapon::Rifle => "Rifle",
+        Weapon::Shotgun => "Shotgun",
+    }
+}
+
+pub fn item_name(item: Item) -> str {
+    match item {
+        Item::Gun(weapon) => weapon_name(weapon),
+        Item::Armor => "Armor",
+        Item::Grenade => "Grenade",
+    }
+}
+
+pub fn weapon_icon(weapon: Weapon) -> Icon {
+    match weapon {
+        Weapon::Pistol => Icon::Pistol,
+        Weapon::Smg => Icon::Smg,
+        Weapon::Rifle => Icon::Rifle,
+        Weapon::Shotgun => Icon::Shotgun,
+    }
+}
+
+pub fn item_icon(item: Item) -> Icon {
+    match item {
+        Item::Gun(weapon) => weapon_icon(weapon),
+        Item::Armor => Icon::Armor,
+        Item::Grenade => Icon::Grenade,
+    }
+}
+
+/// Seconds as minutes and seconds.
+pub fn clock(seconds: f32) -> String {
+    let whole = seconds.max(0.0).ceil() as i32;
+    format("{}:{:02}", whole / 60, whole % 60)
+}
+
+/// What the soldier in `slot` of `team` is called by the one in slot `me`.
+pub fn name_of(mode: Mode, slot: u8, team: u8, me: u8) -> String {
+    if slot == me {
+        return String::from("You");
+    }
+    match mode {
+        Mode::Mission if team == 1 => String::from("Guard"),
+        _ => String::from(call_sign(slot)),
+    }
+}
+
+/// What the match screen knows about what is on it, which the HUD places things by.
+pub struct Sight {
+    pub camera: Camera,
+    /// The frame, in pixels.
+    pub viewport: Viewport,
+    /// The part no notch or system bar covers, in units.
+    pub safe: Rect,
+    /// Where the mouse aims from, in units, when a mouse does the aiming.
+    pub pointer: Option<Vec2>,
+    /// The slot of each soldier that can be seen.
+    pub slots: Vec<(Entity, u8)>,
+    /// How everybody stands.
+    pub ranks: Vec<Rank>,
+    /// The player's own slot.
+    pub me: u8,
+}
+
+struct Line {
+    by: String,
+    victim: String,
+    how: How,
+    age: f32,
+    by_ally: bool,
+    victim_ally: bool,
+    /// Whether the player is in it.
+    mine: bool,
+}
+
+/// Where a shot that hit came from.
+struct Mark {
+    angle: f32,
+    left: f32,
+}
+
+pub struct Hud {
+    /// Whether the touch controls are on the screen, which changes where things go.
+    pub touch: bool,
+    buy_open: bool,
+    buy_focus: Focus,
+    /// Seconds the buy menu has been open.
+    buy_age: f32,
+    /// Whether the table of everybody is up.
+    pub board: bool,
+    banner: String,
+    banner_left: f32,
+    /// Seconds of the match.
+    age: f32,
+    /// Seconds left of the red at the edges after a hit.
+    hurt: f32,
+    marks: Vec<Mark>,
+    feed: Vec<Line>,
+    /// Seconds left of the cross that says a shot struck, and that it felled.
+    struck: f32,
+    felled: f32,
+    felled_name: String,
+    /// Who brought the player down and with what, and the seconds since.
+    downed_by: String,
+    downed: f32,
+    /// How much the crosshair is still opened by the last shot.
+    kick: f32,
+    /// The money last seen, what has just come in, and the seconds left of saying so.
+    money: Option<i32>,
+    gain: i32,
+    gain_left: f32,
+}
+
+impl Hud {
+    pub fn new() -> Hud {
+        Hud {
+            touch: false,
+            buy_open: false,
+            buy_focus: Focus::new(),
+            buy_age: 0.0,
+            board: false,
+            banner: String::new(),
+            banner_left: 0.0,
+            age: 0.0,
+            hurt: 0.0,
+            marks: Vec::new(),
+            feed: Vec::new(),
+            struck: 0.0,
+            felled: 0.0,
+            felled_name: String::new(),
+            downed_by: String::new(),
+            downed: 0.0,
+            kick: 0.0,
+            money: None,
+            gain: 0,
+            gain_left: 0.0,
+        }
+    }
+
+    pub fn is_buying(&self) -> bool {
+        self.buy_open
+    }
+
+    /// Opens the buy menu, or closes it.
+    pub fn toggle_buy(&mut self) {
+        self.buy_open = !self.buy_open;
+        self.buy_age = 0.0;
+    }
+
+    fn say(&mut self, message: str) {
+        self.banner = String::from(message);
+        self.banner_left = 2.5;
+    }
+
+    /// Takes in what the last tick of `sim` did to `player`, whose slot is `me`, and `falls`,
+    /// the soldiers that fell on it.
+    pub fn observe(&mut self, sim: &Sim, player: Entity, falls: [Fall], me: u8) {
+        self.age += DT;
+        self.hurt = (self.hurt - DT).max(0.0);
+        self.banner_left = (self.banner_left - DT).max(0.0);
+        self.struck = (self.struck - DT).max(0.0);
+        self.felled = (self.felled - DT).max(0.0);
+        self.gain_left = (self.gain_left - DT).max(0.0);
+        self.kick = (self.kick - DT * 5.0).max(0.0);
+        for mark in self.marks.iter_mut() {
+            mark.left -= DT;
+        }
+        self.marks.retain(|m| m.left > 0.0);
+        for line in self.feed.iter_mut() {
+            line.age += DT;
+        }
+        self.feed.retain(|l| l.age < TOLD);
+        if sim.is_alive(player) {
+            self.downed = 0.0;
+        } else {
+            self.downed += DT;
+        }
+        for event in sim.events.iter() {
+            match *event {
+                Event::Hit { victim, by } => {
+                    if victim == player {
+                        self.hurt = 0.35;
+                        if let (Some(from), Some(at)) = (sim.place(by), sim.place(player)) {
+                            let way = from.at - at.at;
+                            self.marks.push(Mark { angle: way.x.atan2(-way.y), left: 1.2 });
+                        }
+                    } else if by == player {
+                        self.struck = 0.16;
+                    }
+                }
+                Event::Shot { by, .. } => {
+                    if by == player {
+                        self.kick = 1.0;
+                    }
+                }
+                Event::Done { goal, .. } => match goal {
+                    Goal::Hack => self.say(if sim.exit_is_open() { "The way out is open" } else { "Terminal hacked" }),
+                    Goal::Defuse => self.say("The reactor is safe"),
+                    Goal::Exit => {}
+                },
+                _ => {}
+            }
+        }
+        let own = sim.team(player);
+        for fall in falls.iter() {
+            let by = name_of(sim.mode, fall.by, fall.by_team, me);
+            let victim = name_of(sim.mode, fall.victim, fall.victim_team, me);
+            if fall.victim == me {
+                let with = match fall.how {
+                    How::Gun(weapon) => weapon_name(weapon),
+                    How::Grenade => "grenade",
+                };
+                self.downed_by = if fall.by == me { String::from("Your own grenade") } else { format("{} got you with the {}", by, with.to_lower()) };
+            } else if fall.by == me {
+                self.felled = 0.9;
+                self.felled_name = victim.clone();
+            }
+            self.feed.push(Line { by, by_ally: fall.by_team == own, victim, victim_ally: fall.victim_team == own, how: fall.how, mine: fall.by == me || fall.victim == me, age: 0.0 });
+            if self.feed.len() > LINES {
+                let _ = self.feed.remove(0);
+            }
+        }
+        let money = sim.purse(player).money;
+        if let Some(before) = self.money {
+            if money > before {
+                self.gain = money - before;
+                self.gain_left = 1.6;
+            }
+        }
+        self.money = Some(money);
+    }
+
+    /// Draws over the match as `player` plays it. It returns what was chosen in the buy menu.
+    /// `nav` moves the menu's focus.
+    pub fn draw(&mut self, chrome: &mut Chrome, sim: &Sim, player: Entity, sight: &Sight, nav: &Nav, dt: f32) -> Option<Item> {
+        let screen = chrome.screen();
+        let alive = sim.is_alive(player);
+        let health = sim.health(player);
+        if self.hurt > 0.0 {
+            chrome.ui.vignette(Color::rgb(200, 30, 20), self.hurt * 2.0);
+        }
+        if alive && health <= 35 {
+            let beat = (chrome.time() * 5.0).sin() * 0.5 + 0.5;
+            chrome.ui.vignette(Color::rgb(170, 20, 15), 0.15 + beat * 0.25);
+        }
+        if !sim.is_over() {
+            self.plates(chrome, sim, player, sight);
+            self.objectives(chrome, sim, player, sight);
+        }
+        if let Some(pointer) = sight.pointer {
+            if alive && !self.buy_open && !self.board && !sim.is_over() {
+                self.crosshair(chrome, sim, player, pointer);
+            }
+        }
+        if alive {
+            self.directions(chrome, sim, player, sight);
+        }
+        minimap(chrome, sim, player, Rect::new(sight.safe.x + 16.0, sight.safe.y + 16.0, 196.0, 196.0));
+        match sim.mode {
+            Mode::Mission => mission_card(chrome, sim, sight.safe),
+            Mode::Deathmatch | Mode::TeamDeathmatch | Mode::Elimination => self.score(chrome, sim, player, sight),
+        }
+        self.told(chrome, sight.safe);
+        self.status(chrome, sim, player, sight.safe);
+        if !self.buy_open && !self.board {
+            self.notices(chrome, sim, player, screen);
+        }
+        if self.board {
+            let rect = Rect::new(screen.x + screen.width * 0.5 - 280.0, screen.y + 130.0, 560.0, 400.0);
+            scoreboard(chrome, rect, sim.mode, sight.ranks.as_slice(), sight.me, sim.team(player), 1.0);
+        }
+        if !sim.can_buy(player) {
+            self.buy_open = false;
+            return None;
+        }
+        if !self.buy_open {
+            self.buy_hint(chrome, sight.safe);
+            return None;
+        }
+        self.buy_age += dt;
+        self.shop(chrome, sim, player, nav, dt)
+    }
+
+    // the messages that take the middle of the screen
+    fn notices(&mut self, chrome: &mut Chrome, sim: &Sim, player: Entity, screen: Rect) {
+        let middle = screen.x + screen.width * 0.5;
+        if self.banner_left > 0.0 {
+            let t = entered(2.5 - self.banner_left, 0);
+            banner(chrome, self.banner.as_str(), "", screen.y + screen.height * 0.2, GOOD, t.min(self.banner_left * 3.0), screen);
+        } else if self.age < 3.2 && !sim.is_over() {
+            let (title, goal) = match sim.mode {
+                Mode::TeamDeathmatch => ("Team deathmatch", format("First side to {} kills", sim.mode.kill_limit())),
+                Mode::Deathmatch => ("Deathmatch", format("First to {} kills", sim.mode.kill_limit())),
+                Mode::Elimination => ("Elimination", String::from("Be the side that is left")),
+                Mode::Mission => ("Mission", objective_hint(sim)),
+            };
+            let shown = entered(self.age, 0).min((3.2 - self.age) * 3.0);
+            banner(chrome, title, goal.as_str(), screen.y + screen.height * 0.2, AMBER, shown, screen);
+        }
+        if self.felled > 0.0 && !self.felled_name.is_empty() {
+            chrome.alpha = (self.felled * 2.5).min(1.0);
+            let text = format("{} down", self.felled_name);
+            chrome.shout(text.as_str(), Vec2::new(middle, screen.y + screen.height * 0.66), 22.0, AMBER, 2.0);
+            chrome.alpha = 1.0;
+        }
+        if !sim.is_alive(player) && !sim.is_over() {
+            chrome.alpha = (self.downed * 3.0).min(1.0);
+            let band = Rect::new(screen.x, screen.y + screen.height * 0.36, screen.width, 150.0);
+            chrome.shade_down(Rect::new(band.x, band.y - 40.0, band.width, 40.0), Color::rgba(26, 4, 4, 0), Color::rgba(26, 4, 4, 170));
+            chrome.rect(band, Color::rgba(26, 4, 4, 170));
+            chrome.shade_down(Rect::new(band.x, band.y + band.height, band.width, 40.0), Color::rgba(26, 4, 4, 170), Color::rgba(26, 4, 4, 0));
+            chrome.shout("You are down", Vec2::new(middle, band.y + 14.0), 46.0, FOE, 6.0);
+            chrome.label(self.downed_by.as_str(), Vec2::new(middle, band.y + 70.0), 20.0, TEXT, Align::Center);
+            if sim.mode.respawns() {
+                let left = (RESPAWN - self.downed).max(0.0);
+                let at = Vec2::new(middle - 70.0, band.y + 118.0);
+                chrome.ring(at, 13.0, 4.0, 1.0 - left / RESPAWN, AMBER);
+                chrome.label(format("Back in {}", left.ceil() as i32).as_str(), Vec2::new(at.x + 24.0, at.y - 11.0), 18.0, TEXT, Align::Left);
+            } else {
+                chrome.label("Watching your side", Vec2::new(middle, band.y + 108.0), 18.0, MUTED, Align::Center);
+            }
+            chrome.alpha = 1.0;
+        }
+    }
+
+    fn crosshair(&self, chrome: &mut Chrome, sim: &Sim, player: Entity, at: Vec2) {
+        let spread = sim.gun(player).map_or(0.02, |g| g.weapon.arm().spread);
+        let gap = 5.0 + spread * 90.0 + self.kick * 6.0;
+        let shade = Color::rgba(0, 0, 0, 170);
+        let ways = [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)];
+        for way in ways.iter() {
+            let (a, b) = (at + *way * gap, at + *way * (gap + 8.0));
+            chrome.line(a, b, 4.0, shade);
+            chrome.line(a, b, 2.0, TEXT);
+        }
+        chrome.disc(at, 1.8, AMBER);
+        if let Some(gun) = sim.gun(player) {
+            if gun.reload > 0.0 {
+                chrome.ring(at, gap + 14.0, 3.0, 1.0 - gun.reload / gun.weapon.arm().reload, AMBER);
+            }
+        }
+        let (size, color) = if self.felled > 0.55 { (15.0, FOE) } else if self.struck > 0.0 { (10.0, TEXT) } else { return };
+        for way in [Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0), Vec2::new(1.0, -1.0), Vec2::new(-1.0, -1.0)].iter() {
+            chrome.line(at + *way * (size * 0.45), at + *way * size, 3.0, color);
+        }
+    }
+
+    // arcs about the player toward where the shots that hit came from
+    fn directions(&self, chrome: &mut Chrome, sim: &Sim, player: Entity, sight: &Sight) {
+        let Some(place) = sim.place(player) else { return };
+        let Some(at) = on_screen(chrome, sight, Vec3::new(place.at.x, 1.0, place.at.y)) else { return };
+        for mark in self.marks.iter() {
+            chrome.arc(at, 92.0, mark.angle - 0.32, mark.angle + 0.32, 7.0, FOE.with_alpha((mark.left * 1.6).min(1.0)));
+        }
+    }
+
+    // over the head of every soldier in view: how much it can still take, and who it is
+    fn plates(&self, chrome: &mut Chrome, sim: &Sim, player: Entity, sight: &Sight) {
+        let team = sim.team(player);
+        // the player's own marker goes over the names, so it is drawn last
+        let mut own: Option<Vec2> = None;
+        for seen in sight.slots.iter() {
+            let (who, slot) = (seen.0, seen.1);
+            if !sim.is_alive(who) || !sim.in_view(team, who) {
+                continue;
+            }
+            let Some(place) = sim.place(who) else { continue };
+            let Some(at) = on_screen(chrome, sight, Vec3::new(place.at.x, 2.15, place.at.y)) else { continue };
+            if !chrome.screen().contains(at) {
+                continue;
+            }
+            if who == player {
+                own = Some(at);
+                continue;
+            }
+            let side = sim.team(who);
+            let color = if side == team { ALLY } else { FOE };
+            let back = Rect::new(at.x - 24.0, at.y - 4.0, 48.0, 6.0);
+            chrome.rect(Rect::new(back.x - 1.0, back.y - 1.0, back.width + 2.0, back.height + 2.0), Color::rgba(5, 8, 12, 200));
+            chrome.rect(Rect::new(back.x, back.y, back.width * (sim.health(who) as f32 / HEALTH as f32).clamp(0.0, 1.0), back.height), color);
+            if sim.armor(who) > 0 {
+                chrome.rect(Rect::new(back.x, back.y - 3.0, back.width * (sim.armor(who) as f32 / ARMOR as f32).clamp(0.0, 1.0), 2.0), Color::rgb(190, 215, 240));
+            }
+            let name = name_of(sim.mode, slot, side, sight.me);
+            chrome.shout(name.as_str(), Vec2::new(at.x, at.y - 21.0), 13.0, color.lerp(TEXT, 0.45), 0.6);
+        }
+        if let Some(at) = own {
+            let bob = (chrome.time() * 3.0).sin() * 2.0;
+            chrome.chevron(Rect::new(at.x - 8.0, at.y - 18.0 + bob, 16.0, 10.0), Facing::Down, AMBER);
+        }
+    }
+
+    // where there is something to do: marked where it is, or at the edge in its direction
+    fn objectives(&self, chrome: &mut Chrome, sim: &Sim, player: Entity, sight: &Sight) {
+        let Some(place) = sim.place(player) else { return };
+        let open = sim.exit_is_open();
+        let screen = sight.safe;
+        let inner = Rect::new(screen.x + 70.0, screen.y + 90.0, screen.width - 140.0, screen.height - 210.0);
+        for objective in sim.objectives.iter() {
+            if objective.done || (objective.goal.is_exit() && !open) {
+                continue;
+            }
+            let word = match objective.goal {
+                Goal::Hack => "Hack",
+                Goal::Defuse => "Defuse",
+                Goal::Exit => "Exit",
+            };
+            let far = format("{} m", place.at.distance(objective.at).round() as i32);
+            let color = if objective.goal.is_exit() { GOOD } else { AMBER };
+            let seen = on_screen(chrome, sight, Vec3::new(objective.at.x, 2.4, objective.at.y));
+            let (at, inside) = match seen {
+                Some(at) if inner.contains(at) => (at, true),
+                Some(at) => (Vec2::new(at.x.clamp(inner.x, inner.x + inner.width), at.y.clamp(inner.y, inner.y + inner.height)), false),
+                None => continue,
+            };
+            let pulse = (chrome.time() * 4.0).sin() * 1.5;
+            chrome.diamond(at, 12.0 + pulse, INK.with_alpha(0.75));
+            chrome.diamond(at, 8.0 + pulse, color);
+            if objective.progress > 0.0 {
+                chrome.ring(at, 21.0, 4.0, objective.progress, color);
+            }
+            if inside {
+                chrome.shout(word, Vec2::new(at.x, at.y - 40.0), 15.0, color, 2.0);
+            }
+            chrome.shout(far.as_str(), Vec2::new(at.x, at.y + 20.0), 14.0, TEXT, 0.5);
+        }
+    }
+
+    // the score of a match of kills, at the top in the middle
+    fn score(&self, chrome: &mut Chrome, sim: &Sim, player: Entity, sight: &Sight) {
+        let team = sim.team(player);
+        let screen = sight.safe;
+        let middle = screen.x + screen.width * 0.5;
+        let y = screen.y + 14.0;
+        let left = (TIME_LIMIT - sim.tick as f32 * DT).max(0.0);
+        let limit = sim.mode.kill_limit();
+        let (own, their, own_name, their_name, fill) = match sim.mode {
+            Mode::TeamDeathmatch => {
+                let mine = (team as usize).min(1);
+                let (a, b) = (sim.team_kills[mine], sim.team_kills[1 - mine]);
+                (a, b, String::from("Your side"), String::from("Enemy"), (a as f32 / limit as f32, b as f32 / limit as f32))
+            }
+            Mode::Deathmatch => {
+                let mine = sim.tally(player).kills;
+                let mut best = 0;
+                let mut who = String::from("Rivals");
+                for rank in sight.ranks.iter() {
+                    if rank.slot != sight.me && rank.kills > best {
+                        best = rank.kills;
+                        who = String::from(call_sign(rank.slot));
+                    }
+                }
+                (mine, best.max(sim.best_rival(player)), String::from("You"), who, (mine as f32 / limit as f32, best as f32 / limit as f32))
+            }
+            Mode::Elimination | Mode::Mission => {
+                let mut standing = [0, 0];
+                let mut all = [0, 0];
+                for rank in sight.ranks.iter() {
+                    all[if rank.team == team { 0 } else { 1 }] += 1;
+                }
+                for who in sim.soldiers().iter() {
+                    if sim.is_alive(*who) {
+                        standing[if sim.team(*who) == team { 0 } else { 1 }] += 1;
+                    }
+                }
+                (standing[0], standing[1], String::from("Your side"), String::from("Enemy"), (standing[0] as f32 / all[0].max(1) as f32, standing[1] as f32 / all[1].max(1) as f32))
+            }
+        };
+        let clock_box = Rect::new(middle - 52.0, y, 104.0, 46.0);
+        let mine = Rect::new(clock_box.x - 156.0, y, 152.0, 46.0);
+        let theirs = Rect::new(clock_box.x + clock_box.width + 4.0, y, 152.0, 46.0);
+        chrome.plate(mine, 10.0, Color::rgba(24, 66, 108, 232), Color::rgba(12, 34, 60, 236), ALLY.with_alpha(0.6));
+        chrome.plate(theirs, 10.0, Color::rgba(112, 40, 34, 232), Color::rgba(62, 20, 18, 236), FOE.with_alpha(0.6));
+        chrome.panel(clock_box, 10.0);
+        let time = clock(left);
+        let hurry = left < 20.0 && left > 0.0;
+        chrome.title(time.as_str(), Vec2::new(middle, y + 10.0), 24.0, if hurry { FOE } else { TEXT }, Align::Center, 1.0);
+        chrome.title(format("{}", own).as_str(), Vec2::new(mine.x + mine.width - 14.0, y + 6.0), 32.0, TEXT, Align::Right, 0.5);
+        chrome.title(format("{}", their).as_str(), Vec2::new(theirs.x + 14.0, y + 6.0), 32.0, TEXT, Align::Left, 0.5);
+        chrome.label(own_name.as_str(), Vec2::new(mine.x + 14.0, y + 14.0), 16.0, TEXT, Align::Left);
+        chrome.label(their_name.as_str(), Vec2::new(theirs.x + theirs.width - 14.0, y + 14.0), 16.0, TEXT, Align::Right);
+        // how far each side has come toward winning
+        chrome.bar(Rect::new(mine.x + 4.0, y + 50.0, mine.width - 8.0, 5.0), fill.0, 1, ALLY);
+        chrome.bar(Rect::new(theirs.x + 4.0, y + 50.0, theirs.width - 8.0, 5.0), fill.1, 1, FOE);
+    }
+
+    // who brought down whom, under the top right corner
+    fn told(&self, chrome: &mut Chrome, screen: Rect) {
+        let right = screen.x + screen.width - 16.0;
+        for i in 0..self.feed.len() {
+            let line = &self.feed[i];
+            chrome.alpha = entered(line.age, 0).min((TOLD - line.age) * 2.0).clamp(0.0, 1.0);
+            // a soldier that blew itself up is named once
+            let alone = line.by.as_str() == line.victim.as_str();
+            let by_width = if alone { 0.0 } else { chrome.label_width(line.by.as_str(), 17.0) };
+            let victim_width = chrome.label_width(line.victim.as_str(), 17.0);
+            let width = by_width + victim_width + 82.0;
+            // the buttons of a touch screen have the top right, so there it goes under the map
+            let (x, y) = if self.touch {
+                (screen.x + 16.0 - (1.0 - chrome.alpha) * 30.0, screen.y + 216.0)
+            } else {
+                (right - width + (1.0 - chrome.alpha) * 30.0, screen.y + 16.0)
+            };
+            let rect = Rect::new(x, y + i as f32 * 34.0, width, 28.0);
+            let rim = if line.mine { AMBER } else { EDGE };
+            chrome.plate(rect, 8.0, PANEL_TOP, PANEL_BOTTOM, rim);
+            if !alone {
+                chrome.label(line.by.as_str(), Vec2::new(rect.x + 10.0, rect.y + 4.0), 17.0, if line.by_ally { ALLY } else { FOE }, Align::Left);
+            }
+            let picture = match line.how {
+                How::Gun(weapon) => weapon_icon(weapon),
+                How::Grenade => Icon::Grenade,
+            };
+            chrome.icon(picture, Rect::new(rect.x + by_width + 16.0, rect.y + 4.0, 50.0, 20.0), chrome.fade(TEXT));
+            chrome.label(line.victim.as_str(), Vec2::new(rect.x + rect.width - 10.0, rect.y + 4.0), 17.0, if line.victim_ally { ALLY } else { FOE }, Align::Right);
+        }
+        chrome.alpha = 1.0;
+    }
+
+    // health and armor, the weapon and what it holds, money and grenades
+    fn status(&self, chrome: &mut Chrome, sim: &Sim, player: Entity, screen: Rect) {
+        let bottom = screen.y + screen.height;
+        // thumbs have the corners of a touch screen, so there it is all in the middle
+        let (vitals, arms) = if self.touch {
+            let middle = screen.x + screen.width * 0.5;
+            (Rect::new(middle - 250.0, bottom - 94.0, 246.0, 80.0), Rect::new(middle + 4.0, bottom - 94.0, 246.0, 80.0))
+        } else {
+            (Rect::new(screen.x + 18.0, bottom - 98.0, 300.0, 80.0), Rect::new(screen.x + screen.width - 318.0, bottom - 98.0, 300.0, 80.0))
+        };
+        let health = sim.health(player).max(0);
+        let armor = sim.armor(player).max(0);
+        chrome.panel(vitals, 14.0);
+        let low = health <= 35;
+        let color = if low { FOE } else { TEXT };
+        let number = Rect::new(vitals.x + 14.0, vitals.y + 10.0, 78.0, 50.0);
+        chrome.title(format("{}", health).as_str(), Vec2::new(number.x + number.width * 0.5, number.y + 2.0), 38.0, color, Align::Center, 0.0);
+        chrome.label("Health", Vec2::new(number.x + number.width * 0.5, vitals.y + 54.0), 14.0, MUTED, Align::Center);
+        let across = vitals.width - 112.0;
+        chrome.bar(Rect::new(vitals.x + 98.0, vitals.y + 18.0, across, 22.0), health as f32 / HEALTH as f32, 20, if low { FOE } else { GOOD });
+        chrome.icon(Icon::Armor, Rect::new(vitals.x + 94.0, vitals.y + 48.0, 30.0, 18.0), if armor > 0 { ALLY } else { DIM });
+        chrome.bar(Rect::new(vitals.x + 128.0, vitals.y + 52.0, across - 62.0, 9.0), armor as f32 / ARMOR as f32, 10, ALLY);
+        chrome.label(format("{}", armor).as_str(), Vec2::new(vitals.x + vitals.width - 14.0, vitals.y + 46.0), 17.0, if armor > 0 { TEXT } else { DIM }, Align::Right);
+
+        let purse = sim.purse(player);
+        chrome.panel(arms, 14.0);
+        if let Some(gun) = sim.gun(player) {
+            let arm = gun.weapon.arm();
+            let reloading = gun.reload > 0.0;
+            chrome.icon(weapon_icon(gun.weapon), Rect::new(arms.x + 10.0, arms.y + 10.0, 100.0, 40.0), TEXT);
+            chrome.label(weapon_name(gun.weapon), Vec2::new(arms.x + 60.0, arms.y + 52.0), 15.0, MUTED, Align::Center);
+            let of = format("/{}", arm.magazine);
+            let right = arms.x + arms.width - 14.0;
+            let of_width = chrome.title_width(of.as_str(), 18.0, 0.0);
+            chrome.title(of.as_str(), Vec2::new(right, arms.y + 24.0), 18.0, MUTED, Align::Right, 0.0);
+            let few = gun.ammo * 4 <= arm.magazine;
+            chrome.title(format("{}", gun.ammo).as_str(), Vec2::new(right - of_width - 4.0, arms.y + 6.0), 38.0, if few { FOE } else { TEXT }, Align::Right, 0.0);
+            let pips = Rect::new(arms.x + 118.0, arms.y + 56.0, arms.width - 132.0, 11.0);
+            if reloading {
+                chrome.bar(pips, 1.0 - gun.reload / arm.reload, 1, AMBER);
+                chrome.label("Reloading", Vec2::new(arms.x + 118.0, arms.y + 24.0), 17.0, AMBER, Align::Left);
+            } else {
+                chrome.bar(pips, gun.ammo as f32 / arm.magazine as f32, arm.magazine, if few { FOE } else { TEXT });
+            }
+        }
+        // money and grenades, over the weapon
+        let purse_box = Rect::new(arms.x + arms.width - 190.0, arms.y - 36.0, 190.0, 30.0);
+        chrome.panel(purse_box, 9.0);
+        chrome.title(format("${}", purse.money).as_str(), Vec2::new(purse_box.x + purse_box.width - 12.0, purse_box.y + 5.0), 19.0, AMBER, Align::Right, 0.5);
+        for i in 0..2 {
+            let color = if i < purse.grenades { TEXT } else { TRACK };
+            chrome.icon(Icon::Grenade, Rect::new(purse_box.x + 8.0 + i as f32 * 28.0, purse_box.y + 4.0, 30.0, 22.0), color);
+        }
+        if self.gain_left > 0.0 {
+            chrome.alpha = (self.gain_left * 2.0).min(1.0);
+            let rise = entered(1.6 - self.gain_left, 0) * 18.0;
+            chrome.shout(format("+${}", self.gain).as_str(), Vec2::new(purse_box.x + purse_box.width - 40.0, purse_box.y - 8.0 - rise), 20.0, GOOD, 0.5);
+            chrome.alpha = 1.0;
+        }
+    }
+
+    fn buy_hint(&self, chrome: &mut Chrome, screen: Rect) {
+        let middle = screen.x + screen.width * 0.5;
+        let y = screen.y + screen.height - if self.touch { 172.0 } else { 54.0 };
+        let (key, text) = match chrome.device {
+            _ if self.touch => ("$", "You can buy here"),
+            Device::Keys => ("B", "Buy equipment"),
+            Device::Pad => ("Y", "Buy equipment"),
+            Device::Touch => ("$", "You can buy here"),
+        };
+        let width = chrome.label_width(text, 18.0) + 62.0;
+        let rect = Rect::new(middle - width * 0.5, y, width, 34.0);
+        chrome.panel(rect, 9.0);
+        chrome.plate(Rect::new(rect.x + 8.0, rect.y + 6.0, 24.0, 22.0), 6.0, AMBER, AMBER, AMBER);
+        chrome.title(key, Vec2::new(rect.x + 20.0, rect.y + 8.0), 15.0, INK, Align::Center, 0.0);
+        chrome.label(text, Vec2::new(rect.x + 42.0, rect.y + 6.0), 18.0, TEXT, Align::Left);
+    }
+}
+
+// a point of the world, in units on the screen
+fn on_screen(chrome: &Chrome, sight: &Sight, at: Vec3) -> Option<Vec2> {
+    sight.camera.world_to_screen(at, sight.viewport).map(|p| p * (1.0 / chrome.ui.scale()))
+}
+
+// a message across the screen with a rule either side of it
+fn banner(chrome: &mut Chrome, title: str, under: str, y: f32, accent: Color, shown: f32, screen: Rect) {
+    chrome.alpha = shown.clamp(0.0, 1.0);
+    let middle = screen.x + screen.width * 0.5;
+    let height = if under.is_empty() { 56.0 } else { 84.0 };
+    let clear = INK.with_alpha(0.0);
+    let dark = INK.with_alpha(0.78);
+    chrome.shade_across(Rect::new(middle - 400.0, y, 260.0, height), clear, dark);
+    chrome.rect(Rect::new(middle - 140.0, y, 280.0, height), dark);
+    chrome.shade_across(Rect::new(middle + 140.0, y, 260.0, height), dark, clear);
+    let width = chrome.title_width(title, 34.0, 4.0) * 0.5 + 18.0;
+    for side in [-1.0f32, 1.0].iter() {
+        let near = middle + *side * width;
+        let far = middle + *side * (width + 90.0 * shown);
+        chrome.line(Vec2::new(near, y + 28.0), Vec2::new(far, y + 28.0), 2.0, accent);
+        chrome.diamond(Vec2::new(near, y + 28.0), 4.0, accent);
+    }
+    chrome.shout(title, Vec2::new(middle, y + 8.0), 34.0, accent, 4.0);
+    if !under.is_empty() {
+        chrome.label(under, Vec2::new(middle, y + 52.0), 20.0, TEXT, Align::Center);
+    }
+    chrome.alpha = 1.0;
+}

@@ -116,9 +116,12 @@ fn operand_uses(op: &Operand, out: &mut Vec<(LocalIdx, UseKind)>) {
 
 fn rvalue_uses(rv: &Rvalue, out: &mut Vec<(LocalIdx, UseKind)>) {
     match rv {
-        Rvalue::Use(op) | Rvalue::UnOp(_, op) | Rvalue::Cast(op, _, _) | Rvalue::DataPtr(op) | Rvalue::Repeat(op, _) => {
-            operand_uses(op, out)
-        }
+        Rvalue::Use(op)
+        | Rvalue::UnOp(_, op)
+        | Rvalue::Cast(op, _, _)
+        | Rvalue::DataPtr(op)
+        | Rvalue::Repeat(op, _)
+        | Rvalue::Unsize(op, ..) => operand_uses(op, out),
         Rvalue::Ref(p) | Rvalue::Discriminant(p) | Rvalue::Len(p) => place_uses(p, out),
         Rvalue::BinOp(_, a, b) => {
             operand_uses(a, out);
@@ -136,7 +139,9 @@ fn rvalue_uses(rv: &Rvalue, out: &mut Vec<(LocalIdx, UseKind)>) {
             operand_uses(ptr, out);
             args.iter().for_each(|a| operand_uses(a, out));
         }
-        Rvalue::Int { args, .. } | Rvalue::Simd { args, .. } => args.iter().for_each(|a| operand_uses(a, out)),
+        Rvalue::Int { args, .. } | Rvalue::Simd { args, .. } => {
+            args.iter().for_each(|a| operand_uses(a, out))
+        }
         Rvalue::Aggregate { fields, .. } => fields.iter().for_each(|f| operand_uses(f, out)),
         Rvalue::Array(elems) => elems.iter().for_each(|f| operand_uses(f, out)),
         Rvalue::FrameAddress => {}
@@ -160,6 +165,7 @@ fn stmt_effects(stmt: &Stmt, uses: &mut Vec<(LocalIdx, UseKind)>) -> Option<Loca
             uses.push((*l, UseKind::Move));
             None
         }
+        Stmt::StorageDead(_) => None,
     }
 }
 
@@ -246,7 +252,11 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
 /// operands and not at the whole statement. `once` lists the assignments to variables of a
 /// `let` without a value that are not `mut`: one to a variable that may have its value
 /// already is an error.
-pub(crate) fn analyze_with_moves(body: &mut Body, moves: &[(LocalIdx, Span)], once: &[crate::build::OnceAssign]) -> Vec<Diagnostic> {
+pub(crate) fn analyze_with_moves(
+    body: &mut Body,
+    moves: &[(LocalIdx, Span)],
+    once: &[crate::build::OnceAssign],
+) -> Vec<Diagnostic> {
     let n = body.locals.len();
     let mut entry = State::new_all_uninit(n);
     for l in 1..=body.arg_count {
@@ -257,7 +267,8 @@ pub(crate) fn analyze_with_moves(body: &mut Body, moves: &[(LocalIdx, Span)], on
     let n_blocks = body.blocks.len();
     let mut in_states: Vec<Option<State>> = vec![None; n_blocks];
     in_states[0] = Some(entry);
-    let mut work: std::collections::VecDeque<BlockIdx> = std::collections::VecDeque::with_capacity(n_blocks);
+    let mut work: std::collections::VecDeque<BlockIdx> =
+        std::collections::VecDeque::with_capacity(n_blocks);
     let mut in_work = vec![0u64; n_blocks.div_ceil(64)];
     work.push_back(0);
     in_work[0] |= 1;
@@ -360,8 +371,10 @@ pub(crate) fn analyze_with_moves(body: &mut Body, moves: &[(LocalIdx, Span)], on
                     match before.max_by_key(|(_, at)| at.0) {
                         Some((_, at)) => diag = diag.with_note(*at, "the value was moved here"),
                         None if sites.contains(&(*l, span)) => {
-                            diag = diag
-                                .with_note(span, "the value was moved here, the previous time around the loop");
+                            diag = diag.with_note(
+                                span,
+                                "the value was moved here, the previous time around the loop",
+                            );
                         }
                         None => {}
                     }
@@ -382,7 +395,8 @@ pub(crate) fn analyze_with_moves(body: &mut Body, moves: &[(LocalIdx, Span)], on
                 if state.is_uninit(*l) || zero_sized(&body.locals[i].ty) {
                     continue;
                 }
-                let earlier = uses[..at].iter().any(|(other, kind)| other == l && *kind == UseKind::Move);
+                let earlier =
+                    uses[..at].iter().any(|(other, kind)| other == l && *kind == UseKind::Move);
                 if earlier || !uses[at + 1..].iter().any(|(other, _)| other == l) {
                     continue;
                 }
@@ -404,7 +418,9 @@ pub(crate) fn analyze_with_moves(body: &mut Body, moves: &[(LocalIdx, Span)], on
                     Some(n) => format!("use of moved value `{n}`"),
                     None => "use of a moved temporary value".to_string(),
                 };
-                diags.push(Diagnostic::error(second, msg).with_note(first, "the value was moved here"));
+                diags.push(
+                    Diagnostic::error(second, msg).with_note(first, "the value was moved here"),
+                );
             }
         };
         for (at, (stmt, span)) in block.stmts.iter().zip(&block.spans).enumerate() {
@@ -466,7 +482,11 @@ pub(crate) fn analyze_with_moves(body: &mut Body, moves: &[(LocalIdx, Span)], on
 
     let mut flags: BTreeMap<LocalIdx, LocalIdx> = BTreeMap::new();
     for l in &flagged {
-        body.locals.push(LocalDecl { ty: Ty::Bool, name: None, span: body.locals[*l as usize].span });
+        body.locals.push(LocalDecl {
+            ty: Ty::Bool,
+            name: None,
+            span: body.locals[*l as usize].span,
+        });
         flags.insert(*l, body.locals.len() as LocalIdx - 1);
     }
     let set_flag = |flag: LocalIdx, value: bool| {

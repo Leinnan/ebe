@@ -9,6 +9,9 @@ use core::time::{Duration, Instant};
 
 static CONNECTIONS: Atomic<u32> = Atomic::new(0);
 
+/// Set when a server of `start_hello_server` begins to answer `/slow`.
+static SLOW_STARTED: Atomic<bool> = Atomic::new(false);
+
 /// A server of our own that counts connections, and answers as told: chunked, or until it
 /// closes.
 fn raw_server(listener: TcpListener) {
@@ -205,6 +208,7 @@ fn start_hello_server(server: Server, threads: usize) -> (u16, ServerHandle, thr
     let served = thread::spawn_with(server, |server| {
         server.serve(threads, |request| {
             if request.path() == "/slow" {
+                SLOW_STARTED.store(true);
                 core::time::sleep(Duration::from_millis(300));
             }
             Response::text(200, "hello\n")
@@ -353,7 +357,13 @@ fn a_server_stops_when_told() {
     let mut idle = connect(port);
     // a request that is being answered when the server is stopped is answered
     let asked = thread::spawn(|| raw_exchange(port, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"));
-    core::time::sleep(Duration::from_millis(100));
+    // wait until the handler runs: a server that is stopped before it has read the
+    // request closes the connection, as it does with every connection that waits
+    let waiting_since = Instant::now();
+    while !SLOW_STARTED.load() {
+        assert(waiting_since.elapsed() < Duration::from_secs(10), "the request never reached the handler");
+        core::time::sleep(Duration::from_millis(1));
+    }
     let other = handle.clone();
     other.stop();
     assert(served.join());

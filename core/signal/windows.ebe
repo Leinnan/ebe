@@ -17,6 +17,7 @@ extern "C" {
     #[link_name("SetConsoleCtrlHandler")]
     fn set_ignore_ctrl_c(handler: *u8, add: i32) -> i32;
     fn CreatePipe(read: *isize, write: *isize, security: *u8, size: u32) -> i32;
+    fn SetNamedPipeHandleState(pipe: isize, mode: *u32, max_count: *u32, timeout: *u32) -> i32;
     fn WriteFile(handle: isize, bytes: *u8, count: u32, done: *u32, overlapped: *u8) -> i32;
     fn PeekNamedPipe(pipe: isize, buffer: *u8, size: u32, read: *u32, available: *u32, left: *u32) -> i32;
     fn Sleep(milliseconds: u32);
@@ -76,6 +77,7 @@ fn deliver(number: i32) -> bool {
                 let handle = atomic_load((&(*table).fds as *isize).add(i));
                 if handle >= 0 {
                     let mut done: u32 = 0;
+                    // a full pipe drops the byte: the reader has that signal waiting already
                     WriteFile(handle as i32 as isize, byte.as_slice().ptr(), 1, &mut done as *u32, null());
                     any = true;
                 }
@@ -120,7 +122,8 @@ fn set_action(number: i32, handler: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// The two ends of the pipe a `Signals` reads its signals from.
+/// The two ends of the pipe a `Signals` reads its signals from: the handler writes to the
+/// second without waiting.
 #[cfg(os = "windows")]
 fn signal_pipe() -> Result<(Fd, Fd), Error> {
     let mut read: isize = -1;
@@ -128,7 +131,13 @@ fn signal_pipe() -> Result<(Fd, Fd), Error> {
     if unchecked { CreatePipe(&mut read as *isize, &mut write as *isize, null(), 0) } == 0 {
         return Err(Error::from_code(os::last_error(), "signal pipe"));
     }
-    Ok((Fd::from_handle(read), Fd::from_handle(write)))
+    let ends = (Fd::from_handle(read), Fd::from_handle(write));
+    // PIPE_NOWAIT, which anonymous pipes take as named ones do
+    let mut mode: u32 = 1;
+    if unchecked { SetNamedPipeHandleState(write, &mut mode as *u32, null::<u32>(), null::<u32>()) } == 0 {
+        return Err(Error::from_code(os::last_error(), "signal pipe"));
+    }
+    Ok(ends)
 }
 
 #[cfg(os = "windows")]

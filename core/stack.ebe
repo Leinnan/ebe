@@ -1,8 +1,14 @@
-// Stacks captured as return addresses, by following the chain of frame pointers that both
+// Stacks captured as return addresses, by following the chain of frame pointers that the
 // code generators keep: each frame starts with the frame pointer of its caller, followed by
 // the address the function returns to. That takes tens of nanoseconds, so it can run for
 // every allocation of a debug build. Names for the addresses come later, and only for the
 // stacks that are shown.
+//
+// On Windows the frame pointer of code that LLVM made does not start such a chain: it points
+// into the frame, at a distance that only the unwind tables give. Code that has those tables
+// is walked with them instead, which is some tens of times slower. The frames of Cranelift's
+// code are a chain and have no tables. C code built without frame pointers ends a walk early
+// or is left out of it, on every system.
 
 /// Writes the return addresses on the calling thread's stack to `out`, innermost first, and returns
 /// how many it wrote, at most `out.len()`. The first address is in the function that called
@@ -11,11 +17,11 @@
 ///
 /// The walk follows the frame pointers. It stops at the first invalid frame: one that is below the
 /// previous frame, outside the thread's stack, or not aligned. Code compiled without frame pointers
-/// therefore ends it early. On Windows and in the browser nothing is captured yet.
+/// therefore ends it early. In the browser and on Windows for ARM nothing is captured.
 ///
 /// An optimized build inlines functions into their callers and turns some calls into jumps, so
 /// their frames are missing from the result.
-#[cfg(family = "unix", not(arch = "wasm32"))]
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
 #[inline(never)]
 pub fn capture_stack(out: [mut usize], skip: usize) -> usize {
     capture_stack_from(frame_address() as usize, out, skip)
@@ -23,33 +29,45 @@ pub fn capture_stack(out: [mut usize], skip: usize) -> usize {
 
 /// Writes the return addresses of the calls that led to the frame at `frame`, like [capture_stack].
 /// A signal handler uses it with the frame that the system saved.
-#[cfg(family = "unix", not(arch = "wasm32"))]
+// optimised, because the debug allocator walks the stack at every allocation and free
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+#[optimize(speed)]
+#[inline(never)]
 fn capture_stack_from(frame: usize, out: [mut usize], skip: usize) -> usize {
+    if unwound_by_tables() {
+        // the frame of this function and that of its caller come before `frame`'s
+        return walk_tables(out, skip + 2);
+    }
+    let word = size_of::<usize>();
+    let top = stack_top();
+    if top <= frame {
+        return 0;
+    }
+    // frames go up the stack, so one bound is enough after the first
+    let limit = top - 2 * word;
     let mut frame = frame;
-    let (low, high) = stack_bounds(frame);
+    let mut skip = skip;
     let mut count = 0;
-    let mut skipped = 0;
     // written through the pointer: the debug allocator captures a stack for every block,
     // and a development build checks every index
     let room = out.len();
     let to = out.ptr();
-    while count < room {
-        if frame < low || frame + 2 * size_of::<usize>() > high || frame % size_of::<usize>() != 0 {
-            break;
-        }
+    // a mask and not a remainder, which is a division in a development build
+    while count < room && frame <= limit && frame & (word - 1) == 0 {
         let words = frame as *usize;
-        let (next, back) = unchecked { (words.read(), words.add(1).read()) };
+        let back = unchecked { words.add(1).read() };
         if back == 0 {
             break;
         }
-        if skipped < skip {
-            skipped += 1;
+        if skip > 0 {
+            skip -= 1;
         } else {
             unchecked {
                 to.add(count).write(back);
             }
             count += 1;
         }
+        let next = unchecked { words.read() };
         // frames go up the stack, towards its top
         if next <= frame {
             break;
@@ -59,65 +77,144 @@ fn capture_stack_from(frame: usize, out: [mut usize], skip: usize) -> usize {
     count
 }
 
-/// Writes nothing and returns 0, because stacks are not captured on Windows or in the browser yet.
-/// On other systems it writes the return addresses on the calling thread's stack to `out`.
-#[cfg(any(os = "windows", arch = "wasm32"))]
+#[cfg(not(all(os = "windows", arch = "x86_64")))]
+fn unwound_by_tables() -> bool {
+    false
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn walk_tables(out: [mut usize], skip: usize) -> usize {
+    0
+}
+
+/// Writes nothing and returns 0, because stacks are not captured in the browser or on Windows
+/// for ARM. On other systems it writes the return addresses on the calling thread's stack to
+/// `out`.
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
 pub fn capture_stack(out: [mut usize], skip: usize) -> usize {
     0
 }
 
-/// Returns 0, because the top of the stack is not known on Windows and in the browser yet.
-#[cfg(any(os = "windows", arch = "wasm32"))]
+/// Writes nothing and returns 0, like [capture_stack] on these systems.
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+fn capture_stack_from(frame: usize, out: [mut usize], skip: usize) -> usize {
+    0
+}
+
+/// Returns 0, because the top of the stack is not known on these systems.
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
 fn stack_top() -> usize {
     0
 }
 
-/// Returns the part of the calling thread's stack that a frame at `frame` can be in: from the frame
-/// to the top of the stack. The part is empty when the top is not known.
-#[cfg(family = "unix", not(arch = "wasm32"))]
-fn stack_bounds(frame: usize) -> (usize, usize) {
-    let top = stack_top();
-    if top <= frame {
-        return (0, 0);
-    }
-    (frame, top)
+#[cfg(os = "windows", arch = "x86_64")]
+extern "C" {
+    fn GetCurrentThreadStackLimits(low: *usize, high: *usize);
+    fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: **u8, hash: *u32) -> u16;
+    fn RtlLookupFunctionEntry(address: usize, image: *usize, history: *u8) -> *u32;
+    fn RtlVirtualUnwind(
+        kind: u32,
+        image: usize,
+        address: usize,
+        function: *u32,
+        context: *usize,
+        data: **u8,
+        frame: *usize,
+        saved: *u8,
+    ) -> *u8;
 }
 
-/// The key under which each thread stores the top of its stack after looking it up. The value of
-/// the key is the address itself. A `#[thread_local]` static would allocate, and the allocator
-/// captures stacks.
-#[cfg(family = "unix", not(arch = "wasm32"))]
-static STACK_TOP_KEY: usize = new_stack_top_key();
-
-#[cfg(family = "unix", not(arch = "wasm32"))]
-fn new_stack_top_key() -> usize {
-    let mut key: usize = 0;
-    if unchecked { pthread_key_create(&mut key as *usize, forget_stack_top) } != 0 {
-        return usize::MAX;
-    }
-    key
-}
-
-/// Nothing to free when a thread ends: the value is an address, not memory.
-#[cfg(family = "unix", not(arch = "wasm32"))]
-fn forget_stack_top(top: *u8) {}
-
-/// The highest address of the calling thread's stack, or 0 where it cannot be known.
-#[cfg(family = "unix", not(arch = "wasm32"))]
+/// The highest address of the calling thread's stack, which the system keeps at hand.
+#[cfg(os = "windows", arch = "x86_64")]
 fn stack_top() -> usize {
-    let key = STACK_TOP_KEY;
-    if key == usize::MAX {
+    let mut low: usize = 0;
+    let mut high: usize = 0;
+    unchecked { GetCurrentThreadStackLimits(&mut low as *usize, &mut high as *usize) }
+    high
+}
+
+/// Whether the program's code has unwind tables: 0 before the first capture, then 1 or 2.
+#[cfg(os = "windows", arch = "x86_64")]
+static UNWIND_TABLES: usize = 0;
+
+#[cfg(os = "windows", arch = "x86_64")]
+fn unwound_by_tables() -> bool {
+    let known = unchecked { atomic_load(&UNWIND_TABLES as *usize) };
+    if known != 0 {
+        return known == 1;
+    }
+    // a function with calls and a frame of its own, which has an entry where any code has
+    let f: fn([mut usize], usize) -> usize = walk_tables;
+    let address = unchecked { (&f as *fn([mut usize], usize) -> usize as *usize).read() };
+    let mut image: usize = 0;
+    let found = unchecked { !RtlLookupFunctionEntry(address, &mut image as *usize, null::<u8>()).is_null() };
+    unchecked { atomic_store(&UNWIND_TABLES as *usize, if found { 1 } else { 2 }) }
+    found
+}
+
+/// [capture_stack] with the system's unwinder. It takes no lock that the loader holds and
+/// does not allocate. `skip` counts from the function that calls this one, which is the first
+/// that the walk can name.
+#[cfg(os = "windows", arch = "x86_64")]
+#[inline(never)]
+fn walk_tables(out: [mut usize], skip: usize) -> usize {
+    let count = if out.len() > 62 { 62 } else { out.len() };
+    unchecked { RtlCaptureStackBackTrace(skip as u32 + 1, count as u32, out.ptr() as **u8, null::<u32>()) as usize }
+}
+
+// The words of a `CONTEXT`, the registers of a thread.
+#[cfg(os = "windows", arch = "x86_64")]
+const CONTEXT_STACK_POINTER: usize = 19;
+#[cfg(os = "windows", arch = "x86_64")]
+const CONTEXT_FRAME_POINTER: usize = 20;
+#[cfg(os = "windows", arch = "x86_64")]
+const CONTEXT_INSTRUCTION: usize = 31;
+#[cfg(os = "windows", arch = "x86_64")]
+const CONTEXT_WORDS: usize = 154;
+
+/// Writes the address of the instruction in `context`, plus 1 as a return address is, and
+/// the return addresses of the calls that led to it. For a fault, which `context` is the
+/// state of.
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn capture_from_context(context: *usize, out: [mut usize]) -> usize {
+    let pc = context.add(CONTEXT_INSTRUCTION).read();
+    if out.len() == 0 || pc == 0 {
         return 0;
     }
-    let kept = unchecked { pthread_getspecific(key) } as usize;
-    if kept != 0 {
-        return kept;
+    out[0] = pc + 1;
+    if !unwound_by_tables() {
+        return 1 + capture_stack_from(context.add(CONTEXT_FRAME_POINTER).read(), out[1..], 0);
     }
-    let top = look_up_stack_top();
-    unchecked {
-        pthread_setspecific(key, top as *u8);
+    // unwinding changes the registers, and a CONTEXT is aligned to 16 bytes
+    let mut copy: [usize; CONTEXT_WORDS + 1] = [0; CONTEXT_WORDS + 1];
+    let at = ((copy.as_mut_slice().ptr() as usize + 15) & !15) as *usize;
+    memcpy(at as *u8, context as *u8, CONTEXT_WORDS * size_of::<usize>());
+    let mut count = 1;
+    while count < out.len() {
+        let address = at.add(CONTEXT_INSTRUCTION).read();
+        let mut image: usize = 0;
+        let function = RtlLookupFunctionEntry(address, &mut image as *usize, null::<u8>());
+        if function.is_null() {
+            // a leaf: the return address is at the stack pointer
+            let sp = at.add(CONTEXT_STACK_POINTER).read();
+            if sp == 0 || sp + 8 > stack_top() {
+                break;
+            }
+            at.add(CONTEXT_INSTRUCTION).write((sp as *usize).read());
+            at.add(CONTEXT_STACK_POINTER).write(sp + 8);
+        } else {
+            let mut data: *u8 = null();
+            let mut frame: usize = 0;
+            RtlVirtualUnwind(0, image, address, function, at, &mut data as **u8, &mut frame as *usize, null::<u8>());
+        }
+        let back = at.add(CONTEXT_INSTRUCTION).read();
+        if back == 0 {
+            break;
+        }
+        out[count] = back;
+        count += 1;
     }
-    top
+    count
 }
 
 #[cfg(apple)]
@@ -125,8 +222,9 @@ extern "C" {
     fn pthread_get_stackaddr_np(thread: usize) -> *u8;
 }
 
+/// The highest address of the calling thread's stack, which the system keeps at hand.
 #[cfg(apple)]
-fn look_up_stack_top() -> usize {
+fn stack_top() -> usize {
     unchecked { pthread_get_stackaddr_np(pthread_self()) as usize }
 }
 
@@ -155,4 +253,41 @@ fn look_up_stack_top() -> usize {
         }
     }
     base as usize + size
+}
+
+/// The key under which each thread stores the top of its stack after looking it up. The value of
+/// the key is the address itself. A `#[thread_local]` static would allocate, and the allocator
+/// captures stacks.
+#[cfg(linux_like, not(arch = "wasm32"))]
+static STACK_TOP_KEY: usize = new_stack_top_key();
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn new_stack_top_key() -> usize {
+    let mut key: usize = 0;
+    if unchecked { pthread_key_create(&mut key as *usize, forget_stack_top) } != 0 {
+        return usize::MAX;
+    }
+    key
+}
+
+/// Nothing to free when a thread ends: the value is an address, not memory.
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn forget_stack_top(top: *u8) {}
+
+/// The highest address of the calling thread's stack, or 0 where it cannot be known.
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn stack_top() -> usize {
+    let key = STACK_TOP_KEY;
+    if key == usize::MAX {
+        return 0;
+    }
+    let kept = unchecked { pthread_getspecific(key) } as usize;
+    if kept != 0 {
+        return kept;
+    }
+    let top = look_up_stack_top();
+    unchecked {
+        pthread_setspecific(key, top as *u8);
+    }
+    top
 }

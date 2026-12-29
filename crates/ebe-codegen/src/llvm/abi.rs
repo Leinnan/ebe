@@ -73,11 +73,9 @@ impl<'cx> Signature<'cx> {
             match pass {
                 Pass::Skip => {}
                 Pass::Scalar(ty, _, _) => params.push((*ty).into()),
-                Pass::Direct(pieces) => params.extend(
-                    pieces
-                        .iter()
-                        .map(|piece| BasicMetadataTypeEnum::from(piece.ty)),
-                ),
+                Pass::Direct(pieces) => {
+                    params.extend(pieces.iter().map(|piece| BasicMetadataTypeEnum::from(piece.ty)))
+                }
                 Pass::Indirect(..) => params.push(ptr.into()),
             }
         }
@@ -88,7 +86,12 @@ impl<'cx> Signature<'cx> {
     }
 
     /// ABI attributes must appear on the declaration and on every call site.
-    pub fn attributes(&self, cx: &'cx Context, wasm: bool, mut add: impl FnMut(AttributeLoc, Attribute)) {
+    pub fn attributes(
+        &self,
+        cx: &'cx Context,
+        wasm: bool,
+        mut add: impl FnMut(AttributeLoc, Attribute),
+    ) {
         let mut index = 0;
         let mut apply = |pass: &Pass<'cx>, loc| match pass {
             Pass::Scalar(_, extension, attr) => {
@@ -230,21 +233,15 @@ impl<'cx> Unit<'cx, '_> {
         };
         // Keep bools at one byte in memory and use the C ABI representation in
         // signatures so a function pointer can refer to either kind of function.
-        let abi_ty = if *ty == Ty::Bool {
-            self.cx.bool_type().into()
-        } else {
-            scalar
-        };
+        let abi_ty = if *ty == Ty::Bool { self.cx.bool_type().into() } else { scalar };
         let attr = if ebe_attrs {
             match ty {
-                Ty::Ref(inner, _) => ScalarAttr {
-                    deref_bytes: self.layouts.of(inner).size,
-                    noundef: true,
-                },
-                Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => ScalarAttr {
-                    deref_bytes: 0,
-                    noundef: true,
-                },
+                Ty::Ref(inner, _) => {
+                    ScalarAttr { deref_bytes: self.layouts.of(inner).size, noundef: true }
+                }
+                Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => {
+                    ScalarAttr { deref_bytes: 0, noundef: true }
+                }
                 _ => ScalarAttr::default(),
             }
         } else {
@@ -258,11 +255,7 @@ impl<'cx> Unit<'cx, '_> {
             return scalar;
         }
         let layout = self.layouts.of(ty);
-        if layout.size == 0 {
-            Pass::Skip
-        } else {
-            Pass::Indirect(layout, Indirect::Ebe)
-        }
+        if layout.size == 0 { Pass::Skip } else { Pass::Indirect(layout, Indirect::Ebe) }
     }
 
     fn c_ty(&mut self, ty: &Ty) -> Result<CTy, String> {
@@ -284,12 +277,10 @@ impl<'cx> Unit<'cx, '_> {
         if u32::try_from(layout.size).is_err() {
             return Err("C ABI aggregate is too large for LLVM code generation".into());
         }
-        self.layouts.flatten(ty).map(CTy::Struct).ok_or_else(|| {
-            format!(
-                "{} cannot be passed by value to C",
-                self.env.display(ty, &[])
-            )
-        })
+        self.layouts
+            .flatten(ty)
+            .map(CTy::Struct)
+            .ok_or_else(|| format!("{} cannot be passed by value to C", self.env.display(ty, &[])))
     }
 
     pub fn signature(
@@ -305,13 +296,11 @@ impl<'cx> Unit<'cx, '_> {
                 variadic: false,
             });
         }
-        let c_params = params
-            .iter()
-            .map(|ty| self.c_ty(ty))
-            .collect::<Result<Vec<_>, _>>()?;
+        let c_params = params.iter().map(|ty| self.c_ty(ty)).collect::<Result<Vec<_>, _>>()?;
         let c_ret = self.c_ty(ret)?;
         if self.c_target == CTarget::Wasm {
-            let params = params.iter().zip(&c_params).map(|(ty, c)| self.wasm_pass(ty, c, false)).collect();
+            let params =
+                params.iter().zip(&c_params).map(|(ty, c)| self.wasm_pass(ty, c, false)).collect();
             let ret = self.wasm_pass(ret, &c_ret, true);
             return Ok(Signature { params, ret, variadic: false });
         }
@@ -388,7 +377,12 @@ impl<'cx> Unit<'cx, '_> {
                 Leaf::F64 => self.cx.f64_type().into(),
                 Leaf::Int(bytes) => self.int_type(u32::from(*bytes) * 8).into(),
             };
-            return Pass::Direct(vec![Piece { ty: scalar, offset: 0, bytes: flat.size, stack_alignment: None }]);
+            return Pass::Direct(vec![Piece {
+                ty: scalar,
+                offset: 0,
+                bytes: flat.size,
+                stack_alignment: None,
+            }]);
         }
         let layout = Layout { size: flat.size, align: flat.align };
         Pass::Indirect(layout, if ret { Indirect::Sret } else { Indirect::ByVal })
@@ -403,11 +397,7 @@ impl<'cx> Unit<'cx, '_> {
         let cx = self.cx;
         let hfa = cabi::hfa(flat);
         let coerced = if let Some(leaf) = hfa {
-            let float = if leaf == Leaf::F32 {
-                cx.f32_type()
-            } else {
-                cx.f64_type()
-            };
+            let float = if leaf == Leaf::F32 { cx.f32_type() } else { cx.f64_type() };
             let count = flat.leaves.len();
             if ret {
                 cx.struct_type(&vec![float.into(); count], false).into()
@@ -422,10 +412,7 @@ impl<'cx> Unit<'cx, '_> {
             // when the remaining argument registers cannot hold it.
             cx.i64_type().array_type(2).into()
         } else {
-            let layout = Layout {
-                size: flat.size,
-                align: flat.align,
-            };
+            let layout = Layout { size: flat.size, align: flat.align };
             return Pass::Indirect(layout, if ret { Indirect::Sret } else { Indirect::Copy });
         };
         Pass::Direct(vec![Piece {

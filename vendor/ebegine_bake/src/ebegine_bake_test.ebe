@@ -1,6 +1,10 @@
 use core::fs;
+use core::zip;
 use gltf;
 use ebegine::assets::{BakeManifest, Source, is_ktx2};
+use ebegine::gpu::Gpu;
+use ebegine::render::{Model, Renderer, is_cooked_model};
+use ebegine::shader::Library;
 use gfx_core::{Color, Image};
 
 #[test]
@@ -32,6 +36,17 @@ deflate = false
     let second = bake(root, &manifest).unwrap();
     assert_eq(second.baked, 0);
     assert_eq(second.skipped, 1);
+}
+
+#[test]
+fn a_picture_that_is_no_whole_number_of_blocks_is_not_compressed() {
+    let scratch = fs::TempDir::new("ebegine-bake-blocks-").unwrap();
+    let root = scratch.path().as_str();
+    Image::filled(6, 8, Color::rgb(1, 2, 3)).save_png(format("{}/narrow.png", root).as_str()).unwrap();
+    let manifest = BakeManifest::from_toml("out_dir = \"out\"\n[[rules]]\nglob = \"*.png\"\nkind = \"ktx2_color\"\n").unwrap();
+    let why = bake(root, &manifest).unwrap_err();
+    assert(why.contains("narrow.png"));
+    assert(why.contains("multiples of 4"));
 }
 
 #[test]
@@ -128,4 +143,45 @@ output_ext = \"glb\"
     assert_eq(doc.skins.len(), 1);
     assert(!doc.animations.is_empty());
     assert(!doc.animations[0].channels.is_empty());
+}
+
+#[test]
+fn a_cooked_model_holds_its_pictures_compressed_and_keeps_its_name() {
+    let dir = fs::TempDir::new("ebegine-emodel-bake-").unwrap();
+    let root = dir.path().as_str();
+    let figure: [u8] = include_bytes("../../ebegine/examples/model/assets/greenman.glb");
+    fs::write(format("{}/figure.glb", root).as_str(), figure).unwrap();
+    let manifest = BakeManifest::from_toml("
+out_dir = \"out\"
+pak = \"content.pak\"
+order = \"order.txt\"
+[[rules]]
+glob = \"*.glb\"
+kind = \"emodel\"
+quality = \"fastest\"
+deflate = false
+[[rules]]
+glob = \"*.txt\"
+").unwrap();
+    fs::write_str(format("{}/order.txt", root).as_str(), "figure.glb\n").unwrap();
+    assert_eq(bake(root, &manifest).unwrap().baked, 2);
+    let pak = format("{}/content.pak", root);
+    let mut source = Source::new();
+    source.add_pak(pak.as_str()).unwrap();
+    // the engine knows it by its first bytes, and its picture by those of KTX2
+    let cooked = source.bytes("figure.glb").unwrap();
+    assert(is_cooked_model(cooked.as_slice()));
+    let gpu = Gpu::headless().unwrap();
+    let mut library = Library::new();
+    let renderer = Renderer::new(&gpu, &mut library).unwrap();
+    let model = Model::from_source(&gpu, &renderer, &source, "figure", "figure.glb").unwrap();
+    assert_eq(model.mesh_count(), 1);
+    assert_eq(model.textures.len(), 1);
+    assert(is_ktx2(model.document.images[0].bytes.as_slice()));
+    assert_eq(gpu.error_count(), 0);
+    // the listed entry is first in the pak
+    let archive = zip::Archive::open(pak.as_str()).unwrap();
+    assert_eq(archive.entries()[0].name.as_str(), "figure.glb");
+    let (start, _) = archive.data_range(0).unwrap();
+    assert_eq(start % 16, 0);
 }

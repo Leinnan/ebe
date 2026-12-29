@@ -4,22 +4,16 @@ This guide is for developers who port a game written in Rust with Bevy to Ebe. I
 Bevy crates and Rust idioms to Ebe packages and language features, and suggests an order
 for the work.
 
-## Choosing a renderer stack
+## Choosing the packages
 
-Ebe offers three stacks for a game. Each stack has a window and input layer, a 3D renderer,
-and a package of 2D game parts such as a game UI, tweens, sound and input actions.
+This guide uses [ebegine](../vendor/ebegine/README.md), a game engine on WebGPU and SDL3 that
+runs on the desktop, on iOS and Android phones and in browsers. It provides the window and
+input, a 3D renderer with physically based (PBR) materials, 2D sprites and text, a game UI
+and sound. Physics is [Box3D](../vendor/box3d/README.md), and an entity component system
+(ECS), when the game needs one, is the [`world` package](../vendor/world/README.md).
 
-| Stack | Packages | Choose it when |
-|---|---|---|
-| raylib | [`raylib`](../vendor/raylib/README.md), [`engine3d`](../vendor/engine3d/README.md), [`gamekit`](../vendor/gamekit/README.md) | You want to follow this guide directly. Its examples and the repository's examples use this stack, on the desktop and in the browser on WebGL 2. |
-| SDL3 and OpenGL | [`gamekit_sdl`](../vendor/gamekit_sdl/README.md), [`engine3d_sdl`](../vendor/engine3d_sdl/README.md), [`canvas`](../vendor/canvas/README.md) | You want the engine3d API on OpenGL 3.3 and WebGL 2 without raylib. `engine3d_sdl` adds image-based lighting, sRGB textures, Tony McMapface tone mapping and MSAA. See [On SDL3 and OpenGL](#on-sdl3-and-opengl). |
-| ebegine | [`ebegine`](../vendor/ebegine/README.md) | The game should run on iOS or Android phones or in a browser through WebGPU, or it needs effects that engine3d lacks, such as temporal anti-aliasing, point light shadows and volumetric fog. See [Moving a game to ebegine](ebegine.md). |
-
-`engine3d` is a 3D runtime on raylib for games ported from engines such as Bevy. `gamekit`
-holds what a small raylib game needs beside raylib itself: tweens, timers, a game UI, quad
-batches, input actions and a sound mixer. `ebegine` is a separate engine on WebGPU and SDL3,
-with an API shaped like WebGPU. The rest of this guide uses the raylib stack, with
-[Box3D](../vendor/box3d/README.md) for physics.
+A game that needs only simple drawing can use [`raylib`](../vendor/raylib/README.md)
+instead. [Moving a game to ebegine](ebegine.md) maps the raylib API to ebegine.
 
 ## How the game's structure changes
 
@@ -34,35 +28,35 @@ provides an ECS.
 | Rust | Ebe |
 |---|---|
 | `bevy::app`, `bevy::ecs` | The game’s own structs and functions, or `world::Runner` and `world::World` (see [The ECS](#the-ecs)) |
-| `Time`, `Time<Fixed>`, `FixedUpdate` | `engine3d::Time`, `engine3d::FixedStep` |
-| `TransformInterpolation` | `engine3d::Interpolated<T>` |
-| `States`, `OnEnter`, `OnExit`, `in_state` | `engine3d::States<S>` and a `match` |
+| `Time`, `Time<Fixed>`, `FixedUpdate` | `ebegine::kit::Time`, `FixedStep` |
+| `TransformInterpolation` | `ebegine::kit::Interpolated<T>` |
+| `States`, `OnEnter`, `OnExit`, `in_state` | `ebegine::kit::States<S>` and a `match` |
 | `glam` (`Vec3`, `Vec3A`, `Quat`, `Mat4`, `Affine3A`) | `core::math3d`, with glam's names and glam's split between plain and SIMD types |
 | `Transform`, `GlobalTransform` | `core::math3d::Transform` |
-| `bevy_pbr`, `bevy_core_pipeline` | `engine3d::Renderer` (sun with cascaded shadows, point lights, sky, fog, tone map), `PbrMaterial`, `PostProcess` (bloom, grading, FXAA) |
-| `Mesh`, `Assets<Mesh>` | `engine3d::MeshBuilder`, `GpuMesh`, `DynamicMesh` |
-| Custom `Material`s in WESL | GLSL surface functions given to `Renderer::add_surface` |
-| `VisibilityRange`, instanced scenery | `engine3d::InstancedBatch` with distance ranges |
-| `bevy_hanabi` | `engine3d::Emitter`, `engine3d::Snowfall` |
-| Skinned meshes, `AnimationPlayer` | `engine3d::Pose`, `Animator`, `Renderer::draw_model`. On ebegine, `ebegine::anim`, which needs no GPU, so a headless server can pose skeletons too |
+| `bevy_pbr`, `bevy_core_pipeline` | `ebegine::render` (`Renderer`, `Pbr`, `Lighting` with shadows, sky and fog) and `ebegine::post` (tone map, bloom, FXAA, temporal anti-aliasing) |
+| `Mesh`, `Assets<Mesh>` | `ebegine::render`: `MeshBuilder`, `Mesh`, `DynamicMesh` |
+| Custom `Material`s in WGSL or WESL | A material kind: a WGSL module registered with `renderer.kind` |
+| `VisibilityRange`, instanced scenery | `DrawList::draw_instances`, with the game choosing each instance's level of detail |
+| `bevy_hanabi` | `ebegine::render`: `Particles`, `Emitter`, `Snowfall` |
+| Skinned meshes, `AnimationPlayer` | `ebegine::anim` (`Animator`, `Pose`) and `ebegine::render::Model`. `anim` needs no GPU, so a headless server can pose skeletons too |
 | `AnimationGraph` blends and masks, retargeted libraries, parts skinned by bone name | `ebegine::anim`: `Animator::add_layer` with a `BoneMask`, additive layers, `Clip::retarget`, `Clip::extract_root_motion`, `SkinBinding` with `Model::draw_bound` |
-| `bevy_mod_inverse_kinematics` | `engine3d::two_bone_ik`, `fabrik`, `Pose::two_bone_ik` |
-| Several cameras into viewports | `engine3d::Camera` and `Viewport::split` |
+| `bevy_mod_inverse_kinematics` | `ebegine::kit`: `two_bone_ik`, `fabrik`, and `Pose::two_bone_ik` |
+| Several cameras into viewports | `ebegine::render`: `Camera` and `Viewport::split` |
 | `avian3d` | `box3d` (`World`, `Body`, shapes, ray and shape casts, contact events) |
-| Avian's debug gizmos | `box3d_raylib` |
+| Avian's debug gizmos | `ebegine_box3d` |
 | Ragdolls (`bevy_mev_ragdoll`) | `box3d_ragdoll` |
-| `bevy_enhanced_input` | `gamekit::ActionMap`, `PlayerInput`, `LocalPlayers` |
-| `bevy_ui`, `bevy_smud` | `gamekit::Ui`, `Focus`, `Row`, `Grid`, `anchored`, `wrap_text`, `Shapes` |
-| `bevy_audio`, `bevy_kira_audio` | `gamekit::Mixer` (buses, voice pools, 3D pan, music crossfade) |
-| `bevy_tweening` | `gamekit::Tween`, `Ease` |
+| `bevy_enhanced_input` | `ebegine::input`: `ActionMap`, `PlayerInput`, `Devices` |
+| `bevy_ui`, `bevy_smud` | `ebegine::ui` (`Ui`, and the retained `Tree`) and the shapes of `ebegine::draw2d` |
+| `bevy_audio`, `bevy_kira_audio` | `ebegine::audio::Mixer` |
+| `bevy_tweening` | `ebegine::kit`: `Tween`, `Ease` |
 | `serde` with `ron` | `#[reflect]` with `core::ron` |
 | `serde_json` | `#[reflect]` with `core::json` |
 | `rmp-serde` (MessagePack saves) | `#[reflect]` with `core::msgpack` |
 | `if-addrs`, `sys-locale` / `bevy_device_lang`, `libc::malloc_trim` | `core::net::interfaces()`, `core::env::locale()`, `core::trim_heap()` |
-| A `.pak` zip of the assets | `core::zip::Archive` and `raylib::set_file_source` |
-| `bevy_egui` tools and inspectors | `vendor/imgui` and `imgui::inspect` |
+| A `.pak` zip of the assets | `ebegine::assets::Source::add_pak` |
+| `bevy_egui` tools and inspectors | `ebegine_imgui`, `vendor/imgui` and `imgui::inspect` |
 | `tracing` spans for Tracy | `vendor/tracy` (`let _z = tracy::zone("name");`) |
-| `rayon`, `AsyncComputeTaskPool` | `core::thread::Pool` |
+| `rayon`, `AsyncComputeTaskPool` | `core::thread::par_map` and `submit` |
 | Cargo features | `[features]` in `ebe.toml` and `#[cfg(feature = "...")]` |
 | `#[test]` in `mod tests` | `#[test]` functions in `_test.ebe` files, run by `ebe test` |
 
@@ -98,7 +92,7 @@ starting the next.
 
 Build a headless version of the game early. Steps 1 to 3 with one map and a scripted run,
 printing a trace per tick, give you output to compare with the Rust game before anything is
-drawn. `vendor/engine3d/examples/sled` is built this way: `sled --simulate N` runs N ticks
+drawn. `vendor/ebegine/examples/sled` is built this way: `sled --simulate N` runs N ticks
 of a race between bots without a window and prints the race.
 
 ## The ECS
@@ -202,32 +196,41 @@ system names per tick, shows the order.
 
 ## The frame
 
-`engine3d` provides the clocks, and the game writes the loop itself:
+The game writes the frame loop itself. `App::frame` returns one frame at a time, and
+`ebegine::kit` has the clocks:
 
 ```ebe
-game.time.update(raylib::frame_time());
-while let Some(t) = game.states.transition() {
-    if let Some(from) = t.from {
-        exit(&mut game, from);
+while let Some(frame) = app.frame() {
+    keys.update(&app);
+    game.time.update(frame.dt);
+    while let Some(t) = game.states.transition() {
+        if let Some(from) = t.from {
+            exit(&mut game, from);
+        }
+        enter(&mut game, t.to);
     }
-    enter(&mut game, t.to);
+    for _ in 0..game.step.advance(game.time.delta) {
+        tick(&mut game, &keys);
+    }
+    draw(&mut app, &frame, &game, game.step.alpha());
+    app.finish(frame);
 }
-for _ in 0..game.step.advance(game.time.delta) {
-    tick(&mut game);
-}
-draw(&game, game.step.alpha());
 ```
 
-`FixedStep` runs 64 ticks per second by default, as Bevy's `Time<Fixed>` does. Store each
-value that is drawn from the simulation in an `Interpolated<T>`, which keeps its values from
-the last two ticks. Call `push` in `tick` and `get(alpha)` in `draw`. This replaces Avian's
-`TransformInterpolation`. A state's `OnEnter` and `OnExit` systems become the arms of
-`enter` and `exit`, and `run_if(in_state(..))` becomes a `match` on `game.states.current()`
-in `tick` and `draw`.
+The state enum in this loop is marked `#[copy]`.
+
+`FixedStep::new(64.0)` runs 64 ticks per second, the default of Bevy's `Time<Fixed>`. Store
+each value that is drawn from the simulation in an `Interpolated<T>`, which keeps its values
+from the last two ticks. Call `push` in `tick` and `get(alpha)` in `draw`. This replaces
+Avian's `TransformInterpolation`. A state's `OnEnter` and `OnExit` systems become the arms
+of `enter` and `exit`, and `run_if(in_state(..))` becomes a `match` on
+`game.states.current()` in `tick` and `draw`.
 
 ## Rust to Ebe, line by line
 
-Most of the language reads like Rust. These are the differences a port runs into most:
+Most of the language reads like Rust. The compiler reports
+[Rust syntax that Ebe does not have](language/formatting-and-limits.md#syntax-that-does-not-exist)
+as one error per construct, with the Ebe form. These are the differences a port runs into most:
 
 | Rust | Ebe |
 |---|---|
@@ -253,15 +256,18 @@ Most of the language reads like Rust. These are the differences a port runs into
 | `?`, `Option`, `Result`, `match`, `if let`, `let else` | The same |
 
 Closures capture by move. A closure that uses `game` takes ownership of it, so borrow what
-the closure needs into locals first, or pass the data as an argument.
+the closure needs into locals first, or pass the data as an argument. Rust's `FnOnce` is
+the closure type [`once |A| -> R`](language/structs-enums-closures.md#closures-that-are-called-once).
+`Fn` and `FnMut` are both `|A| -> R`.
 
 Ebe has no macros. A `macro_rules!` macro that saves typing becomes a function, and one that
 generates items becomes those items written out.
 
 Ebe has traits, generic functions and `dyn`. A few Rust patterns are not supported (see
 [current limits](language/formatting-and-limits.md#current-limits)): an impl for every type
-at once, constants in traits, and `impl Trait` in signatures. Bevy-style code uses these
-mostly for its own plumbing, which the port drops anyway.
+at once, and `impl Trait` outside the result of a function. Bevy-style code uses these
+mostly for its own plumbing, which the port drops anyway. `-> impl Iterator<Item = T>` needs
+no change. For `-> impl Fn(A) -> R`, write the closure type, `-> |A| -> R`.
 
 ## Math
 
@@ -272,10 +278,9 @@ imports: `normalize_or_zero`, `length_squared`, `lerp`, `slerp`, `from_rotation_
 128-bit SIMD lanes (`core::simd`). Use the `A` types in hot loops, as the Rust code did.
 
 `Transform` matches Bevy's `Transform`. It holds a translation, a rotation and a scale, and
-has `forward()` (along -Z), `looking_at`, `mul_transform` and `transform_point`. raylib and
-Box3D have their own vector types. `vendor/raylib` and `vendor/box3d` convert to and from
-them with `from_math3d` and `to_math3d`. These conversions cost nothing, because `Vec3` has
-the same memory layout as both.
+has `forward()` (along -Z), `looking_at`, `mul_transform` and `transform_point`. ebegine uses
+these types. Box3D has its own vector types, which convert with `from_math3d` and
+`to_math3d`. These conversions cost nothing, because the memory layouts are the same.
 
 ## Physics
 
@@ -304,37 +309,20 @@ A height field stores its heights in rows along X, one row per Z, so the height 
 
 ## Rendering
 
-engine3d draws a scene in three render passes, and the game calls each one: the shadow
-pass, the scene pass into the post-processing target, and the post-processing pass onto the
-screen. The game runs them once for each player's viewport. A Bevy `StandardMaterial` maps
-onto `PbrMaterial` field by field.
+In ebegine the game begins each render pass and collects the meshes of a frame in a
+`DrawList`. The renderer sorts, culls and draws the list,
+once for the shadow maps and once for the scene, and `ebegine::post` writes the finished
+image to the screen. A Bevy `StandardMaterial` maps onto `Pbr` field by field.
 
-A custom material becomes a surface function, which is GLSL code that changes the surface
-before it is lit. This one textures snow from three projections:
+A custom material becomes a material kind, which is a WGSL module with a `surface` function.
+The function changes the surface before it is lit. Bevy's shaders are already WGSL, so most
+of a material's math ports unchanged. Rewrite the bindings and the imports.
+[Porting a GLSL surface shader](ebegine.md#porting-a-glsl-surface-shader) shows a complete
+module and how to register it. Vertex animation (wind, scrolling treads) goes in the
+module's `displace` function.
 
-```glsl
-// triplanar snow: the colour from three projections, blended by the normal
-uniform sampler2D snowTexture;
-void surface(inout Surface s) {
-    vec3 w = abs(s.normal);
-    w /= w.x + w.y + w.z;
-    s.albedo = texture(snowTexture, s.position.zy * 0.2).rgb * w.x
-        + texture(snowTexture, s.position.xz * 0.2).rgb * w.y
-        + texture(snowTexture, s.position.xy * 0.2).rgb * w.z;
-}
-```
-
-To port WESL to GLSL, mostly change the types and functions (`vec3<f32>` to `vec3`,
-`textureSample` to `texture`) and turn bindings into uniforms. Shared WESL modules become
-`ShaderLibrary` snippets, included with `#include "name"`. Vertex animation (wind,
-scrolling treads) goes in a surface added with `add_surface_with_vertex`. Shaders are
-compiled as GLSL 3.30 on the desktop and GLSL ES 3.00 in the browser, so use only features
-that both versions have.
-
-engine3d lacks these features, so a port either drops them or builds them on top of
-engine3d: screen-space ambient occlusion and reflections, temporal anti-aliasing,
-volumetric light, shadows from point lights, and meshes with more than 64 bones on the
-GPU.
+On a GPU without compute shaders (the Baseline tier), a skinned mesh bends by its first 128
+bones, and only the first 16 point lights and 8 spot lights are lit.
 
 ## Assets
 
@@ -354,55 +342,41 @@ let tricks: Tricks = core::ron::from_str(text.as_str())?;
 that the struct does not have are skipped. Enums, `Option`, maps and nested structs are read
 in the format that serde wrote.
 
-Assets shipped in one zip archive can stay in it. Open the archive with
-`core::zip::Archive` and set it as raylib's file source. After that, `load_texture`,
-`load_model`, `load_sound` and `load_shader` read from the archive, glTF buffers included:
+Assets shipped in one zip archive can stay in it. Add the archive to a
+`ebegine::assets::Source`, which then reads files from the archive before the directory:
 
 ```ebe
-use core::sync::Mutex;
-use core::zip::Archive;
-use raylib;
+use ebegine::assets::Source;
 
-static PAK: Mutex<Option<Archive>> = Mutex::new(None);
-
-fn from_pak(path: str) -> Option<Vec<u8>> {
-    match PAK.lock().as_ref() {
-        Some(pak) => pak.read_file(path).ok(),
-        None => None,
-    }
-}
-
-*PAK.lock() = Some(Archive::open("assets.pak")?);
-raylib::set_file_source(from_pak);
+let mut files = Source::resources();
+files.add_pak("assets.pak")?;
+let hero = files.texture(app.gpu(), "assets/hero.png", true, true)?;
 ```
 
 A pak that `bevy_archive_reader` wrote with `obfuscate` enabled has every byte XOR-ed with
-`0x55`. Call `core::zip::xor(bytes.as_mut_slice(), 0x55)` to restore the archive before
-`Archive::new`. On ebegine, `Source::add_pak_xor(path, 0x55)` does both steps.
+`0x55`. `Source::add_pak_xor(path, 0x55)` restores the bytes and adds the archive.
 `core::zip::Writer` writes paks (with entries stored or deflated), for a port of the tool
 that builds them.
 
-To load assets in the background, run a `core::thread::Pool` job that reads and decodes a
-file and returns the bytes. The main thread then uploads them, because raylib's GPU calls
-must run on the thread that opened the window.
+To load assets in the background, use an `AssetCache`. `load_texture_async` returns a handle
+at once, and `poll` uploads the decoded textures on the thread that draws.
 
 ## Input, interface and sound
 
-`gamekit::ActionMap` names actions (steer, throttle, brake, crouch, pause) and binds each
-to keys, mouse buttons and gamepad buttons and axes, with dead zones. `PlayerInput` reads a
-player's actions from their devices each frame. `LocalPlayers` lets up to four players
-join, each with one device. The map saves and loads as RON, so rebinding screens keep
-working.
+`ebegine::input::ActionMap` names actions (steer, throttle, brake, pause) and binds each to
+keys, mouse buttons and gamepad buttons and axes, with dead zones. A `PlayerInput` reads one
+player's actions from that player's `Devices` each frame. For several players on one screen,
+give each `PlayerInput` its own gamepad. The map saves and loads as RON, so rebinding screens
+keep working.
 
-Menus and the HUD use immediate mode. Each frame draws what is on the screen and handles
-what was pressed. `Focus` moves the selection through a column or a grid with keys and
-gamepads. `Row`, `Grid` and `anchored` lay out elements, and `wrap_text` breaks lines.
-`Shapes` draws the rounded and slanted panels, rings and arcs that `bevy_smud` drew. A
-retained `bevy_ui` tree becomes one function per screen.
+For menus and the HUD, `ebegine::ui` has two styles. With `Ui`, each frame draws what is on
+the screen and handles what was pressed, and `Focus` moves the selection with keys and
+gamepads. With `Tree`, the widgets are kept between frames and laid out with flexbox and
+grid rules as `bevy_ui` lays out its tree. `ebegine::draw2d` draws the rounded panels, rings and arcs
+that `bevy_smud` drew.
 
-`gamekit::Mixer` plays sounds on buses (effects, music, announcer, voices), with a pool of
-voices for each sound. It positions sounds around a listener, changes the pitch and volume
-of a looping engine sound while it plays, and crossfades music.
+`ebegine::audio::Mixer` plays sounds on buses, with several voices for each sound. It
+positions sounds around a listener and crossfades music.
 
 ## Features, tools and profiling
 
@@ -420,8 +394,8 @@ fields and variants, and inside a body on statements, match arms and the fields 
 literal. Build with `ebe build --features editor`. `#[cfg]` cannot go on the expression that
 is the value of a block. End it with `;`, or switch a function instead.
 
-Editor and debug panels move to imgui. `imgui::inspect` shows and edits any `#[reflect]`
-value, and replaces `bevy-inspector-egui`. `vendor/tracy` keeps an existing Tracy workflow.
+Editor and debug panels move to Dear ImGui, which `ebegine_imgui` draws in an ebegine game.
+`imgui::inspect` shows and edits any `#[reflect]` value, and replaces `bevy-inspector-egui`. `vendor/tracy` keeps an existing Tracy workflow.
 A zone is a value that ends when it is dropped, and the game marks each frame once.
 
 `ebe watch --hot` applies code changes to the running game and keeps its state. Use it to
@@ -438,68 +412,4 @@ tune handling and shaders, in the way that Bevy's asset hot reload is used for d
   at close to Rust's speed (see [Benchmarks](benchmarks.md#running-speed)). The default
   Cranelift backend builds faster, and its output runs slower.
 - If the game ships in the browser, build with `ebe build --target wasm32-emscripten`
-  early. engine3d's shaders and instancing work on WebGL 2.
-
-## On SDL3 and OpenGL
-
-A port can move from raylib to SDL3 and OpenGL, either from the start or after the raylib
-version runs. The SDL3 packages keep the APIs of raylib and engine3d, so the move is mostly a
-change of imports:
-
-| On raylib | On SDL3 and OpenGL |
-|---|---|
-| raylib's window, `begin_drawing`/`end_drawing`, `window_should_close` | [`gamekit_sdl`](../vendor/gamekit_sdl/README.md): `open_window` (an OpenGL context: 3.3 core on the desktop, ES 3.0 in the browser), `end_frame`, `window_should_close` |
-| `raylib::is_key_down`, `KEY_*`, the mouse | `gamekit_sdl::is_key_down` and the rest, with raylib's key and button numbers mapped from SDL scancodes, so saved bindings still load |
-| raylib gamepads and `set_gamepad_vibration` | `gamekit_sdl::Pads` / `poll_pads` / `rumble_pad`: SDL's gamepads by their real ids, with names and USB ids, buttons and axes numbered as raylib numbers them |
-| `raylib::frame_time`, `time` | `gamekit_sdl::frame_tick`, `now` |
-| `gamekit::ActionMap`, `PlayerInput`, `Mixer`, `Ui` | the same in `gamekit_sdl` (the mixer on SDL_mixer, loading from bytes) |
-| `engine3d` | [`engine3d_sdl`](../vendor/engine3d_sdl/README.md), the same API on [`gl`](../vendor/gl/README.md), plus image-based lighting, sRGB textures, Tony McMapface tone mapping, MSAA and a depth texture |
-| raylib `Color`, `Rectangle`, `Image`, `Texture` | [`gfx_core`](../vendor/gfx_core/README.md)'s `Color`, `Rect`, `Image`; `gl::Texture` |
-| raylib's glTF loader | [`gltf`](../vendor/gltf/README.md) (from bytes, full materials) and `engine3d_sdl::Model::from_glb` |
-| raylib 2D, text, `begin_shader_mode`, rlgl's 3D lines | [`canvas`](../vendor/canvas/README.md), raylib's names and text layout on GL |
-| `box3d_raylib` | [`box3d_canvas`](../vendor/box3d_canvas/README.md) |
-| `imgui_raylib` | [`imgui_sdl3_gl`](../vendor/imgui_sdl3_gl/README.md) |
-| `raylib::set_file_source` | Not needed. Every loader takes bytes, so read them from the pak yourself |
-
-A frame on SDL3 looks like this:
-
-```ebe
-gamekit_sdl::open_window("Sled", 1280, 720, gamekit_sdl::WindowOptions::default())?;
-engine3d_sdl::set_flush(Some(canvas::flush)); // the 3D renderer flushes canvas's batch first
-while !gamekit_sdl::window_should_close() {
-    let (w, h) = (gamekit_sdl::render_width(), gamekit_sdl::render_height());
-    engine3d_sdl::set_screen(w, h);
-    canvas::set_screen(w, h, gamekit_sdl::screen_width() as f32, gamekit_sdl::screen_height() as f32);
-    game.time.update(gamekit_sdl::frame_tick());
-    // .. states, fixed ticks, the 3D frame, then the HUD with canvas ..
-    canvas::flush();
-    gamekit_sdl::end_frame();
-}
-```
-
-[`vendor/gamekit_sdl/examples/physics`](../vendor/gamekit_sdl/examples/physics/main.ebe) uses
-this frame in a small program. It draws Box3D bodies lit by `engine3d_sdl`, debug drawing
-from `box3d_canvas` inside the program's camera, and an ImGui window from `imgui_sdl3_gl` on
-top.
-
-### Moving piece by piece
-
-Move one piece at a time, and keep the game running. SDL can take over gamepads, rumble,
-audio and time while raylib still owns the window. `engine3d_sdl` can draw inside raylib's
-OpenGL context, into its own render targets. So each piece can move while the game runs,
-and you can compare the game's golden screenshots after each step. The window and the
-keyboard move last, when raylib is removed.
-
-### Pitfalls when moving to SDL3
-
-- Two batches in one OpenGL context (the 2D batch of raylib or canvas, and the 3D renderer)
-  need a flush hook in each direction. Otherwise one draws over the other out of order.
-- Textures that hold colors load as `Srgba8`, and textures that hold data load as `Rgba8`.
-  Remove every `pow(2.2)` from the shaders. canvas still blends sRGB bytes like raylib, so
-  the UI looks the same.
-- Without `high_dpi`, the framebuffer has the window's logical size, as in raylib. Set
-  `SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES` to 0 to get raylib's fullscreen behavior on macOS.
-- In the browser, link with `-sASYNCIFY` (SDL's OpenGL swap yields to the browser), make the
-  canvas fill the page (`WINDOW_FILL_DOCUMENT`), and leave the swap interval unchanged. A
-  real key press can arrive down and up within one frame. `gamekit_sdl` holds such a tap for
-  that frame so that it is not lost.
+  early. ebegine draws with WebGPU there, so test in each browser that the game supports.

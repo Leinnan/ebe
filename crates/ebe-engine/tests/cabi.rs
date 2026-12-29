@@ -56,7 +56,10 @@ fn defs() -> Vec<Def> {
         // larger than two registers
         def("Tex", &[("id", U32), ("w", I32), ("h", I32), ("mip", I32), ("fmt", I32)]),
         def("Img", &[("data", Ptr), ("w", I32), ("h", I32), ("mip", I32), ("fmt", I32)]),
-        def("Cam", &[("offset", Struct("V2")), ("target", Struct("V2")), ("rot", F32), ("zoom", F32)]),
+        def(
+            "Cam",
+            &[("offset", Struct("V2")), ("target", Struct("V2")), ("rot", F32), ("zoom", F32)],
+        ),
         def("Big", &[("a", I64), ("b", F64), ("c", I64), ("d", F64), ("e", I64)]),
         // nested structs and arrays
         def("Line", &[("a", Struct("V2")), ("b", Struct("V2"))]),
@@ -291,7 +294,12 @@ const PLACEMENTS: &[Placement] = &[
 ];
 
 /// Replace `MACRO(Type` ... `)` occurrences using `f(type, rest_of_arguments)`.
-fn expand(text: &str, macro_name: &str, defs: &[Def], f: impl Fn(&'static str, &str) -> String) -> String {
+fn expand(
+    text: &str,
+    macro_name: &str,
+    defs: &[Def],
+    f: impl Fn(&'static str, &str) -> String,
+) -> String {
     let mut out = String::new();
     let mut rest = text;
     let open = format!("{macro_name}(");
@@ -312,7 +320,8 @@ fn expand(text: &str, macro_name: &str, defs: &[Def], f: impl Fn(&'static str, &
 fn c_source(defs: &[Def]) -> String {
     let mut c = String::from("#include <stdint.h>\n#include <stdbool.h>\n#include <string.h>\n\n");
     for def in defs {
-        let fields: Vec<String> = def.fields.iter().map(|(n, t)| format!("{};", c_decl(t, n))).collect();
+        let fields: Vec<String> =
+            def.fields.iter().map(|(n, t)| format!("{};", c_decl(t, n))).collect();
         c.push_str(&format!("typedef struct {{ {} }} {};\n", fields.join(" "), def.name));
     }
     for def in defs {
@@ -345,7 +354,8 @@ fn c_source(defs: &[Def]) -> String {
         ));
     }
     for p in PLACEMENTS {
-        let check = expand(p.c_check, "OK", defs, |ty, var| format!("({})", c_matches(defs, ty, var, 0)));
+        let check =
+            expand(p.c_check, "OK", defs, |ty, var| format!("({})", c_matches(defs, ty, var, 0)));
         c.push_str(&format!("\nbool place_{}({}) {{ return {check}; }}\n", p.name, p.c_params));
     }
     c
@@ -371,7 +381,9 @@ fn ebe_source(defs: &[Def]) -> String {
         e.push_str(&format!("    fn place_{}({}) -> bool;\n", p.name, p.ebe_params));
     }
     e.push_str("}\n\n");
-    e.push_str("fn check(name: str, ok: bool) {\n    if !ok { println(\"FAIL {}\", name); }\n}\n\n");
+    e.push_str(
+        "fn check(name: str, ok: bool) {\n    if !ok { println(\"FAIL {}\", name); }\n}\n\n",
+    );
     e.push_str("struct Holder { before: i64, rect: Rect, tex: Tex, color: Color, after: i64 }\n\n");
 
     for def in defs {
@@ -380,17 +392,27 @@ fn ebe_source(defs: &[Def]) -> String {
         let lit1 = literal(defs, n, 1);
         e.push_str(&format!("fn test_{n}() {{\n"));
         e.push_str(&format!("    check(\"ret {n}\", unchecked {{ ret_{n}() }} == {lit});\n"));
-        e.push_str(&format!("    check(\"take {n}\", unchecked {{ take_{n}(11, {lit}, 22) }} == 1);\n"));
+        e.push_str(&format!(
+            "    check(\"take {n}\", unchecked {{ take_{n}(11, {lit}, 22) }} == 1);\n"
+        ));
         e.push_str(&format!("    check(\"inc {n}\", unchecked {{ inc_{n}({lit}) }} == {lit1});\n"));
-        e.push_str(&format!("    check(\"pick {n}\", unchecked {{ pick_{n}(5i64, {lit}, 6i64) }} == {lit});\n"));
+        e.push_str(&format!(
+            "    check(\"pick {n}\", unchecked {{ pick_{n}(5i64, {lit}, 6i64) }} == {lit});\n"
+        ));
         // the caller's value survives whatever C does to its copy
         e.push_str(&format!("    let mut kept = {lit};\n"));
-        e.push_str(&format!("    check(\"clobber {n}\", unchecked {{ clobber_{n}(kept) }} == 1 && kept == {lit});\n"));
+        e.push_str(&format!(
+            "    check(\"clobber {n}\", unchecked {{ clobber_{n}(kept) }} == 1 && kept == {lit});\n"
+        ));
         // through a reference, a raw pointer and an array element; into the same variable
         e.push_str("    let by_ref = &kept;\n");
-        e.push_str(&format!("    check(\"deref {n}\", unchecked {{ take_{n}(11, *by_ref, 22) }} == 1);\n"));
+        e.push_str(&format!(
+            "    check(\"deref {n}\", unchecked {{ take_{n}(11, *by_ref, 22) }} == 1);\n"
+        ));
         e.push_str(&format!("    let items = [{lit1}, {lit}];\n"));
-        e.push_str(&format!("    check(\"index {n}\", unchecked {{ take_{n}(11, items[1], 22) }} == 1);\n"));
+        e.push_str(&format!(
+            "    check(\"index {n}\", unchecked {{ take_{n}(11, items[1], 22) }} == 1);\n"
+        ));
         e.push_str(&format!("    kept = unchecked {{ inc_{n}(kept) }};\n"));
         e.push_str(&format!("    check(\"in place {n}\", kept == {lit1});\n"));
         e.push_str(&format!("    unchecked {{ ret_{n}(); }}\n"));
@@ -400,7 +422,10 @@ fn ebe_source(defs: &[Def]) -> String {
     e.push_str("fn test_placement() {\n");
     for p in PLACEMENTS {
         let args = expand(p.ebe_args, "LIT", defs, |ty, _| literal(defs, ty, 0));
-        e.push_str(&format!("    check(\"place {0}\", unchecked {{ place_{0}({args}) }});\n", p.name));
+        e.push_str(&format!(
+            "    check(\"place {0}\", unchecked {{ place_{0}({args}) }});\n",
+            p.name
+        ));
     }
     e.push_str("}\n\n");
 
@@ -529,11 +554,17 @@ fn ebe_callback_source(defs: &[Def]) -> String {
     }
     for p in PLACEMENTS {
         e.push_str(&format!("    fn place_{}({}) -> bool;\n", p.name, p.ebe_params));
-        e.push_str(&format!("    fn call_place_{0}(f: fn({1}) -> bool) -> bool;\n", p.name, ebe_param_types(p.ebe_params)));
+        e.push_str(&format!(
+            "    fn call_place_{0}(f: fn({1}) -> bool) -> bool;\n",
+            p.name,
+            ebe_param_types(p.ebe_params)
+        ));
     }
     e.push_str("    fn call_hooks(h: &CHooks) -> i32;\n");
     e.push_str("}\n\n");
-    e.push_str("fn check(name: str, ok: bool) {\n    if !ok { println(\"FAIL {}\", name); }\n}\n\n");
+    e.push_str(
+        "fn check(name: str, ok: bool) {\n    if !ok { println(\"FAIL {}\", name); }\n}\n\n",
+    );
 
     for def in defs {
         let n = def.name;
@@ -549,20 +580,32 @@ fn ebe_callback_source(defs: &[Def]) -> String {
             "fn cb_pick_{n}(a: i64, v: {n}, b: i64) -> {n} {{\n    if a == 5i64 && b == 6i64 {{ v }} else {{ {lit1} }}\n}}\n\n"
         ));
         e.push_str(&format!("fn test_{n}() {{\n"));
-        e.push_str(&format!("    check(\"C calls take {n}\", unchecked {{ call_take_{n}(cb_take_{n}) }} == 1);\n"));
-        e.push_str(&format!("    check(\"C calls ret {n}\", unchecked {{ call_ret_{n}(cb_ret_{n}) }} == 1);\n"));
-        e.push_str(&format!("    check(\"C calls pick {n}\", unchecked {{ call_pick_{n}(cb_pick_{n}) }} == 1);\n"));
+        e.push_str(&format!(
+            "    check(\"C calls take {n}\", unchecked {{ call_take_{n}(cb_take_{n}) }} == 1);\n"
+        ));
+        e.push_str(&format!(
+            "    check(\"C calls ret {n}\", unchecked {{ call_ret_{n}(cb_ret_{n}) }} == 1);\n"
+        ));
+        e.push_str(&format!(
+            "    check(\"C calls pick {n}\", unchecked {{ call_pick_{n}(cb_pick_{n}) }} == 1);\n"
+        ));
         // Ebe calls through pointers of C-shaped types: to its own functions and to C's
         e.push_str(&format!("    let take: fn(i32, {n}, i32) -> i32 = cb_take_{n};\n"));
         e.push_str(&format!("    check(\"pointer take {n}\", take(11, {lit}, 22) == 1);\n"));
         e.push_str(&format!("    let ret: fn(i64, i64) -> {n} = cb_ret_{n};\n"));
         e.push_str(&format!("    check(\"pointer ret {n}\", ret(5i64, 6i64) == {lit});\n"));
         e.push_str(&format!("    let pick: fn(i64, {n}, i64) -> {n} = cb_pick_{n};\n"));
-        e.push_str(&format!("    check(\"pointer pick {n}\", pick(5i64, {lit}, 6i64) == {lit});\n"));
+        e.push_str(&format!(
+            "    check(\"pointer pick {n}\", pick(5i64, {lit}, 6i64) == {lit});\n"
+        ));
         e.push_str(&format!("    let from_c = unchecked {{ c_take_{n}() }};\n"));
-        e.push_str(&format!("    check(\"C pointer take {n}\", unchecked {{ from_c(11, {lit}, 22) }} == 1);\n"));
+        e.push_str(&format!(
+            "    check(\"C pointer take {n}\", unchecked {{ from_c(11, {lit}, 22) }} == 1);\n"
+        ));
         e.push_str(&format!("    let inc = unchecked {{ inc_{n} }};\n"));
-        e.push_str(&format!("    check(\"C function as a value {n}\", unchecked {{ inc({lit}) }} == {lit1});\n"));
+        e.push_str(&format!(
+            "    check(\"C function as a value {n}\", unchecked {{ inc({lit}) }} == {lit1});\n"
+        ));
         e.push_str("}\n\n");
     }
     for p in PLACEMENTS {
@@ -575,7 +618,10 @@ fn ebe_callback_source(defs: &[Def]) -> String {
     }
     e.push_str("fn test_placement() {\n");
     for p in PLACEMENTS {
-        e.push_str(&format!("    check(\"C calls place {0}\", unchecked {{ call_place_{0}(cb_place_{0}) }});\n", p.name));
+        e.push_str(&format!(
+            "    check(\"C calls place {0}\", unchecked {{ call_place_{0}(cb_place_{0}) }});\n",
+            p.name
+        ));
     }
     e.push_str("}\n\n");
 
@@ -646,7 +692,10 @@ fn c_calls_ebe_functions_that_pass_structs() {
     let defs = defs();
     let ws = Workspace::with_manifest(
         "[package]\nname = \"app\"\n\n[native]\nsources = [\"native/abi.c\"]\n",
-        &[("src/main.ebe", &ebe_callback_source(&defs)), ("native/abi.c", &c_callback_source(&defs))],
+        &[
+            ("src/main.ebe", &ebe_callback_source(&defs)),
+            ("native/abi.c", &c_callback_source(&defs)),
+        ],
     );
     let out = run_workspace(&ws);
     assert_eq!(out.stdout, "done\n", "stderr: {}", out.stderr);

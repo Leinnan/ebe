@@ -11,10 +11,11 @@ use crate::util::{self, Result};
 /// Vendor packages with native code and no licence file of their own, and why that is
 /// right. A package that gains third-party code without a licence fails the release.
 const FIRST_PARTY: &[(&str, &str)] = &[
-    ("canvas", "Ebe's own C, and stb_truetype.h, whose licence is at the end of the header"),
-    ("ebegine", "Ebe's own C and JavaScript, and stb_truetype.h, whose licence is at the end of the header"),
-    ("gl", "Ebe's own C"),
-    ("imgui_sdl3_gl", "Ebe's own C++ glue"),
+    (
+        "ebegine",
+        "Ebe's own C and JavaScript, and stb_truetype.h, whose licence is at the end of the header",
+    ),
+    ("input_sim", "Ebe's own C and Objective-C over the system's input interfaces"),
     ("tls", "Ebe's own C shim over the system's OpenSSL"),
     ("wgpu_sdl3", "Ebe's own JavaScript"),
 ];
@@ -26,7 +27,9 @@ fn is_licence(name: &str) -> bool {
     if source.iter().any(|ext| upper.ends_with(ext)) {
         return false;
     }
-    ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"].iter().any(|word| upper.starts_with(word) || upper.contains(&format!("-{word}")))
+    ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"]
+        .iter()
+        .any(|word| upper.starts_with(word) || upper.contains(&format!("-{word}")))
         || upper.ends_with("LICENSE.TXT")
         || upper.ends_with("LICENSE.MD")
 }
@@ -76,7 +79,11 @@ pub fn vendor_index(vendor: &Path) -> Result<String> {
         }
         for file in files {
             let relative = file.strip_prefix(vendor).unwrap();
-            let shown = relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            let shown = relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             text.push_str(&format!("- `{shown}`\n"));
         }
         text.push('\n');
@@ -94,18 +101,36 @@ pub fn vendor_index(vendor: &Path) -> Result<String> {
 /// The notices of the Rust crates built into `ebe`, by `cargo about`.
 fn rust_notices(out: &Path, target: &str, llvm: bool, allow_missing: bool) -> Result<()> {
     let root = util::repo_root();
-    let have = Command::new("cargo").args(["about", "--version"]).output().is_ok_and(|o| o.status.success());
+    let have = Command::new("cargo")
+        .args(["about", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
     if !have {
         if allow_missing {
-            eprintln!("xtask: cargo-about is not installed: the archive has no notices of the Rust crates");
-            return std::fs::write(out, "Not written: this archive was made for testing, without cargo-about.\n").map_err(|e| e.to_string());
+            eprintln!(
+                "xtask: cargo-about is not installed: the archive has no notices of the Rust crates"
+            );
+            return std::fs::write(
+                out,
+                "Not written: this archive was made for testing, without cargo-about.\n",
+            )
+            .map_err(|e| e.to_string());
         }
         return Err("`cargo about` is not installed: `cargo install cargo-about --locked --features cli` (or pass --allow-missing-notices for a test archive)".to_string());
     }
     let mut command = Command::new("cargo");
     command
         .current_dir(&root)
-        .args(["about", "generate", "--fail", "--locked", "--manifest-path", "crates/ebe/Cargo.toml", "--target", target])
+        .args([
+            "about",
+            "generate",
+            "--fail",
+            "--locked",
+            "--manifest-path",
+            "crates/ebe/Cargo.toml",
+            "--target",
+            target,
+        ])
         .args(["-c", "packaging/about.toml", "packaging/about.hbs", "-o"])
         .arg(out);
     if llvm {
@@ -115,24 +140,39 @@ fn rust_notices(out: &Path, target: &str, llvm: bool, allow_missing: bool) -> Re
 }
 
 /// Write `LICENSES/` of a release.
-pub fn write(dir: &Path, target: &str, llvm_prefix: Option<&Path>, allow_missing: bool) -> Result<()> {
+pub fn write(
+    dir: &Path,
+    target: &str,
+    llvm_prefix: Option<&Path>,
+    allow_missing: bool,
+) -> Result<()> {
     let root = util::repo_root();
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
         let from = root.join(file);
         if !from.is_file() {
-            return Err(format!("{file} is missing at the top of the repository: a release carries Ebe's licence"));
+            return Err(format!(
+                "{file} is missing at the top of the repository: a release carries Ebe's licence"
+            ));
         }
         util::copy_file(&from, &dir.join(file))?;
     }
-    rust_notices(&dir.join("THIRD-PARTY-NOTICES.txt"), target, llvm_prefix.is_some(), allow_missing)?;
+    rust_notices(
+        &dir.join("THIRD-PARTY-NOTICES.txt"),
+        target,
+        llvm_prefix.is_some(),
+        allow_missing,
+    )?;
     if let Some(prefix) = llvm_prefix {
         // the toolchain archive brings its licences along (see llvm.rs)
         let licences = prefix.join("LICENSES");
         if licences.is_dir() {
             util::copy_tree(&licences, &dir.join("llvm"))?;
         } else if !allow_missing {
-            return Err(format!("the LLVM at {} has no LICENSES directory: build it with `cargo xtask llvm build`", prefix.display()));
+            return Err(format!(
+                "the LLVM at {} has no LICENSES directory: build it with `cargo xtask llvm build`",
+                prefix.display()
+            ));
         }
     }
     let index = vendor_index(&root.join("vendor"))?;
@@ -145,7 +185,16 @@ mod tests {
 
     #[test]
     fn licence_files_are_recognised() {
-        for name in ["LICENSE", "LICENSE.txt", "LICENSE-MIT", "COPYING", "LICENSE.md", "NOTICE", "LICENSE-DroidSans.txt", "zlib-LICENSE.txt"] {
+        for name in [
+            "LICENSE",
+            "LICENSE.txt",
+            "LICENSE-MIT",
+            "COPYING",
+            "LICENSE.md",
+            "NOTICE",
+            "LICENSE-DroidSans.txt",
+            "zlib-LICENSE.txt",
+        ] {
             assert!(is_licence(name), "{name}");
         }
         for name in ["README.md", "license.ebe", "ebe.toml"] {

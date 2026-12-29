@@ -9,8 +9,7 @@ use common::{Workspace, errors, run};
 #[test]
 fn documented_basics() {
     // a failed assertion stops the program where it is, without running destructors
-    let out = run(
-        r#"
+    let out = run(r#"
 struct Counter { hits: u32 }
 
 impl Drop for Counter {
@@ -23,8 +22,7 @@ fn main() {
     assert(counter.hits == 2, "expected two hits, found {}", counter.hits);
     assert(counter.hits == 3, "expected three hits, found {}", counter.hits);
 }
-"#,
-    );
+"#);
     assert_eq!(out.stdout, "");
     assert_eq!(out.stderr, "panic at src/main.ebe:12: expected three hits, found 2\n");
     assert_ne!(out.code, 0);
@@ -51,13 +49,28 @@ fn main() {
 "#,
     );
     assert!(
-        out.contains(":4: Error: `T` is not known to implement `Add<T>`; add the bound `T: Add<T>`"),
+        out.contains(
+            ":4: Error: `T` is not known to implement `Add<T>`; add the bound `T: Add<T>`"
+        ),
         "{out}"
     );
-    assert!(out.contains(":6: Error: cannot move a field of type `Vec<i32>` out of its parent"), "{out}");
+    assert!(
+        out.contains(":6: Error: cannot move a field of type `Vec<i32>` out of its parent"),
+        "{out}"
+    );
     assert!(out.contains(":11: Error: cannot assign to data behind a `&` reference"), "{out}");
-    assert!(out.contains(":13: Error: reading through a raw pointer is only allowed inside an `unchecked` block"), "{out}");
-    assert!(out.contains(":14: Error: format string has 2 placeholder(s) but 1 argument(s) were supplied"), "{out}");
+    assert!(
+        out.contains(
+            ":13: Error: reading through a raw pointer is only allowed inside an `unchecked` block"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            ":14: Error: format string has 2 placeholder(s) but 1 argument(s) were supplied"
+        ),
+        "{out}"
+    );
 }
 
 /// Each import on a cycle is one error that shows the whole cycle; what is reached through
@@ -96,9 +109,18 @@ fn a_longer_import_cycle_away_from_main() {
     let text = common::render(&ws.root, &result);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text}");
-    assert!(lines[0].starts_with("src/x/x.ebe:1: Error: import cycle: `x` → `y` → `z` → `x`"), "{text}");
-    assert!(lines[1].starts_with("src/y/y.ebe:1: Error: import cycle: `y` → `z` → `x` → `y`"), "{text}");
-    assert!(lines[2].starts_with("src/z/z.ebe:1: Error: import cycle: `z` → `x` → `y` → `z`"), "{text}");
+    assert!(
+        lines[0].starts_with("src/x/x.ebe:1: Error: import cycle: `x` → `y` → `z` → `x`"),
+        "{text}"
+    );
+    assert!(
+        lines[1].starts_with("src/y/y.ebe:1: Error: import cycle: `y` → `z` → `x` → `y`"),
+        "{text}"
+    );
+    assert!(
+        lines[2].starts_with("src/z/z.ebe:1: Error: import cycle: `z` → `x` → `y` → `z`"),
+        "{text}"
+    );
 }
 
 /// A cycle that only a test file's import makes is that file's error alone, and does not
@@ -108,7 +130,10 @@ fn an_import_cycle_made_by_a_test() {
     let ws = Workspace::new(&[
         ("src/main.ebe", "use high;\nfn main() { println(\"{}\", high::twice(2)); }\n"),
         ("src/low/low.ebe", "pub fn one() -> i32 { 1 }\n"),
-        ("src/low/low_test.ebe", "use high;\n#[test]\nfn t() { assert_eq(high::twice(one()), 2); }\n"),
+        (
+            "src/low/low_test.ebe",
+            "use high;\n#[test]\nfn t() { assert_eq(high::twice(one()), 2); }\n",
+        ),
         ("src/high/high.ebe", "use low;\npub fn twice(n: i32) -> i32 { n * 2 * low::one() }\n"),
     ]);
     let engine = ws.engine();
@@ -116,7 +141,9 @@ fn an_import_cycle_made_by_a_test() {
     let text = common::render(&ws.root, &tests);
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(
-        text.starts_with("src/low/low_test.ebe:1: Error: import cycle: `low` → `high` → `low`; a test of `low`"),
+        text.starts_with(
+            "src/low/low_test.ebe:1: Error: import cycle: `low` → `high` → `low`; a test of `low`"
+        ),
         "{text}"
     );
     let program = engine.build();
@@ -155,7 +182,10 @@ impl Shape for Vec<i32> { fn area(&self) -> f64 { 1.0 } }
 fn main() {}
 "#,
     );
-    assert!(out.contains(":4: Error: conflicting implementations of `Shape` for `Vec<i32>`"), "{out}");
+    assert!(
+        out.contains(":4: Error: conflicting implementations of `Shape` for `Vec<i32>`"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -171,13 +201,20 @@ fn main() {
 }
 "#,
     );
-    assert!(out.contains(":4: Error: no method `area` found for type `T`; add the bound `T: Shape`"), "{out}");
-    assert!(out.contains(":7: Error: `i32` does not implement `Shape`, which `total` asks of `T`"), "{out}");
+    assert!(
+        out.contains(":4: Error: no method `area` found for type `T`; add the bound `T: Shape`"),
+        "{out}"
+    );
+    assert!(
+        out.contains(":7: Error: `i32` does not implement `Shape`, which `total` asks of `T`"),
+        "{out}"
+    );
 }
 
 #[test]
 fn documented_send_and_sync() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Handle { raw: *u8 }
 struct Window { title: String, handle: Handle }
 struct Counter { hits: i32 }
@@ -191,7 +228,8 @@ fn main() {
     hand_over(&mut n);
     hand_over(|| 1);
 }
-"#);
+"#,
+    );
     assert!(diags.contains(
         "`Window` is not `Send`, which `hand_over` asks of `T`: its field `handle.raw` holds a `*u8`, \
          which is not `Send`: a raw pointer says nothing of who owns what it points at"
@@ -203,7 +241,8 @@ fn main() {
 
 #[test]
 fn documented_deref() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Point { x: i32 }
 fn peek(b: &Box<Point>) { b.x = 1; }
 fn main() {
@@ -211,14 +250,24 @@ fn main() {
     b.x = 5;
     peek(&b);
 }
-"#);
-    assert!(diags.contains("src/main.ebe:3: Error: cannot assign to data behind a `&` reference; use `&mut`"), "{diags}");
-    assert!(diags.contains("src/main.ebe:6: Error: cannot assign to `b`: it is not declared `mut`"), "{diags}");
+"#,
+    );
+    assert!(
+        diags.contains(
+            "src/main.ebe:3: Error: cannot assign to data behind a `&` reference; use `&mut`"
+        ),
+        "{diags}"
+    );
+    assert!(
+        diags.contains("src/main.ebe:6: Error: cannot assign to `b`: it is not declared `mut`"),
+        "{diags}"
+    );
 }
 
 #[test]
 fn documented_send_closures() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Window { handle: *u8 }
 fn run_elsewhere(_job: send || -> i32) {}
 fn each(_f: sync |i32| -> i32) {}
@@ -228,7 +277,8 @@ fn main() {
     let mut count = 0;
     each(|x| { count += x; count });
 }
-"#);
+"#,
+    );
     assert!(diags.contains(
         "`Window` is not `Send`, which a `send` closure asks of `window`, a variable it captures: its \
          field `handle` holds a `*u8`, which is not `Send`"
@@ -238,15 +288,20 @@ fn main() {
 
 #[test]
 fn documented_statics() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 use core::Cell;
 static LIMIT: i32 = 1;
 static COUNT: Cell<i32> = Cell::new(0);
 fn main() {
     LIMIT = 2;
 }
-"#);
-    assert!(diags.contains("cannot assign to `LIMIT`: a static is shared by everything that uses it"), "{diags}");
+"#,
+    );
+    assert!(
+        diags.contains("cannot assign to `LIMIT`: a static is shared by everything that uses it"),
+        "{diags}"
+    );
     assert!(diags.contains("`Cell<i32>` is not `Sync`, which a static has to be"), "{diags}");
 }
 
@@ -298,7 +353,6 @@ fn main() -> Result<(), io::Error> {
     assert_eq!(out.stdout, "no notes yet\na note\nmissing.txt: not found\nfirst\n\nlast\n");
 }
 
-
 /// The `ebe` blocks of a Markdown file that are whole programs: those with a `fn main`.
 fn programs_in(markdown: &str) -> Vec<(usize, String)> {
     let mut programs = Vec::new();
@@ -334,7 +388,27 @@ fn the_programs_printed_in_the_readme_build() {
         for (line, program) in programs {
             let ws = Workspace::single(&program);
             let result = ws.engine().build();
-            assert!(result.output.is_some(), "{file}:{line}:\n{}", common::render(&ws.root, &result));
+            assert!(
+                result.output.is_some(),
+                "{file}:{line}:\n{}",
+                common::render(&ws.root, &result)
+            );
         }
     }
+}
+
+/// The tree with parent links in the chapter on ownership runs, prints what the chapter
+/// shows and leaks nothing.
+#[test]
+fn documented_parent_links() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/language/ownership.md");
+    // a checkout on Windows may have CRLF line endings
+    let markdown = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let (_, section) = markdown.split_once("## Parent links: `Weak`").expect("the section");
+    let (_, program) = programs_in(section).swap_remove(0);
+    // `run_with` fails a program that leaks
+    let out = common::run_with(&program, &[], "");
+    assert_eq!(out.stdout, "notes is in home\nnotes is in nothing\n", "{}", out.stderr);
+    assert!(section.contains(&format!("```text\n{}```", out.stdout)));
 }

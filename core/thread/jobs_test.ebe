@@ -1,0 +1,253 @@
+// Tests of the jobs on the program's shared threads: results, waiting, dependencies,
+// cancellation, groups, the main thread's queue and nested loops.
+
+use core::sync::{Arc, Atomic, Mutex, channel};
+use core::time::{Duration, sleep};
+
+/// A job that runs until the returned sender is used or dropped.
+fn blocked() -> (core::sync::Sender<()>, Job<u32>) {
+    let (go, gate) = channel::<()>();
+    let job = submit(|| {
+        let _ = gate.recv();
+        1u32
+    });
+    (go, job)
+}
+
+#[test]
+fn every_job_runs_and_returns_its_value() {
+    let mut jobs: Vec<Job<usize>> = Vec::new();
+    for i in 0..500 {
+        jobs.push(submit(|| i * 2));
+    }
+    let mut sum = 0;
+    while let Some(job) = jobs.pop() {
+        sum += job.wait().unwrap();
+    }
+    assert_eq(sum, 249_500);
+}
+
+#[test]
+fn jobs_that_wait_for_jobs_do_not_run_out_of_threads() {
+    let mut outer: Vec<Job<u32>> = Vec::new();
+    for _i in 0..64 {
+        outer.push(submit(|| {
+            let inner = submit(|| {
+                let innermost = submit(|| 1u32);
+                innermost.wait().unwrap() + 1
+            });
+            inner.wait().unwrap() + 1
+        }));
+    }
+    let mut sum = 0;
+    while let Some(job) = outer.pop() {
+        sum += job.wait().unwrap();
+    }
+    assert_eq(sum, 192);
+}
+
+#[test]
+fn a_job_runs_after_the_jobs_it_depends_on() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (go, gate) = channel::<()>();
+    let (first, second, third) = (log.clone(), log.clone(), log.clone());
+    let a = submit(|| {
+        let _ = gate.recv();
+        first.lock().push(1);
+    });
+    let b = submit(|| second.lock().push(2));
+    let c = JobBuilder::new().after(&a).after(&b).submit(|| third.lock().push(3));
+    assert(!c.is_done());
+    let _ = go.send(());
+    c.wait().unwrap();
+    assert(a.is_done() && b.is_done());
+    {
+        let order = log.lock();
+        assert_eq(order.len(), 3);
+        assert_eq(order[2], 3);
+    }
+
+    // after a job that has run already
+    let fourth = log.clone();
+    JobBuilder::new().after(&a).submit(|| fourth.lock().push(4)).wait().unwrap();
+    assert_eq(log.lock().len(), 4);
+}
+
+#[test]
+fn a_long_chain_waited_for_from_its_end() {
+    let count = Arc::new(Atomic::new(0u32));
+    let mine = count.clone();
+    let mut last = submit(|| {
+        let _ = mine.fetch_add(1);
+    });
+    for _i in 0..200 {
+        let mine = count.clone();
+        last = JobBuilder::new().priority(Priority::Low).after(&last).submit(|| {
+            let _ = mine.fetch_add(1);
+        });
+    }
+    last.wait().unwrap();
+    assert_eq(count.load(), 201);
+}
+
+#[test]
+fn canceling_a_job_cancels_those_after_it() {
+    let (go, blocker) = blocked();
+    let ran = Arc::new(Atomic::new(false));
+    let (first, second) = (ran.clone(), ran.clone());
+    let waiting = JobBuilder::new().after(&blocker).submit(|| first.store(true));
+    let later = JobBuilder::new().after(&waiting).submit(|| second.store(true));
+    waiting.cancel();
+    assert(waiting.is_done() && later.is_done());
+    assert_eq(later.wait(), None);
+    assert_eq(waiting.wait(), None);
+    // what the canceled jobs captured is dropped
+    assert_eq(ran.strong_count(), 1);
+    let _ = go.send(());
+    assert_eq(blocker.wait(), Some(1));
+    assert(!ran.load());
+}
+
+#[test]
+fn a_running_job_sees_that_it_was_canceled() {
+    assert(!job_canceled());
+    let (started, is_started) = channel::<()>();
+    let job = submit(|| {
+        let _ = started.send(());
+        while !job_canceled() {
+            sleep(Duration::from_millis(1));
+        }
+        7u32
+    });
+    let _ = is_started.recv();
+    job.cancel();
+    assert_eq(job.wait(), Some(7));
+}
+
+#[test]
+fn a_group_counts_waits_for_and_cancels_its_jobs() {
+    let group = JobGroup::new();
+    assert(group.is_done());
+    assert_eq(group.progress(), 1.0);
+
+    let count = Arc::new(Atomic::new(0u32));
+    for _i in 0..50 {
+        let mine = count.clone();
+        let theirs = group.clone();
+        let _ = JobBuilder::new().group(&group).submit(|| {
+            // a job adds another to its own group
+            let inner = mine.clone();
+            let _ = JobBuilder::new().group(&theirs).submit(|| {
+                let _ = inner.fetch_add(1);
+            });
+            let _ = mine.fetch_add(1);
+        });
+    }
+    group.wait();
+    assert_eq(count.load(), 100);
+    assert_eq(group.total(), 100);
+    assert_eq(group.finished(), 100);
+    assert(group.is_done());
+
+    let (go, blocker) = blocked();
+    let held = JobGroup::new();
+    let ran = Arc::new(Atomic::new(false));
+    let mine = ran.clone();
+    let job = JobBuilder::new().after(&blocker).group(&held).submit(|| mine.store(true));
+    assert_eq(held.progress(), 0.0);
+    held.cancel();
+    assert(held.is_canceled() && held.is_done());
+    let late = JobBuilder::new().group(&held).submit(|| 1u32);
+    assert_eq(late.wait(), None);
+    assert_eq(job.wait(), None);
+    assert_eq(held.total(), 2);
+    let _ = go.send(());
+    assert_eq(blocker.wait(), Some(1));
+    assert(!ran.load());
+}
+
+#[test]
+fn closures_for_the_main_thread_run_in_order_when_it_asks() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let theirs = log.clone();
+    submit(|| {
+        for i in 0..3 {
+            let mine = theirs.clone();
+            on_main_thread(|| mine.lock().push(i));
+        }
+    })
+        .wait()
+        .unwrap();
+    assert(log.lock().is_empty());
+    // no time at all still runs one
+    assert_eq(run_main_jobs(Duration::from_millis(0)), 1);
+    assert_eq(run_main_jobs(Duration::from_secs(1)), 2);
+    assert_eq(run_main_jobs(Duration::from_secs(1)), 0);
+    assert_eq(log.lock().as_slice(), [0, 1, 2].as_slice());
+
+    // a closure may queue another
+    let theirs = log.clone();
+    on_main_thread(|| {
+        let mine = theirs.clone();
+        on_main_thread(|| mine.lock().push(3));
+    });
+    assert_eq(run_main_jobs(Duration::from_secs(1)), 2);
+    assert_eq(log.lock().len(), 4);
+}
+
+#[test]
+fn a_loop_inside_a_loop_is_parallel_too() {
+    let outer: [u32; 2] = [0, 1];
+    let threads_used = par_map(outer.as_slice(), |_outer| {
+        let mut items: Vec<u32> = Vec::new();
+        for i in 0..64 {
+            items.push(i);
+        }
+        let ids = par_map(items.as_slice(), |_item| {
+            sleep(Duration::from_millis(1));
+            current_id()
+        });
+        let mut distinct: Vec<u64> = Vec::new();
+        for id in ids.iter() {
+            if !distinct.contains(id) {
+                distinct.push(*id);
+            }
+        }
+        distinct.len()
+    });
+    // with one shared thread, it can be busy with the outer loop's other half
+    if job_threads() > 2 {
+        assert(threads_used[0] > 1 || threads_used[1] > 1);
+    }
+}
+
+#[test]
+fn long_low_jobs_leave_a_thread_for_the_others() {
+    if job_threads() < 2 {
+        return;
+    }
+    let open = Arc::new(Atomic::new(false));
+    let mut lows: Vec<Job<()>> = Vec::new();
+    for _ in 0..job_threads() {
+        let open = open.clone();
+        lows.push(JobBuilder::new().priority(Priority::Low).submit(|| {
+            while !open.load() {
+                sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+    sleep(Duration::from_millis(20));
+    // not waited for, which would run it here: a thread has to take it
+    let other = submit(|| 1u32);
+    let mut waited = 0;
+    while !other.is_done() && waited < 5000 {
+        sleep(Duration::from_millis(1));
+        waited += 1;
+    }
+    let taken = other.is_done();
+    open.store(true);
+    for job in lows.into_iter() {
+        job.wait();
+    }
+    assert(taken);
+}

@@ -65,7 +65,11 @@ pub fn whole_archive_args(archives: &[impl AsRef<Path>]) -> Vec<String> {
     let target = ebe_sema::target::current();
     if target.is_apple() {
         for archive in archives {
-            args.extend(["-Xlinker".to_string(), "-force_load".to_string(), "-Xlinker".to_string()]);
+            args.extend([
+                "-Xlinker".to_string(),
+                "-force_load".to_string(),
+                "-Xlinker".to_string(),
+            ]);
             args.push(archive.as_ref().to_string_lossy().into_owned());
         }
     } else if target.is_windows() {

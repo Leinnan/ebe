@@ -36,7 +36,8 @@ pub struct Fence {
 impl Fence {
     /// The fence of an info string: the text after the opening backticks.
     pub fn parse(info: &str) -> Fence {
-        let words: Vec<&str> = info.split([',', ' ', '\t']).map(str::trim).filter(|w| !w.is_empty()).collect();
+        let words: Vec<&str> =
+            info.split([',', ' ', '\t']).map(str::trim).filter(|w| !w.is_empty()).collect();
         let mut fence = Fence { ebe: true, ..Fence::default() };
         for word in &words {
             if let Some((key, value)) = word.split_once('=') {
@@ -134,7 +135,10 @@ pub fn blocks(text: &str) -> Vec<Block> {
 /// with `region="open"`), with the code put in: ```` ```ebe from="examples/blink.ebe" ````.
 /// `read` gives a file of the package by its path from the package's directory. Gives the
 /// text and what could not be done, one message each.
-pub fn expand_snippets(text: &str, read: &dyn Fn(&str) -> Result<String, String>) -> (String, Vec<String>) {
+pub fn expand_snippets(
+    text: &str,
+    read: &dyn Fn(&str) -> Result<String, String>,
+) -> (String, Vec<String>) {
     let mut out = String::with_capacity(text.len());
     let mut problems = Vec::new();
     let mut at = 0;
@@ -189,14 +193,28 @@ fn region(source: &str, name: Option<&str>) -> Option<String> {
     let chosen: &[&str] = match name {
         None => &lines,
         Some(name) => {
-            let start = lines.iter().position(|l| l.trim_start().strip_prefix("// region:").is_some_and(|n| n.trim() == name))?;
-            let end = lines[start + 1..].iter().position(|l| l.trim_start().starts_with("// endregion")).map_or(lines.len(), |e| start + 1 + e);
+            let start = lines.iter().position(|l| {
+                l.trim_start().strip_prefix("// region:").is_some_and(|n| n.trim() == name)
+            })?;
+            let end = lines[start + 1..]
+                .iter()
+                .position(|l| l.trim_start().starts_with("// endregion"))
+                .map_or(lines.len(), |e| start + 1 + e);
             &lines[start + 1..end]
         }
     };
     let kept: Vec<&str> = chosen.iter().copied().filter(|l| !is_region_marker(l)).collect();
-    let indent = kept.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
-    Some(kept.iter().map(|l| format!("{}\n", if l.len() >= indent { &l[indent..] } else { l.trim_start() })).collect())
+    let indent = kept
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    Some(
+        kept.iter()
+            .map(|l| format!("{}\n", if l.len() >= indent { &l[indent..] } else { l.trim_start() }))
+            .collect(),
+    )
 }
 
 /// The code of a line that is built but not shown (`# let x = 1;`, or a lone `#`), with its
@@ -407,7 +425,11 @@ fn comment_examples(rel: &str, run: &[(usize, usize, &str)], out: &mut Vec<Examp
 pub fn test_function(example: &Example) -> String {
     use std::fmt::Write as _;
 
-    let path = example.rel.strip_prefix("src/").or_else(|| example.rel.strip_prefix("core/")).unwrap_or(&example.rel);
+    let path = example
+        .rel
+        .strip_prefix("src/")
+        .or_else(|| example.rel.strip_prefix("core/"))
+        .unwrap_or(&example.rel);
     let path = path.strip_suffix(".ebe").unwrap_or(path);
     let mut name = String::from("doc_");
     for byte in path.bytes() {
@@ -420,7 +442,6 @@ pub fn test_function(example: &Example) -> String {
     write!(name, "_line_{}", example.line).expect("writing to a string");
     name
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -459,19 +480,40 @@ mod tests {
     #[test]
     fn snippets_take_their_code_from_a_region_of_a_file() {
         let file = "//! Blinks.\nfn main() {\n    // region: open\n    let w = open();\n    // region: inner\n    w.show();\n    // endregion\n    // endregion\n}\n";
-        let read = |path: &str| if path == "examples/blink.ebe" { Ok(file.to_string()) } else { Err("not found".to_string()) };
+        let read = |path: &str| {
+            if path == "examples/blink.ebe" {
+                Ok(file.to_string())
+            } else {
+                Err("not found".to_string())
+            }
+        };
         let text = "Opens.\n\n```ebe file=\"examples/blink.ebe\" region=\"open\"\n```\n\nDone.";
         let (expanded, problems) = expand_snippets(text, &read);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(expanded, "Opens.\n\n```ebe from=\"examples/blink.ebe\" region=\"open\"\nlet w = open();\nw.show();\n```\n\nDone.");
+        assert_eq!(
+            expanded,
+            "Opens.\n\n```ebe from=\"examples/blink.ebe\" region=\"open\"\nlet w = open();\nw.show();\n```\n\nDone."
+        );
         let fence = &blocks(&expanded)[0].fence;
-        assert!(fence.ebe && fence.is_snippet() && fence.from.as_deref() == Some("examples/blink.ebe"));
+        assert!(
+            fence.ebe && fence.is_snippet() && fence.from.as_deref() == Some("examples/blink.ebe")
+        );
         // the whole file, without markers
         let (whole, _) = expand_snippets("```file=examples/blink.ebe\n```", &read);
-        assert!(whole.contains("fn main() {\n    let w = open();\n    w.show();\n}\n```"), "{whole}");
-        let (_, problems) = expand_snippets("```file=\"examples/blink.ebe\" region=\"shut\"\n```\n```file=\"../x.ebe\"\n```\n```file=\"examples/gone.ebe\"\n```", &read);
+        assert!(
+            whole.contains("fn main() {\n    let w = open();\n    w.show();\n}\n```"),
+            "{whole}"
+        );
+        let (_, problems) = expand_snippets(
+            "```file=\"examples/blink.ebe\" region=\"shut\"\n```\n```file=\"../x.ebe\"\n```\n```file=\"examples/gone.ebe\"\n```",
+            &read,
+        );
         assert_eq!(problems.len(), 3, "{problems:?}");
-        assert!(problems[0].contains("no region `shut`") && problems[1].contains("not a path inside") && problems[2].contains("not found"));
+        assert!(
+            problems[0].contains("no region `shut`")
+                && problems[1].contains("not a path inside")
+                && problems[2].contains("not found")
+        );
     }
 
     #[test]
@@ -484,7 +526,10 @@ mod tests {
         assert!(same_output("2  \n\ndone\n\n", "2\n\ndone"));
         assert!(!same_output("3\n", "2\n"));
         let text = "```\nprintln(\"hi\");\n// Output:\n// hi\n```";
-        assert_eq!(for_display(text), "```ebe\nprintln(\"hi\");\n```\n\nOutput:\n\n```text\nhi\n```");
+        assert_eq!(
+            for_display(text),
+            "```ebe\nprintln(\"hi\");\n```\n\nOutput:\n\n```text\nhi\n```"
+        );
     }
 
     #[test]
@@ -493,6 +538,9 @@ mod tests {
         assert_eq!(hidden("#").as_deref(), Some(""));
         assert_eq!(hidden("#[test]"), None);
         let text = "Sum:\n\n```no_run\n# let a = 1;\nprintln(a)\n```\n\n```toml\n# a comment\n```";
-        assert_eq!(for_display(text), "Sum:\n\n```ebe\nprintln(a)\n```\n\n```toml\n# a comment\n```");
+        assert_eq!(
+            for_display(text),
+            "Sum:\n\n```ebe\nprintln(a)\n```\n\n```toml\n# a comment\n```"
+        );
     }
 }

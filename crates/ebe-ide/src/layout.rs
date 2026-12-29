@@ -55,7 +55,11 @@ fn place(field: &FieldLayout) -> String {
 pub(crate) fn declaration(header: &str, variants: &[String], layout: &TypeLayout) -> String {
     let known = layout.is_known();
     let mut lines: Vec<(String, String)> = Vec::new();
-    let summary = if known { format!("size {}, align {}", bytes(layout.size), layout.align) } else { String::new() };
+    let summary = if known {
+        format!("size {}, align {}", bytes(layout.size), layout.align)
+    } else {
+        String::new()
+    };
     if variants.is_empty() && layout.variants.is_empty() {
         if layout.fields.is_empty() {
             return with_comments(&[(format!("{header} {{}}"), summary)]);
@@ -76,7 +80,8 @@ pub(crate) fn declaration(header: &str, variants: &[String], layout: &TypeLayout
         for (i, code) in variants.iter().enumerate() {
             let comment = match layout.variants.get(i) {
                 Some(variant) if known && !variant.fields.is_empty() => {
-                    let offsets: Vec<String> = variant.fields.iter().map(|f| f.offset.to_string()).collect();
+                    let offsets: Vec<String> =
+                        variant.fields.iter().map(|f| f.offset.to_string()).collect();
                     let what = if offsets.len() == 1 { "field" } else { "fields" };
                     format!("{what} at {}; uses {} bytes", offsets.join(", "), variant.size)
                 }
@@ -167,7 +172,12 @@ pub(crate) fn variant_comment(env: &Env, adt: DefId, index: u32) -> Option<Strin
     Some(match offsets.len() {
         0 => format!("uses {} of {} bytes", variant.size, layout.size),
         1 => format!("field at {}; uses {} of {} bytes", offsets[0], variant.size, layout.size),
-        _ => format!("fields at {}; uses {} of {} bytes", offsets.join(", "), variant.size, layout.size),
+        _ => format!(
+            "fields at {}; uses {} of {} bytes",
+            offsets.join(", "),
+            variant.size,
+            layout.size
+        ),
     })
 }
 

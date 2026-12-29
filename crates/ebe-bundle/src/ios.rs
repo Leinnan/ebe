@@ -29,8 +29,11 @@ pub(crate) const ICON_SIDE: u32 = 1024;
 /// the project are laid over it.
 pub fn info_plist(name: &str, meta: &Metadata, phone: &Phone) -> Plist {
     let minimum = meta.ios.min_os.clone().unwrap_or_else(|| phone.minimum.clone());
-    let families: &[DeviceFamily] =
-        if meta.ios.device_family.is_empty() { &[DeviceFamily::Iphone, DeviceFamily::Ipad] } else { &meta.ios.device_family };
+    let families: &[DeviceFamily] = if meta.ios.device_family.is_empty() {
+        &[DeviceFamily::Iphone, DeviceFamily::Ipad]
+    } else {
+        &meta.ios.device_family
+    };
     let orientations: &[Orientation] = if meta.orientations.is_empty() {
         &[Orientation::Portrait, Orientation::PortraitUpsideDown, Orientation::Landscape]
     } else {
@@ -46,7 +49,9 @@ pub fn info_plist(name: &str, meta: &Metadata, phone: &Phone) -> Plist {
     let on_a_phone: Vec<&str> = ways
         .iter()
         .copied()
-        .filter(|way| !meta.orientations.is_empty() || *way != "UIInterfaceOrientationPortraitUpsideDown")
+        .filter(|way| {
+            !meta.orientations.is_empty() || *way != "UIInterfaceOrientationPortraitUpsideDown"
+        })
         .collect();
     let mut list = Plist::dict([
         ("CFBundleDevelopmentRegion", Plist::string("en")),
@@ -58,7 +63,10 @@ pub fn info_plist(name: &str, meta: &Metadata, phone: &Phone) -> Plist {
         ("CFBundlePackageType", Plist::string("APPL")),
         ("CFBundleShortVersionString", Plist::string(&meta.version)),
         ("CFBundleVersion", Plist::string(&meta.version)),
-        ("CFBundleSupportedPlatforms", Plist::strings([if phone.simulator { "iPhoneSimulator" } else { "iPhoneOS" }])),
+        (
+            "CFBundleSupportedPlatforms",
+            Plist::strings([if phone.simulator { "iPhoneSimulator" } else { "iPhoneOS" }]),
+        ),
         ("LSRequiresIPhoneOS", Plist::Bool(true)),
         ("MinimumOSVersion", Plist::string(minimum)),
         (
@@ -66,10 +74,12 @@ pub fn info_plist(name: &str, meta: &Metadata, phone: &Phone) -> Plist {
             Plist::Array(
                 families
                     .iter()
-                    .map(|family| Plist::Integer(match family {
-                        DeviceFamily::Iphone => 1,
-                        DeviceFamily::Ipad => 2,
-                    }))
+                    .map(|family| {
+                        Plist::Integer(match family {
+                            DeviceFamily::Iphone => 1,
+                            DeviceFamily::Ipad => 2,
+                        })
+                    })
                     .collect(),
             ),
         ),
@@ -91,7 +101,11 @@ pub fn info_plist(name: &str, meta: &Metadata, phone: &Phone) -> Plist {
 fn run(command: &mut Command, what: &str) -> Result<String, String> {
     let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
     if !out.status.success() {
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         return Err(format!("{what} failed: {}", said.trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -100,12 +114,16 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
 /// The property list in `file`, in whichever form it is written.
 pub(crate) fn read_plist(file: &Path) -> Result<Plist, String> {
     let text = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let xml = if text.starts_with(b"<?xml") || text.starts_with(b"<plist") || text.starts_with(b"<!") {
-        String::from_utf8_lossy(&text).into_owned()
-    } else {
-        // the binary form, or JSON
-        run(Command::new("/usr/bin/plutil").args(["-convert", "xml1", "-o", "-"]).arg(file), "plutil")?
-    };
+    let xml =
+        if text.starts_with(b"<?xml") || text.starts_with(b"<plist") || text.starts_with(b"<!") {
+            String::from_utf8_lossy(&text).into_owned()
+        } else {
+            // the binary form, or JSON
+            run(
+                Command::new("/usr/bin/plutil").args(["-convert", "xml1", "-o", "-"]).arg(file),
+                "plutil",
+            )?
+        };
     Plist::from_xml(&xml).map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -113,7 +131,13 @@ pub(crate) fn read_plist(file: &Path) -> Result<Plist, String> {
 /// name it. What `actool` makes of an icon is kept in the machine-wide cache, by the icon,
 /// the platform, the oldest system and the Xcode it came from: it takes `actool` a second or
 /// two, and it is the same for every build of the app.
-fn compile_icon(icon: &mut Icon, app: &Path, minimum: &str, phone: &Phone, work: &Path) -> Result<Plist, String> {
+fn compile_icon(
+    icon: &mut Icon,
+    app: &Path,
+    minimum: &str,
+    phone: &Phone,
+    work: &Path,
+) -> Result<Plist, String> {
     fresh(work)?;
     let png = icon.exactly(ICON_SIDE)?;
     let platform = if phone.simulator { "iphonesimulator" } else { "iphoneos" };
@@ -181,14 +205,17 @@ fn actool_key(png: &[u8], platform: &str, minimum: &str) -> ebe_cache::Hash {
         .unwrap_or_default();
     fp.str(&developer.to_string_lossy());
     if let Ok(stamp) = ebe_cache::file_stamp(&developer.join("usr/bin/actool")) {
-        fp.bytes(&stamp.size.to_le_bytes()).bytes(&stamp.modified.0.to_le_bytes()).bytes(&stamp.modified.1.to_le_bytes());
+        fp.bytes(&stamp.size.to_le_bytes())
+            .bytes(&stamp.modified.0.to_le_bytes())
+            .bytes(&stamp.modified.1.to_le_bytes());
     }
     fp.finish()
 }
 
 /// The files under `dir`, by their paths relative to `top`.
 fn compiled_files(top: &Path, dir: &Path, out: &mut Vec<Compiled>) -> Result<(), String> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten().collect();
+    let mut entries: Vec<_> =
+        std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
@@ -211,7 +238,9 @@ type Compiled = (String, Vec<u8>);
 fn pack(files: &[Compiled], plist: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&(files.len() as u64).to_le_bytes());
-    for part in files.iter().flat_map(|(name, data)| [name.as_bytes(), data.as_slice()]).chain([plist]) {
+    for part in
+        files.iter().flat_map(|(name, data)| [name.as_bytes(), data.as_slice()]).chain([plist])
+    {
         bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
         bytes.extend_from_slice(part);
     }
@@ -245,12 +274,18 @@ fn unpack(mut bytes: &[u8]) -> Option<(Vec<Compiled>, Vec<u8>)> {
 /// were for the compiler; of one that is inside the program, the resource bundles it came
 /// with. `sign` is who signs the carried frameworks (`-` for this machine only): a
 /// signature of the app does not cover them unless they have one.
-pub(crate) fn carry_frameworks(phone: &Phone, app: &Path, sign: Option<&str>) -> Result<(), String> {
+pub(crate) fn carry_frameworks(
+    phone: &Phone,
+    app: &Path,
+    sign: Option<&str>,
+) -> Result<(), String> {
     for framework in &phone.frameworks {
         if framework.dynamic {
             let carried = app.join("Frameworks").join(format!("{}.framework", framework.name));
             fresh(&carried)?;
-            for entry in std::fs::read_dir(&framework.dir).map_err(|e| format!("{}: {e}", framework.dir.display()))? {
+            for entry in std::fs::read_dir(&framework.dir)
+                .map_err(|e| format!("{}: {e}", framework.dir.display()))?
+            {
                 let entry = entry.map_err(|e| format!("{}: {e}", framework.dir.display()))?;
                 let name = entry.file_name();
                 if name == "Headers" || name == "PrivateHeaders" || name == "Modules" {
@@ -260,7 +295,9 @@ pub(crate) fn carry_frameworks(phone: &Phone, app: &Path, sign: Option<&str>) ->
             }
             if let Some(identity) = sign {
                 run(
-                    Command::new("/usr/bin/codesign").args(["--force", "--sign", identity, "--timestamp=none"]).arg(&carried),
+                    Command::new("/usr/bin/codesign")
+                        .args(["--force", "--sign", identity, "--timestamp=none"])
+                        .arg(&carried),
                     "codesign",
                 )?;
             }
@@ -320,7 +357,13 @@ pub(crate) fn ios_app(
     write(&app.join("PkgInfo"), b"APPL????")?;
     // signed last, as a whole: the signature covers every file of the bundle
     let adhoc = |app: &Path| {
-        run(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--timestamp=none"]).arg(app), "codesign").map(|_| ())
+        run(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--timestamp=none"])
+                .arg(app),
+            "codesign",
+        )
+        .map(|_| ())
     };
     if phone.simulator || phone.unsigned {
         // a simulator asks for no more, and what signs the app later signs it anew
@@ -348,14 +391,20 @@ pub(crate) fn ios_app(
             let entitlements = signing::entitlements(&with.profile, &meta.id, own);
             let work = root.join(".ebe").join("build").join("app").join(format!("ios-sign-{name}"));
             signing::sign(&app, &with, &entitlements, &work)?;
-            notes.push(format!("`{name}` is signed by {} under the profile \"{}\"", with.identity.name, with.profile.name));
+            notes.push(format!(
+                "`{name}` is signed by {} under the profile \"{}\"",
+                with.identity.name, with.profile.name
+            ));
         }
         // an app on its way to a phone has to be one the phone takes
         Err(why) if phone.device.is_some() => return Err(why),
         Err(why) => {
             carry_frameworks(phone, &app, Some("-"))?;
             adhoc(&app)?;
-            notes.push(format!("{} is signed for this machine only, and an iPhone will not take it: {why}", app.display()));
+            notes.push(format!(
+                "{} is signed for this machine only, and an iPhone will not take it: {why}",
+                app.display()
+            ));
         }
     }
     Ok(app)
@@ -397,8 +446,14 @@ mod tests {
         assert_eq!(entry(&list, "CFBundleDisplayName"), &Plist::string("Rock & Roll"));
         assert_eq!(entry(&list, "CFBundleIdentifier"), &Plist::string("dev.example.rock"));
         assert_eq!(entry(&list, "MinimumOSVersion"), &Plist::string("16.0"));
-        assert_eq!(entry(&list, "CFBundleSupportedPlatforms"), &Plist::strings(["iPhoneSimulator"]));
-        assert_eq!(entry(&list, "UIDeviceFamily"), &Plist::Array(vec![Plist::Integer(1), Plist::Integer(2)]));
+        assert_eq!(
+            entry(&list, "CFBundleSupportedPlatforms"),
+            &Plist::strings(["iPhoneSimulator"])
+        );
+        assert_eq!(
+            entry(&list, "UIDeviceFamily"),
+            &Plist::Array(vec![Plist::Integer(1), Plist::Integer(2)])
+        );
         assert_eq!(entry(&list, "NSHumanReadableCopyright"), &Plist::string("(c) me"));
         // every way but upside down on a phone, every way on a tablet
         assert_eq!(
@@ -409,7 +464,9 @@ mod tests {
                 "UIInterfaceOrientationLandscapeRight"
             ])
         );
-        let Plist::Array(tablet) = entry(&list, "UISupportedInterfaceOrientations~ipad") else { panic!() };
+        let Plist::Array(tablet) = entry(&list, "UISupportedInterfaceOrientations~ipad") else {
+            panic!()
+        };
         assert_eq!(tablet.len(), 4);
     }
 
@@ -424,7 +481,10 @@ mod tests {
         assert_eq!(entry(&list, "MinimumOSVersion"), &Plist::string("17.2"));
         assert_eq!(entry(&list, "CFBundleSupportedPlatforms"), &Plist::strings(["iPhoneOS"]));
         assert_eq!(entry(&list, "UIDeviceFamily"), &Plist::Array(vec![Plist::Integer(1)]));
-        let sideways = Plist::strings(["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]);
+        let sideways = Plist::strings([
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]);
         assert_eq!(entry(&list, "UISupportedInterfaceOrientations"), &sideways);
         assert_eq!(entry(&list, "UISupportedInterfaceOrientations~ipad"), &sideways);
     }

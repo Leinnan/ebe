@@ -83,7 +83,11 @@ impl Server {
         let mut reply = String::new();
         stream.read_to_string(&mut reply).unwrap();
         let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
-        let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or_else(|| panic!("{head}"));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("{head}"));
         (status, head.to_string(), body.to_string())
     }
 
@@ -158,7 +162,10 @@ fn doc_writes_the_pages_of_the_projects_packages() {
 
     let shapes = p.read(".ebe/doc/shapes/index.html");
     assert!(shapes.contains("<p>Shapes with corners.</p>"), "{shapes}");
-    assert!(shapes.contains("-&gt; <a href=\"../shapes/struct.Polygon.html\">Polygon</a>"), "{shapes}");
+    assert!(
+        shapes.contains("-&gt; <a href=\"../shapes/struct.Polygon.html\">Polygon</a>"),
+        "{shapes}"
+    );
     assert!(!shapes.contains("fn.hidden"), "{shapes}");
     let polygon = p.read(".ebe/doc/shapes/struct.Polygon.html");
     assert!(polygon.contains("id=\"field.sides\""), "{polygon}");
@@ -210,7 +217,10 @@ fn doc_writes_json_and_markdown_too() {
     assert_eq!(stdout(&out).replace('\\', "/"), "Generated .ebe/doc-md\n");
     let shapes = p.read(".ebe/doc-md/shapes.md");
     assert!(shapes.starts_with("# shapes\n"), "{shapes}");
-    assert!(shapes.contains("- [`Polygon`](shapes/struct.Polygon.md): A shape with straight edges."), "{shapes}");
+    assert!(
+        shapes.contains("- [`Polygon`](shapes/struct.Polygon.md): A shape with straight edges."),
+        "{shapes}"
+    );
     assert!(p.read(".ebe/doc-md/shapes/struct.Polygon.md").contains("### `grow`"));
     assert!(p.read(".ebe/doc-md/index.md").contains("Twice the given number."));
 
@@ -228,11 +238,25 @@ fn doc_writes_json_and_markdown_too() {
     let out = p.ebe(&["doc", "--format", "json", "--out", "j"]);
     assert!(out.status.success(), "{}", stderr(&out));
     // with the comment it is in, and where that is
-    assert!(stderr(&out).contains("warning: the link `[Nowhere]` in the documentation of `f` (src/main.ebe:2) names nothing"), "{}", stderr(&out));
-    let out = p.ebe(&["doc", "--format", "markdown", "--format", "json", "--out", "j", "--deny-warnings"]);
+    assert!(stderr(&out).contains("warning[broken-doc-link]: the link `[Nowhere]` in the documentation of `f` (src/main.ebe:2) names nothing"), "{}", stderr(&out));
+    let out = p.ebe(&[
+        "doc",
+        "--format",
+        "markdown",
+        "--format",
+        "json",
+        "--out",
+        "j",
+        "--deny-warnings",
+    ]);
     assert_eq!(out.status.code(), Some(1));
     // told once, though both formats met it
-    assert_eq!(stderr(&out).matches("warning: the link").count(), 1, "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out).matches("warning[broken-doc-link]: the link").count(),
+        1,
+        "{}",
+        stderr(&out)
+    );
     assert!(stderr(&out).contains("1 warning(s) about doc comments"), "{}", stderr(&out));
 
     let out = p.ebe(&["doc", "--serve", "--format", "json"]);
@@ -245,10 +269,24 @@ fn doc_comments_show_regions_of_example_files() {
     let p = Project::new("snippets");
     p.write("examples/blink.ebe", "//! Blinks.\nuse demo::open;\n\nfn main() {\n    // region: open\n    let w = open();\n    // endregion\n    println(\"{}\", w);\n}\n");
     p.write("src/main.ebe", "/// Opens a window.\n///\n/// ```ebe file=\"examples/blink.ebe\" region=\"open\"\n/// ```\npub fn open() -> i32 { 1 }\n\nfn main() {}\n");
-    let out = p.ebe(&["doc", "--format", "markdown", "--format", "html", "--out", "d", "--deny-warnings"]);
+    let out = p.ebe(&[
+        "doc",
+        "--format",
+        "markdown",
+        "--format",
+        "html",
+        "--out",
+        "d",
+        "--deny-warnings",
+    ]);
     assert!(out.status.success(), "{}", stderr(&out));
     let md = p.read("d/markdown/index.md");
-    assert!(md.contains("```ebe\nlet w = open();\n```\n\nFrom [`examples/blink.ebe`](example.blink.md)."), "{md}");
+    assert!(
+        md.contains(
+            "```ebe\nlet w = open();\n```\n\nFrom [`examples/blink.ebe`](example.blink.md)."
+        ),
+        "{md}"
+    );
     let html = p.read("d/html/index.html");
     assert!(
         html.contains("<p class=\"snippet-from\">from <a href=\"examples/blink.html\"><code>examples/blink.ebe</code></a></p>"),
@@ -263,7 +301,7 @@ fn doc_comments_show_regions_of_example_files() {
     p.write("src/main.ebe", "/// ```ebe file=\"examples/blink.ebe\" region=\"shut\"\n/// ```\npub fn open() -> i32 { 1 }\n\nfn main() {}\n");
     let out = p.ebe(&["doc", "--format", "json", "--out", "j", "--deny-warnings"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(stderr(&out).contains("warning: the example file `examples/blink.ebe` has no region `shut`"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("warning[missing-doc-example]: the example file `examples/blink.ebe` has no region `shut`"), "{}", stderr(&out));
 }
 
 #[test]
@@ -276,7 +314,18 @@ fn every_example_has_a_page_in_the_docs() {
     );
     p.write("examples/garden/main.ebe", "//! Grows a garden.\nuse beds::Bed;\n\nfn main() {\n    let b = Bed { rows: 2 };\n    println(\"{}\", b.rows);\n}\n");
     p.write("examples/garden/beds/beds.ebe", "pub struct Bed {\n    pub rows: i32,\n}\n");
-    let out = p.ebe(&["doc", "--format", "html", "--format", "markdown", "--format", "json", "--out", "d", "--deny-warnings"]);
+    let out = p.ebe(&[
+        "doc",
+        "--format",
+        "html",
+        "--format",
+        "markdown",
+        "--format",
+        "json",
+        "--out",
+        "d",
+        "--deny-warnings",
+    ]);
     assert!(out.status.success(), "{}", stderr(&out));
 
     // the package's page lists them, with the command that runs each
@@ -284,16 +333,38 @@ fn every_example_has_a_page_in_the_docs() {
     assert!(index.contains("<h2 id=\"examples\">Examples</h2>"), "{index}");
     assert!(index.contains("<a href=\"examples/blink.html\">blink</a></td><td>Blinks: see open.<code class=\"command\">"), "{index}");
     assert!(index.contains("<code class=\"command\">ebe run --example garden</code>"), "{index}");
-    assert!(index.contains("<h2>Examples</h2>\n<ul>\n<li><a href=\"examples/blink.html\">blink</a></li>"), "{index}");
+    assert!(
+        index.contains(
+            "<h2>Examples</h2>\n<ul>\n<li><a href=\"examples/blink.html\">blink</a></li>"
+        ),
+        "{index}"
+    );
     // a page each: the description, the code with what it imports linked, what it prints
     let blink = p.read("d/html/examples/blink.html");
-    assert!(blink.contains("<p>Blinks: see <a href=\"../index.html#fn.open\">open</a>.</p>"), "{blink}");
-    assert!(blink.contains("<pre class=\"command\"><code>ebe run --example blink</code></pre>"), "{blink}");
-    assert!(blink.contains("<span class=\"kw\">use</span> demo::<a href=\"../index.html#fn.open\">open</a>;"), "{blink}");
+    assert!(
+        blink.contains("<p>Blinks: see <a href=\"../index.html#fn.open\">open</a>.</p>"),
+        "{blink}"
+    );
+    assert!(
+        blink.contains("<pre class=\"command\"><code>ebe run --example blink</code></pre>"),
+        "{blink}"
+    );
+    assert!(
+        blink.contains(
+            "<span class=\"kw\">use</span> demo::<a href=\"../index.html#fn.open\">open</a>;"
+        ),
+        "{blink}"
+    );
     assert!(blink.contains("<pre class=\"printed\"><code>1\n</code></pre>"), "{blink}");
-    assert!(blink.contains("<li><a class=\"current\" href=\"../examples/blink.html\">blink</a></li>"), "{blink}");
+    assert!(
+        blink.contains("<li><a class=\"current\" href=\"../examples/blink.html\">blink</a></li>"),
+        "{blink}"
+    );
     assert!(blink.contains("href=\"../style.css\""), "{blink}");
-    assert!(!blink.contains("region") && !blink.contains("//!") && !blink.contains("// Output"), "{blink}");
+    assert!(
+        !blink.contains("region") && !blink.contains("//!") && !blink.contains("// Output"),
+        "{blink}"
+    );
     // a directory's files, the one with `main` first
     let garden = p.read("d/html/examples/garden.html");
     let main = garden.find("<code>examples/garden/main.ebe</code></h2>").expect(&garden);
@@ -306,13 +377,24 @@ fn every_example_has_a_page_in_the_docs() {
     let md = p.read("d/markdown/example.blink.md");
     assert!(md.starts_with("# Example `blink`\n\nAn example of the project `demo`. Run it with `ebe run --example blink`."), "{md}");
     assert!(md.contains("## Output\n\n```text\n1\n```"), "{md}");
-    assert!(p.read("d/markdown/index.md").contains("## Examples\n\n- [`blink`](example.blink.md): Blinks: see open."));
+    assert!(
+        p.read("d/markdown/index.md")
+            .contains("## Examples\n\n- [`blink`](example.blink.md): Blinks: see open.")
+    );
     let manifest = p.read("d/json/manifest.json");
     assert!(manifest.contains("\"id\": \"example.blink\""), "{manifest}");
-    assert!(p.read("d/json/symbols.json").contains("[\"blink\",\"examples::blink\",\"example\",\"example.blink\",0]"));
+    assert!(
+        p.read("d/json/symbols.json")
+            .contains("[\"blink\",\"examples::blink\",\"example\",\"example.blink\",0]")
+    );
 
     let out = p.ebe(&["doc", "show", "examples::garden"]);
-    assert!(stdout(&out).starts_with("# Example `garden`\n\nAn example of the project `demo`."), "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        stdout(&out).starts_with("# Example `garden`\n\nAn example of the project `demo`."),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -360,28 +442,57 @@ fn descriptions_made_on_several_systems_merge() {
     items.retain(|i| i["name"] != "unit");
     p.write("there/docs.json", &other.to_string());
 
-    let out = p.ebe(&["doc", "--merge", "here/docs.json", "there/docs.json", "--format", "json", "--format", "markdown", "--out", "merged"]);
+    let out = p.ebe(&[
+        "doc",
+        "--merge",
+        "here/docs.json",
+        "there/docs.json",
+        "--format",
+        "json",
+        "--format",
+        "markdown",
+        "--out",
+        "merged",
+    ]);
     assert!(out.status.success(), "{}", stderr(&out));
     let shapes = p.read("merged/json/pkg/shapes.json");
     let this = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     assert!(shapes.contains(&format!("\"platforms\":[\"{this}\"]")), "{shapes}");
-    assert!(p.read("merged/json/manifest.json").contains(&format!("\"target\": \"{this}, other-os\"")));
+    assert!(
+        p.read("merged/json/manifest.json").contains(&format!("\"target\": \"{this}, other-os\""))
+    );
     assert!(p.read("merged/markdown/shapes.md").contains(&format!("Only on {this}.")));
 
     let out = p.ebe(&["doc", "--merge", "here/docs.json"]);
     assert_eq!(out.status.code(), Some(2), "--merge needs --out: {}", stderr(&out));
     let out = p.ebe(&["doc", "--merge", "src/main.ebe", "--out", "x"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("is not a description `ebe doc --format raw` wrote"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not a description `ebe doc --format raw` wrote"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
 fn doc_libraries_describes_core_and_the_dependencies_without_the_project() {
     let p = Project::new("libraries");
-    p.write("ebe.toml", "[package]\nname = \"demo\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n");
-    p.write("deps/geo/ebe.toml", "[package]\nname = \"geo\"\nversion = \"1.0.0\"\ndescription = \"Points.\"\n");
-    p.write("deps/geo/src/geo.ebe", "//! Points on a plane.\n\n/// A point.\npub struct Point {\n    pub x: i32,\n}\n");
-    p.write("src/main.ebe", "use geo;\n\nfn main() {\n    let p = geo::Point { x: 1 };\n    println(\"{}\", p.x);\n}\n");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n",
+    );
+    p.write(
+        "deps/geo/ebe.toml",
+        "[package]\nname = \"geo\"\nversion = \"1.0.0\"\ndescription = \"Points.\"\n",
+    );
+    p.write(
+        "deps/geo/src/geo.ebe",
+        "//! Points on a plane.\n\n/// A point.\npub struct Point {\n    pub x: i32,\n}\n",
+    );
+    p.write(
+        "src/main.ebe",
+        "use geo;\n\nfn main() {\n    let p = geo::Point { x: 1 };\n    println(\"{}\", p.x);\n}\n",
+    );
 
     let out = p.ebe(&["doc", "--libraries", "--format", "json", "--deny-warnings"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -445,7 +556,10 @@ fn serve_answers_with_pages_that_follow_the_sources() {
     ] {
         let (status, _, body) = server.get(path);
         assert_eq!(status, 404, "{path}: {body}");
-        assert!(!body.contains("[package]") && !body.contains("not for the browser"), "{path}: {body}");
+        assert!(
+            !body.contains("[package]") && !body.contains("not for the browser"),
+            "{path}: {body}"
+        );
     }
     assert_eq!(server.request("POST", "/").0, 405);
     let (status, _, body) = server.request("HEAD", "/");
@@ -468,13 +582,25 @@ fn the_websites_api_reference_covers_every_package() {
         }
         let name = entry.file_name().to_string_lossy().to_string();
         let line = format!("{name} = {{ vendor = true }}");
-        assert!(manifest.contains(&line), "site/api-workspace/ebe.toml does not depend on vendor/{name}: add `{line}`");
+        assert!(
+            manifest.contains(&line),
+            "site/api-workspace/ebe.toml does not depend on vendor/{name}: add `{line}`"
+        );
     }
 
     let out_dir = std::env::temp_dir().join(format!("ebe-doc-{}-api", std::process::id()));
     let _ = std::fs::remove_dir_all(&out_dir);
     let out = Command::new(EBE)
-        .args(["doc", "--libraries", "--format", "json", "--format", "markdown", "--deny-warnings", "--out"])
+        .args([
+            "doc",
+            "--libraries",
+            "--format",
+            "json",
+            "--format",
+            "markdown",
+            "--deny-warnings",
+            "--out",
+        ])
         .arg(&out_dir)
         .current_dir(&workspace)
         .env("EBE_DAEMON_IDLE_SECS", "60")
@@ -491,14 +617,15 @@ fn the_websites_api_reference_covers_every_package() {
             if path.is_dir() {
                 stack.push(path.clone());
             }
-            let relative = path.strip_prefix(&out_dir).unwrap().to_string_lossy().replace('\\', "/");
+            let relative =
+                path.strip_prefix(&out_dir).unwrap().to_string_lossy().replace('\\', "/");
             if let Some(other) = seen.insert(relative.to_lowercase(), relative.clone()) {
                 panic!("`{other}` and `{relative}` differ only in case");
             }
         }
     }
     let manifest = std::fs::read_to_string(out_dir.join("json/manifest.json")).unwrap();
-    for package in ["core", "core/http/ws", "raylib", "sdl3/sys", "gamekit", "tls"] {
+    for package in ["core", "core/http/ws", "raylib", "sdl3/sys", "ebegine", "tls"] {
         assert!(manifest.contains(&format!("\"id\": \"{package}\"")), "{package} is not described");
     }
 
@@ -513,9 +640,14 @@ fn the_websites_api_reference_covers_every_package() {
                 packages.push(path);
                 continue;
             }
-            let package: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            for item in package["items"].as_array().unwrap().iter().filter(|i| i["generated"] != true) {
-                let members = ["fields", "variants", "methods"].into_iter().flat_map(|k| item[k].as_array().cloned().unwrap_or_default());
+            let package: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for item in
+                package["items"].as_array().unwrap().iter().filter(|i| i["generated"] != true)
+            {
+                let members = ["fields", "variants", "methods"]
+                    .into_iter()
+                    .flat_map(|k| item[k].as_array().cloned().unwrap_or_default());
                 for thing in std::iter::once(item.clone()).chain(members) {
                     if thing.get("doc").is_none() {
                         undocumented.push(thing["id"].as_str().unwrap_or_default().to_string());
@@ -546,5 +678,9 @@ fn grouped_sources_keep_the_package_overview_and_the_example_entry() {
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("Actual example entry."), "{text}");
-    assert!(text.find("examples/sample/beta/main.ebe").unwrap() < text.find("examples/sample/alpha/main.ebe").unwrap(), "{text}");
+    assert!(
+        text.find("examples/sample/beta/main.ebe").unwrap()
+            < text.find("examples/sample/alpha/main.ebe").unwrap(),
+        "{text}"
+    );
 }

@@ -6,9 +6,11 @@
 //!
 //! * [spawn] starts a thread running a closure and returns a [JoinHandle]. Its `join` method
 //!   waits for the thread and returns the closure's result.
-//! * [spawn_with] passes the thread a value to own.
+//! * [spawn_with] starts a thread running a function that takes a value as its argument.
 //! * [Builder] names a thread or sets its stack size.
-//! * [Pool] runs many small jobs from a queue on a fixed number of threads.
+//! * [submit] runs a job on the program's shared threads and returns a [Job] to wait for.
+//!   [JobBuilder] sets its priority, the jobs it runs after and its [JobGroup].
+//! * [Pool] runs jobs from a queue on a fixed number of separate threads.
 //! * [par_map], [par_for_each] and [par_chunks_mut] spread a loop over all processors.
 //!   [available_parallelism] returns how many processors there are.
 //!
@@ -32,7 +34,7 @@
 //! [core::sync::Arc], [core::sync::Mutex] and [core::sync::channel]. [core::time::sleep]
 //! pauses a thread.
 
-use core::{alloc, count_thread, dealloc, signal_stack_begin, Cell, SendPtr};
+use core::{alloc, count_thread, dealloc, keep_reachable, signal_stack_begin, Cell, SendPtr};
 use core::io;
 use core::sync::Atomic;
 
@@ -46,7 +48,8 @@ extern "C" {
     fn pthread_attr_destroy(attr: *u8) -> i32;
     fn pthread_attr_setstacksize(attr: *u8, bytes: usize) -> i32;
     fn sched_yield() -> i32;
-    fn sysconf(name: i32) -> i64;
+    // C's `long`, which is as wide as a pointer on these systems
+    fn sysconf(name: i32) -> isize;
 }
 
 // Where the C library keeps threads apart from the rest of itself.
@@ -141,9 +144,9 @@ unchecked fn sched_yield() -> i32 {
 }
 
 #[cfg(os = "windows")]
-unchecked fn sysconf(name: i32) -> i64 {
+unchecked fn sysconf(name: i32) -> isize {
     // ALL_PROCESSOR_GROUPS
-    GetActiveProcessorCount(0xFFFF) as i64
+    GetActiveProcessorCount(0xFFFF) as isize
 }
 
 /// Room for a `pthread_attr_t`, which is 64 bytes at most on the systems Ebe runs on.
@@ -234,7 +237,7 @@ unchecked impl<R: Send> Sync for JoinHandle<R> {}
 /// calls it.
 fn thread_main(arg: *u8) -> *u8 {
     unchecked {
-        let boxed = arg as *send ||;
+        let boxed = arg as *send once ||;
         let job = boxed.read();
         dealloc(boxed);
         job();
@@ -262,7 +265,7 @@ fn thread_main(arg: *u8) -> *u8 {
 /// A panic in any thread ends the whole program. Panics if the system cannot start another thread.
 /// `Builder::spawn` returns an error in that case instead.
 #[track_caller]
-pub fn spawn<R: Send>(f: send || -> R) -> JoinHandle<R> {
+pub fn spawn<R: Send>(f: send once || -> R) -> JoinHandle<R> {
     match start(f, STACK_BYTES, None) {
         Ok(handle) => handle,
         Err(status) => panic("could not start a thread: error {} from the system", status),
@@ -302,7 +305,7 @@ impl Builder {
     }
 
     /// Starts a thread that runs `f`, or returns the reason the system could not.
-    pub fn spawn<R: Send>(self, f: send || -> R) -> Result<JoinHandle<R>, io::Error> {
+    pub fn spawn<R: Send>(self, f: send once || -> R) -> Result<JoinHandle<R>, io::Error> {
         let Builder { name, stack_size } = self;
         match start(f, stack_size, name) {
             Ok(handle) => Ok(handle),
@@ -324,16 +327,15 @@ pub fn current_name() -> Option<String> {
 static THREAD_NAME: Cell<Option<String>> = Cell::new(None);
 
 /// Starts a thread running `f` with a stack of `stack` bytes, or gives the system's error code.
-fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result<JoinHandle<R>, i32> {
+fn start<R: Send>(f: send once || -> R, stack: usize, name: Option<String>) -> Result<JoinHandle<R>, i32> {
     unchecked {
         let packet = alloc::<Packet<R>>(1);
         packet.write(Packet { result: None, state: Atomic::new(RUNNING) });
         let shared = SendPtr { ptr: packet };
-        let mut named = Some(name);
-        let job: send || = || {
+        let job: send once || = || {
             // a development build reports an overflow of the thread's stack
             signal_stack_begin();
-            THREAD_NAME.set(named.take().unwrap_or(None));
+            THREAD_NAME.set(name);
             let value = f();
             unchecked {
                 let packet = shared.ptr;
@@ -344,8 +346,10 @@ fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result
                 }
             }
         };
-        let boxed = alloc::<send ||>(1);
+        let boxed = alloc::<send once ||>(1);
         boxed.write(job);
+        // until the thread reads it, the only pointer may be in memory of the system
+        keep_reachable(boxed as *u8);
         // the systems refuse a stack below their least, or not a whole number of pages
         let wanted = if stack < MIN_STACK_BYTES { MIN_STACK_BYTES } else { stack };
         let stack = (wanted + MIN_STACK_BYTES - 1) / MIN_STACK_BYTES * MIN_STACK_BYTES;
@@ -372,9 +376,9 @@ fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result
 
 /// Runs a closure on a new thread, with a value that is passed to it.
 ///
-/// A closure cannot move a captured variable out, because the closure may be called again. Use the
-/// argument to pass a value that the thread must own, for example to consume it or send it
-/// elsewhere:
+/// A closure passed to `spawn` can capture a value and give it away, so `spawn_with` is not needed
+/// for that. It is useful when the function to run already exists and takes the value as its
+/// argument:
 ///
 /// ```
 /// use core::thread;
@@ -385,23 +389,19 @@ fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result
 /// #     lines.push(String::from("three four five"));
 /// #     lines
 /// # }
-/// # fn count_words(lines: Vec<String>) -> usize {
-/// #     let mut words = 0;
-/// #     for line in lines.iter() {
-/// #         words += line.split_whitespace().count();
-/// #     }
-/// #     words
-/// # }
-/// let lines: Vec<String> = read_lines();
-/// let worker = thread::spawn_with(lines, |lines| count_words(lines));
+/// fn count_words(lines: Vec<String>) -> usize {
+///     let mut words = 0;
+///     for line in &lines {
+///         words += line.split_whitespace().count();
+///     }
+///     words
+/// }
+///
+/// let worker = thread::spawn_with(read_lines(), count_words);
 /// worker.join()     // => 5
 /// ```
-pub fn spawn_with<T: Send, R: Send>(arg: T, f: send |T| -> R) -> JoinHandle<R> {
-    let mut handed = Some(arg);
-    spawn(|| match handed.take() {
-        Some(arg) => f(arg),
-        None => panic("a thread was started twice"),
-    })
+pub fn spawn_with<T: Send, R: Send>(arg: T, f: send once |T| -> R) -> JoinHandle<R> {
+    spawn(|| f(arg))
 }
 
 /// Lets other threads run before this one goes on.

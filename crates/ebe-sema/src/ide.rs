@@ -17,7 +17,11 @@ fn generics_in_scope(node: &SyntaxNode) -> Vec<String> {
     for anc in node.ancestors() {
         if matches!(
             anc.kind(),
-            SyntaxKind::FN | SyntaxKind::IMPL | SyntaxKind::STRUCT | SyntaxKind::ENUM | SyntaxKind::TRAIT
+            SyntaxKind::FN
+                | SyntaxKind::IMPL
+                | SyntaxKind::STRUCT
+                | SyntaxKind::ENUM
+                | SyntaxKind::TRAIT
         ) {
             for child in anc.children() {
                 if let Some(gp) = ast::GenericParams::cast(child) {
@@ -33,10 +37,8 @@ pub fn static_refs(file: FileId, source: &ast::SourceFile, env: &Env) -> Vec<Ide
     let mut out = Vec::new();
     let Some(scope) = env.scope_for_file(file) else { return out };
     let resolver = Resolver::for_file(env, scope, file);
-    let by_span: HashMap<Span, DefId> = env
-        .file_definitions(file)
-        .map(|(id, info)| (info.name_span, *id))
-        .collect();
+    let by_span: HashMap<Span, DefId> =
+        env.file_definitions(file).map(|(id, info)| (info.name_span, *id)).collect();
     fn push_ref(out: &mut Vec<IdeRef>, span: Span, symbol: Symbol, decl: bool) {
         out.push(IdeRef { span, symbol, detail: None, decl, shorthand: false });
     }
@@ -92,7 +94,9 @@ pub fn static_refs(file: FileId, source: &ast::SourceFile, env: &Env) -> Vec<Ide
                                 .and_then(|v| adt.variants().iter().position(|x| x.name == v))
                                 .map(|v| v as u32);
                             let name = node.text().to_string();
-                            if let Some(idx) = adt.fields(variant).iter().position(|f| f.name == name) {
+                            if let Some(idx) =
+                                adt.fields(variant).iter().position(|f| f.name == name)
+                            {
                                 let field = &adt.fields(variant)[idx];
                                 out.push(IdeRef {
                                     span: nspan,

@@ -65,7 +65,11 @@ fn a_rust_library_is_built_with_cargo_and_linked() {
     }
     let result = engine.build();
     assert!(result.output.is_some(), "{}", render(&ws.root, &result));
-    assert!(result.notes.iter().any(|n| n.contains("built Rust library `app`")), "{:?}", result.notes);
+    assert!(
+        result.notes.iter().any(|n| n.contains("built Rust library `app`")),
+        "{:?}",
+        result.notes
+    );
 
     // the crate's files written again with the same bytes, as installing the compiler again
     // does to its vendor packages: cargo is not run, and nothing is linked
@@ -85,7 +89,11 @@ fn a_rust_library_is_built_with_cargo_and_linked() {
     ws.write("rust/src/lib.rs", &lib_rs(100));
     let result = engine.build();
     let Some(exe) = &result.output else { panic!("build failed:\n{}", render(&ws.root, &result)) };
-    assert!(result.notes.iter().any(|n| n.contains("built Rust library `app`")), "{:?}", result.notes);
+    assert!(
+        result.notes.iter().any(|n| n.contains("built Rust library `app`")),
+        "{:?}",
+        result.notes
+    );
     let out = Command::new(exe).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "105 8\n");
     drop(engine);
@@ -94,7 +102,10 @@ fn a_rust_library_is_built_with_cargo_and_linked() {
     ws.write("rust/src/lib.rs", "pub fn broken( {}\n");
     ws.write("ebe.toml", &manifest(&format!("{CARGO}hint = \"ask the maintainer\"\n")));
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("building the Rust library of package `app` with cargo failed"), "{text}");
+    assert!(
+        text.contains("building the Rust library of package `app` with cargo failed"),
+        "{text}"
+    );
     assert!(text.contains("ask the maintainer"), "{text}");
 }
 
@@ -105,13 +116,25 @@ fn a_rust_library_is_built_anew_when_a_variable_it_reads_changes() {
                          #[no_mangle]\npub extern \"C\" fn rust_digits(value: i64) -> usize { format!(\"{value}\").len() }\n";
     let ws = Workspace::with_manifest(
         &manifest(&format!("{CARGO}env = [\"EBE_TEST_ADDER_OFFSET\"]\n")),
-        &[("src/main.ebe", MAIN), ("rust/Cargo.toml", CARGO_TOML), ("rust/Cargo.lock", CARGO_LOCK), ("rust/src/lib.rs", READS)],
+        &[
+            ("src/main.ebe", MAIN),
+            ("rust/Cargo.toml", CARGO_TOML),
+            ("rust/Cargo.lock", CARGO_LOCK),
+            ("rust/src/lib.rs", READS),
+        ],
     );
     let engine = ws.engine();
     let built = |expected: &str, rebuilt: bool| {
         let result = engine.build();
-        let Some(exe) = &result.output else { panic!("build failed:\n{}", render(&ws.root, &result)) };
-        assert_eq!(result.notes.iter().any(|n| n.contains("built Rust library `app`")), rebuilt, "{:?}", result.notes);
+        let Some(exe) = &result.output else {
+            panic!("build failed:\n{}", render(&ws.root, &result))
+        };
+        assert_eq!(
+            result.notes.iter().any(|n| n.contains("built Rust library `app`")),
+            rebuilt,
+            "{:?}",
+            result.notes
+        );
         let out = Command::new(exe).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
     };
@@ -160,7 +183,9 @@ const COUNTER_EBE: &str = "extern \"C\" {\n    fn rust_count(n: u32) -> u64;\n}\
 #[test]
 fn two_packages_each_link_a_rust_library() {
     let ws = Workspace::with_manifest(
-        &format!("[package]\nname = \"app\"\n\n[dependencies]\ncounter = {{ path = \"deps/counter\" }}\n\n[native.desktop.cargo]\n{CARGO}"),
+        &format!(
+            "[package]\nname = \"app\"\n\n[dependencies]\ncounter = {{ path = \"deps/counter\" }}\n\n[native.desktop.cargo]\n{CARGO}"
+        ),
         &[
             (
                 "src/main.ebe",
@@ -195,9 +220,15 @@ fn a_rust_crate_needs_its_lock_file_and_a_library_name() {
 
     ws.write("ebe.toml", &manifest("manifest = \"rust/Cargo.toml\"\nlib = \"bad-name\"\n"));
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("`bad-name` in `[native.cargo]` of package `app` is not a Rust library name"), "{text}");
+    assert!(
+        text.contains("`bad-name` in `[native.cargo]` of package `app` is not a Rust library name"),
+        "{text}"
+    );
 
     ws.write("ebe.toml", &manifest("manifest = \"missing/Cargo.toml\"\nlib = \"adder\"\n"));
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("the Cargo manifest `missing/Cargo.toml` of package `app` does not exist"), "{text}");
+    assert!(
+        text.contains("the Cargo manifest `missing/Cargo.toml` of package `app` does not exist"),
+        "{text}"
+    );
 }

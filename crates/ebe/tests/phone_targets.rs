@@ -12,7 +12,7 @@ const TARGETS: &[&str] = &["ios", "ios-sim", "android"];
 
 /// Packages for desktops only: raylib and GLFW draw through desktop OpenGL here, and libui
 /// wraps the desktop toolkits.
-const DESKTOP_ONLY: &[&str] = &["raylib", "box3d_raylib", "engine3d", "gamekit", "imgui_raylib", "imgui_glfw", "libui"];
+const DESKTOP_ONLY: &[&str] = &["raylib", "box3d_raylib", "imgui_raylib", "imgui_glfw", "libui"];
 
 /// Packages that will build for phones and do not yet. An entry leaves this list with the
 /// work that makes it build.
@@ -28,7 +28,11 @@ fn problems(dir: &Path, args: &[&str]) -> Option<String> {
     if out.status.success() {
         return None;
     }
-    Some(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    Some(format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
 }
 
 /// Stops the daemons `ebe check` started in `dir`, one for each target: left running, the
@@ -53,7 +57,10 @@ fn core_and_the_vendored_packages_check_for_phones() {
     let vendor = repository().join("vendor");
     let packages = vendored();
     for listed in DESKTOP_ONLY.iter().chain(NOT_YET) {
-        assert!(packages.iter().any(|p| p == listed), "`{listed}` is listed here and is not in vendor/");
+        assert!(
+            packages.iter().any(|p| p == listed),
+            "`{listed}` is listed here and is not in vendor/"
+        );
     }
     // core is checked from any project
     let mut failures: Vec<String> = TARGETS

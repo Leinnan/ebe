@@ -99,7 +99,7 @@ Each directory under `src/` is a package; a game imports the ones it uses.
 
 | Package | What it holds |
 |---|---|
-| `ebegine::app` | `App`: the window, the GPU and the frame loop (`app.frame()`, `app.finish(frame)`); sizes, fullscreen, vsync, a frame cap, a mode without a window, screenshots, locking the pointer; on a phone, the part of the screen nothing covers (`safe_area`), how big to draw (`display_scale`), leaving and coming back to the screen (`suspending`, `resumed`, `low_memory`), a tap of its motor (`haptic`), the system's accessibility settings (`accessibility`), the rate its display is asked for (`set_display_rate`) and what UIKit says of the edges (`screen_edges`). `app::web`: what a page needs (the canvas's size, fullscreen, touch screens, saves kept in the browser). |
+| `ebegine::app` | `App`: the window, the GPU and the frame loop (`app.frame()`, `app.finish(frame)`); sizes, fullscreen, vsync, a frame cap, a mode without a window, screenshots, locking the pointer; on a phone, the part of the screen nothing covers (`safe_area`), how big to draw (`display_scale`), leaving and coming back to the screen (`suspending`, `resumed`, `low_memory`), a tap of its motor (`haptic`), broadcasts over Wi-Fi (`receive_broadcasts`), the system's accessibility settings (`accessibility`), the rate its display is asked for (`set_display_rate`) and what UIKit says of the edges (`screen_edges`). `app::web`: what a page needs (the canvas's size, fullscreen, touch screens, saves kept in the browser). |
 | `ebegine::gpu` | The GPU, shaped like WebGPU: `Gpu`, `Texture`, `Sampler`, `Buffer`, `Shader`, `BindLayout`, `BindGroup`, `Pipeline`, `Encoder`, `RenderPass`, reading textures back, timing passes. The only package that names wgpu. |
 | `ebegine::shader` | `Library`: WGSL put together from named modules with `#import`, `#define` and `#ifdef`, errors told by module and line, files watched on the desktop. |
 | `ebegine::input` | `Input` (keys, mouse, touches, typed text), `TouchPad` (sticks and buttons on a touch screen that press keys), `Pads` (gamepads, rumble, and `PadKind` for the names and pictures of their buttons), and actions: `ActionMap`, `Binding`, `PlayerInput`. |
@@ -370,10 +370,10 @@ and skinned pins, capsules, drawn as a mesh that changes every frame.
   touched inside `app.safe_area()`, size it by `app.display_scale()`, and save in the
   frame in which `app.suspending()` is true: the next `app.frame()` returns when the
   player is back.
-* The renderer keeps to what OpenGL ES 3 could also do (at most 4 bind groups, textures
-  bound with their samplers, no compute), and only `ebegine::gpu` names wgpu, so that a
-  WebGL backend can be added behind it later. There is none today: a browser without
-  WebGPU cannot run it.
+* The renderer keeps to a portable profile that OpenGL and OpenGL ES 3 also support (at
+  most 4 bind groups, textures bound with their samplers, no compute). A desktop or an
+  Android phone without a newer graphics API falls back to them. A browser needs WebGPU.
+  Only `ebegine::gpu` names wgpu.
 * What is past that is said by the device's tier (`gpu.tier()`, `gpu.caps()`): `Baseline`
   is the profile above; `High` is every desktop GPU and every browser with WebGPU, and has
   compute shaders, storage buffers and textures, textures bound alone, and draws that read
@@ -444,8 +444,8 @@ loop are the desktop's. What differs:
 * **Files.** See `Source::resources()` above; a game's saves go to `kit::Store` or a
   directory of `core::app`.
 * **The GPU.** An iPhone is the High tier; an Android phone's tier is what its Vulkan
-  driver can do, and the emulator's is a software one. There is no OpenGL ES backend yet,
-  so a phone without Vulkan cannot run a game.
+  driver can do, and the emulator's is a software one. A phone without Vulkan falls back to
+  OpenGL ES, which has the Baseline tier. That path has not been tested on a phone.
 
 ## Building
 
@@ -497,11 +497,4 @@ The showcase checks its own frame against `examples/showcase/golden`, one
 picture a tier (`--golden DIR`; `UPDATE_GOLDEN=1` keeps what is drawn). Look at a
 picture before committing it.
 [docs/ebegine.md](../../docs/ebegine.md) says what replaces what for a game that comes
-from raylib, gamekit or engine3d.
-
-
-## Graphics backend roadmap
-
-A WebGL 2 / OpenGL ES 3 fallback remains a separate milestone for browsers without
-WebGPU and Android devices without Vulkan. Its scope is the Baseline tier behind
-`ebegine::gpu`, including feature reporting and shader compatibility.
+from raylib, or from the removed gamekit and engine3d packages.

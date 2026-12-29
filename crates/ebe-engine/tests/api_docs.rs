@@ -5,7 +5,7 @@ mod common;
 use common::Workspace;
 use ebe_engine::{DocItem, DocKind, DocPackage, DocPiece, DocScope, Docs, View};
 
-const APP: &str = "[package]\nname = \"app\"\nversion = \"1.2.0\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n";
+const APP: &str = "[package]\nname = \"app\"\nversion = \"1.2.0\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n\n[lints]\ndead-code = \"allow\"\n";
 
 const GEO: &str = r#"
 #[copy]
@@ -104,7 +104,8 @@ fn docs() -> Docs {
         ],
     );
     let engine = ws.engine();
-    let problems: Vec<_> = engine.diagnostics(View::Disk).into_iter().filter(|(_, d)| !d.is_empty()).collect();
+    let problems: Vec<_> =
+        engine.diagnostics(View::Disk).into_iter().filter(|(_, d)| !d.is_empty()).collect();
     assert!(problems.is_empty(), "{problems:?}");
     engine.docs(View::Disk)
 }
@@ -150,10 +151,23 @@ fn only_the_projects_own_packages_and_their_public_items() {
 
     // the file named after the package says what it is about; the others speak for themselves
     let shapes = &docs.packages[1];
-    assert_eq!(shapes.doc.as_deref(), Some("Shapes and their sizes.\n\nEverything is measured in metres."));
-    let files: Vec<(&str, Option<&str>)> = shapes.files.iter().map(|f| (f.path.as_str(), f.doc.as_deref())).collect();
-    assert_eq!(files, [("src/shapes/shapes.ebe", None), ("src/shapes/zz_extra.ebe", Some("More of the same package."))]);
-    assert_eq!(names(&shapes.items), ["Circle", "Level", "Marker", "Sealed", "Shape", "extra", "pick", "unit"]);
+    assert_eq!(
+        shapes.doc.as_deref(),
+        Some("Shapes and their sizes.\n\nEverything is measured in metres.")
+    );
+    let files: Vec<(&str, Option<&str>)> =
+        shapes.files.iter().map(|f| (f.path.as_str(), f.doc.as_deref())).collect();
+    assert_eq!(
+        files,
+        [
+            ("src/shapes/shapes.ebe", None),
+            ("src/shapes/zz_extra.ebe", Some("More of the same package."))
+        ]
+    );
+    assert_eq!(
+        names(&shapes.items),
+        ["Circle", "Level", "Marker", "Sealed", "Shape", "extra", "pick", "unit"]
+    );
 }
 
 #[test]
@@ -169,7 +183,9 @@ fn types_show_what_is_public_about_them() {
     );
     assert_eq!(
         circle.doc.as_deref(),
-        Some("A round shape.\n\n```\nlet c = Circle::new(1.0);\nif c.area() > 3.0 {\n    println(\"big\");\n}\n```")
+        Some(
+            "A round shape.\n\n```\nlet c = Circle::new(1.0);\nif c.area() > 3.0 {\n    println(\"big\");\n}\n```"
+        )
     );
     assert_eq!(circle.fields.len(), 1);
     assert_eq!(text(&circle.fields[0].signature), "radius: f64");
@@ -193,9 +209,15 @@ fn types_show_what_is_public_about_them() {
     assert_eq!(shape.variants[0].doc.as_deref(), Some("Nothing at all."));
     assert_eq!(shape.variants[2].fields[0].doc.as_deref(), Some("Left to right."));
 
-    assert_eq!(text(&item(shapes, "Level").signature), "#[copy]\npub enum Level {\n    Low = 1,\n    Mid,\n    High = 10,\n}");
+    assert_eq!(
+        text(&item(shapes, "Level").signature),
+        "#[copy]\npub enum Level {\n    Low = 1,\n    Mid,\n    High = 10,\n}"
+    );
     assert_eq!(text(&item(shapes, "Marker").signature), "pub struct Marker;");
-    assert_eq!(text(&item(shapes, "Sealed").signature), "pub struct Sealed { /* private fields */ }");
+    assert_eq!(
+        text(&item(shapes, "Sealed").signature),
+        "pub struct Sealed { /* private fields */ }"
+    );
 }
 
 #[test]
@@ -226,12 +248,18 @@ fn the_core_library_and_dependencies_can_be_documented_too() {
         ],
     );
     let engine = ws.engine();
-    let paths = |scope: DocScope| engine.docs_of(View::Disk, scope).packages.into_iter().map(|p| p.path).collect::<Vec<_>>();
+    let paths = |scope: DocScope| {
+        engine.docs_of(View::Disk, scope).packages.into_iter().map(|p| p.path).collect::<Vec<_>>()
+    };
     assert_eq!(paths(DocScope::Project), [""]);
     assert_eq!(paths(DocScope::WithDependencies), ["", "geo"]);
     let core = engine.docs_of(View::Disk, DocScope::Core);
     assert_eq!(core.name, "core");
-    assert!(core.packages.iter().all(|p| p.path == "core" || p.path.starts_with("core/")), "{:?}", core.packages.iter().map(|p| &p.path).collect::<Vec<_>>());
+    assert!(
+        core.packages.iter().all(|p| p.path == "core" || p.path.starts_with("core/")),
+        "{:?}",
+        core.packages.iter().map(|p| &p.path).collect::<Vec<_>>()
+    );
     let root = core.packages.iter().find(|p| p.path == "core").expect("the core package");
     assert!(root.items.iter().any(|i| i.name == "Vec"));
 }
@@ -285,12 +313,20 @@ pub fn here() -> str {
 "#;
 
 fn measured() -> Docs {
-    let ws = Workspace::new(&[
-        ("src/main.ebe", "use measure;\n\nfn main() {\n    println(\"{}\", measure::here());\n}\n"),
-        ("src/measure/measure.ebe", MEASURE),
-    ]);
+    let manifest = "[package]\nname = \"app\"\n\n[lints]\ndead-code = \"allow\"\n";
+    let ws = Workspace::with_manifest(
+        manifest,
+        &[
+            (
+                "src/main.ebe",
+                "use measure;\n\nfn main() {\n    println(\"{}\", measure::here());\n}\n",
+            ),
+            ("src/measure/measure.ebe", MEASURE),
+        ],
+    );
     let engine = ws.engine();
-    let problems: Vec<_> = engine.diagnostics(View::Disk).into_iter().filter(|(_, d)| !d.is_empty()).collect();
+    let problems: Vec<_> =
+        engine.diagnostics(View::Disk).into_iter().filter(|(_, d)| !d.is_empty()).collect();
     assert!(problems.is_empty(), "{problems:?}");
     engine.docs(View::Disk)
 }
@@ -313,15 +349,24 @@ fn traits_list_their_methods_and_impls() {
     // who implements it, linked
     assert_eq!(tr.implementors.len(), 1);
     assert_eq!(text(&tr.implementors[0].signature), "impl Measure for Square");
-    assert_eq!(links(&tr.implementors[0].signature), ["Measure -> measure/Trait.Measure", "Square -> measure/Struct.Square"]);
+    assert_eq!(
+        links(&tr.implementors[0].signature),
+        ["Measure -> measure/Trait.Measure", "Square -> measure/Struct.Square"]
+    );
     assert_eq!(tr.implementors[0].ty_link.as_ref().map(|l| l.name.as_str()), Some("Square"));
 
     // and the type says what it implements
     let square = item(measure, "Square");
     let impls: Vec<String> = square.impls.iter().map(|i| text(&i.signature)).collect();
     assert_eq!(impls, ["impl Measure for Square"]);
-    assert_eq!(square.impls[0].trait_link.as_ref().map(|l| (l.name.as_str(), l.kind)), Some(("Measure", DocKind::Trait)));
-    assert_eq!(square.impls[0].source.as_ref().map(|s| (s.file.as_str(), s.line)), Some(("src/measure/measure.ebe", 20)));
+    assert_eq!(
+        square.impls[0].trait_link.as_ref().map(|l| (l.name.as_str(), l.kind)),
+        Some(("Measure", DocKind::Trait))
+    );
+    assert_eq!(
+        square.impls[0].source.as_ref().map(|s| (s.file.as_str(), s.line)),
+        Some(("src/measure/measure.ebe", 20))
+    );
 }
 
 #[test]
@@ -332,7 +377,10 @@ fn signatures_keep_their_bounds_and_say_where_they_are() {
     assert_eq!(text(&bigger.signature), "pub fn bigger<M: Measure>(a: M, b: M) -> f64");
     assert_eq!(links(&bigger.signature), ["Measure -> measure/Trait.Measure"]);
     let sizes = item(measure, "sizes");
-    assert_eq!(text(&sizes.signature), "pub fn sizes<I: Iterator<Item = Square>>(all: I) -> Vec<f64>");
+    assert_eq!(
+        text(&sizes.signature),
+        "pub fn sizes<I: Iterator<Item = Square>>(all: I) -> Vec<f64>"
+    );
 
     let source = bigger.source.as_ref().expect("a source");
     assert_eq!((source.file.as_str(), source.line), ("src/measure/measure.ebe", 27));
@@ -361,7 +409,11 @@ fn built_in_types_have_pages_of_their_methods() {
     // a signature that names a built-in type with a page links to it
     let starts = s.methods.iter().find(|m| m.name == "split_once").expect("split_once");
     assert!(text(&starts.signature).contains("<P: Pattern>"), "{}", text(&starts.signature));
-    assert!(links(&starts.signature).iter().any(|l| l == "str -> core/Prim.str"), "{:?}", links(&starts.signature));
+    assert!(
+        links(&starts.signature).iter().any(|l| l == "str -> core/Prim.str"),
+        "{:?}",
+        links(&starts.signature)
+    );
     // traits of the core library have pages and say who implements them
     let clone = item(root, "Clone");
     assert_eq!(clone.kind, DocKind::Trait);
@@ -376,7 +428,10 @@ fn the_libraries_a_project_can_use_are_documented_together() {
         "[package]\nname = \"app\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n",
         &[
             ("src/main.ebe", "use geo;\n\nfn main() {\n    println(\"{}\", geo::size());\n}\n"),
-            ("deps/geo/ebe.toml", "[package]\nname = \"geo\"\nversion = \"0.3.0\"\ndescription = \"Points and sizes.\"\n"),
+            (
+                "deps/geo/ebe.toml",
+                "[package]\nname = \"geo\"\nversion = \"0.3.0\"\ndescription = \"Points and sizes.\"\n",
+            ),
             ("deps/geo/README.md", "# geo\n"),
             ("deps/geo/src/geo.ebe", "/// How big.\npub fn size() -> Vec<i32> { Vec::new() }\n"),
         ],
@@ -388,7 +443,10 @@ fn the_libraries_a_project_can_use_are_documented_together() {
     let geo = docs.packages.iter().find(|p| p.path == "geo").expect("the dependency");
     assert_eq!(geo.library, "geo");
     // a dependency's signature links to the core library's pages
-    assert_eq!(links(&item(geo, "size").signature), ["Vec -> core/Struct.Vec", "i32 -> core/Prim.i32"]);
+    assert_eq!(
+        links(&item(geo, "size").signature),
+        ["Vec -> core/Struct.Vec", "i32 -> core/Prim.i32"]
+    );
     let names: Vec<&str> = docs.libraries.iter().map(|l| l.name.as_str()).collect();
     assert_eq!(names, ["core", "geo"]);
     let lib = &docs.libraries[1];
@@ -398,8 +456,14 @@ fn the_libraries_a_project_can_use_are_documented_together() {
     assert_eq!(lib.readme.as_deref(), Some("# geo\n"));
 
     let all = engine.docs_of(View::Disk, DocScope::All);
-    assert!(all.packages.iter().any(|p| p.path.is_empty()) && all.packages.iter().any(|p| p.path == "core"));
-    assert_eq!(all.libraries.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["", "core", "geo"]);
+    assert!(
+        all.packages.iter().any(|p| p.path.is_empty())
+            && all.packages.iter().any(|p| p.path == "core")
+    );
+    assert_eq!(
+        all.libraries.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        ["", "core", "geo"]
+    );
 
     // the description travels from the daemon as JSON
     let json = serde_json::to_string(&docs).unwrap();

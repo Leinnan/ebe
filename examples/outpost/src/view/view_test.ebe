@@ -1,0 +1,62 @@
+// What the game draws: an enemy out of sight is not in the picture, and the picture of a
+// small floor is the one kept in `testdata`.
+
+use core::env;
+use core::math3d::Vec2;
+use ebegine::assets::Source;
+use ebegine::golden::Golden;
+use ebegine::gpu::{Format, Gpu, TextureDesc};
+use game::{DT, Map, Sim};
+use gfx_core::Image;
+
+const WIDE: u32 = 320;
+const HIGH: u32 = 180;
+
+/// A floor of 16 by 9 metres with a wall down it and a crate, a soldier at its left, and an
+/// enemy at `enemy` when there is one.
+fn picture(enemy: Option<Vec2>) -> Image {
+    let open = "................";
+    let wall = ".........#......";
+    let cube = "....o....#......";
+    let map = Map::from_rows([open, open, wall, wall, cube, wall, wall, open, open].as_slice()).unwrap();
+    let mut sim = Sim::new(map, 1);
+    let me = sim.spawn(0, Vec2::new(6.5, 4.5));
+    if let Some(at) = enemy {
+        sim.spawn(1, at);
+    }
+    let gpu = Gpu::headless().unwrap();
+    // the tests' directory is two below the project's, where the assets are
+    let files = match env::var("EBE_TEST_DIR") {
+        Some(dir) => Source::dir(format("{}/../..", dir).as_str()),
+        None => Source::dir("."),
+    };
+    let mut view = View::new(&gpu, &files, &sim).unwrap();
+    // long enough for the camera to have come to the soldier
+    for _ in 0..90 {
+        view.observe(&sim, me, DT);
+    }
+    let target = gpu.texture(&TextureDesc::target(WIDE, HIGH, Format::Rgba8Srgb));
+    let encoder = gpu.encoder("picture");
+    view.draw(&gpu, &encoder, target.view(), WIDE, HIGH, &sim, me, 0.0);
+    gpu.submit(encoder);
+    let texels = gpu.read_texture(&target, 0, 0).unwrap();
+    assert_eq(view.errors().len(), 0);
+    assert_eq(gpu.error_count(), 0);
+    Image::from_rgba(WIDE as i32, HIGH as i32, texels)
+}
+
+#[test]
+fn an_enemy_behind_a_wall_is_not_drawn() {
+    let alone = picture(None);
+    let hidden = picture(Some(Vec2::new(12.5, 4.5)));
+    assert(alone.pixels.as_slice() == hidden.pixels.as_slice(), "the hidden enemy shows");
+    let shown = picture(Some(Vec2::new(6.5, 1.5)));
+    assert(alone.pixels.as_slice() != shown.pixels.as_slice(), "the enemy in the open is missing");
+}
+
+#[test]
+fn the_picture_of_a_small_floor_is_the_one_kept() {
+    if let Err(said) = Golden::beside_tests().check("floor", &picture(Some(Vec2::new(6.5, 1.5)))) {
+        panic("{}", said);
+    }
+}

@@ -35,6 +35,43 @@ pub fn align_up(value: u64, align: u64) -> u64 {
     value.div_ceil(align) * align
 }
 
+/// Whether a value of `ty` would hold something of a type that is in error, such as an array
+/// whose length is not known. The layout of such a type says nothing.
+pub fn has_error(
+    env: &Env,
+    own_adts: &std::collections::BTreeMap<DefId, crate::scope::AdtDef>,
+    ty: &Ty,
+) -> bool {
+    fn walk(
+        env: &Env,
+        own: &std::collections::BTreeMap<DefId, crate::scope::AdtDef>,
+        ty: &Ty,
+        seen: &mut Vec<Ty>,
+    ) -> bool {
+        match ty {
+            Ty::Error => true,
+            Ty::Array(elem, _) => walk(env, own, elem, seen),
+            Ty::Adt(id, args) => {
+                if seen.contains(ty) {
+                    return false;
+                }
+                seen.push(ty.clone());
+                let Some(def) = own.get(id).or_else(|| env.adt(*id)) else { return false };
+                let mut fields: Box<dyn Iterator<Item = &crate::scope::FieldDef>> = match &def.kind
+                {
+                    crate::scope::AdtKind::Struct(fields) => Box::new(fields.iter()),
+                    crate::scope::AdtKind::Enum(variants) => {
+                        Box::new(variants.iter().flat_map(|v| &v.fields))
+                    }
+                };
+                fields.any(|f| walk(env, own, &f.ty.subst(args), seen))
+            }
+            _ => false,
+        }
+    }
+    walk(env, own_adts, ty, &mut Vec::new())
+}
+
 pub struct Layouts<'a> {
     env: &'a Env,
     own_adts: Option<&'a std::collections::BTreeMap<DefId, crate::scope::AdtDef>>,
@@ -51,8 +88,17 @@ impl<'a> Layouts<'a> {
     }
 
     /// Layouts that also see ADTs of the package currently being built.
-    pub fn with_own_adts(env: &'a Env, own_adts: &'a std::collections::BTreeMap<DefId, crate::scope::AdtDef>) -> Self {
-        Layouts { env, own_adts: Some(own_adts), ptr: ptr_size(), cache: HashMap::new(), adts: HashMap::new() }
+    pub fn with_own_adts(
+        env: &'a Env,
+        own_adts: &'a std::collections::BTreeMap<DefId, crate::scope::AdtDef>,
+    ) -> Self {
+        Layouts {
+            env,
+            own_adts: Some(own_adts),
+            ptr: ptr_size(),
+            cache: HashMap::new(),
+            adts: HashMap::new(),
+        }
     }
 
     /// Layouts where a pointer has this many bytes, whatever the target is: what a tool
@@ -72,7 +118,9 @@ impl<'a> Layouts<'a> {
     pub fn of(&mut self, ty: &Ty) -> Layout {
         // Fast-path every O(1) type without hashing or allocating a HashMap key.
         match ty {
-            Ty::Int(IntTy::Isize | IntTy::Usize) => return Layout { size: self.ptr, align: self.ptr },
+            Ty::Int(IntTy::Isize | IntTy::Usize) => {
+                return Layout { size: self.ptr, align: self.ptr };
+            }
             Ty::Int(i) => {
                 let bytes = (i.bits() / 8) as u64;
                 return Layout { size: bytes, align: bytes };
@@ -96,8 +144,21 @@ impl<'a> Layouts<'a> {
                 let p = self.ptr;
                 return Layout { size: 2 * p, align: p };
             }
-            Ty::Unit | Ty::Never | Ty::Error | Ty::Param(_) | Ty::Infer(_) | Ty::Proj(_) | Ty::Dyn(_) => {
+            Ty::Unit
+            | Ty::Never
+            | Ty::Error
+            | Ty::Param(_)
+            | Ty::Infer(_)
+            | Ty::Proj(_)
+            | Ty::Dyn(_) => {
                 return Layout { size: 0, align: 1 };
+            }
+            Ty::Opaque(_) => {
+                let env = self.env;
+                return match &*env.reveal(ty) {
+                    Ty::Opaque(_) => Layout { size: 0, align: 1 },
+                    hidden => self.of(hidden),
+                };
             }
             Ty::Array(..) | Ty::Adt(..) => {}
         }
@@ -118,10 +179,12 @@ impl<'a> Layouts<'a> {
 
     pub fn adt(&mut self, ty: &Ty) -> &AdtLayout {
         static EMPTY: std::sync::OnceLock<AdtLayout> = std::sync::OnceLock::new();
-        let empty = || EMPTY.get_or_init(|| AdtLayout {
-            layout: Layout { size: 0, align: 1 },
-            offsets: vec![Vec::new()],
-        });
+        let empty = || {
+            EMPTY.get_or_init(|| AdtLayout {
+                layout: Layout { size: 0, align: 1 },
+                offsets: vec![Vec::new()],
+            })
+        };
         if self.adts.contains_key(ty) {
             return &self.adts[ty];
         }
@@ -150,7 +213,10 @@ impl<'a> Layouts<'a> {
                 let (offsets, end, align) = place_fields(self, 0, fields);
                 // a `#[simd]` struct is kept where a vector register loads it in one step
                 let align = if def.simd { align.max(16) } else { align };
-                AdtLayout { layout: Layout { size: align_up(end, align), align }, offsets: vec![offsets] }
+                AdtLayout {
+                    layout: Layout { size: align_up(end, align), align },
+                    offsets: vec![offsets],
+                }
             }
             AdtKind::Enum(variants) if variants.is_empty() => {
                 AdtLayout { layout: Layout { size: 0, align: 1 }, offsets: Vec::new() }
@@ -268,7 +334,11 @@ impl StatusWalk<'_> {
     /// False when the type has no size. Parameters the size depends on go to `params`.
     fn sized(&mut self, ty: &Ty) -> bool {
         match ty {
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit | Ty::Never => true,
+            // whatever the body returns by value has a size
+            Ty::Opaque(_) => true,
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit | Ty::Never => {
+                true
+            }
             Ty::Slice(..) | Ty::FnPtr(..) => true,
             Ty::Ref(inner, _) | Ty::Ptr(inner) => match &**inner {
                 Ty::Param(i) => {
@@ -370,7 +440,9 @@ pub fn shared_with_c(env: &Env, scope: &PackageScope) -> BTreeSet<DefId> {
                     reach(env, &field.ty.subst(targs), out);
                 }
             }
-            Ty::Ref(inner, _) | Ty::Ptr(inner) | Ty::Array(inner, _) | Ty::Slice(inner, _) => reach(env, inner, out),
+            Ty::Ref(inner, _) | Ty::Ptr(inner) | Ty::Array(inner, _) | Ty::Slice(inner, _) => {
+                reach(env, inner, out)
+            }
             Ty::FnPtr(params, ret) => {
                 params.iter().for_each(|p| reach(env, p, out));
                 reach(env, ret, out);
@@ -438,7 +510,8 @@ pub fn layout_warnings(env: &Env, file: FileId) -> Vec<Diagnostic> {
                 if shared.contains(id) {
                     continue;
                 }
-                let names: Vec<String> = best.order.iter().map(|i| fields[*i as usize].name.clone()).collect();
+                let names: Vec<String> =
+                    best.order.iter().map(|i| fields[*i as usize].name.clone()).collect();
                 let message = format!(
                     "struct `{}` takes {size} bytes, {saved} of them padding that another field order avoids: \
                      as `{}` it takes {}; mark it `#[keep_order]` if the order matters",
@@ -446,9 +519,15 @@ pub fn layout_warnings(env: &Env, file: FileId) -> Vec<Diagnostic> {
                     names.join(", "),
                     best.size,
                 );
-                out.push(Diagnostic::warning(info.name_span, message).with_code(Code::AvoidablePadding).with_data(
-                    DiagData { name: Some(def.name.clone()), span: None, items: names },
-                ));
+                out.push(
+                    Diagnostic::warning(Code::AvoidablePadding, info.name_span, message).with_data(
+                        DiagData {
+                            name: Some(def.name.clone()),
+                            items: names,
+                            ..Default::default()
+                        },
+                    ),
+                );
             }
             AdtKind::Enum(variants) => {
                 // where each variant ends: its tag, then its fields
@@ -473,9 +552,10 @@ pub fn layout_warnings(env: &Env, file: FileId) -> Vec<Diagnostic> {
                      so every `{}` takes {} bytes; put its large fields in a `Box`",
                     def.name, def.name, adt.layout.size,
                 );
-                out.push(Diagnostic::warning(info.name_span, message).with_code(Code::LargeEnumVariant).with_data(
-                    DiagData { name: Some(name.to_string()), span: None, items: Vec::new() },
-                ));
+                out.push(
+                    Diagnostic::warning(Code::LargeEnumVariant, info.name_span, message)
+                        .with_data(DiagData { name: Some(name.to_string()), ..Default::default() }),
+                );
             }
         }
     }

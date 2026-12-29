@@ -94,9 +94,8 @@ pub fn diff_graphs(
                     || !removed_calls.is_empty()
                     || old.unchecked_declaration != sym.unchecked_declaration
                     || old.unchecked_blocks != sym.unchecked_blocks;
-                let cosmetic = !sig_changed
-                    && !mir_changed
-                    && (old.doc != sym.doc || old.lines != sym.lines);
+                let cosmetic =
+                    !sig_changed && !mir_changed && (old.doc != sym.doc || old.lines != sym.lines);
 
                 if sig_changed || mir_changed {
                     let change = if sig_changed {
@@ -174,16 +173,10 @@ pub fn diff_graphs(
     symbol_changes.sort_by(|a, b| a.change.cmp(&b.change).then_with(|| a.id.cmp(&b.id)));
 
     // Package edges delta
-    let base_pkg_edges: HashSet<(&str, &str)> = base
-        .package_edges
-        .iter()
-        .map(|e| (e.from.as_str(), e.to.as_str()))
-        .collect();
-    let head_pkg_edges: HashSet<(&str, &str)> = head
-        .package_edges
-        .iter()
-        .map(|e| (e.from.as_str(), e.to.as_str()))
-        .collect();
+    let base_pkg_edges: HashSet<(&str, &str)> =
+        base.package_edges.iter().map(|e| (e.from.as_str(), e.to.as_str())).collect();
+    let head_pkg_edges: HashSet<(&str, &str)> =
+        head.package_edges.iter().map(|e| (e.from.as_str(), e.to.as_str())).collect();
     let new_package_edges: Vec<PackageEdge> = head
         .package_edges
         .iter()
@@ -198,16 +191,10 @@ pub fn diff_graphs(
         .collect();
 
     // Call edges delta (by (from, to, kind))
-    let base_call_set: HashSet<(&str, &str, CallKind)> = base
-        .call_edges
-        .iter()
-        .map(|e| (e.from.as_str(), e.to.as_str(), e.kind))
-        .collect();
-    let head_call_set: HashSet<(&str, &str, CallKind)> = head
-        .call_edges
-        .iter()
-        .map(|e| (e.from.as_str(), e.to.as_str(), e.kind))
-        .collect();
+    let base_call_set: HashSet<(&str, &str, CallKind)> =
+        base.call_edges.iter().map(|e| (e.from.as_str(), e.to.as_str(), e.kind)).collect();
+    let head_call_set: HashSet<(&str, &str, CallKind)> =
+        head.call_edges.iter().map(|e| (e.from.as_str(), e.to.as_str(), e.kind)).collect();
     let new_call_edges: Vec<CallEdge> = head
         .call_edges
         .iter()
@@ -243,9 +230,12 @@ pub fn diff_graphs(
         let mut cluster_affected = BTreeSet::new();
         for (reverse_calls, label) in &snapshots {
             let mut visited: HashSet<&str> = cluster.symbols.iter().map(String::as_str).collect();
-            let mut queue: VecDeque<_> = cluster.symbols.iter().map(|id| vec![id.as_str()]).collect();
+            let mut queue: VecDeque<_> =
+                cluster.symbols.iter().map(|id| vec![id.as_str()]).collect();
             while let Some(path) = queue.pop_front() {
-                for &(caller, declaration) in reverse_calls.get(path.last().unwrap()).into_iter().flatten() {
+                for &(caller, declaration) in
+                    reverse_calls.get(path.last().unwrap()).into_iter().flatten()
+                {
                     if !visited.insert(caller) {
                         continue;
                     }
@@ -260,16 +250,19 @@ pub fn diff_graphs(
                         cluster_affected.insert(caller);
                         let distance = next.len() - 1;
                         if affected.get(caller).is_none_or(|item| item.distance > distance) {
-                            affected.insert(caller.to_string(), BlastRadiusItem {
-                                symbol_id: sym.id.clone(),
-                                qualified: sym.qualified.clone(),
-                                package: sym.package.clone(),
-                                file: sym.file.clone(),
-                                line: sym.start_line,
-                                distance,
-                                via: next.iter().map(|id| id.to_string()).collect(),
-                                via_revision: label.to_string(),
-                            });
+                            affected.insert(
+                                caller.to_string(),
+                                BlastRadiusItem {
+                                    symbol_id: sym.id.clone(),
+                                    qualified: sym.qualified.clone(),
+                                    package: sym.package.clone(),
+                                    file: sym.file.clone(),
+                                    line: sym.start_line,
+                                    distance,
+                                    via: next.iter().map(|id| id.to_string()).collect(),
+                                    via_revision: label.to_string(),
+                                },
+                            );
                         }
                     }
                     queue.push_back(next);
@@ -279,12 +272,18 @@ pub fn diff_graphs(
         cluster.blast_radius_count = cluster_affected.len();
         cluster.priority += cluster.blast_radius_count * 2;
         if cluster.blast_radius_count > 0 {
-            cluster.reasons.push(counted(cluster.blast_radius_count, "unchanged function reaches it", "unchanged functions reach it"));
+            cluster.reasons.push(counted(
+                cluster.blast_radius_count,
+                "unchanged function reaches it",
+                "unchanged functions reach it",
+            ));
         }
     }
-    review_clusters.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.symbols.cmp(&b.symbols)));
+    review_clusters
+        .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.symbols.cmp(&b.symbols)));
     let mut blast_radius: Vec<_> = affected.into_values().collect();
-    blast_radius.sort_by(|a, b| a.distance.cmp(&b.distance).then_with(|| a.symbol_id.cmp(&b.symbol_id)));
+    blast_radius
+        .sort_by(|a, b| a.distance.cmp(&b.distance).then_with(|| a.symbol_id.cmp(&b.symbol_id)));
 
     SemanticDiff {
         base_ref: base_ref.to_string(),
@@ -292,8 +291,12 @@ pub fn diff_graphs(
         base_commit: None,
         head_revision: head.revision,
         scope: head.analysis.scope,
-        unresolved_calls: base.call_edges.iter().chain(&head.call_edges)
-            .filter(|edge| edge.kind == CallKind::ClosureOrDyn).count(),
+        unresolved_calls: base
+            .call_edges
+            .iter()
+            .chain(&head.call_edges)
+            .filter(|edge| edge.kind == CallKind::ClosureOrDyn)
+            .count(),
         symbol_changes,
         new_package_edges,
         removed_package_edges,
@@ -312,7 +315,10 @@ fn reverse_calls(graph: &WorkspaceGraph) -> BTreeMap<&str, BTreeSet<(&str, bool)
     let mut callers: BTreeMap<&str, BTreeSet<(&str, bool)>> = BTreeMap::new();
     for edge in &graph.call_edges {
         if edge.kind.followed() {
-            callers.entry(&edge.to).or_default().insert((&edge.from, edge.kind == CallKind::TraitImpl));
+            callers
+                .entry(&edge.to)
+                .or_default()
+                .insert((&edge.from, edge.kind == CallKind::TraitImpl));
         }
     }
     callers
@@ -336,8 +342,10 @@ fn build_review_clusters(
     }
     let change_map: HashMap<&str, &SymbolChange> =
         meaningful.iter().map(|c| (c.id.as_str(), *c)).collect();
-    let base_syms: HashMap<&str, &SymbolNode> = base.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
-    let head_syms: HashMap<&str, &SymbolNode> = head.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
+    let base_syms: HashMap<&str, &SymbolNode> =
+        base.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
+    let head_syms: HashMap<&str, &SymbolNode> =
+        head.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
 
     // Connect changed symbols when either snapshot contains a relationship.
     let mut adj: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -351,7 +359,8 @@ fn build_review_clusters(
         }
     }
     for edge in base.type_edges.iter().chain(&head.type_edges) {
-        if change_map.contains_key(edge.from.as_str()) && change_map.contains_key(edge.to.as_str()) {
+        if change_map.contains_key(edge.from.as_str()) && change_map.contains_key(edge.to.as_str())
+        {
             adj.entry(&edge.from).or_default().insert(&edge.to);
             adj.entry(&edge.to).or_default().insert(&edge.from);
         }
@@ -390,7 +399,9 @@ fn build_review_clusters(
             * 10;
         let sig_bonus: usize = comp
             .iter()
-            .filter(|id| change_map.get(*id).is_some_and(|ch| ch.change == ChangeKind::SignatureChanged))
+            .filter(|id| {
+                change_map.get(*id).is_some_and(|ch| ch.change == ChangeKind::SignatureChanged)
+            })
             .count()
             * 5;
         let viol_bonus: usize = new_violations
@@ -410,7 +421,9 @@ fn build_review_clusters(
             }
         }
         // the changed symbol the most functions depend on names the cluster
-        let lead = comp.iter().filter_map(|id| head_syms.get(id).or_else(|| base_syms.get(id)))
+        let lead = comp
+            .iter()
+            .filter_map(|id| head_syms.get(id).or_else(|| base_syms.get(id)))
             .max_by(|a, b| a.fan_in.cmp(&b.fan_in).then_with(|| b.id.cmp(&a.id)))
             .map_or_else(|| comp[0].to_string(), |sym| sym.qualified.clone());
         let pkg_title = if packages.is_empty() {
@@ -457,7 +470,12 @@ pub fn resolve_base_commit(root: &Path, base_ref: &str) -> Result<String, String
             root.display()
         ));
     }
-    let resolve = |name: &str| git_text(root, &["rev-parse", "--verify", "--end-of-options", &format!("{name}^{{commit}}")]);
+    let resolve = |name: &str| {
+        git_text(
+            root,
+            &["rev-parse", "--verify", "--end-of-options", &format!("{name}^{{commit}}")],
+        )
+    };
     resolve(base_ref).map_err(|error| {
         if base_ref == "HEAD~1" && resolve("HEAD").is_ok() {
             "cannot resolve the base ref `HEAD~1`: the repository has one commit. \
@@ -487,9 +505,13 @@ pub fn base_graph_with_progress(
         .map_err(|error| format!("cannot resolve base snapshot path: {error}"))?;
     on_stage("Resolving base dependencies");
     validate_path_dependencies(&snapshot, &snapshot_root, &mut BTreeSet::new())?;
-    crate::deps::sync(&snapshot, &crate::deps::SyncOptions {
-        offline: true, locked: true, ..Default::default()
-    }).map_err(|error| format!("cannot resolve pinned dependencies for base commit {}: {error}", short_commit(sha)))?;
+    crate::deps::sync(
+        &snapshot,
+        &crate::deps::SyncOptions { offline: true, locked: true, ..Default::default() },
+    )
+    .map_err(|error| {
+        format!("cannot resolve pinned dependencies for base commit {}: {error}", short_commit(sha))
+    })?;
     on_stage("Analyzing base workspace");
     let base_engine = Engine::open(&snapshot)
         .map_err(|e| format!("cannot open base snapshot `{}`: {e}", short_commit(sha)))?;
@@ -579,14 +601,22 @@ fn require_complete(graph: &WorkspaceGraph, label: &str) -> Result<(), String> {
     if graph.analysis.complete {
         return Ok(());
     }
-    let details = graph.analysis.diagnostics.iter().take(5)
+    let details = graph
+        .analysis
+        .diagnostics
+        .iter()
+        .take(5)
         .map(|d| format!("{}:{}: {}", d.file, d.line, d.message))
-        .collect::<Vec<_>>().join("\n");
+        .collect::<Vec<_>>()
+        .join("\n");
     Err(format!("analysis for {label} is incomplete\n{details}"))
 }
 
 fn git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git").args(args).current_dir(dir).output()
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
@@ -615,7 +645,11 @@ fn base_workspace(root: &Path, sha: &str) -> Result<PathBuf, String> {
         std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
         static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
         let stage = loop {
-            let path = cache.join(format!(".stage-{}-{}", std::process::id(), NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed)));
+            let path = cache.join(format!(
+                ".stage-{}-{}",
+                std::process::id(),
+                NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed)
+            ));
             match std::fs::create_dir(&path) {
                 Ok(()) => break path,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -625,33 +659,51 @@ fn base_workspace(root: &Path, sha: &str) -> Result<PathBuf, String> {
         let result = (|| -> Result<(), String> {
             // the files as committed: with `core.autocrlf` set, as Windows' Git sets it, the
             // archive would have the line endings of a checkout on this machine instead
-            let mut archive = Command::new("git").args(["-c", "core.autocrlf=false", "archive", "--format=tar", sha])
-                .current_dir(repo).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            let mut archive = Command::new("git")
+                .args(["-c", "core.autocrlf=false", "archive", "--format=tar", sha])
+                .current_dir(repo)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .map_err(|e| e.to_string())?;
             let archive_errors = archive.stderr.take().map(read_pipe);
-            let extraction = Command::new("tar").args(["-xf", "-"]).current_dir(&stage)
-                .stdin(archive.stdout.take().unwrap()).stderr(Stdio::piped()).spawn();
+            let extraction = Command::new("tar")
+                .args(["-xf", "-"])
+                .current_dir(&stage)
+                .stdin(archive.stdout.take().unwrap())
+                .stderr(Stdio::piped())
+                .spawn();
             let (extracted, tar_errors) = match extraction {
                 Ok(mut tar) => {
                     let tar_errors = tar.stderr.take().map(read_pipe);
                     let status = tar.wait();
-                    let errors = tar_errors.and_then(|reader| reader.join().ok()).unwrap_or_default();
+                    let errors =
+                        tar_errors.and_then(|reader| reader.join().ok()).unwrap_or_default();
                     (status, errors)
                 }
                 Err(error) => (Err(error), String::new()),
             };
             let archived = archive.wait().map_err(|e| e.to_string())?;
-            let archive_errors = archive_errors.and_then(|reader| reader.join().ok()).unwrap_or_default();
+            let archive_errors =
+                archive_errors.and_then(|reader| reader.join().ok()).unwrap_or_default();
             let extracted = extracted.map_err(|e| e.to_string())?;
             if !archived.success() || !extracted.success() {
                 let mut details = Vec::new();
                 if !archived.success() {
                     let message = archive_errors.trim();
-                    details.push(if message.is_empty() { "git archive failed".to_string() } else { format!("git archive failed: {message}") });
+                    details.push(if message.is_empty() {
+                        "git archive failed".to_string()
+                    } else {
+                        format!("git archive failed: {message}")
+                    });
                 }
                 if !extracted.success() {
                     let message = tar_errors.trim();
-                    details.push(if message.is_empty() { "tar failed".to_string() } else { format!("tar failed: {message}") });
+                    details.push(if message.is_empty() {
+                        "tar failed".to_string()
+                    } else {
+                        format!("tar failed: {message}")
+                    });
                 }
                 return Err(format!("could not extract base commit {sha}: {}", details.join("; ")));
             }
@@ -727,8 +779,28 @@ mod tests {
                 sym("app::fmt_only", "pub fn fmt_only()", "ddd", 3),
             ],
             call_edges: vec![
-                CallEdge { from: "app::mid".into(), to: "app::leaf".into(), kind: CallKind::Direct, file: "src/app.ebe".into(), line: 2, span: (0, 0), loop_depth: 0, conditional: false, in_closure: false },
-                CallEdge { from: "app::top".into(), to: "app::mid".into(), kind: CallKind::Direct, file: "src/app.ebe".into(), line: 3, span: (0, 0), loop_depth: 0, conditional: false, in_closure: false },
+                CallEdge {
+                    from: "app::mid".into(),
+                    to: "app::leaf".into(),
+                    kind: CallKind::Direct,
+                    file: "src/app.ebe".into(),
+                    line: 2,
+                    span: (0, 0),
+                    loop_depth: 0,
+                    conditional: false,
+                    in_closure: false,
+                },
+                CallEdge {
+                    from: "app::top".into(),
+                    to: "app::mid".into(),
+                    kind: CallKind::Direct,
+                    file: "src/app.ebe".into(),
+                    line: 3,
+                    span: (0, 0),
+                    loop_depth: 0,
+                    conditional: false,
+                    in_closure: false,
+                },
             ],
             metrics: WorkspaceMetrics::default(),
             ..WorkspaceGraph::default()
@@ -747,8 +819,16 @@ mod tests {
         };
         let diff = diff_graphs(&base, &head, "main", "HEAD");
         assert_eq!(diff.cosmetic_collapsed, 1);
-        assert!(diff.symbol_changes.iter().any(|c| c.id == "app::leaf" && c.change == ChangeKind::BehaviorChanged));
-        assert!(diff.symbol_changes.iter().any(|c| c.id == "app::fmt_only" && c.change == ChangeKind::CosmeticOnly));
+        assert!(
+            diff.symbol_changes
+                .iter()
+                .any(|c| c.id == "app::leaf" && c.change == ChangeKind::BehaviorChanged)
+        );
+        assert!(
+            diff.symbol_changes
+                .iter()
+                .any(|c| c.id == "app::fmt_only" && c.change == ChangeKind::CosmeticOnly)
+        );
         assert_eq!(diff.blast_radius.len(), 2);
         assert_eq!(diff.blast_radius[0].symbol_id, "app::mid");
         assert_eq!(diff.blast_radius[0].distance, 1);
@@ -769,7 +849,8 @@ mod tests {
         std::fs::write(
             project.join("ebe.toml"),
             "[package]\nname = \"demo\"\n[dependencies]\nhelper = { path = \"../helper\" }\n",
-        ).unwrap();
+        )
+        .unwrap();
         std::fs::write(helper.join("ebe.toml"), "[package]\nname = \"helper\"\n").unwrap();
         validate_path_dependencies(&project, &snapshot, &mut BTreeSet::new()).unwrap();
         #[cfg(unix)]
@@ -779,23 +860,30 @@ mod tests {
             symlink(&actual, &linked).unwrap();
             let linked_snapshot = linked.join(".ebe/inspect-base-v2/abc");
             let linked_project = linked_snapshot.join("demo");
-            validate_path_dependencies(&linked_project, &linked_snapshot, &mut BTreeSet::new()).unwrap();
+            validate_path_dependencies(&linked_project, &linked_snapshot, &mut BTreeSet::new())
+                .unwrap();
         }
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn a_change_says_where_the_symbol_is_written_on_each_side() {
-        let graph = |symbols| WorkspaceGraph { name: "demo".into(), symbols, ..WorkspaceGraph::default() };
+        let graph =
+            |symbols| WorkspaceGraph { name: "demo".into(), symbols, ..WorkspaceGraph::default() };
         let mut moved = sym("app::kept", "pub fn kept()", "v2", 9);
         moved.start_line = 4;
         moved.end_line = 12;
-        let base = graph(vec![sym("app::kept", "pub fn kept()", "v1", 5), sym("app::gone", "pub fn gone()", "g", 3)]);
+        let base = graph(vec![
+            sym("app::kept", "pub fn kept()", "v1", 5),
+            sym("app::gone", "pub fn gone()", "g", 3),
+        ]);
         let head = graph(vec![moved, sym("app::new", "pub fn new()", "n", 2)]);
         let diff = diff_graphs(&base, &head, "main", "HEAD");
         let ranges = |id: &str| {
             let change = diff.symbol_changes.iter().find(|c| c.id == id).unwrap();
-            let lines = |r: &Option<SourceRange>| r.as_ref().map(|r| (r.file.clone(), r.start_line, r.end_line));
+            let lines = |r: &Option<SourceRange>| {
+                r.as_ref().map(|r| (r.file.clone(), r.start_line, r.end_line))
+            };
             (lines(&change.base), lines(&change.head))
         };
         let file = || "src/app.ebe".to_string();

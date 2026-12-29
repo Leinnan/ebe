@@ -41,7 +41,7 @@ use core::os;
 use core::os::{Fd, errno, set_errno};
 use core::sync::Mutex;
 use core::thread;
-use core::time::Duration;
+use core::time::{Duration, Instant};
 
 #[cfg(family = "unix")]
 extern "C" {
@@ -392,7 +392,8 @@ impl Signals {
         while number <= LAST_SIGNAL {
             if mask & (1usize << (number as usize)) != 0 && !wanted(number, slot) {
                 if let Err(e) = set_action(number, handler_address()) {
-                    release(slot, mask);
+                    // only what comes before it was taken over
+                    release(slot, mask & ((1usize << (number as usize)) - 1));
                     return Err(e);
                 }
             }
@@ -418,7 +419,8 @@ impl Signals {
     /// Wait for the next signal for at most `limit`.
     #[cfg(family = "unix")]
     pub fn wait_timeout(&mut self, limit: Duration) -> Option<Signal> {
-        let millis = if limit.as_millis() > 2147483647 { -1 } else { limit.as_millis() as i32 };
+        let mut millis = if limit.as_millis() > 2147483647 { -1 } else { limit.as_millis() as i32 };
+        let deadline = if millis < 0 { None } else { Some(Instant::now() + limit) };
         // C's `struct pollfd`: the descriptor, what to wait for (readable), what happened
         let mut entry: [i32; 2] = [self.read.raw(), 1];
         loop {
@@ -431,6 +433,10 @@ impl Signals {
             }
             if errno() != os::EINTR {
                 return None;
+            }
+            // another signal interrupted the wait: what is left of the limit
+            if let Some(at) = deadline {
+                millis = at.remaining().as_millis() as i32;
             }
         }
         let mut byte: [u8; 1] = [0; 1];
@@ -494,10 +500,9 @@ fn release(slot: usize, mask: usize) {
 /// signal::on_interrupt(|| STOP.store(true))?;
 /// while !STOP.load() { work(); }
 /// ```
-pub fn on_interrupt(handler: send ||) -> Result<(), Error> {
+pub fn on_interrupt(handler: send once ||) -> Result<(), Error> {
     let signals = Signals::new([Signal::Int, Signal::Term].as_slice())?;
-    let listener = thread::spawn_with((signals, handler), |pair| {
-        let (signals, handler) = pair;
+    let listener = thread::spawn(|| {
         let mut signals = signals;
         signals.wait();
         let worker = thread::spawn(handler);

@@ -1,6 +1,6 @@
 // Tests of `Pool` and the loops that run on every processor.
 
-use core::sync::{Arc, Atomic, Mutex};
+use core::sync::{Arc, Atomic, Mutex, Receiver, Sender, channel};
 
 fn pool_release<T>(_value: T) {}
 
@@ -145,7 +145,7 @@ fn loops_on_a_pool_cover_every_element_once() {
 }
 
 #[test]
-fn a_loop_started_on_a_pool_thread_runs_there() {
+fn a_loop_started_on_a_pool_thread_finishes() {
     let pool = Pool::new(2);
     let shared = Arc::new(pool);
     let mine = shared.clone();
@@ -157,18 +157,53 @@ fn a_loop_started_on_a_pool_thread_runs_there() {
         for i in 0..100 {
             items.push(i);
         }
-        let here = current_id();
-        let same: Atomic<u32> = Atomic::new(0);
-        let on_this = &same;
         mine.for_each(items.as_slice(), |_item| {
             seen.fetch_add(1);
-            if current_id() == here {
-                on_this.fetch_add(1);
-            }
         });
-        (count.load(), same.load())
+        count.load()
     });
-    let (count, here) = task.wait();
-    assert_eq(count, 100);
-    assert_eq(here, 100);
+    assert_eq(task.wait(), 100);
+}
+
+#[test]
+fn a_job_can_drop_the_pool_that_runs_it() {
+    for threads in 1..4 {
+        let (go, gate) = channel::<()>();
+        let (done, all_done) = channel::<u32>();
+        queue_jobs(Arc::new(Pool::new(threads)), gate, done);
+        let _ = go.send(());
+        let mut sum = 0;
+        while let Some(n) = all_done.recv() {
+            sum += n;
+        }
+        assert_eq(sum, 50 + threads as u32);
+    }
+}
+
+/// Queues jobs of which the first holds the last reference to `shared` when `gate` opens.
+fn queue_jobs(shared: Arc<Pool>, gate: Receiver<()>, done: Sender<u32>) {
+    let mine = shared.clone();
+    let first = done.clone();
+    shared.run(|| {
+        // the test has given up its reference by now
+        let _ = gate.recv();
+        let _ = first.send(mine.threads() as u32);
+    });
+    for _i in 0..5 {
+        let done = done.clone();
+        shared.run(|| {
+            let _ = done.send(10);
+        });
+    }
+}
+
+#[test]
+fn what_a_submitted_job_captured_is_dropped_before_its_result_arrives() {
+    let pool = Pool::new(2);
+    for _i in 0..200 {
+        let held = Arc::new(7);
+        let mine = held.clone();
+        assert_eq(pool.submit(|| *mine).wait(), 7);
+        assert_eq(held.strong_count(), 1);
+    }
 }

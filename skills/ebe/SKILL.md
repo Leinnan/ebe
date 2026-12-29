@@ -17,6 +17,11 @@ uses different names. Look things up instead of guessing.
    `ebe doc show str::split_once`. A name that is ambiguous lists what it could mean.
 2. Write the code.
 3. `ebe check` (or `ebe check --format json`, one diagnostic per line) until it is clean.
+   `--deny-warnings` also fails on warnings. A warning prints its code, as in
+   `warning[unused-variable]`. `#[allow(unused-variable, reason = "..")]` turns it off for an
+   item or a statement, and `[lints]` in `ebe.toml` sets `allow`, `warn` or `deny`. Unused code
+   warns too (`dead-code`, `unused-field`, `unused-variant`, `unused-assignment`), including a
+   `pub` item of a program that the program does not use. Remove it, or name it with `_`.
 4. `ebe test` runs the `#[test]` functions. `ebe test --doc` runs only the examples in doc
    comments.
 5. `ebe fmt` before you finish: shipped sources must be exactly what it produces.
@@ -69,23 +74,35 @@ hello/
   - `debug_assertions = false` and `bounds_checks = false` turn those checks off, per
     profile or per package, the same way. `development_build()` still returns `true` in a
     dev build.
+  - `overflow_checks = true` makes integer `+`, `-`, `*` and negation panic on overflow. It
+    is off by default.
   - `#[optimize(speed|size|none)]` on a function overrides its package's `opt`.
 
 ## What differs from Rust
+
+The compiler reports each of these Rust habits as one error with the Ebe form. `ebe check
+--format json` adds a `fix` where the rewrite is mechanical. The habits are lifetimes, `impl
+Trait`, `Fn(..)` traits (write `|A| -> R`), `mod`, `pub(crate)`, `use super::` and `use
+a::*`, `use std::..` (the library is `core`), `async` and `.await`, `name!(..)`, `unsafe` (write `unchecked`), `static mut`,
+`#[derive(..)]`, `move` closures, `|(a, b)|` and `&` patterns.
 
 - **No macros.** `println`, `print`, `eprintln`, `format`, `assert`, `assert_eq` and
   `panic` are functions: `println("{} of {}", done, total)`. `{:?}` shows a value for
   debugging. Write `vec` with `Vec::new()` and `push`, not `vec![]`.
 - **Text.** `str` is a borrowed view of UTF-8 bytes (pointer and length), copied by value.
   String literals are `str`. `String` owns its text: `s.to_string()`, `name.as_str()`,
-  `format(..)`. Offsets count bytes. There are no byte-string literals: `"abc".bytes()`.
+  `format(..)`. A `String` compares with a `str` directly: `name == "exit"`, or
+  `*name == "exit"` for a `&String`. Offsets count bytes. There are no byte-string literals: `"abc".bytes()`.
 - **Slices.** `[T]` is a read-only slice of consecutive values and `[mut T]` a writable one,
   both copied by value. A slice of a `Vec` is read-only unless taken with `as_mut_slice()`.
 - **Ownership without lifetimes.** Values move. Numbers, `bool`, `char`, `str`, slices,
   references and pointers copy, and so does a struct or enum marked `#[copy]`. The compiler
   derives `.clone()` for every type without a destructor. A type with a destructor is
-  cloned only through its own `impl Clone`. References are not
-  checked for validity: do not keep a `&T` into a `Vec` across a `push`.
+  cloned only through its own `impl Clone`. Returning a reference
+  into a local is an error, and a use after a move or drop is the warning
+  `dangling-reference`. A reference into a `Vec`, `String` or `Map` that is used after a
+  call that can grow or clear it is the warning `stale-reference`. Keep an index instead.
+  Other dangling references are not found.
 - **Cleanup.** `impl Drop for T` defines a destructor. `defer expr;` runs `expr` when the
   block exits by any path.
 - **Errors.** `Result` and `Option` with `?`. When the function's error type is an enum
@@ -98,27 +115,60 @@ hello/
   - It stops with a report (and the stacks) on a double free, a free of memory it did not
     allocate, a write past a block's end, or a write after free.
   - Fresh memory reads `0xA5`, and freed memory `0xDD`.
-  - When `main` returns, it reports leaks (blocks nothing refers to), grouped by allocation
-    stack. `EBE_LEAKS=0` silences the report. `core::leak_checkpoint()` and
-    `leaks_since(..)` count leaks from code.
-  - `EBE_ALLOC=guard` (macOS, Linux) puts each block on its own pages, so a use after free
+  - When `main` returns or `process::exit` is called, it reports leaks (blocks nothing
+    refers to). The report lists only the leaked blocks that no other leaked block refers to,
+    and cycles such as two `Arc`s that own each other. It shows their types (`Box<Node>`,
+    `4 x Node`) and counts what only they reach. It searches the stacks of all threads, so
+    what a running thread holds is not reported. `EBE_LEAKS=0` silences the report.
+  - A leak keeps the exit status. `ebe run --leaks fail` (or `EBE_LEAKS=fail`) exits with
+    status 1 after a leak, and also when leaks cannot be checked. `strict` also lists blocks
+    that only a stack slot or a register refers to, which do not change the status.
+  - `core::leak(value) -> &mut T` keeps a value for the life of the program, unreported. For
+    a `Box` that C holds, use `Box::into_raw`, `core::keep_reachable`, then `Box::from_raw`.
+    `core::leak_checkpoint()` and `check_leaks(..)` count leaks from code: `lost`,
+    `possible` and `skipped`. `leaks_since(..)` returns the lost blocks and bytes.
+  - Memory that grows but is still referred to is no leak. `ebe run --heap` (or
+    `EBE_HEAP=on`) prints the live memory by allocation site and the peak at exit, and
+    `EBE_HEAP_EVERY=<seconds>` also prints it while the program runs. From code,
+    `core::heap_snapshot().since(&earlier)` shows what grew per site. Release builds have
+    no numbers, and `skipped` holds the reason.
+  - Stacks in these reports, and in panics, show `name  path:line` on macOS, Linux and Windows. They
+    start at the first frame outside `core`. `EBE_BACKTRACE=full` shows every frame.
+    Release builds and LLVM builds show names only.
+  - `EBE_ALLOC=guard` (macOS, Linux, Windows) puts each block on its own pages, so a use after free
     or a read past the end traps at the access, with the stacks.
+  - `EBE_ALLOC=guard-sample` does that for the first block of each stack of calls and for one
+    block in 1000. It is cheap enough to leave on. `ebe test` uses it when `EBE_ALLOC` is not
+    set. `EBE_ALLOC_SEED` from a report repeats a run.
+  - A development build fills a local with `0xDD` when its scope ends, if its address was
+    taken.
   - `EBE_ALLOC=system` turns the debug allocator off.
-- **Traits** work as in Rust with these limits: no blanket impls (`impl<T: A> B for T`), no
-  associated constants, no `impl Trait` in signatures (take a generic with a bound), no
-  bounds on a struct's type parameters. Generics are monomorphized. `Eq`, `Ord`, `Hash`
+- **Traits** work as in Rust with some limits. There are no blanket impls
+  (`impl<T: A> B for T`). `impl Trait` is allowed only in the result of a function or
+  inherent method. In a parameter, take a generic with a bound. Write the type of a closure
+  as `|A| -> R`. There are no bounds on a struct's type
+  parameters. A trait can declare constants, with or without a default, read as `Type::NAME`
+  or `T::NAME`. There is no `<T as Trait>::`, so write `Trait::NAME::<T>` when two traits
+  share a name. An array length cannot use `T::NAME`. Generics are monomorphized. `Eq`, `Ord`, `Hash`
   and `Fmt` are derived for every type from its fields, unless an impl replaces them.
-  `Clone` is derived the same way for every type without a destructor.
+  `Clone` is derived the same way for every type without a destructor. A `&dyn Sub` or a
+  `Box<dyn Sub>` converts to the same pointer to a `dyn` supertrait, never the other way.
 - **Memory layout is the order you write.** A struct keeps its fields in the declared order,
   so put the most strictly aligned fields first. An enum is a 4-byte tag plus room for its
   largest variant, without niches: `Option<Box<T>>` takes 16 bytes. The compiler warns when
   another order would make a struct a tenth smaller. `#[keep_order]` marks the order as
   deliberate. A struct also prints, compares and drops its fields in this order.
-- **Integers wrap** on overflow. Only division by zero panics. `checked_` and
-  `overflowing_` methods report a result that does not fit, and `saturating_` methods
-  clamp it.
+- **Integers wrap** on overflow. Only division by zero panics, unless the profile sets
+  `overflow_checks`. `checked_` and `overflowing_` methods report a result that does not
+  fit, `saturating_` methods clamp it, and `wrapping_` methods wrap in every build. Write
+  `wrapping_mul` and `wrapping_add` in hashes and random number generators.
 - **Closures** are `|a, b| a + b`. A closure that crosses threads is `send |..|`. A closure
-  cannot give away a variable it captured.
+  cannot give away a variable it captured, unless its type is `once |..|`, which is called
+  at most once. `thread::spawn`, `Option::map` and `unwrap_or_else` take `once` closures.
+- **Shared ownership** is `core::sync::Arc`. There is no `Rc`. Two values that own each
+  other through `Arc`s are never dropped, so make a back reference a `core::sync::Weak`, from
+  `arc.downgrade()` or `Arc::new_cyclic(|weak| ..)`. `weak.upgrade()` returns
+  `Option<Arc<T>>`.
 - **Threads** are the system's: `core::thread`, `core::sync` (`Arc`, `Mutex`, channels).
   `async` and `await` are reserved and do nothing.
 - A struct literal cannot stand directly in an `if` or `for` header. Bind it first or
@@ -204,7 +254,8 @@ fn greets_by_name() {
 text. `#[test(ignore = "reason")]` leaves a test out. A test can take a `&mut testing::Test` for
 subtests, temporary directories (`temp_dir()`) and golden files. `ebe test area shape` runs
 the tests whose names contain `area` or `shape`. A passing test that leaves memory nothing
-refers to (a leak) fails, with the allocation stack. `--leaks warn|off`, or
+refers to (a leak) fails, with the allocation stack. A block that a running thread holds
+is not a leak. `--leaks strict` also lists possibly leaked blocks. `--leaks warn|off`, or
 `#[test(allow_leaks = "reason")]` on the test, changes that. `ebe test --coverage` prints
 the share of each file's lines the tests ran, and the lines they did not, and writes
 `.ebe/coverage/lcov.info`. Only the project's own non-test code is counted.
@@ -232,5 +283,5 @@ warning. Code blocks in them are Ebe and run with `ebe test --doc`. Lines starti
 | Peer-to-peer connections (QUIC by public key, hole punching, relays) | the `iroh` package |
 | Threads, locks, channels, atomics | `core::thread`, `core::sync` |
 | Terminals | `core::term` |
-| Games and graphics | the `raylib`, `sdl3` and `gamekit` packages |
+| Games and graphics | the `ebegine`, `raylib` and `sdl3` packages |
 | GUIs | the `imgui`, `libui` and `raven` packages |

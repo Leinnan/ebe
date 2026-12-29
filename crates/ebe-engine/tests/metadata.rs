@@ -78,7 +78,10 @@ fn mistakes_in_metadata_stop_the_build_in_ebe_toml() {
     let result = engine.build();
     assert!(result.output.is_none());
     let text = render(&ws.root, &result);
-    assert!(text.contains("ebe.toml:1: Error: the icon `small.png` in `[metadata]` is 64x64 pixels"), "{text}");
+    assert!(
+        text.contains("ebe.toml:1: Error: the icon `small.png` in `[metadata]` is 64x64 pixels"),
+        "{text}"
+    );
     assert!(text.contains("the id `not ok` in `[metadata]` may only have letters"), "{text}");
 
     // a field that does not exist is an error of the manifest itself
@@ -126,7 +129,10 @@ fn a_program_gets_its_own_directories_from_its_metadata() {
 fn only_the_core_library_reads_metadata_through_builtins() {
     let ws = Workspace::single("fn main() { println(\"{}\", app_name()); }\n");
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("`app_name` is for the core library; call `core::app::name()`"), "{text}");
+    assert!(
+        text.contains("`app_name` is for the core library; call `core::app::name()`"),
+        "{text}"
+    );
 }
 
 /// The resources and the subsystem of the `.exe`, read back with `object`. Runs on Windows.
@@ -146,8 +152,12 @@ fn a_windows_program_carries_its_icon_version_and_subsystem() {
     let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
     let bytes = std::fs::read(&exe).unwrap();
     let pe = PeFile64::parse(&*bytes).unwrap();
-    assert_eq!(pe.nt_headers().optional_header.subsystem.get(object::LittleEndian), IMAGE_SUBSYSTEM_WINDOWS_GUI);
-    let resources = pe.data_directories().resource_directory(&*bytes, &pe.section_table()).unwrap().unwrap();
+    assert_eq!(
+        pe.nt_headers().optional_header.subsystem.get(object::LittleEndian),
+        IMAGE_SUBSYSTEM_WINDOWS_GUI
+    );
+    let resources =
+        pe.data_directories().resource_directory(&*bytes, &pe.section_table()).unwrap().unwrap();
     let root = resources.root().unwrap();
     let mut kinds = Vec::new();
     let mut group_names = Vec::new();

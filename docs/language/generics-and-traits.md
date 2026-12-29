@@ -87,8 +87,9 @@ fn pair<A, B>(a: &A, b: &B) -> String where A: Shape + Named, B: Named {
 
 ## Traits
 
-A trait is a named set of methods. A type has those methods when an `impl` of the trait
-for that type provides them:
+A trait is a named set of methods. It can also declare [associated
+types](#type-parameters-and-associated-types) and [constants](#constants-in-traits). A type
+has those methods when an `impl` of the trait for that type provides them:
 
 ```ebe
 trait Shape {
@@ -250,12 +251,110 @@ fn sum<I: Iter<Item = i32>>(mut it: I) -> i32 {
   `trait Add<Rhs> { type Output; .. }`, `Meters + Meters` and `Meters + f64` can have
   different result types.
 
+#### Inference from bounds
+
+A bound that names an associated type, such as `I: Iterator<Item = T>`, takes part in type
+inference. When `I` is known, the compiler finds `T`. When `T` is known and part of `I` is
+not, the compiler finds that part. This holds for the bounds of functions and of impls,
+including `where` clauses and supertraits.
+
+```ebe
+struct Window<I, T> { inner: I, prev: Option<T> }
+
+impl<I: Iterator<Item = T>, T: Clone> Iterator for Window<I, T> {
+    type Item = (T, T);
+    fn next(&mut self) -> Option<(T, T)> {
+        if self.prev.is_none() { self.prev = self.inner.next(); }
+        let a = self.prev.take()?;
+        let b = self.inner.next()?;
+        self.prev = Some(b.clone());
+        Some((a, b))
+    }
+}
+
+// `T` is `u8`, and so is the literal in `prev`
+let bytes: [u8; 2] = [2, 3];
+let sums: Vec<u8> = Window { inner: bytes.iter().cloned(), prev: Some(1) }
+    .map(|pair| pair.0 + pair.1)
+    .collect();
+```
+
+The compiler uses only the one impl that is for the type. A type that nothing settles stands
+for `()`, as in `None.is_none()`. When `()` does not meet a bound, the compiler reports that
+it cannot infer the type, and names the field or the argument to give a type.
+
 These are not possible yet:
 
 * A struct or an enum cannot name `T::Item` in a field. Give it another type parameter
-  instead, as in `struct Map<I, A, B> { inner: I, f: |A| -> B }`.
+  instead, as in `struct Window<I, T> { inner: I, prev: Option<T> }`. A bound of the impl
+  then [finds that parameter](#inference-from-bounds).
+* An associated type is named only through a type parameter. There is no
+  `<Type as Trait>::Item`, and no `Pairs<i32>::Item`. Write the type that the impl gives.
 * A trait cannot put bounds on its own associated types or type parameters.
 * `T::Item` is an error when two bounds on `T` both declare an `Item`.
+
+### Constants in traits
+
+A trait can declare constants. Each impl of the trait gives them their values. A constant
+with a value in the trait has a **default**, which an impl can leave out.
+
+```ebe
+trait Vertex {
+    const FLOATS: usize;
+    const NAME: str = "vertex";
+    const BYTES: usize = Self::FLOATS * 4;
+}
+
+struct Flat {}
+
+impl Vertex for Flat {
+    const FLOATS: usize = 2;
+}
+
+struct Lit {}
+
+impl Vertex for Lit {
+    const FLOATS: usize = 6;
+    const NAME: str = "lit";
+}
+
+fn describe<V: Vertex>(count: usize) -> String {
+    format("{}: {} vertices, {} bytes", V::NAME, count, count * V::BYTES)
+}
+
+const FLAT_QUAD: [u8; Flat::BYTES * 4] = [0; Flat::BYTES * 4];
+
+fn main() {
+    println("{}", describe::<Lit>(3));          // lit: 3 vertices, 72 bytes
+    println("{}", describe::<Flat>(3));         // vertex: 3 vertices, 24 bytes
+    println("{}", FLAT_QUAD.len());             // 32
+}
+```
+
+* A constant of a trait can have any type that [a constant](basics.md#constants) can have.
+  It can also have the type `Self` or an associated type.
+* A default can read the other constants of the trait and of its supertraits, as
+  `Self::FLOATS` does above.
+* A constant is read as `Type::NAME`, `T::NAME` or `Self::NAME`. `T::NAME` needs a bound on
+  `T` whose trait, or a supertrait of it, declares the constant.
+* The trait must be in scope, as for a method. A constant in the inherent impl of the type
+  comes first.
+* When two traits declare a constant with one name, name the trait and give the type as a
+  type argument: `Vertex::BYTES::<Flat>`. Ebe has no `<T as Trait>::` paths.
+* For a known type, the constant is a compile-time constant. It can be an array length, the
+  value of a `const` or a `static`, or a pattern. A default that calls a function or uses
+  `size_of` is the exception for lengths and patterns. A `const` item that holds its value can
+  be both.
+* For a type parameter, the value is known when the generic function is compiled for a
+  type. It can be read in a `const` block, but it cannot be an array length or a pattern.
+* The value of a struct, enum, tuple or array constant cannot be a pattern.
+* The constants of a trait have the visibility of the trait.
+* A constant that depends on itself is an error.
+
+Constants do not affect whether a trait can be a [`dyn` type](#trait-objects). A `dyn`
+value has no constants, because its type is not known when the program is compiled. A
+`T: Shape + ?Sized` can be such a type, so `T::NAME` is an error for it. To read a value
+through a `dyn` value, add a method that returns the constant.
 
 ### The traits the language knows
 
@@ -410,6 +509,8 @@ let names: Vec<str> = items.iter().map(|item| item.name).collect();
   `lists.into_iter().flat_map(|list| list.into_iter())`.
 * An iterator over references stays valid only while the values it refers to stay where
   they are, like the references themselves.
+* A function that returns a chain of adapters writes
+  [`-> impl Iterator<Item = T>`](#returning-impl-trait).
 
 ### Methods that return another iterator
 
@@ -427,7 +528,7 @@ run:
 | `skip_while(test)` | The items from the first one for which `test` returns `false`, that one included. |
 | `scan(start, f)` | The values inside the `Some`s that `f` returns. `f` receives a state, which starts as `start` and which `f` can change, and each item. The iterator stops when `f` returns `None`. |
 | `inspect(f)` | The same items, each passed to `f` first. |
-| `cloned()` | A copy of each item, for an iterator over references. `iter()` yields `&T`, while `sum`, `product` and `collect` into a `Vec<T>` need `T`: `prices.iter().cloned().sum()`. |
+| `cloned()` | A clone of each item, for an iterator over references. `iter()` yields `&T`, while `collect` into a `Vec<T>` needs `T`: `names.iter().cloned().collect()`. |
 | `cycle()` | The items over and over again, from the start each time they run out. |
 | `zip(other)` | Pairs of an item from each iterator, as long as both have items. |
 | `chain(other)` | The items of this iterator, then those of `other`. |
@@ -450,7 +551,7 @@ These methods take items from the iterator. Most run it to its end. `find`, `pos
 | `collect()` | A collection of the items (see [*Collecting items*](#collecting-items)). |
 | `count()` | The number of items. |
 | `partition(test)` | Two `Vec`s: the items for which `test` returns `true`, and the items for which it returns `false`. |
-| `product()` | The items multiplied together, or one when there are none. |
+| `product()` | The items multiplied together, or one when there are none (see [*Sums and products*](#sums-and-products)). |
 | `find(test)` | The first item for which `test` returns `true`, or `None`. |
 | `position(test)` | The position of the first item for which `test` returns `true`, counted from zero, or `None`. |
 | `any(test)` | Whether `test` returns `true` for any item. It stops at the first `true`. |
@@ -463,11 +564,31 @@ These methods take items from the iterator. Most run it to its end. `find`, `pos
 | `max_by_key(key)` | The item for which `key` returns the greatest value, or `None`. Of equal items, the last. |
 | `min_by(compare)` | The least item by the `Ordering` that `compare` returns, or `None`. Of equal items, the first. |
 | `max_by(compare)` | The greatest item by the `Ordering` that `compare` returns, or `None`. Of equal items, the last. |
-| `sum()` | The items added up with `+`, starting from zero, so the items must be numbers. |
+| `sum()` | The items added up with `+`, starting from zero (see [*Sums and products*](#sums-and-products)). |
 | `sum_from(start)` | The items added up with `+`, starting from `start`. |
 
 The function `core::unzip(pairs)` runs an iterator of pairs to its end and returns two
 `Vec`s: the first halves of the pairs and the second halves.
+
+### Sums and products
+
+`sum` adds up items of a type that implements `Add` and `Zero`. `product` multiplies items
+of a type that implements `Mul` and `One`. The numbers implement all four.
+
+The items can also be references to a copy type, such as the `&i32` that `iter()` yields.
+The result then has the value type:
+
+```ebe
+let v: Vec<i32> = (1..5).collect();
+let total = v.iter().sum();          // an `i32`, 10
+let product = v.iter().product();    // an `i32`, 24
+```
+
+A reference to a type that is not a copy type is an error. Write `.cloned()` before `.sum()`
+to clone each item. An iterator from `iter_mut()` yields `&mut T`, which `cloned` does not
+accept. For such a `T`, write `.map(|item| item.clone())`.
+
+Only a method call such as `it.sum()` accepts references, not `Iterator::sum(it)`.
 
 ### Collecting items
 
@@ -495,6 +616,55 @@ let cells = (0..h).flat_map(|y| (0..w).map(|x| (x, y))).collect::<Vec<_>>();
 for i in (0..10).rev().step_by(3) { .. }                  // 9 6 3 0
 let total = (1..=100).sum();
 ```
+
+## Returning `impl Trait`
+
+A function can name a trait in place of its result type. The result then has one concrete
+type, which the compiler infers from the body. This type is the *hidden type*. It is useful
+for a type that is long or cannot be written, such as a chain of iterator adapters:
+
+```ebe
+fn evens(v: &Vec<i32>) -> impl Iterator<Item = i32> {
+    v.iter().filter(|x| **x % 2 == 0).map(|x| *x)
+}
+
+for n in evens(&numbers) { println("{}", n); }
+```
+
+* Every `return` and the value of the body must have the same type. To return one of
+  several types, return a `Box<dyn Trait>`.
+* A generic function has one hidden type for each set of type arguments.
+* The caller can use the methods of the named traits and of their supertraits. It knows
+  the associated types that the result names, such as `Item = i32`.
+* The caller cannot name the hidden type, read its fields or call its other methods.
+* Some properties of a type come from its fields and not from a declaration. The caller
+  gets them from the hidden type. They are `Send`, `Sync`, whether the type is copied or
+  moved, whether it has a destructor, and whether it holds references.
+* The traits that Ebe derives for every type also come from the hidden type. They are `Eq`,
+  `Ord`, `Hash`, `Fmt` and `Clone`.
+* The checks for [dangling and stale references](ownership.md) work as if the hidden type
+  were written out.
+* The result can have several bounds, such as `impl Shape + Send`. `impl` can also be a
+  part of the result, as in `Option<impl Iterator<Item = i32>>` or `(impl Fmt, i32)`.
+* A call costs the same as with the type written out.
+* An edit of the body that changes the hidden type rechecks the callers.
+
+`impl Trait` is allowed only in the result of a function or an inherent method that has a
+body. It is not allowed in a parameter, a field, a `let` or a type alias. A method of a
+trait cannot use it either. Declare an [associated
+type](#type-parameters-and-associated-types) there, or return a `Box<dyn Trait>`. A function
+cannot return a hidden type that contains itself, directly or through another function.
+
+A closure type can be written, so a function that returns a closure names it, as in
+`fn adder(n: i32) -> |i32| -> i32`.
+
+Choose between the three forms by who picks the type:
+
+| Form | Who picks the type | Use it when |
+|---|---|---|
+| A type parameter, `<T: Shape>` | The caller | The function works for any type that the caller has |
+| `-> impl Shape` | The function | It returns one type that the caller does not need to name |
+| `Box<dyn Shape>` | The program, when it runs | Values of several types share one result, field or list |
 
 ## Trait objects
 
@@ -537,6 +707,8 @@ owned.push(Box::new(Square { side: 1.0 }));
 * It does not apply through a call of a generic function, such as `wrap(Box::new(circle))`
   where an `Option<Box<dyn Shape>>` is expected. Give the argument its type there.
 * A method call on a `dyn` value looks up the method's code in that table.
+* A `dyn` value converts to a `dyn` value of a supertrait, also a supertrait of a
+  supertrait. See [*Converting to a supertrait*](#converting-to-a-supertrait).
 * A `dyn` value has the methods of the trait and of its supertraits that meet three
   conditions: they take `&self` or `&mut self`, the method itself has no type parameters,
   and they do not mention `Self` anywhere else.
@@ -554,6 +726,33 @@ owned.push(Box::new(Square { side: 1.0 }));
   types.
 * A reference to a `dyn` value is valid only as long as the value is, like every
   reference.
+
+### Converting to a supertrait
+
+With `trait Shape: Named`, a `&dyn Shape` converts to a `&dyn Named` wherever one is
+expected. This conversion is called upcasting.
+
+```ebe
+fn label(named: &dyn Named) -> str { named.name() }
+
+let shape: &dyn Shape = &circle;
+label(shape);                                      // a `&dyn Shape` where a `&dyn Named` is expected
+
+let owned: Box<dyn Shape> = Box::new(Circle { r: 1.0 });
+let named: Box<dyn Named> = owned;                 // drops the `Circle` when it goes
+```
+
+* The conversion applies to the pointers that a sized value converts to, such as
+  `&mut dyn Shape`, `Box<dyn Shape>`, `Arc<dyn Shape>`, `Weak<dyn Shape>` and
+  `*dyn Shape`. It applies in the same places.
+* A type parameter `T: ?Sized + Shape` can stand for `dyn Shape`. A `&T` then converts to a
+  `&dyn Named` in the same way.
+* There is no conversion back from `dyn Named` to `dyn Shape`, because a `dyn` value does
+  not record its type. Keep the `&dyn Shape`, or add a method to `Named` that returns one.
+* When a trait has one supertrait twice, such as `Holds<i32>` and `Holds<str>`, the
+  expected type must name the type argument.
+* A marker trait such as `Send` is left behind like any other trait that the new type does
+  not name.
 
 ### Types without a known size: `?Sized`
 

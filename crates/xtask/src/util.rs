@@ -83,7 +83,8 @@ pub fn exe(name: &str, target: &str) -> String {
 /// A directory that is there and empty.
 pub fn fresh_dir(dir: &Path) -> Result<()> {
     if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
+        std::fs::remove_dir_all(dir)
+            .map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
 }
@@ -91,9 +92,11 @@ pub fn fresh_dir(dir: &Path) -> Result<()> {
 /// Copy a file, making the directory it goes in, and keep whether it is executable.
 pub fn copy_file(from: &Path, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    std::fs::copy(from, to).map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
+    std::fs::copy(from, to)
+        .map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
     Ok(())
 }
 
@@ -115,8 +118,13 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// The commit the repository is at, and its date (`YYYY-MM-DD`).
 pub fn commit() -> Result<(String, String)> {
     let root = repo_root();
-    let hash = output(Command::new("git").current_dir(&root).args(["rev-parse", "HEAD"]))?.trim().to_string();
-    let date = output(Command::new("git").current_dir(&root).args(["log", "-1", "--format=%cs", "HEAD"]))?.trim().to_string();
+    let hash = output(Command::new("git").current_dir(&root).args(["rev-parse", "HEAD"]))?
+        .trim()
+        .to_string();
+    let date =
+        output(Command::new("git").current_dir(&root).args(["log", "-1", "--format=%cs", "HEAD"]))?
+            .trim()
+            .to_string();
     Ok((hash, date))
 }
 
@@ -132,7 +140,10 @@ pub fn commit_time() -> u64 {
 
 /// The GitHub repository releases are published to.
 pub fn github_repo() -> String {
-    std::env::var("GITHUB_REPOSITORY").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| "Leinnan/ebe".to_string())
+    std::env::var("GITHUB_REPOSITORY")
+        .ok()
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "Leinnan/ebe".to_string())
 }
 
 /// Download a URL into a file, with `curl` (on every system GitHub runs, and on Windows 10
@@ -141,5 +152,7 @@ pub fn download(url: &str, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    run(Command::new("curl").args(["--proto", "=https,file", "--tlsv1.2", "-fsSL", "--retry", "3", url, "-o"]).arg(to))
+    run(Command::new("curl")
+        .args(["--proto", "=https,file", "--tlsv1.2", "-fsSL", "--retry", "3", url, "-o"])
+        .arg(to))
 }

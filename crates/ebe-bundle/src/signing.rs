@@ -98,7 +98,8 @@ impl Profile {
             },
             _ => String::new(),
         };
-        let team = if team.is_empty() { app_id.split('.').next().unwrap_or("").to_string() } else { team };
+        let team =
+            if team.is_empty() { app_id.split('.').next().unwrap_or("").to_string() } else { team };
         let devices = match entry(list, "ProvisionedDevices") {
             Some(Plist::Array(devices)) => Some(
                 devices
@@ -148,7 +149,11 @@ impl Profile {
 
     /// Whether the profile lets the app run on the device of this identifier.
     pub fn allows(&self, device: &str) -> bool {
-        self.all_devices || self.devices.as_ref().is_some_and(|devices| devices.iter().any(|one| one.eq_ignore_ascii_case(device)))
+        self.all_devices
+            || self
+                .devices
+                .as_ref()
+                .is_some_and(|devices| devices.iter().any(|one| one.eq_ignore_ascii_case(device)))
     }
 }
 
@@ -162,7 +167,10 @@ pub fn identities_in(listing: &str) -> Vec<Identity> {
         if sha1.len() != 40 || !sha1.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        let identity = Identity { sha1: sha1.to_ascii_uppercase(), name: name.trim().trim_matches('"').to_string() };
+        let identity = Identity {
+            sha1: sha1.to_ascii_uppercase(),
+            name: name.trim().trim_matches('"').to_string(),
+        };
         // the same certificate is listed once for each keychain that has it
         if !found.contains(&identity) {
             found.push(identity);
@@ -191,7 +199,8 @@ pub fn read_profile(file: &Path) -> Result<Profile, String> {
     if !out.status.success() {
         return Err(format!("{} is not a provisioning profile", file.display()));
     }
-    let list = Plist::from_xml(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("{}: {e}", file.display()))?;
+    let list = Plist::from_xml(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     Profile::from_plist(file, &list).map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -233,17 +242,26 @@ pub fn date(seconds: u64) -> String {
     let z = days as i64 + 719468;
     let era = z.div_euclid(146097);
     let day_of_era = z.rem_euclid(146097);
-    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let shifted = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * shifted + 2) / 5 + 1;
     let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 fn now() -> String {
-    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     date(seconds)
 }
 
@@ -255,13 +273,21 @@ fn now() -> String {
 /// named. Among those that fit, a development profile goes before a distribution one (the
 /// app is to be started and watched), then the one that names the app most closely, then
 /// the one that lasts longest.
-pub fn choose(profiles: &[Profile], identities: &[Identity], id: &str, wanted: &Wanted, now: &str) -> Result<Signing, String> {
+pub fn choose(
+    profiles: &[Profile],
+    identities: &[Identity],
+    id: &str,
+    wanted: &Wanted,
+    now: &str,
+) -> Result<Signing, String> {
     let asked = |profile: &Profile| match wanted.profile {
         Some(name) => profile.name == name || profile.uuid.eq_ignore_ascii_case(name),
         None => true,
     };
     let of_team = |profile: &Profile| wanted.team.is_none_or(|team| profile.team == team);
-    let identity_of = |profile: &Profile| identities.iter().find(|identity| profile.certificates.contains(&identity.sha1));
+    let identity_of = |profile: &Profile| {
+        identities.iter().find(|identity| profile.certificates.contains(&identity.sha1))
+    };
     let on_device = |profile: &Profile| wanted.device.is_none_or(|device| profile.allows(device));
     let alive = |profile: &Profile| profile.expires.as_str() > now;
 
@@ -270,11 +296,17 @@ pub fn choose(profiles: &[Profile], identities: &[Identity], id: &str, wanted: &
         if !asked(profile) || !of_team(profile) || !alive(profile) || !on_device(profile) {
             continue;
         }
-        let (Some(closeness), Some(identity)) = (profile.covers(id), identity_of(profile)) else { continue };
+        let (Some(closeness), Some(identity)) = (profile.covers(id), identity_of(profile)) else {
+            continue;
+        };
         fitting.push((profile, identity, closeness));
     }
     fitting.sort_by(|a, b| {
-        (b.0.debuggable, b.2, b.0.expires.as_str()).cmp(&(a.0.debuggable, a.2, a.0.expires.as_str()))
+        (b.0.debuggable, b.2, b.0.expires.as_str()).cmp(&(
+            a.0.debuggable,
+            a.2,
+            a.0.expires.as_str(),
+        ))
     });
     if let Some((profile, identity, _)) = fitting.first() {
         return Ok(Signing { identity: (*identity).clone(), profile: (*profile).clone() });
@@ -287,11 +319,27 @@ pub fn choose(profiles: &[Profile], identities: &[Identity], id: &str, wanted: &
     type Fits<'a> = &'a dyn Fn(&Profile) -> bool;
     let steps: [(Fits, String, String); 6] = [
         (&asked, format!("is called `{}`", wanted.profile.unwrap_or("")), String::new()),
-        (&of_team, format!("is of the team {}", wanted.team.unwrap_or("")), format!("are of the team {}", wanted.team.unwrap_or(""))),
-        (&covers, format!("covers an app with the identifier `{id}`"), format!("cover an app with the identifier `{id}`")),
+        (
+            &of_team,
+            format!("is of the team {}", wanted.team.unwrap_or("")),
+            format!("are of the team {}", wanted.team.unwrap_or("")),
+        ),
+        (
+            &covers,
+            format!("covers an app with the identifier `{id}`"),
+            format!("cover an app with the identifier `{id}`"),
+        ),
         (&alive, "is still valid".to_string(), "are still valid".to_string()),
-        (&has_key, "names a certificate whose key is in the keychain".to_string(), "name a certificate whose key is in the keychain".to_string()),
-        (&on_device, format!("lets the app run on the device {}", wanted.device.unwrap_or("")), String::new()),
+        (
+            &has_key,
+            "names a certificate whose key is in the keychain".to_string(),
+            "name a certificate whose key is in the keychain".to_string(),
+        ),
+        (
+            &on_device,
+            format!("lets the app run on the device {}", wanted.device.unwrap_or("")),
+            String::new(),
+        ),
     ];
     let mut why = "there is no provisioning profile on this Mac".to_string();
     let mut left: Vec<&Profile> = profiles.iter().collect();
@@ -305,7 +353,10 @@ pub fn choose(profiles: &[Profile], identities: &[Identity], id: &str, wanted: &
             why = if narrowed.is_empty() {
                 format!("none of the {} provisioning profiles on this Mac {one}", profiles.len())
             } else {
-                format!("of the provisioning profiles on this Mac that {}, none {one}", narrowed.join(" and "))
+                format!(
+                    "of the provisioning profiles on this Mac that {}, none {one}",
+                    narrowed.join(" and ")
+                )
             };
         } else if still.len() < left.len() {
             narrowed.push(many);
@@ -333,7 +384,10 @@ pub fn find(id: &str, wanted: &Wanted) -> Result<Signing, String> {
         Some(file) => vec![read_profile(file)?],
         None => profiles(),
     };
-    let wanted = Wanted { profile: wanted.profile.filter(|name| !Path::new(name).is_file()), ..wanted.clone() };
+    let wanted = Wanted {
+        profile: wanted.profile.filter(|name| !Path::new(name).is_file()),
+        ..wanted.clone()
+    };
     choose(&profiles, &identities, id, &wanted, &now())
 }
 
@@ -350,7 +404,9 @@ pub fn summary() -> Result<String, String> {
     let usable: Vec<Profile> = profiles()
         .into_iter()
         .filter(|profile| profile.expires.as_str() > now.as_str())
-        .filter(|profile| identities.iter().any(|identity| profile.certificates.contains(&identity.sha1)))
+        .filter(|profile| {
+            identities.iter().any(|identity| profile.certificates.contains(&identity.sha1))
+        })
         .collect();
     if usable.is_empty() {
         return Err(format!(
@@ -364,11 +420,19 @@ pub fn summary() -> Result<String, String> {
         .iter()
         .find(|identity| usable.iter().any(|profile| profile.certificates.contains(&identity.sha1)))
         .unwrap_or(&identities[0]);
-    let any_app: Vec<&str> = usable.iter().filter(|profile| profile.app_id.ends_with(".*")).map(|profile| profile.app_id.as_str()).collect();
+    let any_app: Vec<&str> = usable
+        .iter()
+        .filter(|profile| profile.app_id.ends_with(".*"))
+        .map(|profile| profile.app_id.as_str())
+        .collect();
     Ok(format!(
         "{}; {}{}",
         signer.name,
-        if usable.len() == 1 { "1 valid profile".to_string() } else { format!("{} valid profiles", usable.len()) },
+        if usable.len() == 1 {
+            "1 valid profile".to_string()
+        } else {
+            format!("{} valid profiles", usable.len())
+        },
         match any_app.first() {
             Some(pattern) => format!(", one of them for every app named {pattern}"),
             None => ", each for an app of its own".to_string(),
@@ -399,14 +463,27 @@ pub fn entitlements(profile: &Profile, id: &str, own: Option<Plist>) -> Plist {
 /// Sign the app at `app` for a device: the profile goes in beside the program, and
 /// `codesign` seals the whole with the identity and the entitlements, which are written to
 /// `work` for it.
-pub fn sign(app: &Path, signing: &Signing, entitlements: &Plist, work: &Path) -> Result<(), String> {
+pub fn sign(
+    app: &Path,
+    signing: &Signing,
+    entitlements: &Plist,
+    work: &Path,
+) -> Result<(), String> {
     std::fs::copy(&signing.profile.path, app.join("embedded.mobileprovision"))
         .map_err(|e| format!("cannot copy {}: {e}", signing.profile.path.display()))?;
     std::fs::create_dir_all(work).map_err(|e| format!("cannot make {}: {e}", work.display()))?;
     let file = work.join("app.entitlements");
-    std::fs::write(&file, entitlements.to_xml()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    std::fs::write(&file, entitlements.to_xml())
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
     let out = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", &signing.identity.sha1, "--timestamp=none", "--generate-entitlement-der", "--entitlements"])
+        .args([
+            "--force",
+            "--sign",
+            &signing.identity.sha1,
+            "--timestamp=none",
+            "--generate-entitlement-der",
+            "--entitlements",
+        ])
         .arg(&file)
         .arg(app)
         .output()
@@ -472,7 +549,12 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
                 40..=59 => (b & c | b & d | c & d, 0x8F1BBCDC),
                 _ => (b ^ c ^ d, 0xCA62C1D6u32),
             };
-            let next = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -537,7 +619,14 @@ mod tests {
     }
 
     /// A profile's property list, as `security cms -D` writes one. `certificate` is base64.
-    fn profile_xml(name: &str, app_id: &str, expires: &str, debuggable: bool, devices: Option<&[&str]>, certificate: &str) -> String {
+    fn profile_xml(
+        name: &str,
+        app_id: &str,
+        expires: &str,
+        debuggable: bool,
+        devices: Option<&[&str]>,
+        certificate: &str,
+    ) -> String {
         let devices = match devices {
             Some(devices) => format!(
                 "<key>ProvisionedDevices</key><array>{}</array>",
@@ -559,8 +648,17 @@ mod tests {
         )
     }
 
-    fn profile(name: &str, app_id: &str, expires: &str, debuggable: bool, devices: Option<&[&str]>, certificate: &str) -> Profile {
-        let list = Plist::from_xml(&profile_xml(name, app_id, expires, debuggable, devices, certificate)).unwrap();
+    fn profile(
+        name: &str,
+        app_id: &str,
+        expires: &str,
+        debuggable: bool,
+        devices: Option<&[&str]>,
+        certificate: &str,
+    ) -> Profile {
+        let list =
+            Plist::from_xml(&profile_xml(name, app_id, expires, debuggable, devices, certificate))
+                .unwrap();
         Profile::from_plist(Path::new(&format!("/profiles/{name}.mobileprovision")), &list).unwrap()
     }
 
@@ -577,7 +675,14 @@ mod tests {
 
     #[test]
     fn a_profile_is_read_from_its_property_list() {
-        let one = profile("dev", "TEAM123456.com.example.*", LATER, true, Some(&["00008150-AAAA", "00008120-BBBB"]), ANN);
+        let one = profile(
+            "dev",
+            "TEAM123456.com.example.*",
+            LATER,
+            true,
+            Some(&["00008150-AAAA", "00008120-BBBB"]),
+            ANN,
+        );
         assert_eq!(one.name, "dev");
         assert_eq!(one.uuid, "uuid-of-dev");
         assert_eq!(one.team, "TEAM123456");
@@ -610,29 +715,61 @@ mod tests {
         let devices: &[&str] = &["PHONE"];
         let profiles = [
             profile("any", "TEAM123456.*", LATER, true, Some(devices), ANN),
-            profile("store", "TEAM123456.com.example.game", "2028-01-01T00:00:00Z", false, None, ANN),
+            profile(
+                "store",
+                "TEAM123456.com.example.game",
+                "2028-01-01T00:00:00Z",
+                false,
+                None,
+                ANN,
+            ),
             profile("game", "TEAM123456.com.example.game", LATER, true, Some(devices), ANN),
-            profile("old", "TEAM123456.com.example.game", "2026-01-01T00:00:00Z", true, Some(devices), ANN),
+            profile(
+                "old",
+                "TEAM123456.com.example.game",
+                "2026-01-01T00:00:00Z",
+                true,
+                Some(devices),
+                ANN,
+            ),
             profile("other", "OTHER00000.com.example.game", LATER, true, Some(devices), BOB),
         ];
         let keys = [identity("ann")];
         let wanted = Wanted::default();
         let signing = choose(&profiles, &keys, "com.example.game", &wanted, NOW).unwrap();
-        assert_eq!((signing.profile.name.as_str(), signing.identity.sha1.as_str()), ("game", keys[0].sha1.as_str()));
+        assert_eq!(
+            (signing.profile.name.as_str(), signing.identity.sha1.as_str()),
+            ("game", keys[0].sha1.as_str())
+        );
         // another app of the team has the wildcard only
-        assert_eq!(choose(&profiles, &keys, "ebegine-cube", &wanted, NOW).unwrap().profile.name, "any");
+        assert_eq!(
+            choose(&profiles, &keys, "ebegine-cube", &wanted, NOW).unwrap().profile.name,
+            "any"
+        );
         // a profile asked for by name or by identifier
         let named = Wanted { profile: Some("any"), ..Wanted::default() };
-        assert_eq!(choose(&profiles, &keys, "com.example.game", &named, NOW).unwrap().profile.name, "any");
+        assert_eq!(
+            choose(&profiles, &keys, "com.example.game", &named, NOW).unwrap().profile.name,
+            "any"
+        );
         let named = Wanted { profile: Some("UUID-OF-STORE"), ..Wanted::default() };
-        assert_eq!(choose(&profiles, &keys, "com.example.game", &named, NOW).unwrap().profile.name, "store");
+        assert_eq!(
+            choose(&profiles, &keys, "com.example.game", &named, NOW).unwrap().profile.name,
+            "store"
+        );
         // with both teams' keys, the team says which
         let both = [identity("ann"), identity("bob")];
         let team = Wanted { team: Some("OTHER00000"), ..Wanted::default() };
-        assert_eq!(choose(&profiles, &both, "com.example.game", &team, NOW).unwrap().profile.name, "other");
+        assert_eq!(
+            choose(&profiles, &both, "com.example.game", &team, NOW).unwrap().profile.name,
+            "other"
+        );
         // a device the store's profile does not name leaves the development ones
         let phone = Wanted { device: Some("PHONE"), profile: None, team: None };
-        assert_eq!(choose(&profiles, &keys, "com.example.game", &phone, NOW).unwrap().profile.name, "game");
+        assert_eq!(
+            choose(&profiles, &keys, "com.example.game", &phone, NOW).unwrap().profile.name,
+            "game"
+        );
     }
 
     #[test]
@@ -640,34 +777,73 @@ mod tests {
         let devices: &[&str] = &["PHONE"];
         let profiles = [
             profile("any", "TEAM123456.com.example.*", LATER, true, Some(devices), ANN),
-            profile("old", "TEAM123456.org.other.*", "2026-01-01T00:00:00Z", true, Some(devices), ANN),
+            profile(
+                "old",
+                "TEAM123456.org.other.*",
+                "2026-01-01T00:00:00Z",
+                true,
+                Some(devices),
+                ANN,
+            ),
         ];
         let keys = [identity("ann")];
-        let says = |id: &str, keys: &[Identity], wanted: &Wanted| choose(&profiles, keys, id, wanted, NOW).unwrap_err();
+        let says = |id: &str, keys: &[Identity], wanted: &Wanted| {
+            choose(&profiles, keys, id, wanted, NOW).unwrap_err()
+        };
         let none = Wanted::default();
         assert!(says("net.elsewhere", &keys, &none).contains("none of the 2 provisioning profiles on this Mac covers an app with the identifier `net.elsewhere`"));
-        assert!(says("org.other.game", &keys, &none).contains("cover an app with the identifier `org.other.game`, none is still valid"), "{}", says("org.other.game", &keys, &none));
-        assert!(says("com.example.game", &[identity("bob")], &none).contains("none names a certificate whose key is in the keychain"));
+        assert!(
+            says("org.other.game", &keys, &none)
+                .contains("cover an app with the identifier `org.other.game`, none is still valid"),
+            "{}",
+            says("org.other.game", &keys, &none)
+        );
+        assert!(
+            says("com.example.game", &[identity("bob")], &none)
+                .contains("none names a certificate whose key is in the keychain")
+        );
         let tablet = Wanted { device: Some("TABLET"), ..Wanted::default() };
-        assert!(says("com.example.game", &keys, &tablet).contains("none lets the app run on the device TABLET"));
+        assert!(
+            says("com.example.game", &keys, &tablet)
+                .contains("none lets the app run on the device TABLET")
+        );
         let team = Wanted { team: Some("OTHER00000"), ..Wanted::default() };
-        assert!(says("com.example.game", &keys, &team).contains("none of the 2 provisioning profiles on this Mac is of the team OTHER00000"));
+        assert!(
+            says("com.example.game", &keys, &team).contains(
+                "none of the 2 provisioning profiles on this Mac is of the team OTHER00000"
+            )
+        );
         let named = Wanted { profile: Some("mine"), ..Wanted::default() };
         assert!(says("com.example.game", &keys, &named).contains("is called `mine`"));
         let error = choose(&[], &keys, "com.example.game", &none, NOW).unwrap_err();
-        assert!(error.contains("there is no provisioning profile on this Mac") && error.contains("--export-project"));
+        assert!(
+            error.contains("there is no provisioning profile on this Mac")
+                && error.contains("--export-project")
+        );
     }
 
     #[test]
     fn an_app_is_signed_as_itself_under_a_profile_of_many() {
         let any = profile("any", "TEAM123456.*", LATER, true, None, ANN);
         let list = entitlements(&any, "com.example.game", None);
-        assert_eq!(entry(&list, "application-identifier"), Some(&Plist::string("TEAM123456.com.example.game")));
-        assert_eq!(entry(&list, "com.apple.developer.team-identifier"), Some(&Plist::string("TEAM123456")));
+        assert_eq!(
+            entry(&list, "application-identifier"),
+            Some(&Plist::string("TEAM123456.com.example.game"))
+        );
+        assert_eq!(
+            entry(&list, "com.apple.developer.team-identifier"),
+            Some(&Plist::string("TEAM123456"))
+        );
         assert_eq!(entry(&list, "get-task-allow"), Some(&Plist::Bool(true)));
-        assert_eq!(entry(&list, "keychain-access-groups"), Some(&Plist::strings(["TEAM123456.com.example.game"])));
+        assert_eq!(
+            entry(&list, "keychain-access-groups"),
+            Some(&Plist::strings(["TEAM123456.com.example.game"]))
+        );
         // the project's own are laid over
-        let own = Plist::dict([("com.apple.developer.game-center", Plist::Bool(true)), ("get-task-allow", Plist::Bool(false))]);
+        let own = Plist::dict([
+            ("com.apple.developer.game-center", Plist::Bool(true)),
+            ("get-task-allow", Plist::Bool(false)),
+        ]);
         let list = entitlements(&any, "com.example.game", Some(own));
         assert_eq!(entry(&list, "com.apple.developer.game-center"), Some(&Plist::Bool(true)));
         assert_eq!(entry(&list, "get-task-allow"), Some(&Plist::Bool(false)));

@@ -53,7 +53,9 @@ pub fn prepare_core(root: &Path) -> Result<(Vec<Example>, PathBuf, PathBuf, Mapp
     let pristine = dir.join("pristine");
     // the copy is the library of the compiler that runs now: another compiler may have
     // written it, and its marker would keep it as it was
-    let _ = ebe_cache::shared::remove_file(&pristine.join("core").join(ebe_cache::shared::CORE_VERIFIED));
+    let _ = ebe_cache::shared::remove_file(
+        &pristine.join("core").join(ebe_cache::shared::CORE_VERIFIED),
+    );
     ebe_engine::materialise_core(&pristine.join("core"))?;
     let mut files = Vec::new();
     sources(&pristine, &pristine.join("core"), &mut files);
@@ -74,7 +76,8 @@ pub fn prepare_core(root: &Path) -> Result<(Vec<Example>, PathBuf, PathBuf, Mapp
     for example in examples.iter().filter(|e| !e.ignore) {
         let key = test_file_key(example);
         let folder = format!("core/doctest_{key}");
-        std::fs::create_dir_all(dir.join(&folder)).map_err(|e| format!("cannot create {folder}: {e}"))?;
+        std::fs::create_dir_all(dir.join(&folder))
+            .map_err(|e| format!("cannot create {folder}: {e}"))?;
         mapping.push(write_test(&dir, &folder, example, &[])?);
     }
     Ok((examples, pristine, dir, mapping))
@@ -85,7 +88,10 @@ fn write_tests(dir: &Path, examples: &[Example], packages: &[String]) -> Result<
     let mut mapping = Vec::new();
     // an `ignore` example is not even built
     for example in examples.iter().filter(|e| !e.ignore) {
-        let parent = Path::new(&example.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let parent = Path::new(&example.rel)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         mapping.push(write_test(dir, &parent, example, packages)?);
     }
     Ok(mapping)
@@ -131,7 +137,11 @@ fn generate(example: &Example, packages: &[String]) -> (String, Vec<Option<Origi
         text.push('\n');
         origins.push(origin);
     };
-    let origin = |l: usize, column: usize, indent: usize| Origin { rel: example.rel.clone(), line: l, shift: column as isize - indent as isize };
+    let origin = |l: usize, column: usize, indent: usize| Origin {
+        rel: example.rel.clone(),
+        line: l,
+        shift: column as isize - indent as isize,
+    };
     let has_main = example.code.iter().any(|(_, _, c)| c.trim_start().starts_with("fn main("));
     // the package and its dependencies need no `use` to be named, as in the package's users'
     // code they would: `raylib::init_window(..)`
@@ -140,11 +150,17 @@ fn generate(example: &Example, packages: &[String]) -> (String, Vec<Option<Origi
         add(format!("use {name};"), None, &mut text);
     }
     // `use` lines go before the test
-    for (l, column, code) in example.code.iter().filter(|(_, _, c)| c.trim_start().starts_with("use ")) {
+    for (l, column, code) in
+        example.code.iter().filter(|(_, _, c)| c.trim_start().starts_with("use "))
+    {
         add(code.clone(), Some(origin(*l, *column, 0)), &mut text);
     }
-    let rest: Vec<(usize, usize, String)> =
-        example.code.iter().filter(|(_, _, c)| !c.trim_start().starts_with("use ")).cloned().collect();
+    let rest: Vec<(usize, usize, String)> = example
+        .code
+        .iter()
+        .filter(|(_, _, c)| !c.trim_start().starts_with("use "))
+        .cloned()
+        .collect();
     // items go before the test too, since a function holds statements only; with a `main`
     // everything is an item
     let (items, mut body) = if has_main { (rest, Vec::new()) } else { split_items(rest) };
@@ -172,9 +188,15 @@ fn generate(example: &Example, packages: &[String]) -> (String, Vec<Option<Origi
         if has_main {
             // a `main` that takes the program's arguments is given none
             let takes_args = example.code.iter().any(|(_, _, c)| {
-                c.trim_start().strip_prefix("fn main(").is_some_and(|rest| !rest.trim_start().starts_with(')'))
+                c.trim_start()
+                    .strip_prefix("fn main(")
+                    .is_some_and(|rest| !rest.trim_start().starts_with(')'))
             });
-            add(if takes_args { "    main(Vec::new());" } else { "    main();" }.to_string(), None, &mut text);
+            add(
+                if takes_args { "    main(Vec::new());" } else { "    main();" }.to_string(),
+                None,
+                &mut text,
+            );
         } else {
             for (l, column, code) in &body {
                 add(format!("    {code}"), Some(origin(*l, *column, 4)), &mut text);
@@ -190,8 +212,10 @@ fn generate(example: &Example, packages: &[String]) -> (String, Vec<Option<Origi
 type Lines = Vec<(usize, usize, String)>;
 fn split_items(lines: Lines) -> (Lines, Lines) {
     use ebe_syntax::SyntaxKind::{L_BRACE, R_BRACE};
-    const STARTS: [&str; 12] =
-        ["struct ", "enum ", "impl ", "impl<", "trait ", "fn ", "const ", "static ", "type ", "pub ", "extern ", "#["];
+    const STARTS: [&str; 12] = [
+        "struct ", "enum ", "impl ", "impl<", "trait ", "fn ", "const ", "static ", "type ",
+        "pub ", "extern ", "#[",
+    ];
     let mut items = Vec::new();
     let mut statements = Vec::new();
     // inside an item: how deep in braces, and whether a brace has opened yet
@@ -229,7 +253,11 @@ fn split_items(lines: Lines) -> (Lines, Lines) {
 /// Of `packages`, those the example names as `name::…` without a `use name;` of its own.
 fn unimported(code: &[&str], packages: &[String]) -> Vec<String> {
     use ebe_syntax::SyntaxKind::{COLON2, COMMENT, IDENT, WHITESPACE};
-    let text: String = code.iter().filter(|l| !l.trim_start().starts_with("use ")).map(|l| format!("{l}\n")).collect();
+    let text: String = code
+        .iter()
+        .filter(|l| !l.trim_start().starts_with("use "))
+        .map(|l| format!("{l}\n"))
+        .collect();
     let mut tokens = Vec::new();
     let mut at = 0usize;
     for token in ebe_syntax::lex(&text) {
@@ -285,11 +313,16 @@ fn expect_values(body: Lines, rel: &str) -> Lines {
         let value = statement.strip_suffix(';').unwrap_or(statement).trim_end();
         let literal = expected.replace('\\', "\\\\").replace('"', "\\\"");
         let place = format!("{rel}:{line}");
-        let check = |what: &str| format!("{indent}assert_eq(format(\"{{:?}}\", {what}), \"{literal}\", \"the value at {place}\");");
+        let check = |what: &str| {
+            format!(
+                "{indent}assert_eq(format(\"{{:?}}\", {what}), \"{literal}\", \"the value at {place}\");"
+            )
+        };
         if let Some(binding) = value.strip_prefix("let ") {
             // `let n = s.len(); // => 3` checks `n`
             let name = binding.trim_start().strip_prefix("mut ").unwrap_or(binding.trim_start());
-            let name: String = name.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let name: String =
+                name.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
             out.push((line, column, format!("{indent}{value};")));
             if name.is_empty() || name == "_" {
                 out.push((line, column, format!("{indent}panic(\"`// =>` at {place} follows a `let` that names no one value\");")));
@@ -323,11 +356,20 @@ fn unwrap_questions(body: &mut [(usize, usize, String)]) {
     let parse = ebe_syntax::parse(&source);
     let mut questions: Vec<usize> = Vec::new();
     for node in parse.syntax().descendants().filter(|n| n.kind() == TRY_EXPR) {
-        let owners = node.ancestors().skip(1).take_while(|a| a.kind() != SOURCE_FILE).filter(|a| matches!(a.kind(), CLOSURE_EXPR | FN)).count();
+        let owners = node
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.kind() != SOURCE_FILE)
+            .filter(|a| matches!(a.kind(), CLOSURE_EXPR | FN))
+            .count();
         if owners != 1 {
             continue;
         }
-        if let Some(q) = node.children_with_tokens().filter_map(|e| e.into_token()).find(|t| t.kind() == QUESTION) {
+        if let Some(q) = node
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == QUESTION)
+        {
             questions.push(usize::from(q.text_range().start()));
         }
     }
@@ -342,13 +384,17 @@ fn unwrap_questions(body: &mut [(usize, usize, String)]) {
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
-    for entry in std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?.flatten() {
+    for entry in std::fs::read_dir(from)
+        .map_err(|e| format!("cannot read {}: {e}", from.display()))?
+        .flatten()
+    {
         let path = entry.path();
         let target = to.join(entry.file_name());
         if path.is_dir() {
             copy_tree(&path, &target)?;
         } else if !path.to_string_lossy().ends_with("_test.ebe") {
-            std::fs::copy(&path, &target).map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+            std::fs::copy(&path, &target)
+                .map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
         }
     }
     Ok(())
@@ -358,7 +404,10 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 /// `src`, so `include_bytes("../assets/...")` in the sources finds the same file. Linked
 /// where the system allows it, copied otherwise.
 fn link_folders(root: &Path, dir: &Path) -> Result<(), String> {
-    for entry in std::fs::read_dir(root).map_err(|e| format!("cannot read {}: {e}", root.display()))?.flatten() {
+    for entry in std::fs::read_dir(root)
+        .map_err(|e| format!("cannot read {}: {e}", root.display()))?
+        .flatten()
+    {
         let path = entry.path();
         let name = entry.file_name();
         let text = name.to_string_lossy();
@@ -369,7 +418,8 @@ fn link_folders(root: &Path, dir: &Path) -> Result<(), String> {
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => continue,
             // a copy from an earlier run, where linking failed: copy it afresh
-            Ok(_) => std::fs::remove_dir_all(&target).map_err(|e| format!("cannot remove {}: {e}", target.display()))?,
+            Ok(_) => std::fs::remove_dir_all(&target)
+                .map_err(|e| format!("cannot remove {}: {e}", target.display()))?,
             Err(_) => {}
         }
         #[cfg(unix)]
@@ -393,8 +443,10 @@ pub fn prepare(root: &Path, examples: &[Example]) -> Result<(PathBuf, Mapping), 
     let _ = std::fs::remove_dir_all(dir.join("src"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     // the manifest, with its path dependencies made absolute
-    let text = std::fs::read_to_string(root.join("ebe.toml")).map_err(|e| format!("cannot read ebe.toml: {e}"))?;
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("invalid ebe.toml: {e}"))?;
+    let text = std::fs::read_to_string(root.join("ebe.toml"))
+        .map_err(|e| format!("cannot read ebe.toml: {e}"))?;
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().map_err(|e| format!("invalid ebe.toml: {e}"))?;
     for section in ["dependencies", "dev-dependencies"] {
         let Some(deps) = doc.get_mut(section).and_then(|d| d.as_table_like_mut()) else { continue };
         for (_, dep) in deps.iter_mut() {
@@ -402,11 +454,16 @@ pub fn prepare(root: &Path, examples: &[Example]) -> Result<(PathBuf, Mapping), 
                 && let Some(path) = table.get("path").and_then(|p| p.as_str()).map(str::to_string)
             {
                 let absolute = root.join(&path);
-                table.insert("path", toml_edit::value(absolute.to_string_lossy().replace('\\', "/")));
+                table.insert(
+                    "path",
+                    toml_edit::value(absolute.to_string_lossy().replace('\\', "/")),
+                );
             }
         }
     }
     rewrite_relative_paths(&mut doc, root);
+    // warnings in examples are dropped, so none of them may be denied
+    doc.remove("lints");
     std::fs::write(dir.join("ebe.toml"), doc.to_string()).map_err(|e| e.to_string())?;
     let lock = root.join(ebe_engine::deps::LOCKFILE);
     if lock.is_file() {
@@ -434,7 +491,11 @@ fn rewrite_relative_paths(doc: &mut toml_edit::DocumentMut, root: &Path) {
         let full = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
         full.to_string_lossy().replace('\\', "/")
     };
-    fn rewrite_array(table: &mut dyn toml_edit::TableLike, key: &str, abs: &dyn Fn(&str) -> String) {
+    fn rewrite_array(
+        table: &mut dyn toml_edit::TableLike,
+        key: &str,
+        abs: &dyn Fn(&str) -> String,
+    ) {
         if let Some(arr) = table.get_mut(key).and_then(|v| v.as_array_mut()) {
             for item in arr.iter_mut() {
                 if let Some(s) = item.as_str().map(str::to_string) {
@@ -445,7 +506,8 @@ fn rewrite_relative_paths(doc: &mut toml_edit::DocumentMut, root: &Path) {
     }
     fn rewrite_source_cflags(table: &mut dyn toml_edit::TableLike, abs: &dyn Fn(&str) -> String) {
         // the keys name sources, as `sources` does, so they are rewritten with them
-        let Some(cflags) = table.get_mut("source_cflags").and_then(|v| v.as_table_like_mut()) else {
+        let Some(cflags) = table.get_mut("source_cflags").and_then(|v| v.as_table_like_mut())
+        else {
             return;
         };
         let keys: Vec<String> = cflags.iter().map(|(key, _)| key.to_string()).collect();
@@ -466,7 +528,8 @@ fn rewrite_relative_paths(doc: &mut toml_edit::DocumentMut, root: &Path) {
     }
     fn rewrite_native(table: &mut dyn toml_edit::TableLike, abs: &dyn Fn(&str) -> String) {
         rewrite_native_section(table, abs);
-        for sub in ["desktop", "apple", "macos", "linux", "windows", "emscripten", "ios", "android"] {
+        for sub in ["desktop", "apple", "macos", "linux", "windows", "emscripten", "ios", "android"]
+        {
             if let Some(t) = table.get_mut(sub).and_then(|v| v.as_table_like_mut()) {
                 rewrite_native_section(t, abs);
             }
@@ -481,7 +544,8 @@ fn rewrite_relative_paths(doc: &mut toml_edit::DocumentMut, root: &Path) {
                 if let Some(s) = item.as_str().map(str::to_string) {
                     *item = toml_edit::Value::from(abs(&s));
                 } else if let Some(inline) = item.as_inline_table_mut()
-                    && let Some(src) = inline.get("src").and_then(|v| v.as_str()).map(str::to_string)
+                    && let Some(src) =
+                        inline.get("src").and_then(|v| v.as_str()).map(str::to_string)
                 {
                     inline.insert("src", toml_edit::Value::from(abs(&src)));
                 }
@@ -547,7 +611,11 @@ pub fn map_back(
         let original = std::fs::read_to_string(root.join(&origin.rel)).ok()?;
         let column = (col as isize + origin.shift).max(0) as usize;
         let start = offset_of(&original, origin.line, column);
-        let end = if end_line == line { start + (end_col - col) as u32 } else { offset_of(&original, origin.line + 1, 0).saturating_sub(1) };
+        let end = if end_line == line {
+            start + (end_col - col) as u32
+        } else {
+            offset_of(&original, origin.line + 1, 0).saturating_sub(1)
+        };
         Some((origin.rel.clone(), (start, end.max(start))))
     };
     let (file, span) = match place(d.span) {
@@ -560,8 +628,19 @@ pub fn map_back(
             (example.rel.clone(), (at, at))
         }
     };
-    let notes = d.notes.into_iter().filter_map(|(span, message)| place(span).map(|(_, span)| (span, message))).collect();
-    Some(ebe_daemon::proto::WireDiagnostic { path: root.join(file), span, notes, ..d })
+    let notes = d
+        .notes
+        .into_iter()
+        .filter_map(|(span, message)| place(span).map(|(_, span)| (span, message)))
+        .collect();
+    // the places of a fix are those of the copy
+    Some(ebe_daemon::proto::WireDiagnostic {
+        path: root.join(file),
+        span,
+        notes,
+        fix: Vec::new(),
+        ..d
+    })
 }
 
 #[cfg(test)]
@@ -590,7 +669,8 @@ mod tests {
         let found = extract("src/math.ebe", text);
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(found[0].line, 3);
-        let code: Vec<(usize, usize, &str)> = found[0].code.iter().map(|(l, c, s)| (*l, *c, s.as_str())).collect();
+        let code: Vec<(usize, usize, &str)> =
+            found[0].code.iter().map(|(l, c, s)| (*l, *c, s.as_str())).collect();
         assert_eq!(code, [(3, 8, "let x = 1;"), (4, 8, "assert_eq(x, 1);")]);
     }
 
@@ -614,7 +694,10 @@ mod tests {
             text,
             "use raylib;\n#[test]\nfn doc_a_line_1() {\n    let w = raylib::open(\"a?\").unwrap();\n    let f = |x: i32| -> Result<i32, str> { Ok(x?) };\n    core::io::print(w.size().unwrap().width);\n}\n"
         );
-        let imported = Example { code: vec![(2, 4, "use raylib;".into()), (3, 4, "raylib::open();".into())], ..example };
+        let imported = Example {
+            code: vec![(2, 4, "use raylib;".into()), (3, 4, "raylib::open();".into())],
+            ..example
+        };
         let (text, _) = generate(&imported, &["raylib".to_string()]);
         assert!(text.starts_with("use raylib;\n#[test]"), "{text}");
     }
@@ -675,14 +758,22 @@ mod tests {
             output: None,
         };
         let (text, origins) = generate(&example, &[]);
-        assert_eq!(text, "use core::Cell;\n#[test]\nfn doc_a_line_1() {\n    let c = Cell::new(1);\n}\n");
+        assert_eq!(
+            text,
+            "use core::Cell;\n#[test]\nfn doc_a_line_1() {\n    let c = Cell::new(1);\n}\n"
+        );
         assert_eq!(origins[3].as_ref().map(|o| (o.line, o.shift)), Some((3, 0)));
-        let with_main = Example { code: vec![(2, 4, "fn main() {}".into())], no_run: true, ..example.clone() };
+        let with_main =
+            Example { code: vec![(2, 4, "fn main() {}".into())], no_run: true, ..example.clone() };
         let (text, _) = generate(&with_main, &[]);
         assert_eq!(text, "fn main() {}\n#[test]\nfn doc_a_line_1() {\n}\n");
-        let with_args = Example { code: vec![(2, 4, "fn main(args: Vec<String>) {}".into())], ..example };
+        let with_args =
+            Example { code: vec![(2, 4, "fn main(args: Vec<String>) {}".into())], ..example };
         let (text, _) = generate(&with_args, &[]);
-        assert_eq!(text, "fn main(args: Vec<String>) {}\n#[test]\nfn doc_a_line_1() {\n    main(Vec::new());\n}\n");
+        assert_eq!(
+            text,
+            "fn main(args: Vec<String>) {}\n#[test]\nfn doc_a_line_1() {\n    main(Vec::new());\n}\n"
+        );
     }
 
     #[test]

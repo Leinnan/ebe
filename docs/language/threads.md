@@ -19,7 +19,7 @@ fn main() {
 }
 ```
 
-* `thread::spawn(f)` takes a `send` closure (see
+* `thread::spawn(f)` takes a `send once` closure (see
   [Closures that cross threads](#closures-that-cross-threads)), so every value the thread
   starts with is `Send`. The closure's return value must be `Send` as well, and `join()`
   returns it.
@@ -29,14 +29,16 @@ fn main() {
   variable.
 * `handle.detach()` lets a thread run independently. If `main` returns while a detached
   thread still runs, that thread ends with the program, wherever it is.
-* A closure may be called more than once, so it cannot move out a variable it captured.
-  Pass a value that the thread should own, and perhaps pass on, as an argument with
-  `spawn_with`:
+* The closure is called once, so it can move out a variable it captured, for example to
+  consume the value or to send it elsewhere:
 
   ```ebe
   let lines: Vec<String> = read_lines();
-  let worker = thread::spawn_with(lines, |lines| count_words(lines));
+  let worker = thread::spawn(|| count_words(lines));
   ```
+
+  `thread::spawn_with(lines, count_words)` does the same for a function that already takes
+  the value as its argument.
 * A thread can share a variable of the code that started it by capturing a reference to
   the variable. This works when the variable's type is `Sync`:
 
@@ -143,6 +145,10 @@ plain closure is not `Send`. Two more closure types add that information:
 * **`sync |A| -> R`**: every value the closure captured is `Send` and `Sync`, and its body
   only reads what it captured. Several threads can call it at the same time.
 
+A `send` closure that is called once is written
+[`send once |A| -> R`](structs-enums-closures.md#closures-that-are-called-once). Threads and
+pool jobs take this type, so their closures can give away what they captured.
+
 A closure gets one of these types when it is written where that type is expected. The
 compiler checks its captures at that point:
 
@@ -198,9 +204,13 @@ println("{} {}", names.len(), worker.join());
   an `Atomic` inside.
 * `clone()` (or `share()`) creates another owner. `strong_count()` returns the number of
   owners, and `ptr_eq` returns whether two `Arc`s own the same value.
+* `downgrade()` returns a `Weak<T>`, a reference that does not own the value. Its `upgrade()`
+  returns `None` after the last owner is dropped, also when another thread drops it.
 * An `Arc<T>` is `Send` and `Sync` when `T` is both. An `Arc<Circle>` converts to an
   `Arc<dyn Shape>` wherever one is expected.
-* Two values that own each other through `Arc`s are never dropped.
+* A `Weak<T>` is `Send` and `Sync` when `T` is both.
+* Two values that own each other through `Arc`s are never dropped. Make one of the two
+  references a `Weak`, as [Parent links](ownership.md#parent-links-weak) shows.
 
 ## Locks
 
@@ -311,29 +321,64 @@ fn main() {
   `bounded::<T>(0)` holds no values: `send` waits until the receiver has taken the value, so
   the two threads meet at each value.
 
-## Pools and parallel loops
+## Jobs
 
-Starting a thread for every small job costs more than the job. A `thread::Pool` keeps a
-fixed number of threads that take jobs from a queue:
+A *job* is a closure that runs on one of the program's shared threads. There is one fewer
+of these threads than the machine has processors, and they start with the first job.
+`thread::submit` returns a `Job`, and its `wait` method returns what the closure returned:
 
 ```ebe
-use core::thread::Pool;
+use core::thread;
 
-let pool = Pool::new(4);
-for path in paths.iter() {
-    let path = path.clone();
-    pool.run(|| convert(path.as_str()));             // some thread of the pool runs it
-}
-let size = pool.submit(|| measure("big.dat"));       // a job with a result
-println("{}", size.wait());
+let mesh = thread::submit(|| load_mesh("ship.bin"));
+let sound = thread::submit(|| load_sound("engine.ogg"));
+show(mesh.wait().unwrap(), sound.wait().unwrap());
 ```
 
-`run` and `submit` take `send` closures. Dropping the pool waits until every job it was
-given has run. `Pool::for_all_processors()` creates one thread for each processor.
-`run_with(value, |value| ..)` moves a value into the job, as `spawn_with` does for a thread.
+A job may submit jobs and wait for them. A job that is waited for before a thread has taken
+it runs on the waiting thread, so this cannot use up the threads. `wait` returns `None` for
+a job that was canceled with `cancel` before it started.
 
-For a loop over data that already exists, three functions spread the work over every
-processor and return when all of it is done:
+`JobBuilder` sets the rest of what a job needs:
+
+```ebe
+use core::thread::{JobBuilder, JobGroup, Priority};
+
+let level = JobGroup::new();
+let map = JobBuilder::new().group(&level).submit(|| parse_map("forest.map"));
+let paths = JobBuilder::new().after(&map).group(&level).submit(|| build_paths());
+JobBuilder::new().priority(Priority::Low).submit(|| prepare_next_level());
+
+while !level.is_done() {
+    draw_progress_bar(level.progress());        // from 0 to 1
+}
+```
+
+* **Priority.** A free thread takes a `High` job before a `Normal` one, and a `Low` one
+  when no other job waits.
+* **Dependencies.** `after(&job)` starts a job only after another has run. Canceling a job
+  cancels those after it.
+* **Groups.** A `JobGroup` counts its jobs, so that they can be waited for, watched and
+  canceled together. `thread::job_canceled()` tells a long job that runs that it was
+  canceled.
+
+Some things only one thread may do, usually the main thread. A job queues them with
+`thread::on_main_thread`, and the main thread runs them with `thread::run_main_jobs`, which
+takes a time budget so that a frame is not held up:
+
+```ebe
+thread::run_main_jobs(Duration::from_millis(2));     // once a frame
+```
+
+Jobs that have not run when `main` returns never do. A browser build has no shared threads
+unless the project asks for them
+([threads in the browser](../packages-and-native/shipping.md#threads-in-the-browser)):
+without them, a job runs when it is waited for, or inside `run_main_jobs`.
+
+## Parallel loops
+
+For a loop over data that already exists, three functions spread the work over the shared
+threads and the calling one, and return when all of it is done:
 
 ```ebe
 use core::thread;
@@ -350,20 +395,32 @@ They take `sync` closures, because several threads call the closure at the same 
 closure can read what it captured but cannot change it. Keep a running total in an
 `Atomic`, and collect a list of results as the return value of `par_map`. These functions
 pay off when each call does substantial work. For a cheap closure, a plain loop is faster.
+A loop inside a job, or inside another loop, is parallel too.
 
-Each of the three functions starts new threads every time it is called. A loop that runs
-often, such as once per tick of a game, belongs on a pool instead.
-`pool.for_each(items, |item| ..)` and `pool.chunks_mut(items, size, |piece, number| ..)` do
-what `par_for_each` and `par_chunks_mut` do, on the pool's threads and the calling thread.
-They return when every call has returned. Called from inside one of the pool's own jobs,
-they run the whole loop on that thread, because the other threads may all be waiting for
-it.
+## Pools
+
+A `thread::Pool` keeps separate threads. Use one for work that waits, such as a server's
+connections, which would hold the shared threads:
 
 ```ebe
-let pool = Pool::new(thread::available_parallelism() - 1);
-// every tick
-pool.chunks_mut(forces.as_mut_slice(), 64, |piece, _| for force in piece.iter_mut() { *force = steer(force) });
+use core::thread::Pool;
+
+let pool = Pool::new(4);
+for path in paths.iter() {
+    let path = path.clone();
+    pool.run(|| convert(path.as_str()));             // some thread of the pool runs it
+}
+let size = pool.submit(|| measure("big.dat"));       // a job with a result
+println("{}", size.wait());
 ```
+
+`run` and `submit` take `send once` closures, so a job can give away what it captured. Dropping the pool waits until every job it was
+given has run. `Pool::for_all_processors()` creates one thread for each processor.
+`run_with(value, f)` passes a value to a function that takes it as its argument, as
+`spawn_with` does for a thread.
+
+`pool.for_each(items, |item| ..)` and `pool.chunks_mut(items, size, |piece, number| ..)` are
+parallel loops on the shared threads that use no more of them than the pool has threads.
 
 ## Atomics
 

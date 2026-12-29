@@ -134,6 +134,50 @@ impl KeySet {
     fn clear(&mut self) {
         self.bits = [0; 6];
     }
+
+    fn add(&mut self, other: KeySet) {
+        for i in 0..self.bits.len() {
+            self.bits[i] = self.bits[i] | other.bits[i];
+        }
+    }
+}
+
+/// The changes of a frame, as opposed to the state of keys and buttons. They are the keys and
+/// mouse buttons that went down or up, typed text, and the movement of the mouse and the wheel.
+/// [Input::take_edges] removes them from an [Input] and [Input::put_edges] adds them back. A game loop with a fixed time step
+/// uses the pair so that each press reaches one update, whether a frame runs none or several.
+pub struct Edges {
+    pressed: KeySet,
+    repeated: KeySet,
+    released: KeySet,
+    last_key: i32,
+    text: String,
+    mouse_delta: Vec2,
+    wheel: Vec2,
+    buttons_pressed: u32,
+    buttons_released: u32,
+}
+
+impl Edges {
+    /// A frame in which nothing happened.
+    pub fn new() -> Edges {
+        Edges { pressed: KeySet::new(), repeated: KeySet::new(), released: KeySet::new(), last_key: KEY_NULL, text: String::new(), mouse_delta: Vec2::ZERO, wheel: Vec2::ZERO, buttons_pressed: 0, buttons_released: 0 }
+    }
+
+    /// Adds what `later` holds, which happened after what is here.
+    pub fn add(&mut self, later: &Edges) {
+        self.pressed.add(later.pressed);
+        self.repeated.add(later.repeated);
+        self.released.add(later.released);
+        if later.last_key != KEY_NULL {
+            self.last_key = later.last_key;
+        }
+        self.text.push_str(later.text.as_str());
+        self.mouse_delta += later.mouse_delta;
+        self.wheel += later.wheel;
+        self.buttons_pressed = self.buttons_pressed | later.buttons_pressed;
+        self.buttons_released = self.buttons_released | later.buttons_released;
+    }
 }
 
 /// The state of a touch in the current frame.
@@ -248,6 +292,46 @@ impl Input {
             height: 1,
             scale: 1.0,
         }
+    }
+
+    /// Removes the presses, releases, typed text and movement of the frame and returns them.
+    /// Held keys and buttons stay held.
+    pub fn take_edges(&mut self) -> Edges {
+        let mut edges = Edges::new();
+        edges.pressed = self.pressed;
+        edges.repeated = self.repeated;
+        edges.released = self.released;
+        edges.last_key = self.last_key;
+        edges.text = self.text.clone();
+        edges.mouse_delta = self.mouse_delta;
+        edges.wheel = self.wheel;
+        edges.buttons_pressed = self.buttons_pressed;
+        edges.buttons_released = self.buttons_released;
+        self.pressed.clear();
+        self.repeated.clear();
+        self.released.clear();
+        self.last_key = KEY_NULL;
+        self.text.clear();
+        self.mouse_delta = Vec2::ZERO;
+        self.wheel = Vec2::ZERO;
+        self.buttons_pressed = 0;
+        self.buttons_released = 0;
+        edges
+    }
+
+    /// Adds `edges` to those of the frame.
+    pub fn put_edges(&mut self, edges: &Edges) {
+        self.pressed.add(edges.pressed);
+        self.repeated.add(edges.repeated);
+        self.released.add(edges.released);
+        if edges.last_key != KEY_NULL {
+            self.last_key = edges.last_key;
+        }
+        self.text.push_str(edges.text.as_str());
+        self.mouse_delta += edges.mouse_delta;
+        self.wheel += edges.wheel;
+        self.buttons_pressed = self.buttons_pressed | edges.buttons_pressed;
+        self.buttons_released = self.buttons_released | edges.buttons_released;
     }
 
     /// Starts a new frame and processes the events that `app` read for it. Call it once per frame,

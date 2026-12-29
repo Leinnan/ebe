@@ -30,7 +30,8 @@ pub enum Severity {
 }
 
 /// What kind of problem a diagnostic is, for tools: an editor's quick fixes, filters in
-/// scripts. Most diagnostics have none.
+/// scripts. Every warning has one, since `[lints]` and `#[allow]` name warnings by it; most
+/// errors have none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Code {
     /// No item, variable or field of that name is in scope.
@@ -56,9 +57,82 @@ pub enum Code {
     AvoidablePadding,
     /// An enum one variant of which makes every value much larger than the others need.
     LargeEnumVariant,
+    /// A `#[must_use]` value that a statement drops.
+    UnusedResult,
+    /// A link in a doc comment that names nothing documented; `ebe doc` reports it.
+    BrokenDocLink,
+    /// A file or region that a doc comment shows code from and that is not there; `ebe doc`
+    /// reports it.
+    MissingDocExample,
+    /// A use of a reference after the value it points into was moved or dropped.
+    DanglingReference,
+    /// A use of a reference into memory that a call may have moved or freed.
+    StaleReference,
+    /// A construct of another language that Ebe does not have.
+    Foreign,
+    /// An item that nothing reachable uses.
+    DeadCode,
+    /// A field whose value nothing reads.
+    UnusedField,
+    /// A variant that nothing constructs.
+    UnusedVariant,
+    /// A value given to a variable and never read.
+    UnusedAssignment,
 }
 
 impl Code {
+    /// The codes of warnings: what `[lints]` in `ebe.toml` can set.
+    pub const WARNINGS: &[Code] = &[
+        Code::UnusedVariable,
+        Code::UnusedImport,
+        Code::UnneededMut,
+        Code::UnusedResult,
+        Code::Unreachable,
+        Code::Deprecated,
+        Code::AvoidablePadding,
+        Code::LargeEnumVariant,
+        Code::BrokenDocLink,
+        Code::MissingDocExample,
+        Code::DanglingReference,
+        Code::StaleReference,
+        Code::DeadCode,
+        Code::UnusedField,
+        Code::UnusedVariant,
+        Code::UnusedAssignment,
+    ];
+    /// The codes of errors, to say so when one is named where a warning is meant.
+    const ERRORS: &[Code] = &[
+        Code::UnknownName,
+        Code::NotMut,
+        Code::NonExhaustive,
+        Code::MismatchedTypes,
+        Code::NoMethod,
+        Code::Private,
+        Code::Foreign,
+    ];
+
+    pub fn is_warning(self) -> bool {
+        Code::WARNINGS.contains(&self)
+    }
+
+    /// Whether `ebe doc` reports this warning, which has no place in a source file that
+    /// `#[allow]` could cover.
+    pub fn is_of_doc(self) -> bool {
+        matches!(self, Code::BrokenDocLink | Code::MissingDocExample)
+    }
+
+    /// The warning called `name`, or why there is none.
+    pub fn warning_named(name: &str) -> Result<Code, String> {
+        if let Some(code) = Code::WARNINGS.iter().find(|c| c.as_str() == name) {
+            return Ok(*code);
+        }
+        if Code::ERRORS.iter().any(|c| c.as_str() == name) {
+            return Err(format!("`{name}` is the code of an error, and only warnings have levels"));
+        }
+        let known = Code::WARNINGS.iter().map(|c| c.as_str());
+        Err(format!("`{name}` is not a warning code{}", did_you_mean(name, known)))
+    }
+
     /// The name tools see: `unknown-name`, `not-mut`, ...
     pub fn as_str(self) -> &'static str {
         match self {
@@ -75,6 +149,16 @@ impl Code {
             Code::Deprecated => "deprecated",
             Code::AvoidablePadding => "avoidable-padding",
             Code::LargeEnumVariant => "large-enum-variant",
+            Code::UnusedResult => "unused-result",
+            Code::BrokenDocLink => "broken-doc-link",
+            Code::MissingDocExample => "missing-doc-example",
+            Code::DanglingReference => "dangling-reference",
+            Code::StaleReference => "stale-reference",
+            Code::Foreign => "not-in-ebe",
+            Code::DeadCode => "dead-code",
+            Code::UnusedField => "unused-field",
+            Code::UnusedVariant => "unused-variant",
+            Code::UnusedAssignment => "unused-assignment",
         }
     }
 }
@@ -91,6 +175,8 @@ pub struct DiagData {
     /// Paths that would bring the name or method into scope (`core::sync::Mutex`); the
     /// patterns a `match` misses; the expected and the found type.
     pub items: Vec<String>,
+    /// The replacements of a fix that changes several places.
+    pub edits: Vec<(Span, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -110,10 +196,26 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     pub fn error(span: Span, message: impl Into<String>) -> Self {
-        Diagnostic { span, severity: Severity::Error, message: message.into(), notes: Vec::new(), code: None, data: None }
+        Diagnostic {
+            span,
+            severity: Severity::Error,
+            message: message.into(),
+            notes: Vec::new(),
+            code: None,
+            data: None,
+        }
     }
-    pub fn warning(span: Span, message: impl Into<String>) -> Self {
-        Diagnostic { span, severity: Severity::Warning, message: message.into(), notes: Vec::new(), code: None, data: None }
+    /// A warning always has a code, which is what a user sets its level by.
+    pub fn warning(code: Code, span: Span, message: impl Into<String>) -> Self {
+        debug_assert!(code.is_warning(), "{code:?} is not the code of a warning");
+        Diagnostic {
+            span,
+            severity: Severity::Warning,
+            message: message.into(),
+            notes: Vec::new(),
+            code: Some(code),
+            data: None,
+        }
     }
     pub fn with_note(mut self, span: Span, message: impl Into<String>) -> Self {
         self.notes.push((span, message.into()));
@@ -278,13 +380,17 @@ pub enum Ty {
     /// A value of it has no size of its own and lives behind a pointer, which carries the
     /// table of the type's methods with it.
     Dyn(Box<DynTy>),
+    /// `impl Shape` in the result of a function: one type, which the function's body
+    /// chooses and its callers see only the traits of.
+    Opaque(Box<OpaqueTy>),
     /// Inference variable; never survives type checking.
     Infer(u32),
     Error,
 }
 
-/// What a closure may be used for, which is a matter of what it captured and what its body
-/// does with that. Each kind is a type of its own in the core library.
+/// What a closure may be used for, which is a matter of what it captured, what its body
+/// does with that, and how often it is called. Each kind is a type of its own in the core
+/// library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ClosureKind {
     /// `|A| -> R`: may have captured anything.
@@ -294,10 +400,20 @@ pub enum ClosureKind {
     /// `sync |A| -> R`: everything it captured is `Send` and `Sync` and its body only reads
     /// it, so several threads can call it at once.
     Sync,
+    /// `once |A| -> R`: called at most once, so its body may give away what it captured.
+    Once,
+    /// `send once |A| -> R`: both `send` and `once`.
+    SendOnce,
 }
 
 impl ClosureKind {
-    pub const ALL: [ClosureKind; 3] = [ClosureKind::Plain, ClosureKind::Send, ClosureKind::Sync];
+    pub const ALL: [ClosureKind; 5] = [
+        ClosureKind::Plain,
+        ClosureKind::Send,
+        ClosureKind::Sync,
+        ClosureKind::Once,
+        ClosureKind::SendOnce,
+    ];
 
     /// The struct of the core library that is a closure of this kind.
     pub fn type_name(self) -> &'static str {
@@ -305,30 +421,47 @@ impl ClosureKind {
             ClosureKind::Plain => "Closure",
             ClosureKind::Send => "SendClosure",
             ClosureKind::Sync => "SyncClosure",
+            ClosureKind::Once => "OnceClosure",
+            ClosureKind::SendOnce => "SendOnceClosure",
         }
     }
 
-    /// The word a type of this kind starts with, followed by a space.
+    /// The words a type of this kind starts with, followed by a space.
     pub fn prefix(self) -> &'static str {
         match self {
             ClosureKind::Plain => "",
             ClosureKind::Send => "send ",
             ClosureKind::Sync => "sync ",
+            ClosureKind::Once => "once ",
+            ClosureKind::SendOnce => "send once ",
         }
     }
 
-    pub fn from_word(word: &str) -> Option<ClosureKind> {
-        match word {
-            "send" => Some(ClosureKind::Send),
-            "sync" => Some(ClosureKind::Sync),
-            _ => None,
+    /// The kind a type that starts with `words` has. `None` for words that name no kind.
+    pub fn from_words(words: &[String]) -> Option<ClosureKind> {
+        let words = words.iter().map(String::as_str);
+        ClosureKind::ALL.into_iter().find(|kind| kind.prefix().split_whitespace().eq(words.clone()))
+    }
+
+    /// Whether a closure of this kind can be called one time only.
+    pub fn is_once(self) -> bool {
+        matches!(self, ClosureKind::Once | ClosureKind::SendOnce)
+    }
+
+    /// How much is asked of what the closure captured: nothing, `Send`, or `Send` and `Sync`.
+    fn threads(self) -> u8 {
+        match self {
+            ClosureKind::Plain | ClosureKind::Once => 0,
+            ClosureKind::Send | ClosureKind::SendOnce => 1,
+            ClosureKind::Sync => 2,
         }
     }
 
     /// Whether a closure of this kind can be used where one of kind `wanted` is expected:
-    /// one that asks more of itself can do what one that asks less can.
+    /// one that asks more of itself can do what one that asks less can, and one that can be
+    /// called any number of times can be called once.
     pub fn serves_as(self, wanted: ClosureKind) -> bool {
-        self >= wanted
+        self.threads() >= wanted.threads() && (!self.is_once() || wanted.is_once())
     }
 }
 
@@ -342,7 +475,10 @@ pub struct TraitRef {
 
 impl TraitRef {
     pub fn subst(&self, args: &[Ty]) -> TraitRef {
-        TraitRef { trait_id: self.trait_id, args: self.args.iter().map(|a| a.subst(args)).collect() }
+        TraitRef {
+            trait_id: self.trait_id,
+            args: self.args.iter().map(|a| a.subst(args)).collect(),
+        }
     }
 }
 
@@ -351,6 +487,15 @@ impl TraitRef {
 pub struct DynTy {
     pub trait_ref: TraitRef,
     pub assoc: Vec<Ty>,
+}
+
+/// The `index`-th `impl Trait` in the result of the function `def`, used with the type
+/// arguments `args`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OpaqueTy {
+    pub def: DefId,
+    pub index: u32,
+    pub args: Vec<Ty>,
 }
 
 /// The `assoc`-th associated type of a trait, as `self_ty` implements it.
@@ -454,6 +599,10 @@ impl Ty {
                     assoc,
                 }))
             }
+            Ty::Opaque(o) => {
+                let args = o.args.iter().map(&mut *f).collect();
+                Ty::Opaque(Box::new(OpaqueTy { def: o.def, index: o.index, args }))
+            }
             other => other.clone(),
         }
     }
@@ -464,22 +613,13 @@ impl Ty {
             Ty::Adt(_, targs) => targs.iter().map(Ty::depth).max().unwrap_or(0),
             Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t, _) => t.depth(),
             Ty::FnPtr(ps, r) => ps.iter().map(Ty::depth).max().unwrap_or(0).max(r.depth()),
-            Ty::Proj(p) => p
-                .trait_ref
-                .args
-                .iter()
-                .map(Ty::depth)
-                .max()
-                .unwrap_or(0)
-                .max(p.self_ty.depth()),
-            Ty::Dyn(d) => d
-                .trait_ref
-                .args
-                .iter()
-                .chain(d.assoc.iter())
-                .map(Ty::depth)
-                .max()
-                .unwrap_or(0),
+            Ty::Proj(p) => {
+                p.trait_ref.args.iter().map(Ty::depth).max().unwrap_or(0).max(p.self_ty.depth())
+            }
+            Ty::Dyn(d) => {
+                d.trait_ref.args.iter().chain(d.assoc.iter()).map(Ty::depth).max().unwrap_or(0)
+            }
+            Ty::Opaque(o) => o.args.iter().map(Ty::depth).max().unwrap_or(0),
             _ => 0,
         };
         child_max + 1
@@ -499,6 +639,7 @@ impl Ty {
                 p.trait_ref.args.iter().for_each(|t| t.walk(f));
             }
             Ty::Dyn(d) => d.trait_ref.args.iter().chain(d.assoc.iter()).for_each(|t| t.walk(f)),
+            Ty::Opaque(o) => o.args.iter().for_each(|t| t.walk(f)),
             _ => {}
         }
     }
@@ -516,6 +657,7 @@ impl Ty {
             Ty::Dyn(d) => {
                 d.trait_ref.args.iter().any(|t| t.any(pred)) || d.assoc.iter().any(|t| t.any(pred))
             }
+            Ty::Opaque(o) => o.args.iter().any(|t| t.any(pred)),
             _ => false,
         }
     }
@@ -523,6 +665,11 @@ impl Ty {
     /// Whether an associated type that still has to be looked up is part of the type.
     pub fn has_proj(&self) -> bool {
         self.any(&|t| matches!(t, Ty::Proj(_)))
+    }
+
+    /// Whether an `impl Trait` type is part of the type.
+    pub fn has_opaque(&self) -> bool {
+        self.any(&|t| matches!(t, Ty::Opaque(_)))
     }
 
     pub fn has_param(&self) -> bool {
@@ -566,7 +713,11 @@ pub enum Lit {
     /// The contents of a file put in the program by `include_str` (`text`, of type `str`)
     /// or `include_bytes` (of type `[u8]`), known by their hash: the bytes are read from
     /// the file when code is generated.
-    Include { hash: [u8; 32], len: u64, text: bool },
+    Include {
+        hash: [u8; 32],
+        len: u64,
+        text: bool,
+    },
     Unit,
 }
 

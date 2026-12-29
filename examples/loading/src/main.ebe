@@ -1,0 +1,392 @@
+//! A benchmark of loading on ebegine. It generates two levels of textures, models, sounds
+//! and data, starts the engine, loads the first level, draws it, then switches to the second
+//! level and back, and prints how long each step took. Levels load with `ebegine::load`: the
+//! files are read and decoded on jobs, and the main thread creates the GPU objects within a
+//! budget of each frame. The first switch starts when it is asked for, and the second one is
+//! to a level that was loaded ahead while the other was drawn.
+//!
+//!   loading generate                  write the files and stop
+//!   loading                           write them if they are missing, then run
+//!   loading --dir DIR                 where the files are (`assets`)
+//!   loading --pak                     read them from DIR/loading.pak, not as loose files
+//!   loading --cooked                  read them from DIR/cooked.pak, which `ebe run` cooks
+//!                                     first: compressed textures and cooked models
+//!   loading --headless                no window: draw to a texture
+//!   loading --report FILE             also write the engine's load report there
+//!
+//! Set `EBEGINE_LOAD_LOG=totals` for the report to hold the engine's marks and totals.
+//!
+//! Run once with `EBEGINE_RECORD_PIPELINES=assets/pipelines.bin` to record the pipelines the
+//! benchmark makes; later runs compile them while they start. The difference shows on a
+//! first launch, before the GPU driver has its own copies.
+//!
+//! To measure startup, run the built program. On Linux and macOS `ebe run` replaces itself
+//! with the program, so the process times then include the build.
+
+use core::fs;
+use core::math3d::{Mat4, Vec3, Vec4};
+use core::process;
+use core::time::{Duration, Instant};
+use ebegine::app::{App, AppDesc};
+use ebegine::assets::{AssetCache, Source, TextureData, TextureHandle, TextureOptions};
+use ebegine::audio::{Mixer, SoundId};
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, PassDesc, SamplerDesc};
+use ebegine::kit::{load_mark, load_report_json, process_age_ms, reset_load_totals};
+use ebegine::load::Loading;
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Material, Model, ModelData, Pbr, Renderer, Target, Viewport};
+use ebegine::shader::Library;
+use gen;
+use gen::{LEVELS, LevelData};
+use gfx_core::Color;
+
+/// How many frames of a level are drawn before the switch to the next one.
+const LEVEL_FRAMES: i32 = 10;
+
+/// The time of each frame that commits may take, on a loading screen and while a level is
+/// drawn, in milliseconds.
+const SCREEN_BUDGET: u64 = 8;
+const PLAY_BUDGET: u64 = 2;
+
+struct Options {
+    dir: String,
+    report: Option<String>,
+    pak: bool,
+    cooked: bool,
+    headless: bool,
+    only_generate: bool,
+}
+
+/// A level in memory.
+struct Level {
+    data: LevelData,
+    textures: Vec<TextureHandle>,
+    materials: Vec<Material>,
+    models: Vec<Model>,
+    sounds: Vec<SoundId>,
+}
+
+/// How long a load took, in milliseconds.
+#[copy]
+struct Took {
+    ms: f64,
+    /// The longest frame of the loading screen, and how many there were.
+    worst_frame: f64,
+    frames: u32,
+    /// The rest: the materials and pipelines, and the level's first frame until the GPU has
+    /// drawn it.
+    first_frame: f64,
+}
+
+struct Game {
+    app: App,
+    renderer: Renderer,
+    assets: AssetCache,
+    mixer: Mixer,
+    graph: FrameGraph,
+    list: DrawList,
+    /// The level that the commits of a load fill.
+    next: Option<Level>,
+}
+
+fn since(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+impl Game {
+    // one frame: the level when there is one, else an empty screen
+    fn frame(&mut self, level: Option<&Level>) -> bool {
+        let Some(frame) = self.app.frame() else {
+            return false;
+        };
+        let camera = Camera::perspective(0.9).looking_at(Vec3::new(0.0, 14.0, 20.0), Vec3::ZERO, Vec3::Y).with_range(0.1, 200.0);
+        let view = camera.seen_in(Viewport::new(frame.width(), frame.height()));
+        let light = Lighting::day(Vec3::new(-0.4, -0.8, -0.3));
+        self.list.clear();
+        if let Some(level) = level {
+            for entity in level.data.entities.iter() {
+                let at = entity.position;
+                let world = Mat4::from_translation(Vec3::new(at[0], at[1], at[2])) * Mat4::from_rotation_y(entity.turn);
+                let material = [level.materials[entity.texture].clone()];
+                level.models[entity.model].draw_with(&mut self.list, material.as_slice(), world, None, None);
+            }
+        }
+        self.graph.begin();
+        self.renderer.begin(self.app.gpu(), frame.time as f32);
+        self.renderer.set_lighting(self.app.gpu(), &light, &view);
+        self.renderer.draw_shadows(self.app.gpu(), frame.encoder(), &self.list);
+        let depth = self.graph.depth(self.app.gpu(), "depth", frame.width(), frame.height(), 1);
+        {
+            let colors = [ColorAttachment::clear(frame.view(), Vec4::new(0.05, 0.06, 0.08, 1.0))];
+            let mut pass = frame.encoder().render_pass(&PassDesc::with_depth(colors.as_slice(), DepthAttachment::clear(depth.view())));
+            let target = Target::of(frame.view(), Some(depth.view()));
+            self.renderer.draw_solid(self.app.gpu(), &pass, target, &view, &self.list);
+            pass.end();
+        }
+        self.app.finish(frame);
+        true
+    }
+
+    // Takes up a listed level: its commits fill `next` from now on.
+    fn expect(&mut self, listed: Listed) -> Loading<Game> {
+        let Listed { loading, data } = listed;
+        self.next = Some(Level { data, textures: Vec::new(), materials: Vec::new(), models: Vec::new(), sounds: Vec::new() });
+        loading
+    }
+
+    fn begin(&mut self, number: usize, ahead: bool) -> Result<Loading<Game>, String> {
+        let listed = list_level(self.assets.source(), number, ahead)?;
+        Ok(self.expect(listed))
+    }
+
+    fn make_materials(&mut self) -> Result<(), String> {
+        let Some(level) = &mut self.next else {
+            return Err(String::from("no level is loading"));
+        };
+        let sampler = self.app.gpu().sampler(&SamplerDesc { anisotropy: 8, ..SamplerDesc::repeat() });
+        for i in 0..level.textures.len() {
+            let handle = level.textures[i];
+            let Some(texture) = self.assets.get_texture(handle) else {
+                return Err(String::from("a texture is gone"));
+            };
+            level.materials.push(self.renderer.pbr_textured(self.app.gpu(), &Pbr::new(Color::rgb(255, 255, 255)).with_metal(0.0, 0.8), texture.view(), &sampler));
+        }
+        let screen = Target::new(self.app.format(), Some(Format::Depth24));
+        self.renderer.warm(self.app.gpu(), level.materials.as_slice(), [screen].as_slice());
+        Ok(())
+    }
+
+    // Finishes a load on a loading screen, and draws the level's first frame.
+    fn arrive(&mut self, loading: Loading<Game>) -> Result<(Level, Took), String> {
+        let mut loading = loading;
+        let asked = Instant::now();
+        let mut took = Took { ms: 0.0, worst_frame: 0.0, frames: 0, first_frame: 0.0 };
+        let mut last = asked;
+        while !loading.poll(self, Duration::from_millis(SCREEN_BUDGET))? {
+            if !self.frame(None) {
+                return Err(String::from("the window was closed"));
+            }
+            took.frames += 1;
+            took.worst_frame = took.worst_frame.max(since(last));
+            last = Instant::now();
+        }
+        let finishing = Instant::now();
+        let Some(level) = self.next.take() else {
+            return Err(String::from("no level is loading"));
+        };
+        // the level is loaded when its first frame has been drawn
+        if !self.frame(Some(&level)) {
+            return Err(String::from("the window was closed"));
+        }
+        self.app.gpu().wait_idle();
+        took.first_frame = since(finishing);
+        // for a level loaded ahead, the time since it was asked for
+        took.ms = since(asked);
+        Ok((level, took))
+    }
+
+    // Draws `level` while `ahead` loads, until both `LEVEL_FRAMES` have passed and the
+    // load has ended. Returns how many frames that took and the longest one in milliseconds.
+    fn play(&mut self, level: &Level, ahead: &mut Option<Loading<Game>>) -> Result<(i32, f64), String> {
+        let (mut frames, mut worst) = (0, 0.0f64);
+        let mut loaded = ahead.is_none();
+        while frames < LEVEL_FRAMES || !loaded {
+            let start = Instant::now();
+            if let Some(loading) = ahead {
+                if !loaded {
+                    loaded = loading.poll(self, Duration::from_millis(PLAY_BUDGET))?;
+                }
+            }
+            if !self.frame(Some(level)) {
+                return Err(String::from("the window was closed"));
+            }
+            frames += 1;
+            worst = worst.max(since(start));
+        }
+        self.app.gpu().wait_idle();
+        Ok((frames, worst))
+    }
+
+    fn unload(&mut self, level: Level) {
+        for i in 0..level.textures.len() {
+            let handle = level.textures[i];
+            self.assets.unload_texture(handle);
+        }
+        for i in 0..level.sounds.len() {
+            self.mixer.unload_sound(level.sounds[i]);
+        }
+    }
+}
+
+/// What a level needs, listed, with its jobs started.
+struct Listed {
+    loading: Loading<Game>,
+    data: LevelData,
+}
+
+// Lists what level `number` needs. The jobs start at once, at low priority if the level is
+// loaded ahead of time. It needs no window and no GPU, so the first level is listed before the
+// engine starts.
+fn list_level(files: &Source, number: usize, ahead: bool) -> Result<Listed, String> {
+    let text = format("level{}/level.ron", number);
+    let data: LevelData = files.ron(text.as_str()).map_err(|e| String::from(e.message()))?;
+    let mut loading: Loading<Game> = if ahead { Loading::ahead() } else { Loading::new() };
+    for name in data.textures.iter() {
+        let source = files.clone();
+        let (file, label) = (name.clone(), name.clone());
+        loading.job(name.as_str(), || -> Result<TextureData, String> {
+            let bytes = source.bytes(file.as_str()).map_err(|e| String::from(e.message()))?;
+            TextureData::decode(file.as_str(), bytes, &TextureOptions::color())
+        }, |game, texture| {
+            let handle = game.assets.insert_texture(game.app.gpu(), label.as_str(), texture)?;
+            if let Some(level) = &mut game.next {
+                level.textures.push(handle);
+            }
+            Ok(())
+        });
+    }
+    for name in data.models.iter() {
+        let source = files.clone();
+        let (file, label) = (name.clone(), name.clone());
+        loading.job(name.as_str(), || ModelData::from_source(&source, file.as_str(), file.as_str()), |game, model| {
+            let model = model.build(game.app.gpu(), &game.renderer, label.as_str())?;
+            if let Some(level) = &mut game.next {
+                level.models.push(model);
+            }
+            Ok(())
+        });
+    }
+    for name in data.sounds.iter() {
+        let source = files.clone();
+        let file = name.clone();
+        loading.job(name.as_str(), || source.bytes(file.as_str()).map_err(|e| String::from(e.message())), |game, bytes| {
+            let sound = game.mixer.load_sound_streamed(bytes.as_slice())?;
+            if let Some(level) = &mut game.next {
+                level.sounds.push(sound);
+            }
+            Ok(())
+        });
+    }
+    loading.step("materials", |game| game.make_materials());
+    Ok(Listed { loading, data })
+}
+
+fn report(what: str, took: Took) {
+    println("{:<22} {:>8.1} ms: {} loading frames, the longest {:.1} ms; then {:.1} ms to the level's first frame", what, took.ms, took.frames, took.worst_frame, took.first_frame);
+}
+
+fn source(options: &Options) -> Result<Source, String> {
+    let mut source = Source::new();
+    if options.cooked {
+        source.add_pak_trusted(format("{}/cooked.pak", options.dir).as_str()).map_err(|e| String::from(e.message()))?;
+    } else if options.pak {
+        source.add_pak(format("{}/loading.pak", options.dir).as_str()).map_err(|e| String::from(e.message()))?;
+    } else {
+        source.add_dir(options.dir.as_str());
+    }
+    Ok(source)
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    load_mark("main");
+    let at_main = process_age_ms();
+    // the first level is read and decoded while the window and the GPU device are made
+    let files = source(options)?;
+    let listed = list_level(&files, 0, false)?;
+    let desc = if options.headless { AppDesc::headless(1280, 720) } else { AppDesc { splash: Some(Color::rgb(13, 15, 20)), ..AppDesc::new("loading benchmark", 1280, 720) } };
+    let app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    // the pipelines of an earlier run, compiled on separate threads while the rest starts
+    if let Ok(list) = fs::read(format("{}/pipelines.bin", options.dir).as_str()) {
+        app.gpu().precache_pipelines(list.as_slice()).map_err(|e| String::from(e.message()))?;
+    }
+    let mut library = Library::new();
+    load_mark("renderer_begin");
+    let renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    load_mark("renderer_ready");
+    let mixer = if options.headless { Mixer::silent()? } else { Mixer::new_or_silent()? };
+    load_mark("audio_ready");
+    let assets = AssetCache::new(files);
+    let mut game = Game { app, renderer, assets, mixer, graph: FrameGraph::new(), list: DrawList::new(), next: None };
+
+    load_mark("level_begin");
+    let loading = game.expect(listed);
+    let (mut level, first) = game.arrive(loading)?;
+    game.app.interactive();
+    let interactive = process_age_ms();
+    println("start to main          {:>8.1} ms", at_main);
+    println("start to interactive   {:>8.1} ms", interactive);
+    report("first level", first);
+
+    // the first switch loads when it is asked for, the second one is loaded ahead
+    for step in 1..3 {
+        let number = step % LEVELS;
+        let mut ahead = if step == 2 { Some(game.begin(number, true)?) } else { None };
+        let drawing = Instant::now();
+        let (frames, worst) = game.play(&level, &mut ahead)?;
+        println("a frame of the level   {:>8.1} ms, the longest {:.1} ms", since(drawing) / frames as f64, worst);
+        reset_load_totals();
+        game.unload(level);
+        let (loading, what) = match ahead {
+            Some(loading) => (loading, format("to level {}, ahead", number + 1)),
+            None => (game.begin(number, false)?, format("switch to level {}", number + 1)),
+        };
+        let (next, took) = game.arrive(loading)?;
+        level = next;
+        report(what.as_str(), took);
+    }
+
+    let errors = game.app.gpu().error_count();
+    if errors > 0 {
+        return Err(format("{} GPU errors", errors));
+    }
+    if let Some(path) = &options.report {
+        core::fs::write(path.as_str(), load_report_json().as_str().bytes()).map_err(|why| format("{}: {}", path, why))?;
+    }
+    game.unload(level);
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { dir: String::from("assets"), pak: false, cooked: false, headless: false, report: None, only_generate: false };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "generate" {
+            options.only_generate = true;
+        } else if arg == "--pak" {
+            options.pak = true;
+        } else if arg == "--cooked" {
+            options.cooked = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--dir" && i + 1 < args.len() {
+            i += 1;
+            options.dir = args[i].clone();
+        } else if arg == "--report" && i + 1 < args.len() {
+            i += 1;
+            options.report = Some(args[i].clone());
+        } else {
+            eprintln("loading: unknown argument {}", arg);
+            process::exit(2);
+        }
+        i += 1;
+    }
+    let wrote = match gen::generate(options.dir.as_str()) {
+        Ok(wrote) => wrote,
+        Err(why) => {
+            eprintln("loading: {}", why);
+            process::exit(1);
+        }
+    };
+    if options.only_generate {
+        println("{} {}", if wrote { "wrote" } else { "already there:" }, options.dir);
+        return;
+    }
+    // writing the files counts towards the time since the process started
+    if wrote {
+        eprintln("loading: the files were written just now; run again for the start-up time");
+    }
+    if let Err(why) = run(&options) {
+        eprintln("loading: {}", why);
+        process::exit(1);
+    }
+}

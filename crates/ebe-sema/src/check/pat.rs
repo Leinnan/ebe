@@ -5,7 +5,12 @@ const OR_BINDS: &str = "the alternatives of a `|` pattern cannot bind variables"
 impl<'a> Checker<'a> {
     // --- patterns ---------------------------------------------------------------------------
 
-    pub(super) fn pat(&mut self, p: Option<ast::Pat>, expected: &Ty, by_ref: Option<bool>) -> PatId {
+    pub(super) fn pat(
+        &mut self,
+        p: Option<ast::Pat>,
+        expected: &Ty,
+        by_ref: Option<bool>,
+    ) -> PatId {
         let first = self.locals.len();
         let said = self.diags.len();
         self.pat_depth += 1;
@@ -17,8 +22,13 @@ impl<'a> Checker<'a> {
             // one name twice in a pattern: `let (b, b) = pair;`
             for at in first..self.locals.len() {
                 let local = &self.locals[at];
-                if local.span != (0, 0) && self.locals[first..at].iter().any(|l| l.name == local.name && l.span != (0, 0)) {
-                    let message = format!("`{}` is bound more than once in this pattern", local.name);
+                if local.span != (0, 0)
+                    && self.locals[first..at]
+                        .iter()
+                        .any(|l| l.name == local.name && l.span != (0, 0))
+                {
+                    let message =
+                        format!("`{}` is bound more than once in this pattern", local.name);
                     self.error(local.span, message);
                 }
             }
@@ -161,17 +171,30 @@ impl<'a> Checker<'a> {
                         );
                         self.error(span, msg);
                     }
-                    self.alloc_pat(PatKind::Lit(c.value.clone()), expected.clone(), span)
+                    let Some(value) = c.value.clone() else {
+                        self.unknown_in_pattern(c, span);
+                        return self.alloc_pat(PatKind::Error, expected.clone(), span);
+                    };
+                    self.alloc_pat(PatKind::Lit(value), expected.clone(), span)
                 }
                 _ => self.alloc_pat(PatKind::Error, expected.clone(), span),
             },
             ast::Pat::Path(pp) => {
                 let res = pp.path().map(|path| self.resolve_path(&path));
                 match res {
-                    Some(PathRes::Variant(adt, idx, _)) => {
-                        self.adt_pat(adt, Some(idx), Vec::new(), None, false, expected, by_ref, span)
-                    }
-                    Some(PathRes::Adt(adt, _)) if env.adt(adt).is_some_and(|a| a.is_unit_struct()) => {
+                    Some(PathRes::Variant(adt, idx, _)) => self.adt_pat(
+                        adt,
+                        Some(idx),
+                        Vec::new(),
+                        None,
+                        false,
+                        expected,
+                        by_ref,
+                        span,
+                    ),
+                    Some(PathRes::Adt(adt, _))
+                        if env.adt(adt).is_some_and(|a| a.is_unit_struct()) =>
+                    {
                         self.adt_pat(adt, None, Vec::new(), None, false, expected, by_ref, span)
                     }
                     Some(PathRes::Lit(lit, ty)) => {
@@ -182,12 +205,25 @@ impl<'a> Checker<'a> {
                     }
                     Some(PathRes::Const(id, _)) => {
                         let c = env.const_sig(id).expect("constant");
+                        if c.of_trait.is_some()
+                            && (c.aggregate.is_some()
+                                || matches!(c.ty, Ty::Adt(..) | Ty::Array(..)))
+                        {
+                            self.error(span, "a constant of a struct, enum, tuple or array type cannot be a pattern; compare with `==` in a guard");
+                            return self.alloc_pat(PatKind::Error, expected.clone(), span);
+                        }
                         if !self.infer.unify(expected, &c.ty) {
                             self.error(span, "mismatched constant pattern");
                         }
-                        self.alloc_pat(PatKind::Lit(c.value.clone()), expected.clone(), span)
+                        let Some(value) = c.value.clone() else {
+                            self.unknown_in_pattern(c, span);
+                            return self.alloc_pat(PatKind::Error, expected.clone(), span);
+                        };
+                        self.alloc_pat(PatKind::Lit(value), expected.clone(), span)
                     }
-                    Some(PathRes::Err) | None => self.alloc_pat(PatKind::Error, expected.clone(), span),
+                    Some(PathRes::Err) | None => {
+                        self.alloc_pat(PatKind::Error, expected.clone(), span)
+                    }
                     _ => {
                         self.error(span, "expected an enum variant or constant in pattern");
                         self.alloc_pat(PatKind::Error, expected.clone(), span)
@@ -200,6 +236,9 @@ impl<'a> Checker<'a> {
                 match res {
                     Some(PathRes::Variant(adt, idx, _)) => {
                         self.adt_pat(adt, Some(idx), subs, None, false, expected, by_ref, span)
+                    }
+                    Some(PathRes::Adt(adt, _)) if env.adt(adt).is_some_and(|a| a.tuple) => {
+                        self.adt_pat(adt, None, subs, None, false, expected, by_ref, span)
                     }
                     Some(PathRes::Err) | None => {
                         for s in subs {
@@ -233,7 +272,16 @@ impl<'a> Checker<'a> {
                         return self.alloc_pat(PatKind::Error, expected.clone(), span);
                     }
                 };
-                self.adt_pat(adt, variant, Vec::new(), Some(fields), rp.has_rest(), expected, by_ref, span)
+                self.adt_pat(
+                    adt,
+                    variant,
+                    Vec::new(),
+                    Some(fields),
+                    rp.has_rest(),
+                    expected,
+                    by_ref,
+                    span,
+                )
             }
             ast::Pat::Range(rp) => {
                 let bound = |this: &mut Self, end: Option<ast::Pat>| -> Option<(Lit, Ty)> {
@@ -251,15 +299,17 @@ impl<'a> Checker<'a> {
                         ast::Pat::Ident(ip) => {
                             let name = ip.name()?.text();
                             if let Some((ty, lit)) = this.lookup_local_const(&name).cloned() {
-                                return matches!(lit, Lit::Int(_) | Lit::Char(_)).then_some((lit, ty));
+                                return matches!(lit, Lit::Int(_) | Lit::Char(_))
+                                    .then_some((lit, ty));
                             }
                             if let Some(Res::Value(id)) = this.resolver.value_named(&name)
                                 && let Some(c) = env.const_sig(id)
                                 && c.aggregate.is_none()
                             {
                                 this.add_ref(sp(ip.syntax()), Symbol::Def(id));
-                                return matches!(c.value, Lit::Int(_) | Lit::Char(_))
-                                    .then(|| (c.value.clone(), c.ty.clone()));
+                                let value = c.value.clone()?;
+                                return matches!(value, Lit::Int(_) | Lit::Char(_))
+                                    .then(|| (value, c.ty.clone()));
                             }
                             None
                         }
@@ -269,8 +319,10 @@ impl<'a> Checker<'a> {
                             }
                             Some(PathRes::Const(id, _)) => {
                                 let c = env.const_sig(id)?;
-                                (c.aggregate.is_none() && matches!(c.value, Lit::Int(_) | Lit::Char(_)))
-                                    .then(|| (c.value.clone(), c.ty.clone()))
+                                let value = c.value.clone()?;
+                                (c.aggregate.is_none()
+                                    && matches!(value, Lit::Int(_) | Lit::Char(_)))
+                                .then(|| (value, c.ty.clone()))
                             }
                             _ => None,
                         },
@@ -371,8 +423,10 @@ impl<'a> Checker<'a> {
         let mut fields = Vec::new();
         match record {
             None => {
-                let is_tuple = variant
-                    .is_some_and(|v| def.variants()[v as usize].kind == VariantKind::Tuple);
+                let is_tuple = match variant {
+                    Some(v) => def.variants()[v as usize].kind == VariantKind::Tuple,
+                    None => def.tuple,
+                };
                 if !tuple_subs.is_empty() && !is_tuple {
                     self.error(span, format!("`{label}` is not a tuple-like variant"));
                 } else if tuple_subs.len() != decl.len() && (is_tuple || !tuple_subs.is_empty()) {
@@ -385,7 +439,21 @@ impl<'a> Checker<'a> {
                         ),
                     );
                 } else if is_tuple && tuple_subs.is_empty() && !decl.is_empty() {
-                    self.error(span, format!("`{label}` has fields; write `{label}(..)` patterns for them"));
+                    self.error(
+                        span,
+                        format!("`{label}` has fields; write `{label}(..)` patterns for them"),
+                    );
+                }
+                if variant.is_none() && def.package != self.scope.path {
+                    // a field that is not `pub` can only be passed over
+                    for (i, sub) in tuple_subs.iter().enumerate() {
+                        if !matches!(sub, ast::Pat::Wildcard(_))
+                            && decl.get(i).is_some_and(|f| !f.is_pub)
+                        {
+                            let message = format!("field `{i}` of `{}` is private", def.name);
+                            self.coded(span, message, Code::Private, &def.name);
+                        }
+                    }
                 }
                 for (i, sub) in tuple_subs.into_iter().enumerate() {
                     let fty = decl.get(i).map_or(Ty::Error, |f| f.ty.subst(&targs));
@@ -410,7 +478,12 @@ impl<'a> Checker<'a> {
                         self.error(fspan, format!("field `{name}` is bound more than once"));
                     }
                     if !decl[index].is_pub && def.package != self.scope.path {
-                        self.coded(fspan, format!("field `{name}` of `{}` is private", def.name), Code::Private, &name);
+                        self.coded(
+                            fspan,
+                            format!("field `{name}` of `{}` is private", def.name),
+                            Code::Private,
+                            &name,
+                        );
                     }
                     let fty = decl[index].ty.subst(&targs);
                     let id = match f.pat() {
@@ -458,5 +531,16 @@ impl<'a> Checker<'a> {
             }
         }
         self.alloc_pat(PatKind::Adt { adt, variant, fields }, expected.clone(), span)
+    }
+
+    /// Say why a constant without a value cannot be a pattern, where nothing else does.
+    fn unknown_in_pattern(&mut self, c: &crate::scope::ConstSig, span: Span) {
+        if c.eval_in_mir || !c.generics.is_empty() {
+            let msg = format!(
+                "the value of `{}` is not known here, so it cannot be a pattern; compare with `==` in a guard",
+                c.name
+            );
+            self.error(span, msg);
+        }
     }
 }

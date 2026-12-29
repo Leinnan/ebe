@@ -8,7 +8,8 @@ const RELEASE: BuildOptions = BuildOptions {
     profile: BuildProfile::Release,
     hot: false,
     standalone: false,
-    custom_profile: None, instrument: ebe_engine::Instrument::None,
+    custom_profile: None,
+    instrument: ebe_engine::Instrument::None,
     cpu: ebe_engine::TargetCpu::Generic,
     cpu_given: false,
     lto: ebe_engine::Lto::None,
@@ -24,20 +25,17 @@ fn release_profile_preserves_the_default_artifacts() {
     let release = engine.build_with(RELEASE).output.unwrap();
     assert_eq!(
         release,
-        ws.path(&format!(".ebe/build-variants/release/cranelift/app{}", std::env::consts::EXE_SUFFIX))
+        ws.path(&format!(
+            ".ebe/build-variants/release/cranelift/app{}",
+            std::env::consts::EXE_SUFFIX
+        ))
     );
     let counters = engine.counters();
-    assert_eq!(
-        (counters.parse, counters.checked, counters.links),
-        (0, 0, 1)
-    );
+    assert_eq!((counters.parse, counters.checked, counters.links), (0, 0, 1));
     engine.reset_counters();
     assert_eq!(engine.build().output.as_ref(), Some(&dev));
     let counters = engine.counters();
-    assert_eq!(
-        (counters.objects, counters.instances, counters.links),
-        (0, 0, 0)
-    );
+    assert_eq!((counters.objects, counters.instances, counters.links), (0, 0, 0));
     assert!(release.is_file());
 }
 
@@ -51,8 +49,10 @@ fn math_builtins_do_not_leave_math_library_calls_in_the_objects() {
     let engine = ws.engine();
     let result = engine.build();
     assert!(result.output.is_some(), "{}", render(&ws.root, &result));
-    let objects = ebe_engine::state_dir(&ws.root, &ebe_engine::build_id(&ws.root)).join("obj").join("build");
-    let lowered = ["fabsf", "sqrtf", "floorf", "ceilf", "truncf", "fabs", "sqrt", "floor", "ceil", "trunc"];
+    let objects =
+        ebe_engine::state_dir(&ws.root, &ebe_engine::build_id(&ws.root)).join("obj").join("build");
+    let lowered =
+        ["fabsf", "sqrtf", "floorf", "ceilf", "truncf", "fabs", "sqrt", "floor", "ceil", "trunc"];
     for (name, bytes) in common::object_files(&objects) {
         let file = object::File::parse(&*bytes).unwrap();
         let leaked: Vec<&str> = file
@@ -71,7 +71,8 @@ const LLVM_RELEASE: BuildOptions = BuildOptions {
     profile: BuildProfile::Release,
     hot: false,
     standalone: false,
-    custom_profile: None, instrument: ebe_engine::Instrument::None,
+    custom_profile: None,
+    instrument: ebe_engine::Instrument::None,
     cpu: ebe_engine::TargetCpu::Generic,
     cpu_given: false,
     lto: ebe_engine::Lto::None,
@@ -82,10 +83,7 @@ const LLVM_RELEASE: BuildOptions = BuildOptions {
 fn unavailable_llvm_has_a_setup_error() {
     let ws = Workspace::single("fn main() {}");
     let engine = ws.engine();
-    let result = engine.build_with(BuildOptions {
-        backend: Backend::Llvm,
-        ..RELEASE
-    });
+    let result = engine.build_with(BuildOptions { backend: Backend::Llvm, ..RELEASE });
     assert!(result.output.is_none());
     assert!(render(&ws.root, &result).contains("--features llvm"));
     assert!(engine.build().output.is_some());
@@ -103,38 +101,29 @@ fn main() { println("{}", unchecked { from_c() }); }
 "#;
     let ws = Workspace::with_manifest(
         "[package]\nname = \"app\"\n[native]\nsources = [\"value.c\"]\n",
-        &[
-            ("src/main.ebe", source),
-            ("value.c", "int from_c(void) { return 42; }"),
-        ],
+        &[("src/main.ebe", source), ("value.c", "int from_c(void) { return 42; }")],
     );
     ws.write("src/unused.ebe", "fn unused() -> i32 { 1 }");
     let build = |engine: &ebe_engine::Engine, options| {
         let result = engine.build_with(options);
-        result
-            .output
-            .clone()
-            .unwrap_or_else(|| panic!("{}", render(&ws.root, &result)))
+        result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)))
     };
     let engine = ws.engine();
     let dev = build(&engine, BuildOptions::default());
     assert_eq!(engine.counters().native, 1);
     engine.reset_counters();
     let release = build(&engine, LLVM_RELEASE);
-    assert_eq!(release, ws.path(&format!(".ebe/build-variants/release/llvm/app{}", std::env::consts::EXE_SUFFIX)));
-    let counters = engine.counters();
     assert_eq!(
-        (counters.parse, counters.checked, counters.native),
-        (0, 0, 0)
+        release,
+        ws.path(&format!(".ebe/build-variants/release/llvm/app{}", std::env::consts::EXE_SUFFIX))
     );
+    let counters = engine.counters();
+    assert_eq!((counters.parse, counters.checked, counters.native), (0, 0, 0));
     assert!(counters.objects > 0 && counters.instances > 0 && counters.links == 1);
     engine.reset_counters();
     assert_eq!(build(&engine, BuildOptions::default()), dev);
     let counters = engine.counters();
-    assert_eq!(
-        (counters.objects, counters.instances, counters.links),
-        (0, 0, 0)
-    );
+    assert_eq!((counters.objects, counters.instances, counters.links), (0, 0, 0));
     drop(engine);
 
     let engine = ws.engine();
@@ -142,13 +131,7 @@ fn main() { println("{}", unchecked { from_c() }); }
     assert_eq!(build(&engine, LLVM_RELEASE), release);
     let counters = engine.counters();
     assert_eq!(
-        (
-            counters.checked,
-            counters.native,
-            counters.objects,
-            counters.instances,
-            counters.links
-        ),
+        (counters.checked, counters.native, counters.objects, counters.instances, counters.links),
         (0, 0, 0, 0, 0)
     );
     // each variant's build memo answers a restarted engine without planning; the link after
@@ -158,10 +141,7 @@ fn main() { println("{}", unchecked { from_c() }); }
     engine.reset_counters();
     assert_eq!(build(&engine, LLVM_RELEASE), release);
     let counters = engine.counters();
-    assert_eq!(
-        (counters.objects, counters.instances, counters.links),
-        (0, 0, 1)
-    );
+    assert_eq!((counters.objects, counters.instances, counters.links), (0, 0, 1));
 
     ws.write("src/main.ebe", &source.replace("from_c()", "missing()"));
     let failed = engine.build_with(LLVM_RELEASE);
@@ -170,20 +150,13 @@ fn main() { println("{}", unchecked { from_c() }); }
     assert_eq!(Command::new(&release).output().unwrap().stdout, b"42\n");
     assert_eq!(Command::new(&dev).output().unwrap().stdout, b"42\n");
 
-    ws.write(
-        "src/main.ebe",
-        &source.replace("from_c() });", "from_c() + 1 });"),
-    );
+    ws.write("src/main.ebe", &source.replace("from_c() });", "from_c() + 1 });"));
     std::fs::remove_file(ws.path("src/unused.ebe")).unwrap();
     assert_eq!(build(&engine, LLVM_RELEASE), release);
     assert_eq!(Command::new(&release).output().unwrap().stdout, b"43\n");
     assert_eq!(Command::new(&dev).output().unwrap().stdout, b"42\n");
     assert!(
-        !engine
-            .cache()
-            .keys(Stage::Objects)
-            .iter()
-            .any(|key| key.starts_with("src/unused.ebe"))
+        !engine.cache().keys(Stage::Objects).iter().any(|key| key.starts_with("src/unused.ebe"))
     );
 }
 
@@ -226,10 +199,7 @@ fn main() {
     );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(
-        out.stdout,
-        "-120 true -128 -128 0 4\nfalse true 0 2147483647\n"
-    );
+    assert_eq!(out.stdout, "-120 true -128 -128 0 4\nfalse true 0 2147483647\n");
 }
 
 #[cfg(feature = "llvm")]

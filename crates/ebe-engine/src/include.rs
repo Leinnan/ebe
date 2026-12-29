@@ -6,6 +6,10 @@
 //! them changes; a disk scan looks at every file included so far, so an edit to one is a
 //! change of the workspace although it is no source file. The contents never go into the
 //! cache: the code generator asks for them by hash, and they are read again then.
+//!
+//! Where a file was found never goes into the cache either. A checked file is shared by
+//! every project that holds the same source (and by a copy of a project), so it keeps the
+//! path as written, which is resolved again beside the file that is being checked.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,6 +24,11 @@ use crate::workspace;
 /// could not be read, so that making it is noticed too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Included {
+    /// The path in the `include_str` or `include_bytes` call.
+    pub written: String,
+    /// Where that is for the file that was checked. A record read from the cache has none
+    /// until [`Includes::found_again`] fills it in.
+    #[serde(skip)]
     pub path: PathBuf,
     pub hash: Option<Hash>,
 }
@@ -28,7 +37,29 @@ pub(crate) struct Included {
 struct Entry {
     stamp: Option<FileStamp>,
     /// What is known of the contents when the file had this stamp.
-    contents: Result<(Hash, u64, bool), String>,
+    contents: Result<(Hash, u64, bool), Problem>,
+}
+
+/// Why a file could not be included.
+#[derive(Clone)]
+enum Problem {
+    Missing,
+    Directory(String),
+    Unreadable(String),
+}
+
+impl Problem {
+    /// The diagnostic. It shows the path as written, never where it is on this machine:
+    /// see the module documentation.
+    fn message(self, written: &str) -> String {
+        match self {
+            Problem::Missing => format!("cannot find `{written}` to include"),
+            Problem::Directory(e) => {
+                format!("`{written}` is a directory; only a file can be included ({e})")
+            }
+            Problem::Unreadable(e) => format!("cannot read `{written}` to include: {e}"),
+        }
+    }
 }
 
 /// What is known about every file included so far, shared by the engine's sessions and the
@@ -46,17 +77,35 @@ impl Includes {
     }
 
     /// Find the file `written` names, relative to the directory of `from`, for the checker.
-    pub fn read(&self, from: &Path, written: &str) -> (Included, Result<ebe_sema::IncludeFile, String>) {
+    pub fn read(
+        &self,
+        from: &Path,
+        written: &str,
+    ) -> (Included, Result<ebe_sema::IncludeFile, String>) {
         let path = resolve(from, written);
         let entry = self.entry(&path, true);
-        let included = Included { path: path.clone(), hash: entry.contents.as_ref().ok().map(|c| c.0) };
-        let file = entry.contents.map(|(hash, len, utf8)| ebe_sema::IncludeFile {
+        let contents = entry.contents.map_err(|problem| problem.message(written));
+        let included = Included {
+            written: written.to_string(),
+            path: path.clone(),
+            hash: contents.as_ref().ok().map(|c| c.0),
+        };
+        let file = contents.map(|(hash, len, utf8)| ebe_sema::IncludeFile {
             hash,
             len,
             utf8,
             path: path.to_string_lossy().into_owned(),
         });
         (included, file)
+    }
+
+    /// For a checked file read from the cache: find its files beside `from`, the file being
+    /// checked now, and say whether they hold what they held then.
+    pub fn found_again(&self, from: &Path, files: &mut [Included]) -> bool {
+        for file in files.iter_mut() {
+            file.path = resolve(from, &file.written);
+        }
+        self.unchanged(files)
     }
 
     /// Whether every file of a checked file is as it was when the file was checked. A file
@@ -86,9 +135,13 @@ impl Includes {
 
     /// The contents of a file, which must still hash to `hash`.
     pub fn bytes(path: &Path, hash: &Hash) -> Result<Arc<[u8]>, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
         if ebe_cache::hash(&bytes) != *hash {
-            return Err(format!("`{}` changed while the program was built; build again", path.display()));
+            return Err(format!(
+                "`{}` changed while the program was built; build again",
+                path.display()
+            ));
         }
         Ok(bytes.into())
     }
@@ -109,14 +162,21 @@ impl Includes {
             return entry.clone();
         }
         let contents = match std::fs::read(path) {
-            Ok(bytes) => Ok((ebe_cache::hash(&bytes), bytes.len() as u64, std::str::from_utf8(&bytes).is_ok())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("cannot find `{}` to include", path.display())),
-            Err(e) if path.is_dir() => Err(format!("`{}` is a directory; only a file can be included ({e})", path.display())),
-            Err(e) => Err(format!("cannot read `{}` to include: {e}", path.display())),
+            Ok(bytes) => Ok((
+                ebe_cache::hash(&bytes),
+                bytes.len() as u64,
+                std::str::from_utf8(&bytes).is_ok(),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Problem::Missing),
+            Err(e) if path.is_dir() => Err(Problem::Directory(e.to_string())),
+            Err(e) => Err(Problem::Unreadable(e.to_string())),
         };
         // the stamp read before the contents: a write in between is seen by the next scan
         let entry = Entry { stamp, contents };
-        self.files.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), entry.clone());
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), entry.clone());
         entry
     }
 }
@@ -156,7 +216,10 @@ impl ebe_codegen::Included for IncludedFiles {
         if let Some(bytes) = self.made.get(hash) {
             return Ok(bytes.clone());
         }
-        let path = self.paths.get(hash).ok_or("internal error: an included file is not known to the build")?;
+        let path = self
+            .paths
+            .get(hash)
+            .ok_or("internal error: an included file is not known to the build")?;
         Includes::bytes(path, hash)
     }
 }

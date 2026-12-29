@@ -1,0 +1,52 @@
+//! The table of how everybody stands.
+
+use chrome::{Align, Chrome, entered};
+use chrome::{ALLY, AMBER, FOE, MUTED, TEXT};
+use core::math3d::Vec2;
+use game::{Mode, Rank};
+use gfx_core::{Color, Rect};
+
+/// Draws the soldiers of `ranks`, the best first, in `rect`, as high as they need. `me` is
+/// the player's slot and `team` its side. `age` is how long it has been up, in seconds. It
+/// returns the height taken.
+pub fn scoreboard(chrome: &mut Chrome, rect: Rect, mode: Mode, ranks: [Rank], me: u8, team: u8, age: f32) -> f32 {
+    let mut order: Vec<Rank> = Vec::new();
+    for rank in ranks.iter() {
+        // a mission's guards are not on the table
+        let guard = match mode {
+            Mode::Mission => rank.team != team,
+            Mode::Deathmatch | Mode::TeamDeathmatch | Mode::Elimination => false,
+        };
+        if !guard {
+            order.push(*rank);
+        }
+    }
+    order.sort_by_key(|r| r.deaths - r.kills * 1000);
+    let height = 40.0 + order.len() as f32 * 30.0 + 8.0;
+    chrome.panel(Rect::new(rect.x, rect.y, rect.width, height), 16.0);
+    let kills = rect.x + rect.width - 116.0;
+    let deaths = rect.x + rect.width - 44.0;
+    chrome.title("Soldier", Vec2::new(rect.x + 62.0, rect.y + 12.0), 14.0, MUTED, Align::Left, 2.0);
+    chrome.title("Kills", Vec2::new(kills, rect.y + 12.0), 14.0, MUTED, Align::Center, 2.0);
+    chrome.title("Deaths", Vec2::new(deaths, rect.y + 12.0), 14.0, MUTED, Align::Center, 2.0);
+    for i in 0..order.len() {
+        let rank = order[i];
+        chrome.alpha = entered(age, i as i32 + 2);
+        let y = rect.y + 40.0 + i as f32 * 30.0;
+        let mine = rank.slot == me;
+        let side = if rank.team == team { ALLY } else { FOE };
+        if mine {
+            chrome.rect(Rect::new(rect.x + 8.0, y, rect.width - 16.0, 28.0), Color::rgba(255, 178, 46, 38));
+        } else if i % 2 == 0 {
+            chrome.rect(Rect::new(rect.x + 8.0, y, rect.width - 16.0, 28.0), Color::rgba(160, 190, 220, 16));
+        }
+        chrome.rect(Rect::new(rect.x + 8.0, y + 4.0, 4.0, 20.0), side);
+        chrome.title(format("{}", i + 1).as_str(), Vec2::new(rect.x + 34.0, y + 5.0), 16.0, MUTED, Align::Center, 0.0);
+        let name = name_of(mode, rank.slot, rank.team, me);
+        chrome.label(name.as_str(), Vec2::new(rect.x + 62.0, y + 4.0), 18.0, if mine { AMBER } else { TEXT }, Align::Left);
+        chrome.title(format("{}", rank.kills).as_str(), Vec2::new(kills, y + 5.0), 18.0, TEXT, Align::Center, 0.0);
+        chrome.title(format("{}", rank.deaths).as_str(), Vec2::new(deaths, y + 5.0), 18.0, MUTED, Align::Center, 0.0);
+    }
+    chrome.alpha = 1.0;
+    height
+}

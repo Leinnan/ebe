@@ -16,8 +16,8 @@ use ebe_inspect::export::{self, DiagramLevel};
 use ebe_inspect::mcp::{self, InspectBackend};
 use ebe_inspect::query;
 use ebe_inspect_model::{
-    ErrorFlowGraph, FunctionFlow, InspectRequest, InspectResponse, InspectScope, LayoutQuery, LayoutSort,
-    SemanticDiff, SliceDirection, SliceResult, TypeLayout, WorkspaceGraph,
+    ErrorFlowGraph, FunctionFlow, InspectRequest, InspectResponse, InspectScope, LayoutQuery,
+    LayoutSort, SemanticDiff, SliceDirection, SliceResult, TypeLayout, WorkspaceGraph,
 };
 use tiny_http::{Header, Method, Response, Server};
 
@@ -199,10 +199,7 @@ pub enum InspectCommand {
         format: OutputFormat,
     },
     /// Find the shortest call path from one symbol to another, through the impls a call of a trait's method may run. Exits with 0 when there is a path, 1 when there is none, and 2 when none was found but one may exist: calls of closures or function pointers on the way could not be followed, or the code has errors
-    Path {
-        from: String,
-        to: String,
-    },
+    Path { from: String, to: String },
     /// Rank functions by `score = cc * (in + 1) + lines / 4`: `cc` is the cyclomatic complexity (the decisions in the function plus one), `in` the number of functions that call it or otherwise reach it
     Hotspots {
         /// The most functions to list; the output says how many were left out
@@ -295,7 +292,11 @@ fn daemon_inspect(root: &Path, req: InspectRequest) -> Result<InspectResponse, S
     resp.inspect.ok_or_else(|| "daemon returned no inspect payload".to_string())
 }
 
-fn fetch_graph(root: &Path, scope: InspectScope, with_occurrences: bool) -> Result<WorkspaceGraph, String> {
+fn fetch_graph(
+    root: &Path,
+    scope: InspectScope,
+    with_occurrences: bool,
+) -> Result<WorkspaceGraph, String> {
     match daemon_inspect(root, InspectRequest::Graph { scope, with_occurrences })? {
         InspectResponse::Graph(g) => Ok(*g),
         _ => Err("unexpected daemon inspect response".to_string()),
@@ -309,7 +310,11 @@ fn fetch_flow(root: &Path, symbol: &str) -> Result<FunctionFlow, String> {
     }
 }
 
-fn fetch_call_outline(root: &Path, symbol: &str, scope: InspectScope) -> Result<ebe_inspect_model::CallOutline, String> {
+fn fetch_call_outline(
+    root: &Path,
+    symbol: &str,
+    scope: InspectScope,
+) -> Result<ebe_inspect_model::CallOutline, String> {
     match daemon_inspect(root, InspectRequest::CallOutline { symbol: symbol.to_string(), scope })? {
         InspectResponse::CallOutline(o) => Ok(*o),
         _ => Err("unexpected daemon inspect response".to_string()),
@@ -322,10 +327,8 @@ fn fetch_slice(
     offset: u32,
     direction: SliceDirection,
 ) -> Result<SliceResult, String> {
-    match daemon_inspect(
-        root,
-        InspectRequest::Slice { file: file.to_string(), offset, direction },
-    )? {
+    match daemon_inspect(root, InspectRequest::Slice { file: file.to_string(), offset, direction })?
+    {
         InspectResponse::Slice(s) => Ok(*s),
         _ => Err("unexpected daemon inspect response".to_string()),
     }
@@ -439,7 +442,13 @@ fn analysis_status(diagnostics: &[ebe_inspect_model::AnalysisDiagnostic]) -> Exi
     }
 }
 
-fn print_call_search(found: &query::CallSearch, depth: usize, format: OutputFormat, callers: bool, graph: &WorkspaceGraph) {
+fn print_call_search(
+    found: &query::CallSearch,
+    depth: usize,
+    format: OutputFormat,
+    callers: bool,
+    graph: &WorkspaceGraph,
+) {
     match format {
         OutputFormat::Json => print_json(&query::call_search_json(found, callers, graph)),
         OutputFormat::Pretty => print_out(&query::format_call_search(found, depth, callers)),
@@ -448,11 +457,17 @@ fn print_call_search(found: &query::CallSearch, depth: usize, format: OutputForm
 
 /// `src/main.ebe:49:5` as a file, a line and a column.
 fn parse_position(position: &str) -> Result<(&str, u32, u32), String> {
-    let wrong = || format!("`{position}` is not a place in a file: write it as `src/main.ebe:49:5`, with the line and the column from 1");
+    let wrong = || {
+        format!(
+            "`{position}` is not a place in a file: write it as `src/main.ebe:49:5`, with the line and the column from 1"
+        )
+    };
     let (rest, column) = position.rsplit_once(':').ok_or_else(wrong)?;
     let (file, line) = rest.rsplit_once(':').ok_or_else(wrong)?;
     match (line.parse::<u32>(), column.parse::<u32>()) {
-        (Ok(line), Ok(column)) if line > 0 && column > 0 && !file.is_empty() => Ok((file, line, column)),
+        (Ok(line), Ok(column)) if line > 0 && column > 0 && !file.is_empty() => {
+            Ok((file, line, column))
+        }
         _ => Err(wrong()),
     }
 }
@@ -464,7 +479,10 @@ fn format_slice(slice: &SliceResult, source: &str, at_line: u32) -> String {
         SliceDirection::Forward => "Forward slice",
         SliceDirection::Both => "Slice",
     };
-    let mut out = format!("{direction} of `{}` in {} ({}):\n", slice.target_name, slice.symbol_id, slice.file);
+    let mut out = format!(
+        "{direction} of `{}` in {} ({}):\n",
+        slice.target_name, slice.symbol_id, slice.file
+    );
     let mut lines = std::collections::BTreeSet::new();
     for span in &slice.focus_spans {
         lines.extend(span.start_line..=span.end_line);
@@ -472,7 +490,10 @@ fn format_slice(slice: &SliceResult, source: &str, at_line: u32) -> String {
     let text: Vec<&str> = source.lines().collect();
     for line in lines {
         let mark = if line == at_line { '>' } else { ' ' };
-        out.push_str(&format!("{mark}{line:>5} | {}\n", text.get(line as usize - 1).copied().unwrap_or("")));
+        out.push_str(&format!(
+            "{mark}{line:>5} | {}\n",
+            text.get(line as usize - 1).copied().unwrap_or("")
+        ));
     }
     out
 }
@@ -490,7 +511,9 @@ pub fn run(root: &Path, args: InspectArgs) -> Result<ExitCode, String> {
             (args.coverage.is_some(), "--coverage"),
         ];
         if let Some((_, flag)) = given.iter().find(|(given, _)| *given) {
-            return Err(format!("`{flag}` is for the web inspector (`ebe inspect` with no subcommand) and does nothing with a subcommand"));
+            return Err(format!(
+                "`{flag}` is for the web inspector (`ebe inspect` with no subcommand) and does nothing with a subcommand"
+            ));
         }
     }
     match args.command {
@@ -602,8 +625,12 @@ pub fn run(root: &Path, args: InspectArgs) -> Result<ExitCode, String> {
                 CliSliceDirection::Forward => SliceDirection::Forward,
                 CliSliceDirection::Both => SliceDirection::Both,
             };
-            let slice = fetch_slice(root, file, offset, direction)
-                .map_err(|error| error.replace(&format!("byte offset {offset}"), &format!("line {line}, column {column}")))?;
+            let slice = fetch_slice(root, file, offset, direction).map_err(|error| {
+                error.replace(
+                    &format!("byte offset {offset}"),
+                    &format!("line {line}, column {column}"),
+                )
+            })?;
             match format {
                 OutputFormat::Json => print_json(&slice),
                 OutputFormat::Pretty => print_out(&format_slice(&slice, &source, line)),
@@ -639,16 +666,29 @@ pub fn run(root: &Path, args: InspectArgs) -> Result<ExitCode, String> {
             emit_output(&text, out.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(InspectCommand::Layout { ty, file, line, column, offset, all, sort, limit, format }) => {
+        Some(InspectCommand::Layout {
+            ty,
+            file,
+            line,
+            column,
+            offset,
+            all,
+            sort,
+            limit,
+            format,
+        }) => {
             let list = ty.is_none() && file.is_none();
             if list && !all {
                 return Err("give a type, `--file` with `--line` and `--column`, or `--all` for every type of the project".to_string());
             }
-            let query = LayoutQuery { ty, file, offset, line, column, scope, sort: sort.into(), limit };
+            let query =
+                LayoutQuery { ty, file, offset, line, column, scope, sort: sort.into(), limit };
             let layouts = fetch_layout(root, &query)?;
             match format {
                 OutputFormat::Json => print_json(&layouts),
-                OutputFormat::Pretty if list => print_out(&ebe_inspect::layout::format_layout_table(&layouts)),
+                OutputFormat::Pretty if list => {
+                    print_out(&ebe_inspect::layout::format_layout_table(&layouts))
+                }
                 OutputFormat::Pretty => print_out(&ebe_inspect::layout::format_layouts(&layouts)),
             }
             Ok(ExitCode::SUCCESS)
@@ -666,7 +706,8 @@ pub fn run(root: &Path, args: InspectArgs) -> Result<ExitCode, String> {
 
 /// Read a trace, saying on a terminal how far it is when that takes a while.
 fn open_trace_showing_progress(file: &Path, map: Option<&Path>) -> Result<Trace, String> {
-    let show = std::io::stderr().is_terminal() && std::fs::metadata(file).is_ok_and(|m| m.len() > 64 << 20);
+    let show = std::io::stderr().is_terminal()
+        && std::fs::metadata(file).is_ok_and(|m| m.len() > 64 << 20);
     let trace = Trace::open(file, map, |read, total| {
         if show && total > 0 {
             eprint!("\rReading the trace: {}%", read * 100 / total);
@@ -679,7 +720,12 @@ fn open_trace_showing_progress(file: &Path, map: Option<&Path>) -> Result<Trace,
 }
 
 /// `ebe inspect trace --format perfetto|chrome-json`: written as the trace is read.
-fn export_trace(file: &Path, map: Option<&Path>, format: TraceFormat, out: Option<&Path>) -> Result<(), String> {
+fn export_trace(
+    file: &Path,
+    map: Option<&Path>,
+    format: TraceFormat,
+    out: Option<&Path>,
+) -> Result<(), String> {
     let tmap = ebe_engine::trace::read_map(file, map)?;
     let stdout = std::io::stdout();
     let mut sink: Box<dyn Write> = match out {
@@ -687,18 +733,24 @@ fn export_trace(file: &Path, map: Option<&Path>, format: TraceFormat, out: Optio
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
             }
-            let created = std::fs::File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            let created = std::fs::File::create(path)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             Box::new(std::io::BufWriter::with_capacity(1 << 20, created))
         }
         None if format == TraceFormat::Perfetto && stdout.is_terminal() => {
-            return Err("a Perfetto trace is binary: write it to a file with `-o trace.pftrace`".into());
+            return Err(
+                "a Perfetto trace is binary: write it to a file with `-o trace.pftrace`".into()
+            );
         }
         None => Box::new(std::io::BufWriter::with_capacity(1 << 20, stdout.lock())),
     };
     let events = match format {
-        TraceFormat::Perfetto => ebe_engine::trace::perfetto::write_perfetto(file, &tmap, &mut sink)?,
+        TraceFormat::Perfetto => {
+            ebe_engine::trace::perfetto::write_perfetto(file, &tmap, &mut sink)?
+        }
         _ => ebe_engine::trace::perfetto::write_chrome_json(file, &tmap, &mut sink)?,
     };
     drop(sink);
@@ -706,10 +758,14 @@ fn export_trace(file: &Path, map: Option<&Path>, format: TraceFormat, out: Optio
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         eprintln!("wrote {} ({events} events)", path.display());
         if format == TraceFormat::ChromeJson && size > 1 << 30 {
-            eprintln!("note: Perfetto cannot open JSON this large; export with `--format perfetto` instead");
+            eprintln!(
+                "note: Perfetto cannot open JSON this large; export with `--format perfetto` instead"
+            );
         }
         if format == TraceFormat::Perfetto && size > 2 << 30 {
-            eprintln!("note: ui.perfetto.dev holds about 2 GB in a tab; for more, open it through `trace_processor --httpd`");
+            eprintln!(
+                "note: ui.perfetto.dev holds about 2 GB in a tab; for more, open it through `trace_processor --httpd`"
+            );
         }
     }
     Ok(())
@@ -785,7 +841,10 @@ fn load_in_background(
                     if !file.symlink_metadata().is_ok_and(|m| m.is_file())
                         || !file.canonicalize().is_ok_and(|p| p.starts_with(root))
                     {
-                        return Err("The trace and its map must be regular files inside .ebe/traces/.".into());
+                        return Err(
+                            "The trace and its map must be regular files inside .ebe/traces/."
+                                .into(),
+                        );
                     }
                 }
             }
@@ -822,7 +881,12 @@ fn load_in_background(
 }
 
 fn trace_selection(state: &Mutex<TraceSession>) -> Option<TraceSelection> {
-    state.lock().unwrap_or_else(|e| e.into_inner()).active.as_ref().map(|(selection, _)| selection.clone())
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
+        .as_ref()
+        .map(|(selection, _)| selection.clone())
 }
 
 fn scope_name(scope: InspectScope) -> &'static str {
@@ -833,7 +897,10 @@ fn scope_name(scope: InspectScope) -> &'static str {
     }
 }
 
-fn parse_scope(params: &[(String, String)], default: InspectScope) -> Result<InspectScope, &'static str> {
+fn parse_scope(
+    params: &[(String, String)],
+    default: InspectScope,
+) -> Result<InspectScope, &'static str> {
     match query_param(params, "scope") {
         None => Ok(default),
         Some("project") => Ok(InspectScope::Project),
@@ -854,14 +921,21 @@ fn run_diff_job(
     ebe_engine::inspect_diff::ensure_complete(&head, "working tree")?;
     on_stage(&format!("Resolving {base_ref}"));
     let sha = ebe_engine::inspect_diff::resolve_base_commit(root, base_ref)?;
-    let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(sha.clone(), scope)).cloned();
+    let cached =
+        cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(sha.clone(), scope)).cloned();
     let base_graph = match cached {
         Some(graph) => graph,
         None => {
             let graph = Arc::new(ebe_engine::inspect_diff::base_graph_with_progress(
-                root, &sha, scope, |stage| on_stage(stage),
+                root,
+                &sha,
+                scope,
+                |stage| on_stage(stage),
             )?);
-            cache.lock().unwrap_or_else(|e| e.into_inner()).insert((sha.clone(), scope), graph.clone());
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((sha.clone(), scope), graph.clone());
             graph
         }
     };
@@ -904,11 +978,15 @@ fn start_diff_endpoint(
         Ok(scope) => scope,
         Err(message) => return reply_bytes(400, "text/plain", message.as_bytes().to_vec()),
     };
-    let base_ref = query_param(params, "base").filter(|value| !value.is_empty()).unwrap_or("HEAD~1").to_string();
+    let base_ref = query_param(params, "base")
+        .filter(|value| !value.is_empty())
+        .unwrap_or("HEAD~1")
+        .to_string();
     let (generation, selection) = {
         let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
         let generation = session.active.as_ref().map_or(1, |job| job.generation + 1);
-        let selection = DiffSelection { generation, base_ref: base_ref.clone(), scope: scope_name(scope) };
+        let selection =
+            DiffSelection { generation, base_ref: base_ref.clone(), scope: scope_name(scope) };
         session.active = Some(DiffJob {
             generation,
             base_ref: base_ref.clone(),
@@ -975,7 +1053,11 @@ fn diff_status_endpoint(
     if let Some(expected) = query_param(params, "generation")
         && expected.parse::<u64>() != Ok(job.generation)
     {
-        return reply_bytes(409, "text/plain", b"The active diff changed. Run the diff again.".to_vec());
+        return reply_bytes(
+            409,
+            "text/plain",
+            b"The active diff changed. Run the diff again.".to_vec(),
+        );
     }
     match &job.state {
         DiffState::Running { stage } => {
@@ -1038,7 +1120,11 @@ fn trace_catalog_error(error: std::io::Error) -> Response<Cursor<Vec<u8>>> {
     reply_bytes(500, "text/plain", format!("Could not list .ebe/traces/: {error}").into_bytes())
 }
 
-fn load_trace_endpoint(root: &Path, params: &[(String, String)], state: &Arc<Mutex<TraceSession>>) -> Response<Cursor<Vec<u8>>> {
+fn load_trace_endpoint(
+    root: &Path,
+    params: &[(String, String)],
+    state: &Arc<Mutex<TraceSession>>,
+) -> Response<Cursor<Vec<u8>>> {
     let Some(name) = query_param(params, "file").filter(|name| !name.is_empty()) else {
         return reply_bytes(400, "text/plain", b"a recording is required".to_vec());
     };
@@ -1047,7 +1133,11 @@ fn load_trace_endpoint(root: &Path, params: &[(String, String)], state: &Arc<Mut
         Err(e) => return trace_catalog_error(e),
     };
     let Some((name, path)) = files.into_iter().find(|(file, _)| file == name) else {
-        return reply_bytes(404, "text/plain", b"Recording unavailable. Refresh the trace list.".to_vec());
+        return reply_bytes(
+            404,
+            "text/plain",
+            b"Recording unavailable. Refresh the trace list.".to_vec(),
+        );
     };
     let dir = match root.join(".ebe/traces").canonicalize() {
         Ok(dir) => dir,
@@ -1059,7 +1149,11 @@ fn load_trace_endpoint(root: &Path, params: &[(String, String)], state: &Arc<Mut
     }
 }
 
-fn trace_endpoint(path: &str, params: &[(String, String)], state: &Mutex<TraceSession>) -> Response<Cursor<Vec<u8>>> {
+fn trace_endpoint(
+    path: &str,
+    params: &[(String, String)],
+    state: &Mutex<TraceSession>,
+) -> Response<Cursor<Vec<u8>>> {
     let (trace, report) = {
         let session = state.lock().unwrap_or_else(|e| e.into_inner());
         let Some((selection, status)) = &session.active else {
@@ -1068,7 +1162,11 @@ fn trace_endpoint(path: &str, params: &[(String, String)], state: &Mutex<TraceSe
         if let Some(expected) = query_param(params, "generation")
             && expected.parse::<u64>() != Ok(selection.generation)
         {
-            return reply_bytes(409, "text/plain", b"The active recording changed. Refresh the trace list.".to_vec());
+            return reply_bytes(
+                409,
+                "text/plain",
+                b"The active recording changed. Refresh the trace list.".to_vec(),
+            );
         }
         match status {
             TraceState::Loading { read, total } => {
@@ -1088,8 +1186,14 @@ fn trace_endpoint(path: &str, params: &[(String, String)], state: &Mutex<TraceSe
             reply_json(&trace.flame(node, budget, 0.0005))
         }
         "/api/trace/timeline" => {
-            let (Some(thread), Some(start), Some(end)) = (number("thread"), number("start"), number("end")) else {
-                return reply_bytes(400, "text/plain", b"timeline needs thread, start and end".to_vec());
+            let (Some(thread), Some(start), Some(end)) =
+                (number("thread"), number("start"), number("end"))
+            else {
+                return reply_bytes(
+                    400,
+                    "text/plain",
+                    b"timeline needs thread, start and end".to_vec(),
+                );
             };
             let px = number("px").unwrap_or(1000).clamp(1, 20_000) as u32;
             match trace.timeline(thread as u32, start, end, px) {
@@ -1109,7 +1213,11 @@ fn trace_endpoint(path: &str, params: &[(String, String)], state: &Mutex<TraceSe
                 limit: number("limit").unwrap_or(50).clamp(1, 2000) as usize,
             };
             if query.to < query.from {
-                return reply_bytes(400, "text/plain", b"the end must follow the start of the window".to_vec());
+                return reply_bytes(
+                    400,
+                    "text/plain",
+                    b"the end must follow the start of the window".to_vec(),
+                );
             }
             let result = if path.ends_with("/frames") {
                 let Some(stream) = number("stream") else {
@@ -1184,13 +1292,9 @@ fn url_decode(input: &str) -> String {
 /// Start the live-reloading local web UI server (`ebe inspect --serve`).
 pub fn serve(root: &Path, args: &InspectArgs) -> Result<(), String> {
     let address = format!("127.0.0.1:{}", args.port);
-    let server = Server::http(&address)
-        .map_err(|e| format!("cannot listen on http://{address}: {e}"))?;
-    let bound = server
-        .server_addr()
-        .to_ip()
-        .map(|a| a.to_string())
-        .unwrap_or(address);
+    let server =
+        Server::http(&address).map_err(|e| format!("cannot listen on http://{address}: {e}"))?;
+    let bound = server.server_addr().to_ip().map(|a| a.to_string()).unwrap_or(address);
     let url = format!("http://{bound}/");
     println!("Serving inspect at {url}");
     if args.open {
@@ -1246,7 +1350,8 @@ fn serve_request(
 ) -> Response<Cursor<Vec<u8>>> {
     let full_url = request.url().to_string();
     let (path, qs) = full_url.split_once('?').unwrap_or((&full_url, ""));
-    let trusted_post = request.headers().iter().any(|h| h.field.equiv("X-Ebe-Inspect") && h.value.as_str() == "1");
+    let trusted_post =
+        request.headers().iter().any(|h| h.field.equiv("X-Ebe-Inspect") && h.value.as_str() == "1");
     if request.method() == &Method::Post && path == "/api/trace/load" {
         return if trusted_post {
             load_trace_endpoint(root, &parse_query(qs), trace)
@@ -1286,16 +1391,16 @@ fn serve_request(
                 }))
             }
             "/api/revision" => match daemon_inspect(root, InspectRequest::Revision) {
-                Ok(InspectResponse::Revision { revision, process_id }) => reply_json(&serde_json::json!({ "revision": revision, "process_id": process_id })),
+                Ok(InspectResponse::Revision { revision, process_id }) => reply_json(
+                    &serde_json::json!({ "revision": revision, "process_id": process_id }),
+                ),
                 Ok(_) => reply_bytes(500, "text/plain", b"unexpected inspect response".to_vec()),
                 Err(e) => reply_bytes(500, "text/plain", e.into_bytes()),
             },
-            "/api/graph" => {
-                match fetch_graph(root, scope, false) {
-                    Ok(g) => reply_json(&g),
-                    Err(e) => reply_bytes(500, "text/plain", e.into_bytes()),
-                }
-            }
+            "/api/graph" => match fetch_graph(root, scope, false) {
+                Ok(g) => reply_json(&g),
+                Err(e) => reply_bytes(500, "text/plain", e.into_bytes()),
+            },
             "/api/flow" => {
                 let sym = query_param(&params, "symbol").unwrap_or("");
                 match fetch_flow(root, sym) {
@@ -1312,32 +1417,46 @@ fn serve_request(
             }
             "/api/slice" => {
                 let file = query_param(&params, "file").unwrap_or("");
-                let Some(offset) = query_param(&params, "offset").and_then(|s| s.parse::<u32>().ok()) else {
-                    return reply_bytes(400, "text/plain", b"offset must be a UTF-8 byte offset".to_vec());
+                let Some(offset) =
+                    query_param(&params, "offset").and_then(|s| s.parse::<u32>().ok())
+                else {
+                    return reply_bytes(
+                        400,
+                        "text/plain",
+                        b"offset must be a UTF-8 byte offset".to_vec(),
+                    );
                 };
                 let dir = match query_param(&params, "direction").unwrap_or("both") {
                     "backward" => SliceDirection::Backward,
                     "forward" => SliceDirection::Forward,
                     "both" => SliceDirection::Both,
-                    _ => return reply_bytes(400, "text/plain", b"direction must be backward, forward, or both".to_vec()),
+                    _ => {
+                        return reply_bytes(
+                            400,
+                            "text/plain",
+                            b"direction must be backward, forward, or both".to_vec(),
+                        );
+                    }
                 };
                 match fetch_slice(root, file, offset, dir) {
                     Ok(s) => reply_json(&s),
                     Err(e) => reply_bytes(400, "text/plain", e.into_bytes()),
                 }
             }
-            "/api/errors" => {
-                match fetch_errors(root, scope) {
-                    Ok(ef) => reply_json(&ef),
-                    Err(e) => reply_bytes(500, "text/plain", e.into_bytes()),
-                }
-            }
+            "/api/errors" => match fetch_errors(root, scope) {
+                Ok(ef) => reply_json(&ef),
+                Err(e) => reply_bytes(500, "text/plain", e.into_bytes()),
+            },
             "/api/diff/status" => diff_status_endpoint(&params, diff),
             "/api/diff" => {
-                let base = query_param(&params, "base").filter(|value| !value.is_empty()).unwrap_or("HEAD~1");
+                let base = query_param(&params, "base")
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("HEAD~1");
                 match run_sync_diff(root, base, scope, cache) {
                     Ok(d) => reply_json(&d),
-                    Err((status, message)) => reply_bytes(status, "text/plain; charset=utf-8", message.into_bytes()),
+                    Err((status, message)) => {
+                        reply_bytes(status, "text/plain; charset=utf-8", message.into_bytes())
+                    }
                 }
             }
             "/api/source" => {
@@ -1347,13 +1466,17 @@ fn serve_request(
                     None => fetch_source(root, file),
                 };
                 match contents {
-                    Ok(contents) => reply_json(&serde_json::json!({ "file": file, "contents": contents })),
+                    Ok(contents) => {
+                        reply_json(&serde_json::json!({ "file": file, "contents": contents }))
+                    }
                     Err(e) => reply_bytes(404, "text/plain", e.into_bytes()),
                 }
             }
-            "/api/trace" | "/api/trace/flame" | "/api/trace/timeline" | "/api/trace/frames" | "/api/trace/regions" => {
-                trace_endpoint(path, &params, trace)
-            }
+            "/api/trace"
+            | "/api/trace/flame"
+            | "/api/trace/timeline"
+            | "/api/trace/frames"
+            | "/api/trace/regions" => trace_endpoint(path, &params, trace),
             "/api/traces" => match trace_catalog(root) {
                 Ok(files) => reply_json(&serde_json::json!({
                     "files": files.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
@@ -1377,9 +1500,21 @@ fn serve_request(
 
 fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = std::process::Command::new("open")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     #[cfg(windows)]
-    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }

@@ -586,8 +586,10 @@ impl Renderer {
         // their flat drawings left out
         match (&mut self.decaler, &laid_on) {
             (Some(decaler), Some(pictures)) => {
-                decaler.lay(gpu, encoder, graph, scene_name(id, " decals").as_str(), id.index, &view, 0.0, &depth, &normal, pictures, list.decals.as_slice());
-                self.decaled = true;
+                if let Some(decaler) = decaler.get(&mut self.errors) {
+                    decaler.lay(gpu, encoder, graph, scene_name(id, " decals").as_str(), id.index, &view, 0.0, &depth, &normal, pictures, list.decals.as_slice());
+                    self.decaled = true;
+                }
             }
             _ => {}
         }
@@ -596,9 +598,11 @@ impl Renderer {
         let frame = self.frame;
         match (&mut self.occluder, &floats, &around) {
             (Some(occluder), Some(floats), Some(history)) => {
-                let found = graph.color(gpu, scene_name(id, " ao found").as_str(), width, height, Format::Rgba8);
-                occluder.find(gpu, encoder, graph, scene_name(id, " ao").as_str(), id.index, &view, frame, floats, &normal, &motion, &found, history, &settings.occlusion);
-                occlusion = Some(history.now.clone());
+                if let Some(occluder) = occluder.get(&mut self.errors) {
+                    let found = graph.color(gpu, scene_name(id, " ao found").as_str(), width, height, Format::Rgba8);
+                    occluder.find(gpu, encoder, graph, scene_name(id, " ao").as_str(), id.index, &view, frame, floats, &normal, &motion, &found, history, &settings.occlusion);
+                    occlusion = Some(history.now.clone());
+                }
             }
             _ => {}
         }
@@ -607,10 +611,12 @@ impl Renderer {
         match (&mut self.mirrorer, &floats, &mirror) {
             (Some(mirrorer), Some(floats), Some(mirror)) => match &mirror.found {
                 Some(history) => {
-                    let found = graph.color(gpu, scene_name(id, " ssr found").as_str(), width, height, Format::Rgba16Float);
-                    mirrorer.find(gpu, encoder, graph, scene_name(id, " ssr").as_str(), id.index, &view, frame, floats, &normal, &motion, &mirror.lit.before, mirror.lit.fresh, &found, history, &settings.reflections);
-                    encoder.copy_texture(&history.now, 0, &mirror.pictures, 0, 0);
-                    reflections = Some(history.now.clone());
+                    if let Some(mirrorer) = mirrorer.get(&mut self.errors) {
+                        let found = graph.color(gpu, scene_name(id, " ssr found").as_str(), width, height, Format::Rgba16Float);
+                        mirrorer.find(gpu, encoder, graph, scene_name(id, " ssr").as_str(), id.index, &view, frame, floats, &normal, &motion, &mirror.lit.before, mirror.lit.fresh, &found, history, &settings.reflections);
+                        encoder.copy_texture(&history.now, 0, &mirror.pictures, 0, 0);
+                        reflections = Some(history.now.clone());
+                    }
                 }
                 None => {}
             },
@@ -621,10 +627,12 @@ impl Renderer {
         match (&mut self.bouncer, &floats, &mirror) {
             (Some(bouncer), Some(floats), Some(mirror)) => match &mirror.thrown {
                 Some(history) => {
-                    let found = graph.color(gpu, scene_name(id, " gi found").as_str(), (width / 2).max(1), (height / 2).max(1), Format::Rgba16Float);
-                    bouncer.find(gpu, encoder, graph, scene_name(id, " gi").as_str(), id.index, &view, frame, floats, &normal, &motion, &mirror.lit.before, mirror.lit.fresh, &found, history, &settings.bounce.as_rays());
-                    encoder.copy_texture(&history.now, 0, &mirror.pictures, 1, 0);
-                    bounced = Some(history.now.clone());
+                    if let Some(bouncer) = bouncer.get(&mut self.errors) {
+                        let found = graph.color(gpu, scene_name(id, " gi found").as_str(), (width / 2).max(1), (height / 2).max(1), Format::Rgba16Float);
+                        bouncer.find(gpu, encoder, graph, scene_name(id, " gi").as_str(), id.index, &view, frame, floats, &normal, &motion, &mirror.lit.before, mirror.lit.fresh, &found, history, &settings.bounce.as_rays());
+                        encoder.copy_texture(&history.now, 0, &mirror.pictures, 1, 0);
+                        bounced = Some(history.now.clone());
+                    }
                 }
                 None => {}
             },
@@ -722,11 +730,10 @@ impl Renderer {
         let target = Target::of(color.view(), Some(depth.view()));
         let mut pass = graph.pass(encoder, scene_name(id, " weighted over").as_str(), &PassDesc::with_depth([ColorAttachment::keep(color.view())].as_slice(), DepthAttachment::keep(depth.view())));
         let mut errors: Vec<String> = Vec::new();
-        match &mut self.weigher {
-            Some(weigher) => {
+        if let Some(weigher) = &mut self.weigher {
+            if let Some(weigher) = weigher.get(&mut self.errors) {
                 weigher.put_over(gpu, &pass, target, &sum, &left, &mut errors);
             }
-            None => {}
         }
         for error in errors.iter() {
             self.errors.push(error.clone());

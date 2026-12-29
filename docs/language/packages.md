@@ -45,6 +45,9 @@ hello/
 ## Imports and visibility
 
 * Items and struct fields are private to their package unless they are marked `pub`.
+* A project whose `src/` has a `fn main` is a program, and no other project can use its `pub`
+  items. The compiler therefore [warns about](tests-and-docs.md#code-that-is-not-used) a `pub`
+  item that the program does not use. It does not warn about the `pub` items of a library.
 * A file imports other packages with `use`. Each import applies to the file that contains
   it. The forms are `use geometry::Point;`, `use geometry::{Point, origin};`,
   `use geometry;` (then write `geometry::origin()`) and `use geometry::Point as P;`.
@@ -87,7 +90,7 @@ These are some of the vendor packages:
 | Packages | Use |
 |---|---|
 | `raylib`; `sdl3` with `sdl3_image`, `sdl3_ttf` and `sdl3_mixer` | Games and media. |
-| `gamekit`, `engine3d` | Games on raylib. |
+| `ebegine` | 2D and 3D games on WebGPU and SDL3. |
 | `box3d`, with `box3d_raylib` | 3D physics. |
 | `libui`, `raven` | Native windows and controls. |
 | `imgui` | Tools with a Dear ImGui interface. |
@@ -101,6 +104,20 @@ These are some of the vendor packages:
 
 The `vendor/` directory of the repository holds more, such as the `ebegine` engine and
 `wgpu`. The API reference documents each vendor package.
+
+## Lint levels
+
+The `[lints]` table of `ebe.toml` sets the level of each warning in the project's own code to
+`allow`, `warn` or `deny`. The keys are warning codes, and an unknown code is an error:
+
+```toml
+[lints]
+unused-variable = "allow"
+unused-result = "deny"
+```
+
+A dependency's `[lints]` table has no effect on your project. See
+[warnings](tests-and-docs.md#warnings) for the codes, `#[allow]` and `--deny-warnings`.
 
 ## Native code in a package
 

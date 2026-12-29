@@ -462,12 +462,83 @@ unchecked impl<F> Send for SyncClosure<F> {}
 
 unchecked impl<F> Sync for SyncClosure<F> {}
 
+/// A closure that is called at most once, written `once |A| -> R`. Calling it uses it up, so its
+/// body may give away what it captured. A closure expression has this type where the context
+/// expects it.
+#[reflect]
+pub struct OnceClosure<F> {
+    call: *u8,
+    env: *u8,
+    release: *u8,
+    /// Frees what is left of `env` when the call has returned: `release` for a closure that
+    /// was made to be called any number of times, and null for one that frees it itself.
+    after: *u8,
+}
+
+impl<F> Drop for OnceClosure<F> {
+    fn drop(&mut self) {
+        if !self.release.is_null() {
+            unchecked {
+                let release = self.release as fn(*u8);
+                release(self.env);
+            }
+        }
+    }
+}
+
+impl<F> Fmt for OnceClosure<F> {
+    fn fmt(&self, w: &mut String) {
+        w.push_str("<closure>");
+    }
+}
+
+/// A closure that is `send` and `once`, written `send once |A| -> R`. It can be moved to another
+/// thread and called there one time.
+#[reflect]
+pub struct SendOnceClosure<F> {
+    call: *u8,
+    env: *u8,
+    release: *u8,
+    /// Frees what is left of `env` when the call has returned: `release` for a closure that
+    /// was made to be called any number of times, and null for one that frees it itself.
+    after: *u8,
+}
+
+impl<F> Drop for SendOnceClosure<F> {
+    fn drop(&mut self) {
+        if !self.release.is_null() {
+            unchecked {
+                let release = self.release as fn(*u8);
+                release(self.env);
+            }
+        }
+    }
+}
+
+impl<F> Fmt for SendOnceClosure<F> {
+    fn fmt(&self, w: &mut String) {
+        w.push_str("<closure>");
+    }
+}
+
+unchecked impl<F> Send for SendOnceClosure<F> {}
+
 /// Moves the captured variables of a closure to the heap and returns their address.
 pub fn closure_env<T>(captured: T) -> *u8 {
     unchecked {
         let env = alloc::<T>(1);
         env.write(captured);
         env as *u8
+    }
+}
+
+/// Takes the captured variables back from the heap and frees their place. The body of a
+/// closure that is called once starts with this, so that it owns what was captured.
+pub fn closure_take<T>(env: *T) -> T {
+    unchecked {
+        let captured = env.read();
+        dealloc(env);
+        captured
     }
 }
 

@@ -160,6 +160,67 @@ pub fn broadcast_addresses() -> Vec<Ipv4Addr> {
     out
 }
 
+/// The IPv4 addresses that another machine can join this one at. A host shows them to its
+/// players, who type one of them into [join_address].
+///
+/// The addresses of local networks come first. Loopback addresses and link-local addresses
+/// (`169.254.x.x`) are left out.
+pub fn local_addresses() -> Vec<Ipv4Addr> {
+    let mut found: Vec<(bool, bool, Ipv4Addr)> = Vec::new();
+    if let Ok(list) = net::interfaces() {
+        for i in list.iter() {
+            let IpAddr::V4(address) = i.ip else {
+                continue;
+            };
+            let octets = address.octets();
+            let link_local = octets[0] == 169u8 && octets[1] == 254u8;
+            if !i.up || i.loopback || link_local || address.is_loopback() || address.is_unspecified() {
+                continue;
+            }
+            if !found.iter().any(|entry| entry.2 == address) {
+                found.push((i.broadcast.is_none(), !address.is_private(), address));
+            }
+        }
+    }
+    // a network with a broadcast address is a local one: a phone's mobile network is not
+    found.sort_by_key(|entry| (entry.0, entry.1));
+    found.iter().map(|entry| entry.2).collect()
+}
+
+/// The address that a player typed to join a game: an IPv4 address such as `192.168.1.20`
+/// or a host name, with or without `:port`. Without a port, the port is `default_port`.
+/// Returns `None` when the text does not name an IPv4 address.
+///
+/// Joining by address reaches a server that a [Browser] cannot find, because no broadcast
+/// gets to it. Looking up a host name waits for the system's resolver.
+///
+/// ```
+/// use netcode;
+///
+/// format("{}", netcode::join_address("192.168.1.20", 7777).unwrap())       // => "192.168.1.20:7777"
+/// format("{}", netcode::join_address(" 10.0.0.2:9000 ", 7777).unwrap())    // => "10.0.0.2:9000"
+/// netcode::join_address("192.168.1", 7777).is_none()                       // => true
+/// ```
+pub fn join_address(text: str, default_port: u16) -> Option<SocketAddr> {
+    let text = text.trim();
+    let (host, port) = match text.split_once(":") {
+        Some((host, port)) => match port.parse_uint() {
+            Ok(n) if n > 0u64 && n <= 65535u64 => (host, n as u16),
+            _ => return None,
+        },
+        None => (text, default_port),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    // a system's resolver reads "192.168.1" as an address too, which is not what was meant
+    if host.chars().all(|c| c == '.' || c.is_digit()) {
+        return Ipv4Addr::parse(host).map(|ip| SocketAddr::new(IpAddr::V4(ip), port));
+    }
+    let found = net::resolve(host, port).ok()?;
+    found.iter().find(|a| a.ip().is_ipv4()).map(|a| *a)
+}
+
 /// A number for one run of a hosted game: a client that remembers it knows, when it finds
 /// the game again, that it is the same session it left (and may rejoin).
 pub fn new_session_id() -> u64 {

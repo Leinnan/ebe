@@ -32,6 +32,7 @@
 
 use core::env;
 use core::fs;
+use core::io::{Read, Seek, SeekFrom};
 use core::zip;
 use sdl3;
 
@@ -65,6 +66,30 @@ pub fn packed_archive(path: str, key: u8) -> Option<Result<zip::Archive, zip::Er
 #[cfg(not(os = "android"))]
 pub fn packed_archive(_path: str, _key: u8) -> Option<Result<zip::Archive, zip::Error>> {
     None
+}
+
+/// Opens a zip archive on disk whose bytes were all XORed with `key`, through ranged reads, as
+/// [zip::Archive::open_ranged] does for a plain one.
+pub fn xor_archive(path: str, key: u8) -> Result<zip::Archive, zip::Error> {
+    let len = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return Err(zip::Error { message: format("{}", error) }),
+    };
+    let path = String::from(path);
+    zip::Archive::from_ranges(len, |offset: u64, size: usize| -> Result<Vec<u8>, zip::Error> {
+        let mut bytes = read_at(path.as_str(), offset, size).map_err(|message| zip::Error { message })?;
+        zip::xor(bytes.as_mut_slice(), key);
+        Ok(bytes)
+    })
+}
+
+fn read_at(path: str, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+    let mut file = fs::File::open(path).map_err(|error| format("{}", error))?;
+    let _ = file.seek(SeekFrom::Start(offset)).map_err(|error| format("{}", error))?;
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.resize(size, 0);
+    file.read_exact(bytes.as_mut_slice()).map_err(|error| format("{}", error))?;
+    Ok(bytes)
 }
 
 /// Returns the content of the file at `path`.

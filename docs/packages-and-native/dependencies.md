@@ -293,6 +293,7 @@ opt = "size"
 | `opt` | `"none"`, `"speed"` or `"size"`: how much the code generator optimizes | `"none"` in `dev`, `"speed"` in `release` |
 | `debug_assertions` | `true` or `false`: the value that `debug_assertions()` returns in the code | `true` in `dev`, `false` in `release` |
 | `bounds_checks` | `true` or `false`: whether `v[i]` and `v[a..b]` check that they are in range | `true` |
+| `overflow_checks` | `true` or `false`: whether integer arithmetic [panics on overflow](#overflow-checks) | `false` |
 | `cpu` | `"generic"` or `"native"`: the processor that LLVM builds are made for, either a portable baseline or this machine's processor with its instruction set extensions. Not in a `package` table. | `"generic"` |
 | `lto` | `true` or `false`: link-time optimization of the whole program in LLVM builds. Not in a `package` table. | `false` |
 | `inherits` | `"dev"`, `"release"` or another profile of the project. Only in a profile the project declares. | none |
@@ -331,6 +332,35 @@ does not turn them off.
 To skip the check in one hot loop rather than in a whole package, read with
 `unchecked { *items.get_unchecked(i) }`, and write with `get_unchecked_mut`.
 
+### Overflow checks
+
+Integer arithmetic wraps on overflow: `i32::MAX + 1` is `i32::MIN`. With
+`overflow_checks = true`, such an operation panics:
+
+```toml
+[profile.dev]
+overflow_checks = true
+```
+
+```text
+panic at src/main.ebe:12: integer overflow
+```
+
+The checks cover `+`, `-` and `*`, their compound forms such as `+=`, negation and
+`MIN / -1`. Shifts and `as` conversions are not checked, and `MIN % -1` is 0.
+
+The key can be set for [one package](#settings-for-one-package), and a function that is
+inlined keeps the setting of its package. Set for the whole profile, it also checks the
+dependencies and the core library.
+
+Code that wraps on purpose, such as a hash or a random number generator, uses
+`wrapping_add`, `wrapping_sub` and `wrapping_mul`. These methods wrap in every build. For a
+dependency that wraps with the operators, turn the checks off in
+`[profile.<name>.package.<dependency>]`.
+
+Arithmetic in generic code and in `sum()` goes through the operator traits of `core`. A panic
+there names a line of `core`, and the backtrace shows the caller.
+
 ### Settings for LLVM builds
 
 `cpu` and `lto` apply to the whole program in builds with `--backend llvm`. Cranelift builds
@@ -353,7 +383,17 @@ profile, so `--target-cpu generic` makes a portable build of a profile with
 
 ### Optimization by backend
 
-Cranelift optimizes little even at `speed`, because it inlines nothing. LLVM marks code
+Cranelift optimizes less than LLVM. For code built with `"speed"` or `"size"`, Ebe therefore
+does two things before Cranelift compiles it. It inlines small functions, which means
+replacing a call with the body of the called function. It also splits a struct local into one
+local per field, when the code never takes the address of the struct, so that the fields stay
+in registers. Calls inside loops are inlined more readily than other calls.
+
+Both steps have costs. Inlined functions are missing from backtraces. A debugger does not
+show the struct locals that were split. Optimized code takes longer to compile. A hot reload
+build inlines nothing, so that a patch can replace a function.
+
+LLVM marks code
 built with `"none"` inside an optimized module with `optnone`, so that the code stays as
 written and is never inlined. LLVM also optimizes `speed` code inside a module that is
 otherwise unoptimized.

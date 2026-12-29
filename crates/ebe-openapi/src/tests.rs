@@ -92,7 +92,9 @@ components:
     let pet = &doc.schemas["Pet"];
     if let SchemaKindIr::Object { fields, .. } = &pet.kind {
         let parent = fields.iter().find(|f| f.name == "parent").unwrap();
-        assert!(matches!(parent.ty.kind, SchemaKindIr::Ref { ref name, boxed: true } if name == "Pet"));
+        assert!(
+            matches!(parent.ty.kind, SchemaKindIr::Ref { ref name, boxed: true } if name == "Pet")
+        );
     } else {
         panic!("expected Pet object");
     }

@@ -1,14 +1,15 @@
 //! Many jobs on a few threads: a [Pool] of threads with [Task]s to wait for, and loops that
-//! run on all processors, [par_map], [par_for_each] and [par_chunks_mut], or on a pool's
-//! threads ([Pool::for_each], [Pool::chunks_mut]).
+//! run on the program's shared threads, [par_map], [par_for_each] and [par_chunks_mut].
 
 use core::sync::{Arc, Atomic, Condvar, Mutex, Receiver, Sender, channel};
 use core::{Cell, SendPtr};
 
-/// Whether this thread is one of a [Pool]'s: a loop it starts on a pool runs on it alone,
-/// since the pool's threads may all be waiting for it.
+/// The number of this thread among the threads of all [Pool]s, or 0 for any other thread.
 #[thread_local]
-static IN_A_POOL: Cell<bool> = Cell::new(false);
+static WORKER: Cell<u64> = Cell::new(0);
+
+/// How many threads pools have started.
+static WORKERS: Atomic<u64> = Atomic::new(0);
 
 /// A fixed number of threads that take jobs from a queue, so that a thousand small jobs
 /// do not start a thousand threads.
@@ -25,25 +26,29 @@ static IN_A_POOL: Cell<bool> = Cell::new(false);
 /// }
 /// ```
 ///
-/// Dropping the pool waits until every job it was given has run.
+/// Dropping the pool waits until every job it was given has run. When a job drops the pool,
+/// as the owner of the last `Arc` of it does, the drop waits for the other threads only. The
+/// thread that runs the job ends by itself, after the jobs that are left.
 pub struct Pool {
     /// The channel that sends jobs to the threads. `None` once the pool is being dropped.
-    jobs: Option<Sender<send ||>>,
-    workers: Vec<JoinHandle<()>>,
+    jobs: Option<Sender<send once ||>>,
+    /// The threads, with the number that each has in [WORKER].
+    workers: Vec<(u64, JoinHandle<()>)>,
 }
 
 impl Pool {
     /// Creates a pool of `threads` threads. When `threads` is 0, the pool has one thread.
     pub fn new(threads: usize) -> Pool {
-        let (jobs, queue) = channel::<send ||>();
+        let (jobs, queue) = channel::<send once ||>();
         let queue = Arc::new(queue);
-        let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let mut workers: Vec<(u64, JoinHandle<()>)> = Vec::new();
         let count = if threads == 0 { 1 } else { threads };
         let mut i = 0;
         while i < count {
             let mine = queue.clone();
-            workers.push(spawn(|| {
-                IN_A_POOL.set(true);
+            let number = WORKERS.fetch_add(1) + 1;
+            let worker = spawn(|| {
+                WORKER.set(number);
                 // until the pool is dropped and nothing is left to do
                 loop {
                     match mine.recv() {
@@ -51,7 +56,8 @@ impl Pool {
                         None => break,
                     }
                 }
-            }));
+            });
+            workers.push((number, worker));
             i += 1;
         }
         Pool { jobs: Some(jobs), workers }
@@ -68,30 +74,27 @@ impl Pool {
     }
 
     /// Queues a job. One of the pool's threads runs it when it is free.
-    pub fn run(&self, job: send ||) {
+    pub fn run(&self, job: send once ||) {
         if let Some(jobs) = &self.jobs {
             // the threads only stop taking jobs when the pool is dropped
             let _ = jobs.send(job);
         }
     }
 
-    /// Queues a job with a value that is passed to it, as `spawn_with` does for a
-    /// thread: what the job is to own and use up, such as a connection, is its argument.
-    pub fn run_with<T: Send>(&self, value: T, job: send |T|) {
-        let mut handed = Some(value);
-        self.run(|| {
-            if let Some(value) = handed.take() {
-                job(value);
-            }
-        });
+    /// Queues a job with a value that is passed to it, as `spawn_with` does for a thread. Use
+    /// it when the function to run already takes the value as its argument.
+    pub fn run_with<T: Send>(&self, value: T, job: send once |T|) {
+        self.run(|| job(value));
     }
 
     /// Queues a job that returns a value. Returns a `Task`, whose `wait` method waits for that
-    /// value.
-    pub fn submit<R: Send>(&self, job: send || -> R) -> Task<R> {
+    /// value. The values that the job captured are dropped before `wait` returns.
+    pub fn submit<R: Send>(&self, job: send once || -> R) -> Task<R> {
         let state = Arc::new(TaskState { result: Mutex::new(None), finished: Condvar::new() });
         let theirs = state.clone();
         self.run(|| {
+            // the call uses the job up and drops what it captured: it may hold the last
+            // reference to the pool
             let value = job();
             *theirs.result.lock() = Some(value);
             theirs.finished.notify_all();
@@ -99,20 +102,17 @@ impl Pool {
         Task { state }
     }
 
-    /// Calls `f` for every element of `items`, on the pool's threads and the calling one, and
-    /// returns when all calls have finished: [par_for_each] without starting threads, for a
-    /// loop that runs often (every tick of a game). Called from one of a pool's jobs, it runs
-    /// the loop on the calling thread alone.
+    /// Calls `f` for every element of `items`, on the calling thread and as many of the
+    /// program's shared threads as the pool has, and returns when all calls have finished. The
+    /// loop does not use the pool's own threads, so it can be started from a pool's job.
     pub fn for_each<T: Sync>(&self, items: [T], f: sync |&T|) {
         let work = &f;
-        self.spread(items.len(), |at| work(&items[at]));
+        shared_loop(items.len(), self.threads(), |at| work(&items[at]));
     }
 
     /// Splits `items` into pieces of `size` elements (the last one may be shorter) and calls
-    /// `f` with each piece and its number, on the pool's threads and the calling one: what
-    /// [par_chunks_mut] does, without starting threads. Each piece goes to one call only,
-    /// which may change it. Called from one of a pool's jobs, it runs on the calling thread
-    /// alone.
+    /// `f` with each piece and its number, as [par_chunks_mut] does, on no more threads than
+    /// [Pool::for_each] uses. Each piece goes to one call only, which may change it.
     ///
     /// ```
     /// use core::thread::Pool;
@@ -129,65 +129,7 @@ impl Pool {
     /// forces[999]     // => 0.5
     /// ```
     pub fn chunks_mut<T: Send>(&self, items: [mut T], size: usize, f: sync |[mut T], usize|) {
-        if size == 0 {
-            panic("a piece has at least one element");
-        }
-        let total = items.len();
-        let count = (total + size - 1) / size;
-        let first = SendPtr { ptr: items.ptr() };
-        let base = &first;
-        let work = &f;
-        self.spread(count, |at| {
-            let start = at * size;
-            let length = if start + size > total { total - start } else { size };
-            // the pieces do not overlap, and each is handed out once
-            let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
-            work(piece, at);
-        });
-    }
-
-    /// Calls `body` with every number below `count`, each once, on as many of the pool's
-    /// threads as there is work for and on this one, and returns when every call has. The
-    /// jobs given to the pool borrow from this frame, so it waits for each of them, also
-    /// one that starts after the work is gone.
-    fn spread(&self, count: usize, body: sync |usize|) {
-        let mut helpers = if IN_A_POOL.get() || count < 2 { 0 } else { count - 1 };
-        if helpers > self.threads() {
-            helpers = self.threads();
-        }
-        let next: Atomic<usize> = Atomic::new(0);
-        let left: Mutex<usize> = Mutex::new(helpers);
-        let all_done = Condvar::new();
-        let (work, cursor, remaining, finished) = (&body, &next, &left, &all_done);
-        let mut queued = 0;
-        while queued < helpers {
-            self.run(|| {
-                loop {
-                    let at = cursor.fetch_add(1);
-                    if at >= count {
-                        break;
-                    }
-                    work(at);
-                }
-                let mut left = remaining.lock();
-                *left -= 1;
-                if *left == 0 {
-                    finished.notify_all();
-                }
-            });
-            queued += 1;
-        }
-        loop {
-            let at = next.fetch_add(1);
-            if at >= count {
-                break;
-            }
-            body(at);
-        }
-        let mut waiting = left.lock();
-        while *waiting > 0 {
-            all_done.wait(&mut waiting);
-        }
+        chunked_loop(items, size, self.threads(), f);
     }
 }
 
@@ -195,8 +137,13 @@ impl Drop for Pool {
     fn drop(&mut self) {
         // with the sender gone, the threads finish what is queued and stop
         self.jobs = None;
-        while let Some(worker) = self.workers.pop() {
-            worker.join();
+        while let Some((number, worker)) = self.workers.pop() {
+            if number == WORKER.get() {
+                // a thread cannot wait for itself
+                worker.detach();
+            } else {
+                worker.join();
+            }
         }
     }
 }
@@ -229,12 +176,6 @@ impl<R> Task<R> {
     }
 }
 
-/// How many threads a loop over `count` things is spread over.
-fn workers_for(count: usize) -> usize {
-    let processors = available_parallelism();
-    if count < processors { count } else { processors }
-}
-
 /// Calls `f` for every element of `items` in parallel, and returns the results in the order of the
 /// elements. Uses as many threads as there are processors.
 ///
@@ -259,41 +200,14 @@ pub fn par_map<T: Sync, R: Send>(items: [T], f: sync |&T| -> R) -> Vec<R> {
         i += 1;
     }
     let first = SendPtr { ptr: slots.as_mut_slice().ptr() };
-    let out = &first;
-    let next: Atomic<usize> = Atomic::new(0);
-    let (work, cursor) = (&f, &next);
-    let mut threads: Vec<JoinHandle<()>> = Vec::new();
-    let mut started = 1;
-    while started < workers_for(count) {
-        threads.push(spawn(|| {
-            loop {
-                let at = cursor.fetch_add(1);
-                if at >= count {
-                    break;
-                }
-                let value = work(&items[at]);
-                // every index is taken by one thread only
-                unchecked {
-                    out.ptr.add(at).write(Some(value));
-                }
-            }
-        }));
-        started += 1;
-    }
-    // this thread does its share
-    loop {
-        let at = next.fetch_add(1);
-        if at >= count {
-            break;
-        }
-        let value = f(&items[at]);
+    let (work, out) = (&f, &first);
+    shared_loop(count, count, |at| {
+        let value = work(&items[at]);
+        // every index is taken by one thread only
         unchecked {
             out.ptr.add(at).write(Some(value));
         }
-    }
-    while let Some(thread) = threads.pop() {
-        thread.join();
-    }
+    });
     let mut results: Vec<R> = Vec::with_capacity(count);
     for slot in slots.into_iter() {
         match slot {
@@ -307,33 +221,8 @@ pub fn par_map<T: Sync, R: Send>(items: [T], f: sync |&T| -> R) -> Vec<R> {
 /// Calls `f` for every element of `items`, on as many threads as there are processors. It
 /// returns when all calls have.
 pub fn par_for_each<T: Sync>(items: [T], f: sync |&T|) {
-    let count = items.len();
-    let next: Atomic<usize> = Atomic::new(0);
-    let (work, cursor) = (&f, &next);
-    let mut threads: Vec<JoinHandle<()>> = Vec::new();
-    let mut started = 1;
-    while started < workers_for(count) {
-        threads.push(spawn(|| {
-            loop {
-                let at = cursor.fetch_add(1);
-                if at >= count {
-                    break;
-                }
-                work(&items[at]);
-            }
-        }));
-        started += 1;
-    }
-    loop {
-        let at = next.fetch_add(1);
-        if at >= count {
-            break;
-        }
-        f(&items[at]);
-    }
-    while let Some(thread) = threads.pop() {
-        thread.join();
-    }
+    let work = &f;
+    shared_loop(items.len(), items.len(), |at| work(&items[at]));
 }
 
 /// Splits `items` into pieces of `size` elements (the last one may be shorter) and calls `f`
@@ -355,44 +244,24 @@ pub fn par_for_each<T: Sync>(items: [T], f: sync |&T|) {
 /// pixels[5000]    // => 1
 /// ```
 pub fn par_chunks_mut<T: Send>(items: [mut T], size: usize, f: sync |[mut T], usize|) {
+    chunked_loop(items, size, usize::MAX, f);
+}
+
+/// Calls `f` with each piece of `size` elements and its number, on this thread and up to
+/// `helpers` shared threads.
+fn chunked_loop<T: Send>(items: [mut T], size: usize, helpers: usize, f: sync |[mut T], usize|) {
     if size == 0 {
         panic("a piece has at least one element");
     }
     let total = items.len();
     let count = (total + size - 1) / size;
     let first = SendPtr { ptr: items.ptr() };
-    let base = &first;
-    let next: Atomic<usize> = Atomic::new(0);
-    let (work, cursor) = (&f, &next);
-    let mut threads: Vec<JoinHandle<()>> = Vec::new();
-    let mut started = 1;
-    while started < workers_for(count) {
-        threads.push(spawn(|| {
-            loop {
-                let at = cursor.fetch_add(1);
-                if at >= count {
-                    break;
-                }
-                let start = at * size;
-                let length = if start + size > total { total - start } else { size };
-                // the pieces do not overlap, and each is handed out once
-                let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
-                work(piece, at);
-            }
-        }));
-        started += 1;
-    }
-    loop {
-        let at = next.fetch_add(1);
-        if at >= count {
-            break;
-        }
+    let (work, base) = (&f, &first);
+    shared_loop(count, helpers, |at| {
         let start = at * size;
         let length = if start + size > total { total - start } else { size };
+        // the pieces do not overlap, and each is handed out once
         let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
-        f(piece, at);
-    }
-    while let Some(thread) = threads.pop() {
-        thread.join();
-    }
+        work(piece, at);
+    });
 }

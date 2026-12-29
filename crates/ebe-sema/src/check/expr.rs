@@ -13,6 +13,7 @@ impl<'a> Checker<'a> {
         let span = sp(l.syntax());
         let ann = l.ty().map(|t| self.ast_ty(Some(t)));
         let init = match l.init() {
+            Some(e @ ast::Expr::Bin(_)) if ann.is_none() => self.let_value(Some(e), span),
             Some(e) => {
                 let id = self.expr_expecting(&e, ann.as_ref());
                 if let Some(a) = &ann {
@@ -66,7 +67,14 @@ impl<'a> Checker<'a> {
             (_, Some(adt)) => {
                 let targs: Vec<Ty> = values.iter().map(|v| self.ty(*v)).collect();
                 let t = Ty::Adt(adt, targs.clone());
-                (self.alloc(ExprKind::Adt { adt, targs, variant: None, fields: values }, t.clone(), span), t)
+                (
+                    self.alloc(
+                        ExprKind::Adt { adt, targs, variant: None, fields: values },
+                        t.clone(),
+                        span,
+                    ),
+                    t,
+                )
             }
             _ => unreachable!(),
         };
@@ -103,10 +111,14 @@ impl<'a> Checker<'a> {
         if matches!(ty, Ty::Unit | Ty::Never | Ty::Error) {
             return None;
         }
-        let with = |head: String, why: &str| if why.is_empty() { head } else { format!("{head}: {why}") };
+        let with =
+            |head: String, why: &str| if why.is_empty() { head } else { format!("{head}: {why}") };
         match &self.exprs[id as usize].kind {
             ExprKind::Assign { .. } => return None,
-            ExprKind::Call { callee: crate::hir::Callee::Fn(f, _) | crate::hir::Callee::TraitFn(f, _), .. } => {
+            ExprKind::Call {
+                callee: crate::hir::Callee::Fn(f, _) | crate::hir::Callee::TraitFn(f, _),
+                ..
+            } => {
                 if let Some(sig) = self.env.fn_sig(*f)
                     && let Some(why) = &sig.must_use
                 {
@@ -125,17 +137,21 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether a statement, a match arm or a field of a struct literal is part of the
-    /// program: every `#[cfg(..)]` on it holds. `#[cfg]` is the only attribute that can be
-    /// written there; one that cannot be read, or any other attribute, is reported and
-    /// keeps the node.
+    /// program: every `#[cfg(..)]` on it holds. `#[cfg]` and `#[allow]` are the only
+    /// attributes that can be written there; one that cannot be read, or any other
+    /// attribute, is reported and keeps the node.
     pub(super) fn cfg_keeps(&mut self, node: &ebe_syntax::SyntaxNode, place: &str) -> bool {
         let mut keeps = true;
         for attr in ast::attrs(node) {
             let Some(name) = attr.name() else { continue };
+            // the engine reads `#[allow]` when it sets the levels of a file's warnings
+            if name == "allow" {
+                continue;
+            }
             if name != "cfg" {
                 self.error(
                     sp(attr.syntax()),
-                    format!("`#[{name}]` cannot be written on {place}: the only attribute allowed here is `#[cfg(..)]`"),
+                    format!("`#[{name}]` cannot be written on {place}: the only attributes allowed here are `#[cfg(..)]` and `#[allow(..)]`"),
                 );
                 continue;
             }
@@ -160,10 +176,11 @@ impl<'a> Checker<'a> {
             }
             if diverges && !warned {
                 warned = true;
-                self.diags.push(
-                    Diagnostic::warning(sp(stmt.syntax()), "unreachable code: the statement before this one never finishes")
-                        .with_code(Code::Unreachable),
-                );
+                self.diags.push(Diagnostic::warning(
+                    Code::Unreachable,
+                    sp(stmt.syntax()),
+                    "unreachable code: the statement before this one never finishes",
+                ));
             }
             match stmt {
                 ast::Stmt::Let(l) if l.else_block().is_some() => {
@@ -216,12 +233,17 @@ impl<'a> Checker<'a> {
                                 | SyntaxKind::LOOP_EXPR
                                 | SyntaxKind::FOR_EXPR
                         );
-                    if !es.has_semi() && !unended && !matches!(ty, Ty::Never | Ty::Unit | Ty::Error) {
+                    if !es.has_semi() && !unended && !matches!(ty, Ty::Never | Ty::Unit | Ty::Error)
+                    {
                         // block-like expression used as a statement must be unit
                         self.coerce(&Ty::Unit, id);
                     }
                     if let Some(message) = self.unused_value(id, &ty) {
-                        self.diags.push(Diagnostic::warning(self.espan(id), message));
+                        self.diags.push(Diagnostic::warning(
+                            Code::UnusedResult,
+                            self.espan(id),
+                            message,
+                        ));
                     }
                     stmts.push(Stmt::Expr(id));
                 }
@@ -242,8 +264,14 @@ impl<'a> Checker<'a> {
                         Ty::Int(int) => Some(*int),
                         _ => None,
                     };
-                    if !matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Error) {
-                        self.error(cspan, "a local constant must have a number, `bool`, `char` or `str` type");
+                    if !matches!(
+                        ty,
+                        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Error
+                    ) {
+                        self.error(
+                            cspan,
+                            "a local constant must have a number, `bool`, `char` or `str` type",
+                        );
                     } else if let Some(ce) = crate::consteval::lower(c.value()) {
                         match self.eval_local_const(&ce, expected_int) {
                             Ok(val) => {
@@ -257,16 +285,29 @@ impl<'a> Checker<'a> {
                                         | (Ty::Error, _)
                                 );
                                 if !fits {
-                                    self.error(cspan, format!("the value of constant `{name}` does not match its type"));
+                                    self.error(
+                                        cspan,
+                                        format!(
+                                            "the value of constant `{name}` does not match its type"
+                                        ),
+                                    );
                                 } else {
                                     if let (Ty::Int(int), Lit::Int(v)) = (&ty, &val) {
                                         let (min, max) = int.range();
                                         if *v < min || *v > max {
-                                            self.error(cspan, format!("constant out of range for `{}`", int.name()));
+                                            self.error(
+                                                cspan,
+                                                format!(
+                                                    "constant out of range for `{}`",
+                                                    int.name()
+                                                ),
+                                            );
                                         }
                                     }
                                     let val = match (&ty, val) {
-                                        (Ty::Float(_), Lit::Int(v)) => Lit::Float((v as f64).to_bits()),
+                                        (Ty::Float(_), Lit::Int(v)) => {
+                                            Lit::Float((v as f64).to_bits())
+                                        }
                                         (_, v) => v,
                                     };
                                     if let Some(scope) = self.local_consts.last_mut() {
@@ -282,13 +323,15 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if diverges && !warned
+        if diverges
+            && !warned
             && let Some(tail) = b.tail_expr()
         {
-            self.diags.push(
-                Diagnostic::warning(sp(tail.syntax()), "unreachable code: the statement before this one never finishes")
-                    .with_code(Code::Unreachable),
-            );
+            self.diags.push(Diagnostic::warning(
+                Code::Unreachable,
+                sp(tail.syntax()),
+                "unreachable code: the statement before this one never finishes",
+            ));
         }
         let tail = b.tail_expr().map(|e| self.expr_hinted(&e, &tail_hint));
         let ty = match tail {
@@ -398,7 +441,7 @@ impl<'a> Checker<'a> {
                 // `loop { match value { P => body, _ => break } }`
                 let lc = w.let_cond().expect("checked by the guard");
                 self.loops.push(LoopFrame::new(w.label(), false));
-                let scrutinee = self.expr_opt(lc.expr(), span);
+                let scrutinee = self.let_value(lc.expr(), span);
                 let sty = self.ty(scrutinee);
                 self.scopes.push(HashMap::new());
                 let pat = self.pat(lc.pat(), &sty, None);
@@ -454,7 +497,7 @@ impl<'a> Checker<'a> {
                 let ret = self.ret_ty.clone();
                 let value = r.expr().map(|e| {
                     let id = self.expr_expecting(&e, Some(&ret));
-                    self.coerce(&ret, id);
+                    self.coerce_ret(id, None);
                     id
                 });
                 // in a closure that has not said what it returns, `return;` says it
@@ -497,7 +540,10 @@ impl<'a> Checker<'a> {
                         // a plain `break` leaves the loop with `()`, as every other must then
                         if let Some(t) = self.loops[index].value.clone() {
                             if !self.infer.unify(&t, &Ty::Unit) {
-                                let msg = format!("this `break` leaves the loop without a value, where others give a `{}`", self.show(&t));
+                                let msg = format!(
+                                    "this `break` leaves the loop without a value, where others give a `{}`",
+                                    self.show(&t)
+                                );
                                 self.error(span, msg);
                             }
                         } else {
@@ -542,7 +588,9 @@ impl<'a> Checker<'a> {
             ast::Expr::Tuple(t) => {
                 // the elements of a tuple that is expected to hold pointers to `dyn` values
                 let wanted = match hint.map(|h| self.shallow(&h)) {
-                    Some(Ty::Adt(id, args)) if self.resolver.tuple_type(args.len()) == Some(id) => args,
+                    Some(Ty::Adt(id, args)) if self.resolver.tuple_type(args.len()) == Some(id) => {
+                        args
+                    }
                     _ => Vec::new(),
                 };
                 let wanted = if wanted.len() == t.exprs().count() { wanted } else { Vec::new() };
@@ -584,10 +632,13 @@ impl<'a> Checker<'a> {
                     let value = self.expr_opt(it.next(), span);
                     self.coerce(&elem, value);
                     let len = match crate::consteval::lower(it.next()) {
-                        Some(expr) => self.eval_local_const(&expr, Some(IntTy::Usize)).and_then(|v| match v {
-                            Lit::Int(n) => u64::try_from(n).map_err(|_| "an array length cannot be negative".to_string()),
-                            _ => Err("an array length must be an integer".to_string()),
-                        }),
+                        Some(expr) => {
+                            self.eval_local_const(&expr, Some(IntTy::Usize)).and_then(|v| match v {
+                                Lit::Int(n) => u64::try_from(n)
+                                    .map_err(|_| "an array length cannot be negative".to_string()),
+                                _ => Err("an array length must be an integer".to_string()),
+                            })
+                        }
                         None => Err("an array length must be a constant expression".to_string()),
                     };
                     let len = match len {
@@ -609,7 +660,11 @@ impl<'a> Checker<'a> {
                 let ids: Vec<ExprId> = a
                     .exprs()
                     .map(|e| {
-                        let id = if hinted { self.expr_expecting(&e, Some(&elem)) } else { self.expr(&e) };
+                        let id = if hinted {
+                            self.expr_expecting(&e, Some(&elem))
+                        } else {
+                            self.expr(&e)
+                        };
                         self.coerce(&elem, id);
                         id
                     })
@@ -709,7 +764,12 @@ impl<'a> Checker<'a> {
 
     // --- paths ------------------------------------------------------------------------------
 
-    pub(super) fn head_targs(&mut self, adt: DefId, args: &Option<ast::GenericArgs>, span: Span) -> Vec<Ty> {
+    pub(super) fn head_targs(
+        &mut self,
+        adt: DefId,
+        args: &Option<ast::GenericArgs>,
+        span: Span,
+    ) -> Vec<Ty> {
         let Some(args) = args else { return Vec::new() };
         let tys: Vec<Ty> = args.types().map(|t| self.ast_ty(Some(t))).collect();
         let arity = self.env.adt(adt).map_or(0, |a| a.generics.len());
@@ -724,7 +784,13 @@ impl<'a> Checker<'a> {
     /// the variant, `Some::<i64>` or `Shape::Circle::<f32>`, are the enum's, as
     /// `Option::<i64>::Some` gives them; `settled` says the type before the variant has
     /// them already (written out, or as `Self` or an alias), and then they are given twice.
-    pub(super) fn variant_head(&mut self, adt: DefId, variant: &Seg, head: Vec<Ty>, settled: bool) -> Vec<Ty> {
+    pub(super) fn variant_head(
+        &mut self,
+        adt: DefId,
+        variant: &Seg,
+        head: Vec<Ty>,
+        settled: bool,
+    ) -> Vec<Ty> {
         if variant.args.is_none() {
             return head;
         }
@@ -744,16 +810,29 @@ impl<'a> Checker<'a> {
     /// gives it. The alias's own parameters are the arguments the path gives, or are worked
     /// out. `None` when `id` is no alias; `Some(None)` when it stands for another kind of
     /// type, which is reported.
-    pub(super) fn alias_head(&mut self, id: DefId, args: &Option<ast::GenericArgs>, span: Span) -> Option<Option<(DefId, Vec<Ty>)>> {
+    pub(super) fn alias_head(
+        &mut self,
+        id: DefId,
+        args: &Option<ast::GenericArgs>,
+        span: Span,
+    ) -> Option<Option<(DefId, Vec<Ty>)>> {
         let alias = self.resolver.alias(id)?;
-        let given: Vec<Ty> = args.iter().flat_map(|a| a.types()).map(|t| self.ast_ty(Some(t))).collect();
+        let given: Vec<Ty> =
+            args.iter().flat_map(|a| a.types()).map(|t| self.ast_ty(Some(t))).collect();
         let arity = alias.generics.len();
         let params: Vec<Ty> = if given.is_empty() {
             (0..arity).map(|_| self.fresh()).collect()
         } else if given.len() == arity {
             given
         } else {
-            self.error(span, format!("type alias `{}` takes {arity} generic argument(s), found {}", alias.name, given.len()));
+            self.error(
+                span,
+                format!(
+                    "type alias `{}` takes {arity} generic argument(s), found {}",
+                    alias.name,
+                    given.len()
+                ),
+            );
             return Some(None);
         };
         match alias.ty.subst(&params) {
@@ -793,23 +872,35 @@ impl<'a> Checker<'a> {
             let s = &segs[0];
             if let Some(local) = self.lookup(&s.name) {
                 if let Some(&depth) = self.const_scope_depth.last() {
-                    let in_const_scope = self.scopes[depth..].iter().any(|sc| sc.values().any(|&id| id == local));
+                    let in_const_scope =
+                        self.scopes[depth..].iter().any(|sc| sc.values().any(|&id| id == local));
                     if !in_const_scope {
-                        self.error(s.span, format!("cannot use runtime variable `{}` inside a `const` block", s.name));
+                        self.error(
+                            s.span,
+                            format!(
+                                "cannot use runtime variable `{}` inside a `const` block",
+                                s.name
+                            ),
+                        );
                     }
                 }
                 self.touch(local);
-                self.refs.push(PendingRef { span: s.span, target: RefTarget::Local(local), decl: false });
+                self.refs.push(PendingRef {
+                    span: s.span,
+                    target: RefTarget::Local(local),
+                    decl: false,
+                });
                 return PathRes::Local(local);
             }
             if let Some((ty, lit)) = self.lookup_local_const(&s.name) {
                 return PathRes::Lit(lit.clone(), ty.clone());
             }
             if s.name == "Self"
-                && let Some(Ty::Adt(id, args)) = self.self_ty.clone() {
-                    self.add_ref(s.span, Symbol::Def(id));
-                    return PathRes::Adt(id, args);
-                }
+                && let Some(Ty::Adt(id, args)) = self.self_ty.clone()
+            {
+                self.add_ref(s.span, Symbol::Def(id));
+                return PathRes::Adt(id, args);
+            }
             match self.resolver.value_named(&s.name) {
                 Some(Res::Value(id)) => return self.value_in(id, s, Vec::new()),
                 Some(Res::Variant(adt, idx)) => {
@@ -846,13 +937,20 @@ impl<'a> Checker<'a> {
                 self.error(s.span, "`self` is only available in methods with a `self` parameter");
             } else {
                 let hint = {
-                    let locals = self.scopes.iter().flat_map(|scope| scope.keys().map(String::as_str));
+                    let locals =
+                        self.scopes.iter().flat_map(|scope| scope.keys().map(String::as_str));
                     self.env.read_interface(&self.scope.path);
-                    let items = self.scope.values.keys().chain(self.scope.types.keys()).map(String::as_str);
+                    let items =
+                        self.scope.values.keys().chain(self.scope.types.keys()).map(String::as_str);
                     let builtins = BUILTIN_FNS.iter().copied().chain(["Some", "None", "Ok", "Err"]);
                     crate::ty::did_you_mean(&s.name, locals.chain(items).chain(builtins))
                 };
-                self.coded(s.span, format!("cannot find `{}` in this scope{hint}", s.name), Code::UnknownName, &s.name);
+                self.coded(
+                    s.span,
+                    format!("cannot find `{}` in this scope{hint}", s.name),
+                    Code::UnknownName,
+                    &s.name,
+                );
             }
             return PathRes::Err;
         }
@@ -871,6 +969,11 @@ impl<'a> Checker<'a> {
                 self.check_method_visible(method, segs[1].span);
                 return self.value_in(method, &segs[1], Vec::new());
             }
+            if !self.const_traits(name).is_empty()
+                && let Some(found) = self.type_const(&primitive, name, None, segs[1].span)
+            {
+                return self.use_trait_const(found, segs[1].span);
+            }
             if let Some((method, head)) = self.trait_method(&primitive, name, segs[1].span) {
                 return self.value_in(method, &segs[1], head);
             }
@@ -882,11 +985,26 @@ impl<'a> Checker<'a> {
         // is for when that is not a struct or an enum
         let of_param = match self.sig.generics.iter().position(|g| *g == names[0]) {
             Some(i) => Some(Ty::Param(i as u32)),
-            None if names[0] == "Self" => self.self_ty.clone().filter(|t| !matches!(t, Ty::Adt(..))),
+            None if names[0] == "Self" => {
+                self.self_ty.clone().filter(|t| !matches!(t, Ty::Adt(..)))
+            }
             None => None,
         };
         if let (Some(ty), [_, member]) = (of_param, segs.as_slice()) {
             self.add_ref(segs[0].span, Symbol::TypeParam);
+            let constant = match &ty {
+                Ty::Param(_) => self.bound_const(&ty, &member.name, None, member.span),
+                other if !self.const_traits(&member.name).is_empty() => {
+                    self.type_const(other, &member.name, None, member.span).map(Some)
+                }
+                _ => None,
+            };
+            if let Some(constant) = constant {
+                return match constant {
+                    Some(found) => self.use_trait_const(found, member.span),
+                    None => PathRes::Err,
+                };
+            }
             let found = match &ty {
                 Ty::Param(_) => self.bound_method(&ty, &member.name, member.span),
                 other => match self.env.prim_method(other, &member.name) {
@@ -897,15 +1015,26 @@ impl<'a> Checker<'a> {
             return match found {
                 Some((method, head)) => self.value_in(method, member, head),
                 None => {
-                    let hint = match (&ty, self.env.method_traits(self.file, &member.name).first()) {
+                    let constant = Self::constant_like(&member.name);
+                    let traits = match constant {
+                        true => self.const_traits(&member.name),
+                        false => self.env.method_traits(self.file, &member.name),
+                    };
+                    let hint = match (&ty, traits.first()) {
                         (Ty::Param(_), Some(tr)) => {
                             let tr = self.env.trait_def(*tr).map_or("?", |t| t.name.as_str());
                             format!("; add the bound `{}: {tr}`", self.show(&ty))
                         }
                         _ => String::new(),
                     };
+                    let hint = if constant && hint.is_empty() {
+                        crate::ty::did_you_mean(&member.name, self.bound_const_names(&ty))
+                    } else {
+                        hint
+                    };
                     let msg = format!(
-                        "no function named `{}` found for type `{}`{hint}",
+                        "no {} named `{}` found for type `{}`{hint}",
+                        if constant { "constant" } else { "function" },
                         member.name,
                         self.show(&ty)
                     );
@@ -972,13 +1101,16 @@ impl<'a> Checker<'a> {
                         2 => match self.resolver.in_package(&pkg, &rest[0].name, true) {
                             Ok(Some(id)) => (id, used, None),
                             Ok(None) => {
-                                let message = self.resolver.not_imported(&pkg, &rest[0].name).unwrap_or_else(|| {
-                                    format!(
-                                        "cannot find type `{}` in package `{}`",
-                                        rest[0].name,
-                                        pkg.replace('/', "::")
-                                    )
-                                });
+                                let message = self
+                                    .resolver
+                                    .not_imported(&pkg, &rest[0].name)
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "cannot find type `{}` in package `{}`",
+                                            rest[0].name,
+                                            pkg.replace('/', "::")
+                                        )
+                                    });
                                 self.error(rest[0].span, message);
                                 return PathRes::Err;
                             }
@@ -991,7 +1123,9 @@ impl<'a> Checker<'a> {
                             let message = rest
                                 .first()
                                 .and_then(|next| self.resolver.not_imported(&pkg, &next.name))
-                                .unwrap_or_else(|| format!("cannot resolve `{}`", names.join("::")));
+                                .unwrap_or_else(|| {
+                                    format!("cannot resolve `{}`", names.join("::"))
+                                });
                             self.error(full, message);
                             return PathRes::Err;
                         }
@@ -1001,7 +1135,17 @@ impl<'a> Checker<'a> {
                     Some(id) => (id, 0, None),
                     None => {
                         let name = names[0].clone();
-                        self.coded(segs[0].span, format!("cannot find type or package `{name}`"), Code::UnknownName, &name);
+                        if matches!(name.as_str(), "std" | "alloc")
+                            && self.rust_library_path(&segs, &names)
+                        {
+                            return PathRes::Err;
+                        }
+                        self.coded(
+                            segs[0].span,
+                            format!("cannot find type or package `{name}`"),
+                            Code::UnknownName,
+                            &name,
+                        );
                         return PathRes::Err;
                     }
                 },
@@ -1025,11 +1169,18 @@ impl<'a> Checker<'a> {
         if let Some(tr) = env.trait_def(adt) {
             // `Trait::method`: which type's method it is shows in how it is called
             let member = &segs[adt_seg + 1];
+            if tr.consts.iter().any(|c| c.name == member.name) {
+                return self.named_trait_const(adt, member);
+            }
             return match tr.methods.get(&member.name) {
                 Some(m) => self.value_in(*m, member, Vec::new()),
                 None => {
-                    let hint = crate::ty::did_you_mean(&member.name, tr.methods.keys().map(String::as_str));
-                    let msg = format!("trait `{}` has no method named `{}`{hint}", tr.name, member.name);
+                    let hint = crate::ty::did_you_mean(
+                        &member.name,
+                        tr.methods.keys().map(String::as_str),
+                    );
+                    let msg =
+                        format!("trait `{}` has no method named `{}`{hint}", tr.name, member.name);
                     self.error(member.span, msg);
                     PathRes::Err
                 }
@@ -1053,8 +1204,17 @@ impl<'a> Checker<'a> {
         }
         // a function a trait in scope gives the type
         let arity = adt_def.generics.len();
-        let targs = if head.len() == arity { head } else { (0..arity).map(|_| self.fresh()).collect() };
-        if let Some((m, impl_targs)) = self.trait_method(&Ty::Adt(adt, targs), &member.name, member.span) {
+        let targs =
+            if head.len() == arity { head } else { (0..arity).map(|_| self.fresh()).collect() };
+        if !self.const_traits(&member.name).is_empty()
+            && let Some(found) =
+                self.type_const(&Ty::Adt(adt, targs.clone()), &member.name, None, member.span)
+        {
+            return self.use_trait_const(found, member.span);
+        }
+        if let Some((m, impl_targs)) =
+            self.trait_method(&Ty::Adt(adt, targs), &member.name, member.span)
+        {
             return self.value_in(m, member, impl_targs);
         }
         self.error(
@@ -1069,7 +1229,12 @@ impl<'a> Checker<'a> {
 
     /// The method named `name` that a trait in scope gives values of type `ty`, with the
     /// type arguments of the impl it comes from. Two traits that both have one are reported.
-    pub(super) fn trait_method(&mut self, ty: &Ty, name: &str, span: Span) -> Option<(DefId, Vec<Ty>)> {
+    pub(super) fn trait_method(
+        &mut self,
+        ty: &Ty,
+        name: &str,
+        span: Span,
+    ) -> Option<(DefId, Vec<Ty>)> {
         let env = self.env;
         let head = crate::scope::head_key(ty)?;
         let viewer = env.owner_of(self.file);
@@ -1143,10 +1308,12 @@ impl<'a> Checker<'a> {
 
     pub(super) fn check_method_visible(&mut self, method: DefId, span: Span) {
         if let Some(sig) = self.env.fn_sig(method)
-            && !sig.is_pub && sig.package != self.scope.path {
-                let name = sig.name.clone();
-                self.coded(span, format!("method `{name}` is private"), Code::Private, &name);
-            }
+            && !sig.is_pub
+            && sig.package != self.scope.path
+        {
+            let name = sig.name.clone();
+            self.coded(span, format!("method `{name}` is private"), Code::Private, &name);
+        }
         if let Some(c) = self.env.const_sig(method)
             && !c.is_pub
             && self.env.scope_of(method.file).is_some_and(|s| s.path != self.scope.path)
@@ -1195,11 +1362,7 @@ impl<'a> Checker<'a> {
 
     pub(super) fn adt_targs(&mut self, adt: DefId, head: Vec<Ty>) -> Vec<Ty> {
         let arity = self.env.adt(adt).map_or(0, |a| a.generics.len());
-        if head.len() == arity {
-            head
-        } else {
-            (0..arity).map(|_| self.fresh()).collect()
-        }
+        if head.len() == arity { head } else { (0..arity).map(|_| self.fresh()).collect() }
     }
 
     pub(super) fn path_expr(&mut self, p: &ast::PathExpr, span: Span) -> ExprId {
@@ -1237,6 +1400,7 @@ impl<'a> Checker<'a> {
                         self.require_bounds(init, &targs, span);
                     }
                     let ty = c.ty.subst(&targs);
+                    let ty = self.norm(&ty);
                     return self.alloc(ExprKind::GenericConst(id, targs), ty, span);
                 }
                 if c.eval_in_mir {
@@ -1249,7 +1413,11 @@ impl<'a> Checker<'a> {
                     }
                     return self.alloc(ExprKind::ConstData(id), c.ty.clone(), span);
                 }
-                self.alloc(ExprKind::Lit(c.value.clone()), c.ty.clone(), span)
+                match &c.value {
+                    Some(value) => self.alloc(ExprKind::Lit(value.clone()), c.ty.clone(), span),
+                    // its definition says why
+                    None => self.err(span),
+                }
             }
             PathRes::Static(id) => {
                 if self.in_const > 0 {
@@ -1271,7 +1439,11 @@ impl<'a> Checker<'a> {
                     VariantKind::Tuple => {
                         let params = variant.fields.iter().map(|f| f.ty.subst(&targs)).collect();
                         let ty = Ty::FnPtr(params, Box::new(adt_ty));
-                        self.alloc(ExprKind::VariantCtor { adt, targs, variant: idx }, ty, span)
+                        self.alloc(
+                            ExprKind::VariantCtor { adt, targs, variant: Some(idx) },
+                            ty,
+                            span,
+                        )
                     }
                     VariantKind::Record => {
                         self.error(
@@ -1286,6 +1458,18 @@ impl<'a> Checker<'a> {
                 }
             }
             PathRes::Adt(id, head) => {
+                // the name of a tuple struct is the function that constructs it
+                if let Some(def) = env.adt(id).filter(|a| a.tuple) {
+                    self.require_constructor(def, span);
+                    let targs = self.adt_targs(id, head);
+                    let params = def.struct_fields().iter().map(|f| f.ty.subst(&targs)).collect();
+                    let ty = Ty::FnPtr(params, Box::new(Ty::Adt(id, targs.clone())));
+                    return self.alloc(
+                        ExprKind::VariantCtor { adt: id, targs, variant: None },
+                        ty,
+                        span,
+                    );
+                }
                 if env.adt(id).is_some_and(|a| a.is_unit_struct()) {
                     let targs = self.adt_targs(id, head);
                     let ty = Ty::Adt(id, targs.clone());
@@ -1308,7 +1492,25 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn struct_expr(&mut self, s: &ast::StructExpr, span: Span, hint: Option<Ty>) -> ExprId {
+    /// A tuple struct is constructed only where all of its fields can be written.
+    pub(super) fn require_constructor(&mut self, def: &crate::scope::AdtDef, span: Span) {
+        if def.package != self.scope.path && def.struct_fields().iter().any(|f| !f.is_pub) {
+            let name = def.name.clone();
+            self.coded(
+                span,
+                format!("the constructor of `{name}` is private: a field of it is not `pub`"),
+                Code::Private,
+                &name,
+            );
+        }
+    }
+
+    pub(super) fn struct_expr(
+        &mut self,
+        s: &ast::StructExpr,
+        span: Span,
+        hint: Option<Ty>,
+    ) -> ExprId {
         let Some(path) = s.path() else { return self.err(span) };
         let env = self.env;
         let (adt, variant, head) = match self.resolve_path(&path) {
@@ -1337,7 +1539,10 @@ impl<'a> Checker<'a> {
         if variant.is_none() && def.is_enum() {
             self.error(
                 sp(path.syntax()),
-                format!("`{}` is an enum; name a variant such as `{}::Variant`", def.name, def.name),
+                format!(
+                    "`{}` is an enum; name a variant such as `{}::Variant`",
+                    def.name, def.name
+                ),
             );
             return self.err(span);
         }
@@ -1346,7 +1551,10 @@ impl<'a> Checker<'a> {
         if variant.is_none() && def.is_schema_newtype() {
             self.error(
                 span,
-                format!("schema newtype `{}` must be constructed with `{}::parse(..)`", def.name, def.name),
+                format!(
+                    "schema newtype `{}` must be constructed with `{}::parse(..)`",
+                    def.name, def.name
+                ),
             );
         }
         let decl = def.fields(variant);
@@ -1375,7 +1583,12 @@ impl<'a> Checker<'a> {
                         self.alloc(ExprKind::Local(l), ty, fspan)
                     }
                     None => {
-                        self.coded(fspan, format!("cannot find `{name}` in this scope"), Code::UnknownName, &name);
+                        self.coded(
+                            fspan,
+                            format!("cannot find `{name}` in this scope"),
+                            Code::UnknownName,
+                            &name,
+                        );
                         self.err(fspan)
                     }
                 },
@@ -1393,7 +1606,12 @@ impl<'a> Checker<'a> {
                 self.shorthands.insert(fspan);
             }
             if foreign && !decl[index].is_pub {
-                self.coded(fspan, format!("field `{name}` of `{}` is private", def.name), Code::Private, &name);
+                self.coded(
+                    fspan,
+                    format!("field `{name}` of `{}` is private", def.name),
+                    Code::Private,
+                    &name,
+                );
             }
             let expected = decl[index].ty.subst(&targs);
             self.coerce(&expected, value);
@@ -1437,7 +1655,11 @@ impl<'a> Checker<'a> {
                     return self.alloc(ExprKind::Error, ty, span);
                 }
             }
-            return self.alloc(ExprKind::AdtUpdate { adt, targs, fields: values, base: base_expr }, ty, span);
+            return self.alloc(
+                ExprKind::AdtUpdate { adt, targs, fields: values, base: base_expr },
+                ty,
+                span,
+            );
         }
         let missing: Vec<&str> = decl
             .iter()
@@ -1448,7 +1670,11 @@ impl<'a> Checker<'a> {
         if !missing.is_empty() {
             self.error(
                 sp(path.syntax()),
-                format!("missing field{}: `{}`", if missing.len() == 1 { "" } else { "s" }, missing.join("`, `")),
+                format!(
+                    "missing field{}: `{}`",
+                    if missing.len() == 1 { "" } else { "s" },
+                    missing.join("`, `")
+                ),
             );
             return self.alloc(ExprKind::Error, Ty::Adt(adt, targs), span);
         }
@@ -1471,7 +1697,7 @@ impl<'a> Checker<'a> {
             }
         };
         if let Some(lc) = i.let_cond() {
-            let scrutinee = self.expr_opt(lc.expr(), span);
+            let scrutinee = self.let_value(lc.expr(), span);
             let sty = self.ty(scrutinee);
             self.scopes.push(HashMap::new());
             let pat = self.pat(lc.pat(), &sty, None);
@@ -1512,7 +1738,49 @@ impl<'a> Checker<'a> {
         self.alloc(ExprKind::If { cond, then, els }, ty, span)
     }
 
-    pub(super) fn match_expr(&mut self, m: &ast::MatchExpr, span: Span, hint: &Option<Ty>) -> ExprId {
+    /// The value an `if let`, `while let` or `let .. else` matches. `let P = a && b` parses as
+    /// matching `a && b`, which is one mistake when `a` is what the pattern was meant for: it is
+    /// reported as such, and `a` is matched so that the pattern's names keep their types. The
+    /// same goes for `||`.
+    fn let_value(&mut self, expr: Option<ast::Expr>, span: Span) -> ExprId {
+        let said = self.diags.len();
+        let value = self.expr_opt(expr.clone(), span);
+        let and = match &expr {
+            Some(ast::Expr::Bin(b)) if b.op() == Some(ast::BinaryOp::And) => true,
+            Some(ast::Expr::Bin(b)) if b.op() == Some(ast::BinaryOp::Or) => false,
+            _ => return value,
+        };
+        let mut first = value;
+        while let ExprKind::Logic { lhs, .. } = self.exprs[first as usize].kind {
+            first = lhs;
+        }
+        // with a `bool` on the left the operator is meant, and any mismatch is an ordinary one
+        if matches!(self.shallow(&self.ty(first)), Ty::Bool | Ty::Never | Ty::Error | Ty::Infer(_))
+        {
+            return value;
+        }
+        // what was said about the rest follows from reading it without the pattern's names
+        self.diags.truncate(said);
+        // a second `let` in the chain is where the parser has reported it already
+        let reported = expr.is_some_and(|e| {
+            e.syntax().descendants().any(|n| {
+                n.kind() == SyntaxKind::ERROR
+                    && n.first_token().is_some_and(|t| t.kind() == SyntaxKind::LET_KW)
+            })
+        });
+        if !reported {
+            let message = if and { ebe_syntax::LET_CHAIN } else { ebe_syntax::LET_ALTERNATIVE };
+            self.error(self.espan(value), message);
+        }
+        first
+    }
+
+    pub(super) fn match_expr(
+        &mut self,
+        m: &ast::MatchExpr,
+        span: Span,
+        hint: &Option<Ty>,
+    ) -> ExprId {
         let scrutinee = self.expr_opt(m.scrutinee(), span);
         let sty = self.ty(scrutinee);
         let mut arms = Vec::new();
@@ -1716,9 +1984,16 @@ impl<'a> Checker<'a> {
     /// ```
     ///
     /// `for x in &mut it` advances `it` where it is and leaves it usable afterwards.
-    pub(super) fn for_iterator(&mut self, f: &ast::ForExpr, it: ExprId, by_ref: Option<bool>, span: Span) -> Option<ExprId> {
+    pub(super) fn for_iterator(
+        &mut self,
+        f: &ast::ForExpr,
+        it: ExprId,
+        by_ref: Option<bool>,
+        span: Span,
+    ) -> Option<ExprId> {
         let env = self.env;
-        let iterator = self.resolver.core_type("Iterator").filter(|t| env.trait_def(*t).is_some())?;
+        let iterator =
+            self.resolver.core_type("Iterator").filter(|t| env.trait_def(*t).is_some())?;
         let ity = self.infer.resolve(&self.ty(it));
         let mut own = ity.clone();
         while let Ty::Ref(inner, _) = own {
@@ -1787,7 +2062,8 @@ impl<'a> Checker<'a> {
         self.coerce(&Ty::Unit, body);
         let wild = self.alloc_pat(PatKind::Wild, next_ty, span);
         let stop = self.alloc(ExprKind::Break { depth: 0, value: None }, Ty::Never, span);
-        let arms = vec![Arm { pat: some, guard: None, body }, Arm { pat: wild, guard: None, body: stop }];
+        let arms =
+            vec![Arm { pat: some, guard: None, body }, Arm { pat: wild, guard: None, body: stop }];
         let step = self.alloc(ExprKind::Match { scrutinee: next, arms }, Ty::Unit, span);
         let looped = self.alloc(ExprKind::Loop { body: step }, Ty::Unit, span);
         Some(self.alloc(ExprKind::Block { stmts, tail: Some(looped) }, Ty::Unit, span))
@@ -1813,6 +2089,9 @@ impl<'a> Checker<'a> {
             Some(ast::UnaryOp::Neg) => {
                 self.obligations.push(Obligation::Neg(ty.clone(), span));
                 self.alloc(ExprKind::Unary(UnOp::Neg, inner), ty, span)
+            }
+            Some(ast::UnaryOp::Not) if self.reference_to_builtin(inner, true, span) => {
+                self.err(span)
             }
             Some(ast::UnaryOp::Not) => {
                 self.obligations.push(Obligation::IntOrBool(ty.clone(), span));
@@ -1859,15 +2138,30 @@ impl<'a> Checker<'a> {
             return;
         }
         if let ExprKind::Local(l) = self.exprs[place as usize].kind
-            && self.deferred_init.contains(&l) {
-                // the first value of `let x;`; a second one needs the `mut`, which the
-                // move checker sees to
-                if self.locals[l as usize].mutable {
-                    self.mutated.insert(l);
-                }
-                return;
+            && self.deferred_init.contains(&l)
+        {
+            // the first value of `let x;`; a second one needs the `mut`, which the
+            // move checker sees to
+            if self.locals[l as usize].mutable {
+                self.mutated.insert(l);
             }
+            return;
+        }
         self.check_mutable(place, "assign to");
+    }
+
+    /// A path of Rust's library in code: say what Ebe has instead. Returns whether it did.
+    fn rust_library_path(&mut self, segs: &[Seg], names: &[String]) -> bool {
+        let Some(advice) = crate::std_paths::advice(names, false) else { return false };
+        let span = (segs[0].span.0, segs[segs.len() - 1].span.1);
+        let edits = match (advice.write, advice.taken.checked_sub(1).and_then(|i| segs.get(i))) {
+            (Some(write), Some(last)) => vec![((segs[0].span.0, last.span.1), write)],
+            _ => Vec::new(),
+        };
+        let data = DiagData { edits, ..DiagData::default() };
+        self.diags
+            .push(Diagnostic::error(span, advice.message).with_code(Code::Foreign).with_data(data));
+        true
     }
 
     pub(super) fn bin_expr(&mut self, b: &ast::BinExpr, span: Span) -> ExprId {
@@ -1913,7 +2207,9 @@ impl<'a> Checker<'a> {
                     _ if !self.builtin_arithmetic(&lt) => {
                         // `a += b` on a type of its own is `a = a + b`: the method takes
                         // the old value and gives the new one, which has to be of the type
-                        let Some(names) = Self::operator_trait(arith(a)) else { return self.err(span) };
+                        let Some(names) = Self::operator_trait(arith(a)) else {
+                            return self.err(span);
+                        };
                         let own = self.shallow(&lt);
                         let call = self.op_call(names, own.clone(), vec![lhs, rhs], false, span);
                         let out = self.ty(call);
@@ -1927,7 +2223,12 @@ impl<'a> Checker<'a> {
                             );
                             self.error(span, msg);
                         }
-                        let kind = ExprKind::AssignOp { op: arith(a), place: lhs, value: rhs, call: Some(call) };
+                        let kind = ExprKind::AssignOp {
+                            op: arith(a),
+                            place: lhs,
+                            value: rhs,
+                            call: Some(call),
+                        };
                         return self.alloc(kind, Ty::Unit, span);
                     }
                     _ => {
@@ -1942,6 +2243,15 @@ impl<'a> Checker<'a> {
                 self.coerce(&Ty::Bool, lhs);
                 self.coerce(&Ty::Bool, rhs);
                 self.alloc(ExprKind::Logic { and: op == B::And, lhs, rhs }, Ty::Bool, span)
+            }
+            B::Shl | B::Shr | B::BitAnd | B::BitOr | B::BitXor
+                if self.reference_to_builtin(
+                    lhs,
+                    !matches!(op, B::Shl | B::Shr),
+                    self.espan(lhs),
+                ) =>
+            {
+                self.err(span)
             }
             B::Shl | B::Shr => {
                 self.obligations.push(Obligation::Integer(lt.clone(), self.espan(lhs)));
@@ -1982,6 +2292,11 @@ impl<'a> Checker<'a> {
                     self.infer.unify(&lt, &own);
                     return self.op_call(names, own, vec![lhs, rhs], true, span);
                 }
+                if bop.is_comparison()
+                    && let Some((lhs, rhs)) = self.text_operands(lhs, rhs)
+                {
+                    return self.alloc(ExprKind::Binary(bop, lhs, rhs), Ty::Bool, span);
+                }
                 let rt = self.ty(rhs);
                 if !self.infer.unify(&lt, &rt) {
                     let msg = format!(
@@ -2015,5 +2330,4 @@ impl<'a> Checker<'a> {
             }
         }
     }
-
 }

@@ -41,9 +41,17 @@ impl Ebe<'_> {
     fn expect(&self, dir: &Path, args: &[&str], expect: &str) -> Result<String> {
         eprintln!("xtask: smoke: ebe {}", args.join(" "));
         let out = self.run(dir, args)?;
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         if !out.status.success() || !text.contains(expect) {
-            return Err(format!("`ebe {}` in {} did not print `{expect}`:\n{text}", args.join(" "), dir.display()));
+            return Err(format!(
+                "`ebe {}` in {} did not print `{expect}`:\n{text}",
+                args.join(" "),
+                dir.display()
+            ));
         }
         Ok(text)
     }

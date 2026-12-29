@@ -261,11 +261,27 @@ and pushing 3.4 times. `EBE_NO_CROSS_INLINE=1` turns it off.
 
 ### Cranelift
 
-Cranelift trades running speed for build speed. It inlines nothing, so code made of many
-small calls runs 3 to 8 times slower than Rust. The physics loop, which is all operators on
-small structs, runs 29 times slower. Cranelift is the default for development builds,
-where build speed matters more. Build with `--release --backend llvm` to judge how fast a
-game will run.
+Cranelift trades running speed for build speed. It is the default backend. Build with
+`--release --backend llvm` to judge how fast a game will run.
+
+The table above was measured when Cranelift inlined nothing. Since 2026-12-25, Ebe inlines
+small functions into optimized code before Cranelift compiles it, and splits struct locals
+into one local per field. The next table compares a release build before and after that
+change. It was measured on a 4-core x86-64 Linux machine, in milliseconds, the best of five
+runs.
+
+| Benchmark | Before | After | Speedup |
+|---|--:|--:|--:|
+| vec3 | 1500 | 368 | 4.1× |
+| vec3a | 1868 | 1278 | 1.5× |
+| mesh | 163 | 91 | 1.8× |
+| physics | 209 | 54 | 3.9× |
+| push | 651 | 489 | 1.3× |
+| map | 387 | 320 | 1.2× |
+
+The price is build time. On the same machine, a cold release build of an example that uses
+`netcode_world` went from 0.72 s to 0.94 s. A development build that optimizes nothing
+takes as long as before.
 
 ### Open questions
 

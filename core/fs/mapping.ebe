@@ -1,0 +1,204 @@
+use core::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+use core::path::AsPath;
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+extern "C" {
+    fn mmap(address: *u8, length: usize, protection: i32, flags: i32, fd: i32, offset: isize) -> *u8;
+    fn munmap(address: *u8, length: usize) -> i32;
+    fn getpagesize() -> i32;
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn CreateFileMappingW(file: isize, security: *u8, protect: u32, size_high: u32, size_low: u32, name: *u16) -> isize;
+    fn MapViewOfFile(mapping: isize, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *u8;
+    fn UnmapViewOfFile(base: *u8) -> i32;
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+const PROT_READ: i32 = 1;
+#[cfg(family = "unix", not(arch = "wasm32"))]
+const MAP_PRIVATE: i32 = 2;
+
+#[cfg(os = "windows")]
+const PAGE_READONLY: u32 = 2;
+#[cfg(os = "windows")]
+const FILE_MAP_READ: u32 = 4;
+// where a view can start: the allocation granularity, which is this on every Windows
+#[cfg(os = "windows")]
+const VIEW_GRANULARITY: u64 = 65536;
+
+/// The bytes of a file, or of a part of one, mapped into memory and read only. Opening a
+/// mapping reads nothing: the system reads a page of the file when the program first
+/// touches it and keeps it in its page cache, which programs that map the same file share.
+/// `as_slice` returns the bytes, and `core::bytes::view` reads them as typed data.
+///
+/// ```
+/// use core::bytes;
+/// use core::fs;
+/// use core::fs::{Mapping, TempDir};
+///
+/// let dir = TempDir::new("mapping").unwrap();
+/// let path = dir.path().join("numbers.bin");
+/// let numbers: [u32; 3] = [1, 2, 3];
+/// fs::write(path.as_path(), bytes::bytes_of(numbers.as_slice())).unwrap();
+///
+/// let mapping = Mapping::open(path.as_path()).unwrap();
+/// bytes::view::<u32>(mapping.as_slice()).unwrap()[2]     // => 3
+/// ```
+///
+/// A slice of a mapping is valid while the mapping exists, and the compiler does not check
+/// that. Keep the mapping as long as its slices, for example in an `Arc` that their owner
+/// holds too.
+///
+/// A mapping is a view of the file, not a copy. A program that writes to the file changes the
+/// bytes, and one that makes the file shorter makes a read of the missing part stop this
+/// program. Map only files that do not change while they are in use, such as the files a
+/// program ships with.
+///
+/// In the browser, which has no file mapping, the bytes are read into memory when the
+/// mapping is made.
+#[cfg(not(arch = "wasm32"))]
+pub struct Mapping {
+    /// The first byte of the part asked for.
+    data: *u8,
+    len: usize,
+    /// Where the system's view starts, at or before `data`, and its length. Nothing is
+    /// mapped for an empty part, and the length is 0.
+    base: *u8,
+    base_len: usize,
+}
+
+/// The bytes of a file, or of a part of one, held in memory and read only. Elsewhere they are
+/// a view of the file that the system reads on demand. The browser has no file mapping, so
+/// here they are read when the mapping is made.
+#[cfg(arch = "wasm32")]
+pub struct Mapping {
+    /// The first byte of the part asked for, in `owned`, at a multiple of 16.
+    data: *u8,
+    len: usize,
+    owned: Vec<u8>,
+}
+
+// the bytes are only read, so any thread may hold a mapping and several may read it
+unchecked impl Send for Mapping {}
+unchecked impl Sync for Mapping {}
+
+impl Mapping {
+    /// Maps a whole file. The bytes start at a multiple of 4096 (16 in the browser).
+    pub fn open<P: AsPath>(path: P) -> Result<Mapping, Error> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Mapping::of_range(&file, 0, len as usize)
+    }
+
+    /// Maps `len` bytes of an open file, starting `offset` bytes into it, such as one entry
+    /// that an archive stores without compression. The mapping stays valid after `file` is
+    /// closed. The first byte is aligned as `offset` is, up to 4096 (16 in the browser).
+    ///
+    /// The error is `ErrorKind::UnexpectedEof` when the file ends before the part does.
+    pub fn of_range(file: &File, offset: u64, len: usize) -> Result<Mapping, Error> {
+        let size = file.metadata()?.len();
+        if offset > size || len as u64 > size - offset {
+            let detail = format("{}: {} bytes at {} are past the end of {} bytes", file.path(), len, offset, size);
+            return Err(Error::new(ErrorKind::UnexpectedEof, detail.as_str()));
+        }
+        map_range(file, offset, len)
+    }
+
+    /// The number of bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the mapping holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl AsSlice for Mapping {
+    type Item = u8;
+
+    fn as_slice(&self) -> [u8] {
+        unchecked { slice_from_raw(self.data, self.len) }
+    }
+}
+
+// no bytes: an address that is not null, which nothing is read through
+#[cfg(not(arch = "wasm32"))]
+fn empty_mapping() -> Mapping {
+    unchecked { Mapping { data: 4096usize as *u8, len: 0, base: 4096usize as *u8, base_len: 0 } }
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn map_range(file: &File, offset: u64, len: usize) -> Result<Mapping, Error> {
+    if len == 0 {
+        return Ok(empty_mapping());
+    }
+    unchecked {
+        let skip = (offset % getpagesize() as u64) as usize;
+        let base = mmap(0usize as *u8, len + skip, PROT_READ, MAP_PRIVATE, file.fd.raw(), (offset - skip as u64) as isize);
+        if base as isize == -1 {
+            return Err(Error::last(file.path()));
+        }
+        Ok(Mapping { data: base.offset(skip as isize), len, base, base_len: len + skip })
+    }
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if self.base_len != 0 {
+            unchecked {
+                let _ = munmap(self.base, self.base_len);
+            }
+        }
+    }
+}
+
+#[cfg(os = "windows")]
+fn map_range(file: &File, offset: u64, len: usize) -> Result<Mapping, Error> {
+    if len == 0 {
+        return Ok(empty_mapping());
+    }
+    let skip = (offset % VIEW_GRANULARITY) as usize;
+    let start = offset - skip as u64;
+    unchecked {
+        let section = CreateFileMappingW(file.fd.handle(), 0usize as *u8, PAGE_READONLY, 0, 0, 0usize as *u16);
+        if section == 0 {
+            return Err(Error::last(file.path()));
+        }
+        let base = MapViewOfFile(section, FILE_MAP_READ, (start >> 32) as u32, start as u32, len + skip);
+        // the view keeps the section alive; the error is read before the handle is closed
+        let failed = if base.is_null() { Some(Error::last(file.path())) } else { None };
+        let _ = CloseHandle(section);
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(Mapping { data: base.offset(skip as isize), len, base, base_len: len + skip }),
+        }
+    }
+}
+
+#[cfg(os = "windows")]
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if self.base_len != 0 {
+            unchecked {
+                let _ = UnmapViewOfFile(self.base);
+            }
+        }
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn map_range(file: &File, offset: u64, len: usize) -> Result<Mapping, Error> {
+    let mut reader = File::open(file.path())?;
+    let _ = reader.seek(SeekFrom::Start(offset))?;
+    let mut owned: Vec<u8> = Vec::new();
+    owned.resize(len + 15, 0);
+    let skip = unchecked { (16 - owned.as_slice().ptr() as usize % 16) % 16 };
+    reader.read_exact(owned.as_mut_slice()[skip..skip + len])?;
+    let data = unchecked { owned.as_slice().ptr().offset(skip as isize) };
+    Ok(Mapping { data, len, owned })
+}

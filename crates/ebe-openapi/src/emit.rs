@@ -33,7 +33,10 @@ pub fn emit_yaml(doc: &OpenApiDoc) -> String {
 /// Emit a single standalone JSON Schema 2020-12 document with `$defs`.
 pub fn emit_schema_json(root: &SchemaTypeIr, defs: &BTreeMap<String, NamedSchemaIr>) -> String {
     let mut obj = Vec::new();
-    obj.push(("$schema".to_string(), JVal::Str("https://json-schema.org/draft/2020-12/schema".to_string())));
+    obj.push((
+        "$schema".to_string(),
+        JVal::Str("https://json-schema.org/draft/2020-12/schema".to_string()),
+    ));
     let root_val = schema_type_to_jval(root, "#/$defs/");
     if let JVal::Obj(entries) = root_val {
         obj.extend(entries);
@@ -194,7 +197,10 @@ fn op_to_jval(op: &OperationIr) -> JVal {
                 if p.deprecated.is_some() {
                     po.push(("deprecated".to_string(), JVal::Bool(true)));
                 }
-                po.push(("schema".to_string(), schema_type_to_jval(&p.ty, "#/components/schemas/")));
+                po.push((
+                    "schema".to_string(),
+                    schema_type_to_jval(&p.ty, "#/components/schemas/"),
+                ));
                 JVal::Obj(po)
             })
             .collect();
@@ -219,7 +225,8 @@ fn op_to_jval(op: &OperationIr) -> JVal {
     let mut responses = Vec::new();
     for r in &op.responses {
         let mut ro = Vec::new();
-        let desc = r.description.clone().unwrap_or_else(|| default_status_desc(r.status).to_string());
+        let desc =
+            r.description.clone().unwrap_or_else(|| default_status_desc(r.status).to_string());
         ro.push(("description".to_string(), JVal::Str(desc)));
         if !matches!(r.ty.kind, SchemaKindIr::Scalar(ScalarKindIr::Unit)) {
             let ct = r.content_type.clone().unwrap_or_else(|| "application/json".to_string());
@@ -296,7 +303,10 @@ fn schema_kind_to_jval(kind: &SchemaKindIr, nullable: bool, ref_prefix: &str) ->
             if nullable {
                 JVal::Obj(vec![(
                     "anyOf".to_string(),
-                    JVal::Arr(vec![r, JVal::Obj(vec![("type".to_string(), JVal::Str("null".to_string()))])]),
+                    JVal::Arr(vec![
+                        r,
+                        JVal::Obj(vec![("type".to_string(), JVal::Str("null".to_string()))]),
+                    ]),
                 )])
             } else {
                 r
@@ -333,7 +343,9 @@ fn schema_kind_to_jval(kind: &SchemaKindIr, nullable: bool, ref_prefix: &str) ->
         SchemaKindIr::Object { fields, additional_properties, .. } => {
             fields_object_jval(fields, additional_properties, nullable, ref_prefix)
         }
-        SchemaKindIr::Enum { tagging, variants, .. } => enum_to_jval(tagging, variants, nullable, ref_prefix),
+        SchemaKindIr::Enum { tagging, variants, .. } => {
+            enum_to_jval(tagging, variants, nullable, ref_prefix)
+        }
     }
 }
 
@@ -352,7 +364,10 @@ fn fields_object_jval(
             continue;
         }
         let mut f_ty = f.ty.clone();
-        if matches!(f.presence, PresenceIr::RequiredNullable | PresenceIr::Optional | PresenceIr::Patch) {
+        if matches!(
+            f.presence,
+            PresenceIr::RequiredNullable | PresenceIr::Optional | PresenceIr::Patch
+        ) {
             f_ty.nullable = true;
         }
         let mut fval = match schema_type_to_jval(&f_ty, ref_prefix) {
@@ -377,7 +392,9 @@ fn fields_object_jval(
             fval.push(("default".to_string(), JVal::Raw(def.clone())));
         }
         props.push((f.wire_name.clone(), JVal::Obj(fval)));
-        if matches!(f.presence, PresenceIr::Required | PresenceIr::RequiredNullable) && f.default_json.is_none() {
+        if matches!(f.presence, PresenceIr::Required | PresenceIr::RequiredNullable)
+            && f.default_json.is_none()
+        {
             req.push(JVal::Str(f.wire_name.clone()));
         }
     }
@@ -395,7 +412,12 @@ fn fields_object_jval(
     JVal::Obj(o)
 }
 
-fn enum_to_jval(tagging: &EnumTaggingIr, variants: &[VariantIr], nullable: bool, ref_prefix: &str) -> JVal {
+fn enum_to_jval(
+    tagging: &EnumTaggingIr,
+    variants: &[VariantIr],
+    nullable: bool,
+    ref_prefix: &str,
+) -> JVal {
     let all_unit = variants.iter().all(|v| matches!(v.payload, VariantPayloadIr::Unit));
     if all_unit && matches!(tagging, EnumTaggingIr::External) {
         let mut o = Vec::new();
@@ -409,12 +431,18 @@ fn enum_to_jval(tagging: &EnumTaggingIr, variants: &[VariantIr], nullable: bool,
     for v in variants {
         let choice = match tagging {
             EnumTaggingIr::External => match &v.payload {
-                VariantPayloadIr::Unit => JVal::Obj(vec![("const".to_string(), JVal::Str(v.wire_name.clone()))]),
+                VariantPayloadIr::Unit => {
+                    JVal::Obj(vec![("const".to_string(), JVal::Str(v.wire_name.clone()))])
+                }
                 VariantPayloadIr::Tuple(items) => {
                     let inner = if items.len() == 1 {
                         schema_type_to_jval(&items[0], ref_prefix)
                     } else {
-                        schema_kind_to_jval(&SchemaKindIr::Tuple { items: items.clone() }, false, ref_prefix)
+                        schema_kind_to_jval(
+                            &SchemaKindIr::Tuple { items: items.clone() },
+                            false,
+                            ref_prefix,
+                        )
                     };
                     JVal::Obj(vec![
                         ("type".to_string(), JVal::Str("object".to_string())),
@@ -424,7 +452,8 @@ fn enum_to_jval(tagging: &EnumTaggingIr, variants: &[VariantIr], nullable: bool,
                     ])
                 }
                 VariantPayloadIr::Record(fields) => {
-                    let inner = fields_object_jval(fields, &AdditionalPropsIr::Deny, false, ref_prefix);
+                    let inner =
+                        fields_object_jval(fields, &AdditionalPropsIr::Deny, false, ref_prefix);
                     JVal::Obj(vec![
                         ("type".to_string(), JVal::Str("object".to_string())),
                         ("properties".to_string(), JVal::Obj(vec![(v.wire_name.clone(), inner)])),
@@ -474,7 +503,11 @@ fn enum_to_jval(tagging: &EnumTaggingIr, variants: &[VariantIr], nullable: bool,
                         let inner = if items.len() == 1 {
                             schema_type_to_jval(&items[0], ref_prefix)
                         } else {
-                            schema_kind_to_jval(&SchemaKindIr::Tuple { items: items.clone() }, false, ref_prefix)
+                            schema_kind_to_jval(
+                                &SchemaKindIr::Tuple { items: items.clone() },
+                                false,
+                                ref_prefix,
+                            )
                         };
                         props.push((content.clone(), inner));
                         req.push(JVal::Str(content.clone()));
@@ -495,12 +528,18 @@ fn enum_to_jval(tagging: &EnumTaggingIr, variants: &[VariantIr], nullable: bool,
                 ])
             }
             EnumTaggingIr::Untagged => match &v.payload {
-                VariantPayloadIr::Unit => JVal::Obj(vec![("type".to_string(), JVal::Str("null".to_string()))]),
+                VariantPayloadIr::Unit => {
+                    JVal::Obj(vec![("type".to_string(), JVal::Str("null".to_string()))])
+                }
                 VariantPayloadIr::Tuple(items) => {
                     if items.len() == 1 {
                         schema_type_to_jval(&items[0], ref_prefix)
                     } else {
-                        schema_kind_to_jval(&SchemaKindIr::Tuple { items: items.clone() }, false, ref_prefix)
+                        schema_kind_to_jval(
+                            &SchemaKindIr::Tuple { items: items.clone() },
+                            false,
+                            ref_prefix,
+                        )
                     }
                 }
                 VariantPayloadIr::Record(fields) => {

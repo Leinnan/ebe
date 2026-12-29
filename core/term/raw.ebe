@@ -6,7 +6,7 @@ use core::io;
 use core::io::{Error, ErrorKind, Write};
 use core::os;
 use core::os::{Fd, errno};
-use core::time::Duration;
+use core::time::{Duration, Instant};
 
 #[cfg(family = "unix")]
 extern "C" {
@@ -93,7 +93,7 @@ fn flag_word(settings: [u8], which: usize) -> u64 {
 fn set_flag_word(settings: [mut u8], which: usize, value: u64) {
     let mut i = 0;
     while i < TERMIOS_FLAG {
-        settings[which * TERMIOS_FLAG + i] = ((value >>(8 * i as u64)) & 255) as u8;
+        settings[which * TERMIOS_FLAG + i] = ((value >> (8 * i as u64)) & 255) as u8;
         i += 1;
     }
 }
@@ -374,6 +374,8 @@ impl Keys {
     /// Reads what has arrived, waiting at most `millis` (-1: forever) for something.
     #[cfg(family = "unix")]
     fn fill(&mut self, millis: i32) -> Result<bool, Error> {
+        let mut millis = millis;
+        let deadline = if millis < 0 { None } else { Some(Instant::now() + Duration::from_millis(millis as u64)) };
         let mut entry: [i32; 2] = [self.fd.raw(), 1];
         loop {
             let ready = unchecked { poll(entry.as_mut_slice().ptr() as *u8, 1, millis) };
@@ -385,6 +387,10 @@ impl Keys {
             }
             if errno() != os::EINTR {
                 return Err(Error::last("<stdin>"));
+            }
+            // a signal interrupted the wait: what is left of it
+            if let Some(at) = deadline {
+                millis = at.remaining().as_millis() as i32;
             }
         }
         let mut chunk: [u8; 64] = [0; 64];

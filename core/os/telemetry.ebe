@@ -1,0 +1,390 @@
+//! System-wide processor activity, physical memory, and uptime.
+
+use core::time::Duration;
+
+/// Cumulative system processor time and the idle portion, in platform ticks.
+///
+/// Take two readings around an interval and call [CpuTimes::busy_percent_since] on the newer
+/// one to estimate the system-wide processor utilization during that interval.
+#[copy]
+pub struct CpuTimes {
+    /// Cumulative time the system's processors have spent idle.
+    pub idle: u64,
+    /// Cumulative time across all processor states.
+    pub total: u64,
+}
+
+impl CpuTimes {
+    /// The percentage of processor time spent not idle since `previous`.
+    ///
+    /// Returns `None` when the counters did not advance or moved backwards, as can happen if
+    /// the system resets its counters.
+    pub fn busy_percent_since(&self, previous: CpuTimes) -> Option<f64> {
+        if self.total <= previous.total || self.idle < previous.idle {
+            return None;
+        }
+        let total = self.total - previous.total;
+        let idle = self.idle - previous.idle;
+        if idle > total {
+            return None;
+        }
+        Some(100.0 - idle as f64 * 100.0 / total as f64)
+    }
+}
+
+/// Total and currently available physical memory in bytes.
+#[copy]
+pub struct MemoryUsage {
+    /// Physical memory installed in the machine.
+    pub total_bytes: u64,
+    /// Physical memory the operating system reports as available.
+    pub available_bytes: u64,
+}
+
+impl MemoryUsage {
+    /// The physical memory in use, in bytes, or `None` when the counters are inconsistent.
+    pub fn used_bytes(&self) -> Option<u64> {
+        if self.available_bytes > self.total_bytes {
+            return None;
+        }
+        Some(self.total_bytes - self.available_bytes)
+    }
+
+    /// The percentage of physical memory in use.
+    ///
+    /// Returns `None` when the total is unknown or the counters are inconsistent.
+    pub fn used_percent(&self) -> Option<f64> {
+        if self.total_bytes == 0 || self.available_bytes > self.total_bytes {
+            return None;
+        }
+        Some(self.used_bytes()? as f64 * 100.0 / self.total_bytes as f64)
+    }
+}
+
+fn parse_linux_cpu_times(line: str) -> Option<CpuTimes> {
+    if !line.starts_with("cpu ") {
+        return None;
+    }
+
+    let mut idle = 0u64;
+    let mut total = 0u64;
+    let mut field = 0usize;
+    for token in line.split_whitespace() {
+        if field == 0 {
+            field = 1;
+            continue;
+        }
+        if field > 8 {
+            break;
+        }
+        let ticks = match token.parse_uint() {
+            Ok(ticks) => ticks,
+            Err(_) => return None,
+        };
+        total += ticks;
+        if field == 4 || field == 5 {
+            idle += ticks;
+        }
+        field += 1;
+    }
+    if field < 5 || idle > total {
+        return None;
+    }
+    Some(CpuTimes { idle, total })
+}
+
+fn parse_linux_memory_kib(text: str, key: str) -> Option<u64> {
+    for line in text.lines() {
+        match line.strip_prefix(key) {
+            Some(rest) => {
+                let digits = rest.trim().trim_end_matches("kB").trim();
+                return match digits.parse_uint() {
+                    Ok(value) => Some(value),
+                    Err(_) => None,
+                };
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+#[cfg(linux_like)]
+#[copy]
+struct UptimeTimespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+#[cfg(linux_like)]
+extern "C" {
+    fn clock_gettime(clock: i32, time: *UptimeTimespec) -> i32;
+}
+
+#[cfg(linux_like)]
+const CLOCK_BOOTTIME: i32 = 7;
+
+/// Returns the time since the system started, including time spent suspended.
+///
+/// Returns `None` if the operating system does not report usable boot-time counters.
+#[cfg(linux_like)]
+pub fn uptime() -> Option<Duration> {
+    let mut time = UptimeTimespec { seconds: 0, nanos: 0 };
+    if unchecked { clock_gettime(CLOCK_BOOTTIME, &mut time as *UptimeTimespec) } != 0
+        || time.seconds < 0
+        || time.nanos < 0
+        || time.nanos >= 1000000000
+    {
+        return None;
+    }
+    Some(Duration::from_secs(time.seconds as u64) + Duration::from_nanos(time.nanos as u64))
+}
+
+#[cfg(apple)]
+#[copy]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(apple)]
+extern "C" {
+    fn mach_continuous_time() -> u64;
+    fn mach_timebase_info(info: *MachTimebaseInfo) -> i32;
+}
+
+#[cfg(apple)]
+fn mach_ticks_to_duration(ticks: u64, numer: u32, denom: u32) -> Option<Duration> {
+    if numer == 0 || denom == 0 {
+        return None;
+    }
+    let denom = denom as u64;
+    let numer = numer as u64;
+    let whole_ticks = ticks / denom;
+    if whole_ticks > u64::MAX / numer {
+        return None;
+    }
+    let whole_nanos = whole_ticks * numer;
+    let remainder_nanos = (ticks % denom) * numer / denom;
+    if whole_nanos > u64::MAX - remainder_nanos {
+        return None;
+    }
+    Some(Duration::from_nanos(whole_nanos + remainder_nanos))
+}
+
+/// Returns the time since the system started, including time spent suspended.
+///
+/// Returns `None` if the operating system does not report usable boot-time counters.
+#[cfg(apple)]
+pub fn uptime() -> Option<Duration> {
+    let mut timebase = MachTimebaseInfo { numer: 0, denom: 0 };
+    if unchecked { mach_timebase_info(&mut timebase as *MachTimebaseInfo) } != 0 {
+        return None;
+    }
+    let ticks = unchecked { mach_continuous_time() };
+    mach_ticks_to_duration(ticks, timebase.numer, timebase.denom)
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetTickCount64() -> u64;
+}
+
+/// Returns the time since the system started, including time spent suspended.
+#[cfg(os = "windows")]
+pub fn uptime() -> Option<Duration> {
+    Some(Duration::from_millis(unchecked { GetTickCount64() }))
+}
+
+/// Reads cumulative system-wide processor times.
+///
+/// Returns `None` if the operating system does not report usable counters.
+#[cfg(linux_like)]
+pub fn cpu_times() -> Option<CpuTimes> {
+    let text = read_small("/proc/stat");
+    match text.lines().next() {
+        Some(line) => parse_linux_cpu_times(line),
+        None => None,
+    }
+}
+
+#[cfg(apple)]
+extern "C" {
+    fn mach_host_self() -> u32;
+    fn mach_task_self() -> u32;
+    fn host_processor_info(host: u32, flavor: i32, processors: *u32, info: **i32, info_count: *u32) -> i32;
+    fn host_page_size(host: u32, page_size: *usize) -> i32;
+    fn host_statistics(host: u32, flavor: i32, info: *i32, info_count: *u32) -> i32;
+    fn vm_deallocate(task: u32, address: usize, size: usize) -> i32;
+}
+
+#[cfg(apple)]
+const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+#[cfg(apple)]
+const HOST_VM_INFO: i32 = 2;
+
+/// Reads cumulative system-wide processor times.
+///
+/// Returns `None` if the operating system does not report usable counters.
+#[cfg(apple)]
+pub fn cpu_times() -> Option<CpuTimes> {
+    let mut processors = 0u32;
+    let mut info: *i32 = null::<i32>();
+    let mut info_count = 0u32;
+    let result = unchecked {
+        host_processor_info(
+            mach_host_self(),
+            PROCESSOR_CPU_LOAD_INFO,
+            &mut processors as *u32,
+            &mut info as *i32 as **i32,
+            &mut info_count as *u32,
+        )
+    };
+    if result != 0 || info.is_null() || info_count < processors * 4 {
+        if !info.is_null() {
+            unchecked {
+                vm_deallocate(mach_task_self(), info as usize, info_count as usize * size_of::<i32>());
+            }
+        }
+        return None;
+    }
+
+    let mut idle = 0u64;
+    let mut total = 0u64;
+    let mut processor = 0u32;
+    while processor < processors {
+        let offset = processor as usize * 4;
+        let mut state = 0usize;
+        while state < 4 {
+            let ticks = unchecked { info.add(offset + state).read() as u32 } as u64;
+            total += ticks;
+            if state == 2 {
+                idle += ticks;
+            }
+            state += 1;
+        }
+        processor += 1;
+    }
+    unchecked {
+        vm_deallocate(mach_task_self(), info as usize, info_count as usize * size_of::<i32>());
+    }
+    if idle > total {
+        return None;
+    }
+    Some(CpuTimes { idle, total })
+}
+
+/// Reads the total and available physical memory.
+///
+/// Returns `None` if the operating system does not report usable counters.
+#[cfg(linux_like)]
+pub fn memory_usage() -> Option<MemoryUsage> {
+    let text = read_small("/proc/meminfo");
+    let total_kib = match parse_linux_memory_kib(text.as_str(), "MemTotal:") {
+        Some(value) if value > 0 => value,
+        _ => return None,
+    };
+    let available_kib = match parse_linux_memory_kib(text.as_str(), "MemAvailable:") {
+        Some(value) => value,
+        None => return None,
+    };
+    let total = total_kib * 1024;
+    let available = available_kib * 1024;
+    if available > total {
+        return None;
+    }
+    Some(MemoryUsage { total_bytes: total, available_bytes: available })
+}
+
+/// Reads the total and available physical memory.
+///
+/// Available memory includes free, inactive and purgeable pages.
+/// Returns `None` if the operating system does not report usable counters.
+#[cfg(apple)]
+pub fn memory_usage() -> Option<MemoryUsage> {
+    let mut page_size = 0usize;
+    let host = unchecked { mach_host_self() };
+    if unchecked { host_page_size(host, &mut page_size as *usize) } != 0 || page_size == 0 {
+        return None;
+    }
+
+    let mut stats: [i32; 15] = [0; 15];
+    let mut count = 15u32;
+    if unchecked {
+        host_statistics(host, HOST_VM_INFO, stats.as_mut_slice().ptr(), &mut count as *u32)
+    } != 0 || count < 15
+    {
+        return None;
+    }
+
+    let pages = stats[0] as u64 + stats[2] as u64 + stats[12] as u64;
+    let total = sysctl_number("hw.memsize");
+    let available = pages * page_size as u64;
+    if total == 0 || available > total {
+        return None;
+    }
+    Some(MemoryUsage { total_bytes: total, available_bytes: available })
+}
+
+/// Reads the total and available physical memory.
+///
+/// Returns `None` if the operating system does not report usable counters.
+#[cfg(os = "windows")]
+pub fn memory_usage() -> Option<MemoryUsage> {
+    let mut status: [u64; 8] = [0; 8];
+    status[0] = 64;
+    if unchecked { GlobalMemoryStatusEx(status.as_mut_slice().ptr() as *u8) } == 0 {
+        return None;
+    }
+    let total = status[1];
+    let available = status[2];
+    if total == 0 || available > total {
+        return None;
+    }
+    Some(MemoryUsage { total_bytes: total, available_bytes: available })
+}
+
+#[cfg(os = "windows")]
+#[copy]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetSystemTimes(idle: *FileTime, kernel: *FileTime, user: *FileTime) -> i32;
+}
+
+#[cfg(os = "windows")]
+fn file_time_ticks(time: FileTime) -> u64 {
+    ((time.high as u64) << 32) | time.low as u64
+}
+
+/// Reads cumulative system-wide processor times.
+///
+/// Returns `None` if the operating system does not report usable counters.
+#[cfg(os = "windows")]
+pub fn cpu_times() -> Option<CpuTimes> {
+    let (mut idle, mut kernel, mut user) = (
+        FileTime { low: 0, high: 0 },
+        FileTime { low: 0, high: 0 },
+        FileTime { low: 0, high: 0 },
+    );
+    if unchecked {
+        GetSystemTimes(
+            &mut idle as *FileTime,
+            &mut kernel as *FileTime,
+            &mut user as *FileTime,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let idle = file_time_ticks(idle);
+    let total = file_time_ticks(kernel) + file_time_ticks(user);
+    if idle > total {
+        return None;
+    }
+    Some(CpuTimes { idle, total })
+}

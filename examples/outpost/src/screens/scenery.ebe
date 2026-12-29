@@ -1,0 +1,85 @@
+//! A fight between bots that goes on behind the menus, seen from a slow circle round it.
+
+use bots::{Brain, Cast, muster};
+use ebegine::app::Frame;
+use ebegine::game::GameCtx;
+use game::{DT, Mode, Sim, yard};
+use view::{Detail, View};
+use world::Entity;
+
+/// Ticks between the end of a fight and the next.
+const BREAK: u32 = 180;
+
+pub struct Scenery {
+    sim: Sim,
+    player: Entity,
+    brains: Vec<Brain>,
+    view: View,
+    seed: u64,
+    /// How far round the camera has come, in radians.
+    angle: f32,
+    over_for: u32,
+}
+
+// a match of teams with nobody at any of its soldiers
+fn fight(seed: u64) -> (Sim, Cast) {
+    let mut sim = Sim::new(yard(), seed);
+    sim.mode = Mode::TeamDeathmatch;
+    let Cast { player, brains } = muster(&mut sim, 0, seed, true);
+    let mut brains = brains;
+    // some way in, so that there is something to see at once
+    for _ in 0..240 {
+        for brain in brains.iter_mut() {
+            let chosen = brain.think(&mut sim);
+            sim.set_intent(brain.me, chosen);
+        }
+        sim.step();
+    }
+    (sim, Cast { player, brains })
+}
+
+impl Scenery {
+    pub fn new(ctx: &mut GameCtx, seed: u64) -> Result<Scenery, String> {
+        let (sim, cast) = fight(seed);
+        let Cast { player, brains } = cast;
+        let view = View::new(ctx.app.gpu(), ctx.assets.source(), &sim)?;
+        Ok(Scenery { sim, player, brains, view, seed, angle: 0.55, over_for: 0 })
+    }
+
+    /// Runs one tick of the fight.
+    pub fn step(&mut self) {
+        for brain in self.brains.iter_mut() {
+            let chosen = brain.think(&mut self.sim);
+            self.sim.set_intent(brain.me, chosen);
+        }
+        self.sim.step();
+        self.angle += DT * 0.045;
+        self.view.orbit(Some(self.angle), -7.0);
+        self.view.observe(&self.sim, self.player, DT);
+        if self.sim.is_over() {
+            self.over_for += 1;
+            if self.over_for >= BREAK {
+                self.seed += 31;
+                let (sim, cast) = fight(self.seed);
+                let Cast { player, brains } = cast;
+                self.sim = sim;
+                self.player = player;
+                self.brains = brains;
+                self.over_for = 0;
+            }
+        }
+    }
+
+    /// Draws the fight over the whole frame. It returns the errors there were.
+    pub fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, detail: Detail, time: f32) -> usize {
+        self.view.orbit(Some(self.angle), -7.0);
+        self.view.observe(&self.sim, self.player, 0.0);
+        self.view.set_detail(detail);
+        self.view.draw(ctx.app.gpu(), frame.encoder(), frame.view(), frame.width(), frame.height(), &self.sim, self.player, time);
+        let errors = self.view.errors();
+        for error in errors.iter() {
+            eprintln("outpost: {}", error);
+        }
+        errors.len()
+    }
+}

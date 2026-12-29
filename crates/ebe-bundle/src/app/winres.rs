@@ -95,10 +95,10 @@ fn version_info(meta: &Metadata, exe: &str) -> Vec<u8> {
         ls,
         ms,
         ls,
-        0x3F,      // flags that are valid
-        0,         // flags
+        0x3F,        // flags that are valid
+        0,           // flags
         0x0004_0004, // VOS_NT_WINDOWS32
-        1,         // VFT_APP
+        1,           // VFT_APP
         0,
         0,
         0,
@@ -136,12 +136,30 @@ pub fn write(meta: &Metadata, exe: &str, icons: &[(u32, &[u8])]) -> Vec<u8> {
     resource(&mut out, Id::Number(0), Id::Number(0), 0, &[]);
     if !icons.is_empty() {
         for (i, (_, png)) in icons.iter().enumerate() {
-            resource(&mut out, Id::Number(RT_ICON), Id::Number(i as u16 + 1), MOVEABLE_DISCARDABLE, png);
+            resource(
+                &mut out,
+                Id::Number(RT_ICON),
+                Id::Number(i as u16 + 1),
+                MOVEABLE_DISCARDABLE,
+                png,
+            );
         }
         let group = super::ico::group(icons, 1);
-        resource(&mut out, Id::Number(RT_GROUP_ICON), Id::Name(ICON_GROUP_NAME), MOVEABLE_PURE_DISCARDABLE, &group);
+        resource(
+            &mut out,
+            Id::Number(RT_GROUP_ICON),
+            Id::Name(ICON_GROUP_NAME),
+            MOVEABLE_PURE_DISCARDABLE,
+            &group,
+        );
     }
-    resource(&mut out, Id::Number(RT_VERSION), Id::Number(1), MOVEABLE_PURE, &version_info(meta, exe));
+    resource(
+        &mut out,
+        Id::Number(RT_VERSION),
+        Id::Number(1),
+        MOVEABLE_PURE,
+        &version_info(meta, exe),
+    );
     out
 }
 
@@ -170,11 +188,22 @@ mod tests {
 
     #[test]
     fn the_organization_is_the_company() {
-        let text = |res: &[u8]| String::from_utf16_lossy(&res.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+        let text = |res: &[u8]| {
+            String::from_utf16_lossy(
+                &res.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>(),
+            )
+        };
         let without = version_info(&meta(), "game.exe");
         assert!(!text(&without).contains("CompanyName"));
-        let with = version_info(&Metadata { organization: Some("Example Co".into()), ..meta() }, "game.exe");
-        assert!(text(&with).contains("CompanyName") && text(&with).contains("Example Co"), "{}", text(&with));
+        let with = version_info(
+            &Metadata { organization: Some("Example Co".into()), ..meta() },
+            "game.exe",
+        );
+        assert!(
+            text(&with).contains("CompanyName") && text(&with).contains("Example Co"),
+            "{}",
+            text(&with)
+        );
     }
 
     fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -190,7 +219,11 @@ mod tests {
             let header_size = u32_at(res, at + 4) as usize;
             let ids = &res[at + 8..at + header_size - 16];
             let id_len = |b: &[u8]| {
-                if b[..2] == [0xFF, 0xFF] { 4 } else { b.chunks(2).position(|c| c == [0, 0]).unwrap() * 2 + 2 }
+                if b[..2] == [0xFF, 0xFF] {
+                    4
+                } else {
+                    b.chunks(2).position(|c| c == [0, 0]).unwrap() * 2 + 2
+                }
             };
             let kind = ids[..id_len(ids)].to_vec();
             let rest = &ids[kind.len()..];
@@ -219,7 +252,16 @@ mod tests {
         let version = &found[4].2;
         assert_eq!(u16::from_le_bytes([version[0], version[1]]) as usize, version.len());
         let text: String = version.chunks(2).map(|c| char::from(c[0])).collect();
-        for expected in ["VS_VERSION_INFO", "FileDescription", "A game", "1.2.3", "ProductName", "The Game", "LegalCopyright", "game.exe"] {
+        for expected in [
+            "VS_VERSION_INFO",
+            "FileDescription",
+            "A game",
+            "1.2.3",
+            "ProductName",
+            "The Game",
+            "LegalCopyright",
+            "game.exe",
+        ] {
             assert!(text.contains(expected), "{expected} in {text:?}");
         }
         // the fixed part: signature, then the file version 1.2.3.0
@@ -254,7 +296,9 @@ mod linked {
             "/opt/homebrew/opt/lld/bin".to_string(),
             "/usr/bin".to_string(),
         ]);
-        dirs.map(|d| PathBuf::from(d).join(name)).find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name))
+        dirs.map(|d| PathBuf::from(d).join(name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from(name))
     }
 
     #[test]
@@ -269,7 +313,9 @@ mod linked {
             assert!(out.status.success(), "{c:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        ok(Command::new(tool("clang")).args(["--target=x86_64-pc-windows-msvc", "-c", "main.c", "-o", "main.obj"]).current_dir(&dir));
+        ok(Command::new(tool("clang"))
+            .args(["--target=x86_64-pc-windows-msvc", "-c", "main.c", "-o", "main.obj"])
+            .current_dir(&dir));
         let png = |side: u32| {
             let image = image::RgbaImage::from_pixel(side, side, image::Rgba([1, 2, 3, 255]));
             let mut out = Vec::new();
@@ -280,13 +326,29 @@ mod linked {
         let res = write(&tests::meta(), "game.exe", &[(16, &small), (256, &large)]);
         std::fs::write(dir.join("app.res"), res).unwrap();
         ok(Command::new(tool("lld-link"))
-            .args(["/nodefaultlib", "/entry:mainCRTStartup", "/subsystem:windows", "/out:game.exe", "main.obj", "app.res"])
+            .args([
+                "/nodefaultlib",
+                "/entry:mainCRTStartup",
+                "/subsystem:windows",
+                "/out:game.exe",
+                "main.obj",
+                "app.res",
+            ])
             .current_dir(&dir));
-        let dump = ok(Command::new(tool("llvm-readobj")).args(["--coff-resources", "game.exe"]).current_dir(&dir));
-        for expected in ["Type: ICON (ID 3)", "Type: GROUP_ICON (ID 14)", "Name: GLFW_ICON", "Type: VERSIONINFO (ID 16)"] {
+        let dump = ok(Command::new(tool("llvm-readobj"))
+            .args(["--coff-resources", "game.exe"])
+            .current_dir(&dir));
+        for expected in [
+            "Type: ICON (ID 3)",
+            "Type: GROUP_ICON (ID 14)",
+            "Name: GLFW_ICON",
+            "Type: VERSIONINFO (ID 16)",
+        ] {
             assert!(dump.contains(expected), "{expected} in\n{dump}");
         }
-        let headers = ok(Command::new(tool("llvm-readobj")).args(["--file-headers", "game.exe"]).current_dir(&dir));
+        let headers = ok(Command::new(tool("llvm-readobj"))
+            .args(["--file-headers", "game.exe"])
+            .current_dir(&dir));
         assert!(headers.contains("IMAGE_SUBSYSTEM_WINDOWS_GUI"), "{headers}");
 
         // the version information is what a resource compiler makes of the same script
@@ -303,34 +365,60 @@ mod linked {
         .unwrap();
         ok(Command::new(tool("llvm-rc")).args(["/fo", "same.res", "same.rc"]).current_dir(&dir));
         ok(Command::new(tool("lld-link"))
-            .args(["/nodefaultlib", "/entry:mainCRTStartup", "/subsystem:windows", "/out:same.exe", "main.obj", "same.res"])
+            .args([
+                "/nodefaultlib",
+                "/entry:mainCRTStartup",
+                "/subsystem:windows",
+                "/out:same.exe",
+                "main.obj",
+                "same.res",
+            ])
             .current_dir(&dir));
         let version = |exe: &str| {
-            let dump = ok(Command::new(tool("llvm-readobj")).args(["--coff-resources", exe]).current_dir(&dir));
+            let dump = ok(Command::new(tool("llvm-readobj"))
+                .args(["--coff-resources", exe])
+                .current_dir(&dir));
             let start = dump.find("VERSIONINFO").expect("version resource");
-            let data: String = dump[start..].lines().filter(|l| {
-                let l = l.trim_start();
-                l.len() > 6 && l[..4].chars().all(|c| c.is_ascii_hexdigit()) && &l[4..6] == ": "
-            }).map(|l| l.split('|').next().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n");
+            let data: String = dump[start..]
+                .lines()
+                .filter(|l| {
+                    let l = l.trim_start();
+                    l.len() > 6 && l[..4].chars().all(|c| c.is_ascii_hexdigit()) && &l[4..6] == ": "
+                })
+                .map(|l| l.split('|').next().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
             data
         };
         assert_eq!(version("game.exe"), version("same.exe"));
 
         // and the icon is what it makes of an .ico of the same images
-        std::fs::write(dir.join("app.ico"), crate::app::ico::write(&[(16, &small), (256, &large)])).unwrap();
+        std::fs::write(dir.join("app.ico"), crate::app::ico::write(&[(16, &small), (256, &large)]))
+            .unwrap();
         std::fs::write(dir.join("icon.rc"), "GLFW_ICON ICON \"app.ico\"\n").unwrap();
         ok(Command::new(tool("llvm-rc")).args(["/fo", "icon.res", "icon.rc"]).current_dir(&dir));
         ok(Command::new(tool("lld-link"))
-            .args(["/nodefaultlib", "/entry:mainCRTStartup", "/subsystem:windows", "/out:icon.exe", "main.obj", "icon.res"])
+            .args([
+                "/nodefaultlib",
+                "/entry:mainCRTStartup",
+                "/subsystem:windows",
+                "/out:icon.exe",
+                "main.obj",
+                "icon.res",
+            ])
             .current_dir(&dir));
         let group = |exe: &str| {
-            let dump = ok(Command::new(tool("llvm-readobj")).args(["--coff-resources", exe]).current_dir(&dir));
+            let dump = ok(Command::new(tool("llvm-readobj"))
+                .args(["--coff-resources", exe])
+                .current_dir(&dir));
             let start = dump.find("GROUP_ICON").expect("icon group");
             let end = dump[start..].find("VERSIONINFO").map_or(dump.len(), |e| start + e);
             dump[start..end]
                 .lines()
                 .map(str::trim_start)
-                .filter(|l| l.len() > 6 && l[..4].chars().all(|c| c.is_ascii_hexdigit()) && &l[4..6] == ": ")
+                .filter(|l| {
+                    l.len() > 6 && l[..4].chars().all(|c| c.is_ascii_hexdigit()) && &l[4..6] == ": "
+                })
                 .map(|l| l.split('|').next().unwrap_or_default().to_string())
                 .collect::<Vec<_>>()
                 .join("\n")

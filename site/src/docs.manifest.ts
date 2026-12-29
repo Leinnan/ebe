@@ -252,7 +252,7 @@ export const USER_DOCS: DocEntryMeta[] = [
     title: 'Porting a game from Rust and Bevy',
     navTitle: 'Porting from Bevy',
     description:
-      'Porting a Bevy and Avian game by hand to raylib, engine3d or ebegine and Box3D: the Ebe replacements for each crate, the ECS, math, physics, shaders, assets and input.',
+      'Porting a Bevy and Avian game by hand to ebegine and Box3D: the Ebe replacements for each crate, the ECS, math, physics, shaders, assets and input.',
     llms: 'guide',
   },
   {
@@ -262,7 +262,7 @@ export const USER_DOCS: DocEntryMeta[] = [
     title: 'Moving a game to ebegine',
     navTitle: 'Moving to ebegine',
     description:
-      'Moving a game from raylib, gamekit, engine3d or canvas to ebegine, the engine on WebGPU and SDL3: render passes, draw lists, WGSL materials, lighting, post-processing and the browser.',
+      'Moving a game from raylib or from the removed gamekit and engine3d packages to ebegine, the engine on WebGPU and SDL3: render passes, draw lists, WGSL materials, lighting, post-processing and the browser.',
     llms: 'guide',
   },
   {

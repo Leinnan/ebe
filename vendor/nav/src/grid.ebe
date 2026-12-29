@@ -3,6 +3,11 @@
 
 use core::math3d::Vec2;
 
+/// The widest angle between two rays of [NavGrid::visibility_polygon], in radians.
+const ARC_STEP: f32 = 0.1;
+/// How far past a corner a ray goes, in radians.
+const CORNER_NUDGE: f32 = 0.0005;
+
 /// A weighted 2D navigation grid (`cost <= 0.0` is blocked; `1.0` is normal walkable ground).
 pub struct NavGrid {
     width: i32,
@@ -212,6 +217,131 @@ impl NavGrid {
             }
         }
         true
+    }
+
+    /// How far a ray from `from` in the direction `direction` goes before it meets a blocked
+    /// cell or the edge of the grid, at most `max`. It is 0 when `from` is on a blocked cell.
+    ///
+    /// ```ebe
+    /// use core::math3d::Vec2;
+    /// use nav::NavGrid;
+    ///
+    /// let mut grid = NavGrid::new(10, 10, 1.0);
+    /// grid.set_blocked(6, 2, true);
+    /// let far = grid.ray_distance(Vec2::new(2.5, 2.5), Vec2::new(1.0, 0.0), 20.0);
+    /// assert_eq(far, 3.5);
+    /// ```
+    pub fn ray_distance(&self, from: Vec2, direction: Vec2, max: f32) -> f32 {
+        let way = direction.normalize_or_zero();
+        let (mut x, mut y) = self.world_to_cell(from);
+        if !self.is_walkable(x, y) || way == Vec2::ZERO {
+            return 0.0;
+        }
+        // positions and distances in cells, from one cell edge to the next
+        let rel = (from - self.origin) * (1.0 / self.cell_size);
+        let step_x: i32 = if way.x >= 0.0 { 1 } else { -1 };
+        let step_y: i32 = if way.y >= 0.0 { 1 } else { -1 };
+        let gap_x = if way.x == 0.0 { f32::MAX } else { (1.0 / way.x).abs() };
+        let gap_y = if way.y == 0.0 { f32::MAX } else { (1.0 / way.y).abs() };
+        let edge_x = (if step_x > 0 { x + 1 } else { x }) as f32;
+        let edge_y = (if step_y > 0 { y + 1 } else { y }) as f32;
+        let mut next_x = if way.x == 0.0 { f32::MAX } else { (edge_x - rel.x) / way.x };
+        let mut next_y = if way.y == 0.0 { f32::MAX } else { (edge_y - rel.y) / way.y };
+        loop {
+            let crossed = next_x.min(next_y);
+            if crossed * self.cell_size >= max {
+                return max;
+            }
+            if next_x < next_y {
+                x += step_x;
+                next_x += gap_x;
+            } else {
+                y += step_y;
+                next_y += gap_y;
+            }
+            if !self.is_walkable(x, y) {
+                return crossed * self.cell_size;
+            }
+        }
+    }
+
+    /// The outline of what can be seen from `from`: within `range`, within `half_angle`
+    /// radians either side of `facing`, and not behind a blocked cell. A `half_angle` of
+    /// π or more looks all around, and `facing` then only sets where the outline begins.
+    ///
+    /// The points go around `from` in the order of growing angle. For less than a full turn
+    /// the first point is `from` itself, so the points always outline one polygon. Each
+    /// point lies on the edge of a blocked cell, on an edge of the grid or at `range`. Rays
+    /// are sent to every wall corner in range, so the outline follows the shadows exactly.
+    /// The arc at `range` is approximated with straight pieces.
+    ///
+    /// ```ebe
+    /// use core::math3d::Vec2;
+    /// use nav::NavGrid;
+    ///
+    /// let grid = NavGrid::new(20, 20, 1.0);
+    /// let around = grid.visibility_polygon(Vec2::new(10.0, 10.0), 5.0, Vec2::X, 3.2);
+    /// assert(around.len() > 30, "a circle of {} points", around.len());
+    /// for point in around.iter() {
+    ///     assert((point.distance(Vec2::new(10.0, 10.0)) - 5.0).abs() < 0.001);
+    /// }
+    /// ```
+    pub fn visibility_polygon(&self, from: Vec2, range: f32, facing: Vec2, half_angle: f32) -> Vec<Vec2> {
+        let half = half_angle.clamp(0.0, f32::PI);
+        let full = half >= f32::PI;
+        let middle = facing.to_angle();
+        let turn = f32::PI * 2.0;
+        // angles of the rays, measured from `facing`
+        let mut angles: Vec<f32> = Vec::new();
+        let steps = ((half * 2.0 / ARC_STEP).ceil() as i32).max(1);
+        for i in 0..(steps + 1) {
+            angles.push(-half + half * 2.0 * i as f32 / steps as f32);
+        }
+        let reach = range + self.cell_size;
+        let (low_x, low_y) = self.world_to_cell(from - Vec2::new(reach, reach));
+        let (high_x, high_y) = self.world_to_cell(from + Vec2::new(reach, reach));
+        for y in low_y.max(0)..high_y.min(self.height) + 1 {
+            for x in low_x.max(0)..high_x.min(self.width) + 1 {
+                if !self.is_corner(x, y) {
+                    continue;
+                }
+                let corner = self.origin + Vec2::new(x as f32, y as f32) * self.cell_size;
+                if corner.distance(from) > reach {
+                    continue;
+                }
+                let angle = ((corner - from).to_angle() - middle + f32::PI).rem_euclid(turn) - f32::PI;
+                // on it, and just past it on both sides, where the view goes on behind
+                for nudge in [-CORNER_NUDGE, 0.0, CORNER_NUDGE] {
+                    let at = angle + nudge;
+                    if at >= -half && at <= half {
+                        angles.push(at);
+                    }
+                }
+            }
+        }
+        angles.as_mut_slice().sort();
+
+        let mut outline: Vec<Vec2> = Vec::with_capacity(angles.len() + 1);
+        if !full {
+            outline.push(from);
+        }
+        for angle in angles.iter() {
+            let way = Vec2::from_angle(middle + *angle);
+            outline.push(from + way * self.ray_distance(from, way, range));
+        }
+        outline
+    }
+
+    /// Whether the grid point `(x, y)`, the corner shared by four cells, is one that a
+    /// shadow can start at.
+    fn is_corner(&self, x: i32, y: i32) -> bool {
+        let a = self.is_walkable(x - 1, y - 1);
+        let b = self.is_walkable(x, y - 1);
+        let c = self.is_walkable(x - 1, y);
+        let d = self.is_walkable(x, y);
+        let open = [a, b, c, d].iter().filter(|w| **w).count();
+        // one cell of the four apart from the others, or two that touch only at the point
+        open == 1 || open == 3 || (open == 2 && a == d)
     }
 
     /// Removes redundant intermediate waypoints using line-of-sight string pulling.

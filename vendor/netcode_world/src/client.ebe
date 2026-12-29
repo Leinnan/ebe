@@ -54,6 +54,13 @@ struct Series {
     states: Vec<Stamped>,
 }
 
+/// Where a predicted component was shown when the server last disagreed with it.
+struct Correction {
+    number: u16,
+    from: Value,
+    since: f64,
+}
+
 /// One entity of the server's, as the client has it.
 struct Mirror {
     local: Entity,
@@ -63,11 +70,14 @@ struct Mirror {
     confirmed: Vec<Confirmed>,
     history: Vec<Series>,
     buffers: Vec<Series>,
+    corrections: Vec<Correction>,
+    /// The newest tick a record of it came from.
+    seen: Tick,
 }
 
 impl Mirror {
     fn new(local: Entity, server: u64, role: Role) -> Mirror {
-        Mirror { local, server, role, ticks: Vec::new(), confirmed: Vec::new(), history: Vec::new(), buffers: Vec::new() }
+        Mirror { local, server, role, ticks: Vec::new(), confirmed: Vec::new(), history: Vec::new(), buffers: Vec::new(), corrections: Vec::new(), seen: 0 }
     }
 
     /// Returns whether a value of component `number` at `tick` is newer than the last one applied.
@@ -90,6 +100,7 @@ impl Mirror {
         self.confirmed.retain(|c| c.number != number);
         self.history.retain(|s| s.number != number);
         self.buffers.retain(|s| s.number != number);
+        self.corrections.retain(|c| c.number != number);
     }
 }
 
@@ -174,6 +185,8 @@ pub struct NetClient {
     rollbacks: u32,
     rendered: f64,
     events: Vec<NetClientEvent>,
+    correction_seconds: f64,
+    correction_snap: f32,
 }
 
 impl NetClient {
@@ -198,6 +211,8 @@ impl NetClient {
             rollbacks: 0,
             rendered: 0.0,
             events: Vec::new(),
+            correction_seconds: 0.1,
+            correction_snap: f32::MAX,
         }
     }
 
@@ -292,7 +307,7 @@ impl NetClient {
                 }
             }
         }
-        self.check_predictions(world);
+        self.check_predictions(world, now);
     }
 
     fn message(&mut self, world: &mut World, bytes: [u8], now: f64) -> Result<(), CodecError> {
@@ -368,6 +383,9 @@ impl NetClient {
         }
         let dead = self.buried(bits, tick);
         let local = if dead { Entity::placeholder() } else { self.ensure(world, bits, Role::from_bits(flags)) };
+        if let Some(m) = self.mirrors.get_mut(&local.to_bits()) {
+            m.seen = m.seen.max(tick);
+        }
         let empty: Vec<u8> = Vec::new();
         loop {
             let key = r.read_varint()?;
@@ -406,6 +424,7 @@ impl NetClient {
             m.history.clear();
             m.buffers.clear();
             m.confirmed.clear();
+            m.corrections.clear();
             world.insert(local, Replicated { server: bits, role });
         }
         local
@@ -424,6 +443,12 @@ impl NetClient {
     }
 
     fn despawn_server(&mut self, world: &mut World, bits: u64, tick: Tick) {
+        // a despawn that was overtaken: the entity has come back since
+        if let Some(local) = self.by_server.get(&bits) {
+            if self.mirrors.get(local).map_or(false, |m| m.seen > tick) {
+                return;
+            }
+        }
         let newer = match self.graveyard.get(&bits) {
             Some(t) => tick > *t,
             None => true,
@@ -551,7 +576,7 @@ impl NetClient {
 
     /// Checks the server's values of predicted components against what was predicted for
     /// their ticks.
-    fn check_predictions(&mut self, world: &mut World) {
+    fn check_predictions(&mut self, world: &mut World, now: f64) {
         let mut wrong: Option<Tick> = None;
         let me = self as *NetClient;
         for m in self.mirrors.values_mut() {
@@ -591,12 +616,83 @@ impl NetClient {
             }
         }
         if let Some(t) = wrong {
+            self.keep_shown(world, now);
             self.restore(world, t);
             self.rollbacks += 1;
             self.rollback = Some(match self.rollback {
                 Some(r) => r.min(t),
                 None => t,
             });
+        }
+    }
+
+    /// Sets how [NetClient::visual] eases a corrected prediction into place. It takes
+    /// `seconds`, 0.1 by default. A difference whose `Predicted::error` is over `snap` is shown
+    /// at once, as for an entity that was moved across the map.
+    pub fn set_correction(&mut self, seconds: f64, snap: f32) {
+        self.correction_seconds = seconds.max(0.0);
+        self.correction_snap = snap;
+    }
+
+    /// The component `T` of `local` as it should be drawn at `now`. It is the component itself,
+    /// except just after the server disagreed with a prediction. Then it is blended from what
+    /// was shown before to the corrected value, so that nothing jumps. Only a component that the
+    /// protocol registers for both `predict` and `interpolate` is blended.
+    pub fn visual<T>(&self, world: &World, local: Entity, now: f64) -> Option<T> {
+        let number = self.protocol.component_number::<T>()?;
+        let value = self.shown(world, local, number, now)?;
+        match value.take::<T>() {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
+    }
+
+    // component `number` of `local`, blended while a correction of it is under way
+    fn shown(&self, world: &World, local: Entity, number: usize, now: f64) -> Option<Value> {
+        let rule = &self.protocol.components[number];
+        let mut copy: Option<Value> = None;
+        let output = &mut copy;
+        (rule.visit)(world, local, &|value: Ref| {
+            *output = Some((rule.clone)(value));
+        });
+        let current = copy?;
+        let Some(m) = self.mirrors.get(&local.to_bits()) else { return Some(current) };
+        for c in m.corrections.iter() {
+            if c.number as usize != number || now - c.since >= self.correction_seconds {
+                continue;
+            }
+            if (rule.error)(c.from.as_ref(), current.as_ref()) > self.correction_snap {
+                break;
+            }
+            let t = ((now - c.since) / self.correction_seconds).clamp(0.0, 1.0) as f32;
+            return Some((rule.blend)(c.from.as_ref(), current.as_ref(), t));
+        }
+        Some(current)
+    }
+
+    // remembers what is on the screen before predictions are put back
+    fn keep_shown(&mut self, world: &World, now: f64) {
+        let mut kept: Vec<(u64, u16, Value)> = Vec::new();
+        for item in self.mirrors.iter() {
+            let m = item._1;
+            if m.role.bits() != Role::Predicted.bits() {
+                continue;
+            }
+            for n in 0..self.protocol.components.len() {
+                let rule = &self.protocol.components[n];
+                if rule.predicted && rule.interpolated {
+                    if let Some(value) = self.shown(world, m.local, n, now) {
+                        kept.push((m.local.to_bits(), n as u16, value));
+                    }
+                }
+            }
+        }
+        for one in kept.into_iter() {
+            let (bits, number, from) = one;
+            if let Some(m) = self.mirrors.get_mut(&bits) {
+                m.corrections.retain(|c| c.number != number);
+                m.corrections.push(Correction { number, from, since: now });
+            }
         }
     }
 

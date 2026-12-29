@@ -283,7 +283,10 @@ fn main() {
     let all = ws.engine().diagnostics(View::Disk);
     let diags: Vec<_> = all.values().flatten().collect();
     let find = |code: Code| {
-        diags.iter().find(|d| d.code == Some(code)).unwrap_or_else(|| panic!("no {code:?} in {diags:#?}"))
+        diags
+            .iter()
+            .find(|d| d.code == Some(code))
+            .unwrap_or_else(|| panic!("no {code:?} in {diags:#?}"))
     };
     let not_mut = find(Code::NotMut);
     assert_eq!(not_mut.data.as_ref().and_then(|d| d.name.clone()).as_deref(), Some("x"));
@@ -292,17 +295,30 @@ fn main() {
     assert_eq!(missing.data.as_ref().unwrap().items, ["Shape::Circle(_)", "Shape::Box { .. }"]);
     let mismatched = find(Code::MismatchedTypes);
     assert_eq!(mismatched.data.as_ref().unwrap().items, ["i32", "str"]);
-    assert_eq!(find(Code::NoMethod).data.as_ref().and_then(|d| d.name.clone()).as_deref(), Some("nothing"));
-    let unknown: Vec<_> = diags.iter().filter(|d| d.code == Some(Code::UnknownName)).filter_map(|d| d.data.as_ref()?.name.clone()).collect();
-    assert!(unknown.contains(&"undefined".to_string()) && unknown.contains(&"Mutex".to_string()), "{unknown:?}");
-    assert_eq!(find(Code::UnusedImport).data.as_ref().and_then(|d| d.name.clone()).as_deref(), Some("Cell"));
+    assert_eq!(
+        find(Code::NoMethod).data.as_ref().and_then(|d| d.name.clone()).as_deref(),
+        Some("nothing")
+    );
+    let unknown: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code == Some(Code::UnknownName))
+        .filter_map(|d| d.data.as_ref()?.name.clone())
+        .collect();
+    assert!(
+        unknown.contains(&"undefined".to_string()) && unknown.contains(&"Mutex".to_string()),
+        "{unknown:?}"
+    );
+    assert_eq!(
+        find(Code::UnusedImport).data.as_ref().and_then(|d| d.name.clone()).as_deref(),
+        Some("Cell")
+    );
 }
 
 /// What the language does not have is one error that names it, where it was a run of
 /// "expected an expression", and the checker says nothing of a function that did not parse.
 #[test]
 fn an_unsupported_construct_is_one_error_that_names_it() {
-    let cases: [(&str, &str); 6] = [
+    let cases: [(&str, &str); 5] = [
         (
             "fn f(a: [i32; 2]) -> i32 {\n    match a { [1, x] => x, [_, _] => 0 }\n}\nfn main() { println(\"{}\", f([1, 2])); }\n",
             "src/main.ebe:2: Error: array patterns are not supported; index the array (`a[0]`) or compare it with `==`\n",
@@ -310,10 +326,6 @@ fn an_unsupported_construct_is_one_error_that_names_it() {
         (
             "fn main() {\n    static X: i32 = 1;\n    println(\"{}\", X);\n}\n",
             "src/main.ebe:2: Error: a static cannot be declared inside a function; declare it in the file\n",
-        ),
-        (
-            "struct Wrap(i32);\nfn main() {}\n",
-            "src/main.ebe:1: Error: tuple structs are not supported; name the fields: `struct Wrap { value: i32 }`\n",
         ),
         (
             "fn main() {\n    let async = 1;\n    println(\"{}\", async);\n}\n",
@@ -344,5 +356,165 @@ fn a_syntax_error_in_one_function_leaves_the_errors_of_another() {
         out,
         "src/main.ebe:2: Error: a static cannot be declared inside a function; declare it in the file\n\
          src/main.ebe:5: Error: mismatched types: expected `i32`, found `str`\n"
+    );
+}
+
+#[test]
+fn a_closure_that_gives_away_a_capture_is_told_why() {
+    let out = diagnostics(
+        r#"
+struct S { name: String }
+fn call(f: || -> String) -> String { f() }
+fn pass(s: String) -> String { s }
+
+fn main() {
+    let tail = String::from("a");
+    call(|| tail);
+    let argument = String::from("a");
+    call(|| pass(argument));
+    let local = String::from("a");
+    call(|| { let t = local; t });
+    let returned = String::from("a");
+    call(|| { return returned; });
+    let receiver = Some(String::from("a"));
+    call(|| receiver.unwrap());
+    let matched = Some(String::from("a"));
+    call(|| match matched { Some(t) => t, None => String::new() });
+    let tested = Some(String::from("a"));
+    call(|| if let Some(t) = tested { t } else { String::new() });
+    let field = S { name: String::from("a") };
+    call(|| field.name);
+    let taken_apart = S { name: String::from("a") };
+    call(|| { let S { name } = taken_apart; name });
+    let deep = String::from("a");
+    call(|| { let again = deep.clone(); call(|| again) });
+}
+"#,
+    );
+    let advice = "parameter `f` of `call` is `|| -> String`, so it may call the closure more than once; if \
+                  it calls it at most once, declare it as a `once` closure; otherwise use `.clone()`, pass \
+                  the value to the closure as an argument, or keep it in an `Option` and call `take()`";
+    let whole = |line: u32, name: &str| {
+        format!("src/main.ebe:{line}: Error: a closure cannot give away `{name}`: {advice}\n")
+    };
+    let pattern = |line: u32, name: &str| {
+        format!(
+            "src/main.ebe:{line}: Error: a closure cannot give away a value out of `{name}`: {advice}, or \
+             match on `&{name}`\n"
+        )
+    };
+    let field = format!(
+        "src/main.ebe:22: Error: a closure cannot give away a value of type `String` out of `field`: {advice}\n"
+    );
+    let expected = [
+        whole(8, "tail"),
+        whole(10, "argument"),
+        whole(12, "local"),
+        whole(14, "returned"),
+        whole(16, "receiver"),
+        pattern(18, "matched"),
+        pattern(20, "tested"),
+        field,
+        whole(24, "taken_apart"),
+        whole(26, "again"),
+    ];
+    assert_eq!(out, expected.concat());
+}
+
+#[test]
+fn a_move_out_of_a_reference_in_a_closure_is_still_about_the_reference() {
+    let out = diagnostics(
+        r#"
+struct S { name: String }
+fn call(f: || -> String) -> String { f() }
+
+fn main() {
+    let s = String::from("a");
+    let r = &s;
+    call(|| *r);
+    let v: Vec<String> = Vec::new();
+    call(|| v[0]);
+    let owner = S { name: String::from("a") };
+    let by_ref = &owner;
+    call(|| by_ref.name);
+}
+"#,
+    );
+    let expected: String = [8, 10, 13]
+        .iter()
+        .map(|line| {
+            format!(
+                "src/main.ebe:{line}: Error: cannot move a value of type `String` out of borrowed content; \
+                 use `.clone()` or take a reference with `&`\n"
+            )
+        })
+        .collect();
+    assert_eq!(out, expected);
+}
+
+const LET_CHAIN: &str = "a `let` cannot be combined with `&&`; test the rest in a nested `if`, \
+                         or use a `match` with a guard";
+
+#[test]
+fn a_let_chain_is_one_error() {
+    let programs = [
+        "let a = Some(1);\n    if let Some(x) = a && x > 0 { println(\"{}\", x); }",
+        "let a = Some(1);\n    let v: i32 = if let Some(x) = a && x > 0 && x < 9 { x } else { 0 };",
+        "let mut a = Vec::<i32>::new();\n    while let Some(x) = a.pop() && x > 0 { println(\"{}\", x + 1); }",
+        "let a = Some(1);\n    if let None = a && true {}",
+        "let a = (1, 2);\n    if let (x, y) = a && x > y { println(\"{}\", x); }",
+        "let a = Some(1);\n    if true && let Some(x) = a { println(\"{}\", x); }",
+        "let a = Some(1);\n    if let Some(x) = a && let Some(y) = a && y > x { println(\"{} {}\", x, y); }",
+        "let a = Some(1);\n    while true && let Some(x) = a { println(\"{}\", x); }",
+    ];
+    for body in programs {
+        let program = format!("fn main() {{\n    {body}\n}}\n");
+        assert_eq!(
+            diagnostics(&program),
+            format!("src/main.ebe:3: Error: {LET_CHAIN}\n"),
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn a_let_that_matches_a_bool_expression_is_not_a_chain() {
+    let out = diagnostics(
+        r#"
+fn main() {
+    let a = true;
+    let b = false;
+    if let x = (a && b) { println("{}", x); }
+    if let y = a && b { println("{}", y); }
+    if let true = a && b {}
+    if let false | true = a && b && a {}
+    while let true = a && b {}
+}
+"#,
+    );
+    assert_eq!(out, "");
+}
+
+#[test]
+fn a_tuple_struct_is_constructed_and_matched_with_all_of_its_fields() {
+    let out = common::diagnostics(
+        "struct Meters(f64);\nstruct Pair(i32, i32);\nfn main() {\n    let m = Meters(1.0, 2.0);\n    let x = Meters(3.0).1;\n    let Pair(a) = Pair(1, 2);\n    println(\"{}\", a);\n}\n",
+    );
+    assert_eq!(
+        out,
+        "src/main.ebe:4: Error: `Meters` takes 1 value(s) but 2 were supplied\n\
+         src/main.ebe:5: Error: no field `1` on type `Meters`; did you mean `0`?\n\
+         src/main.ebe:6: Error: `Pair` has 2 field(s) but the pattern has 1\n"
+    );
+}
+
+#[test]
+fn flatten_of_items_that_are_no_iterators_says_what_to_write() {
+    let out = common::diagnostics(
+        "fn main() {\n    let v: Vec<Vec<i32>> = Vec::new();\n    let flat: Vec<i32> = v.into_iter().flatten().collect();\n    println(\"{}\", flat.len());\n}\n",
+    );
+    assert_eq!(
+        out,
+        "src/main.ebe:3: Error: `flatten` needs items that are iterators, and `Vec<i32>` is not one; write `.flat_map(|v| v.into_iter())`\n"
     );
 }

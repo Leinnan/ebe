@@ -8,7 +8,7 @@ the program with `include_str` and `include_bytes`.
 
 | Type | Notes |
 |---|---|
-| `i8 i16 i32 i64 isize`, `u8 u16 u32 u64 usize` | Integers. Arithmetic wraps on overflow. A literal without a suffix is an `i32`. |
+| `i8 i16 i32 i64 isize`, `u8 u16 u32 u64 usize` | Integers. Arithmetic wraps on overflow, unless the profile has [overflow checks](../packages-and-native/dependencies.md#overflow-checks). A literal without a suffix is an `i32`. |
 | `f32 f64` | Floats. A float literal without a suffix is an `f64`. |
 | `bool`, `char` | `char` is a Unicode scalar value. |
 | `str` | UTF-8 text stored elsewhere, as a pointer and a length. Copied by value. String literals are `str`. |
@@ -184,8 +184,9 @@ impl Point {
 let coords: [i32; Point::DIMENSIONS] = [Point::UNIT_X.x, Point::ZERO.y];
 ```
 
-Inside the impl, a constant can also be named `Self::NAME`. Traits cannot have constants
-yet.
+Inside the impl, a constant can also be named `Self::NAME`. A trait can also declare
+constants, which each impl gives a value: see [Constants in
+traits](generics-and-traits.md#constants-in-traits).
 
 ### Compile-time functions, `const` blocks and `const_assert`
 
@@ -197,6 +198,10 @@ use `sqrt`, `sin` and the other math functions; `core::math3d` rotations and tra
 be constants too. The compiler evaluates these calls itself rather than calling the build
 machine's math library, so their values do not depend on that machine. See the rounding
 rules under [the core library](core-library.md#numbers).
+
+A result that does not fit its type is an error in all that the compiler evaluates:
+constants, `const` blocks and the `const fn` functions that they call. The `wrapping_` and
+`overflowing_` methods of the integer types wrap there too.
 
 A `const { ... }` block evaluates its body during compilation and embeds the result as
 read-only data. A `const` block cannot read runtime variables from the enclosing function,
@@ -396,6 +401,8 @@ fn main() {
 * The path is a string literal, **relative to the directory of the file that contains the
   call**. An absolute path is used unchanged.
 * `include_str` requires a UTF-8 file. `include_bytes` accepts any file.
+* The bytes of `include_bytes` start at a multiple of 16, so `core::bytes::view` can read
+  numbers and vectors in them without a copy. See [plain data](memory-layout.md#plain-data).
 * Editing an included file rebuilds the code that includes it, even though no source file
   changed.
 * Both can be used wherever an expression can, except as the value of a `const`. Put an

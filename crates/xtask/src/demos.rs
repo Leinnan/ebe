@@ -10,7 +10,7 @@ use crate::util::{self, Result};
 
 /// The examples the showcase plays (site/src/lib/showcase.ts, WASM_DEMOS): the demo's name,
 /// the vendor package, and its example of that name.
-pub const DEMOS: &[(&str, &str)] = &[("sled", "engine3d"), ("physics", "box3d_raylib"), ("hud", "gamekit")];
+pub const DEMOS: &[(&str, &str)] = &[("sled", "ebegine"), ("physics", "box3d_raylib")];
 
 /// Find `name` under `dir`, at any depth.
 fn find(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -27,11 +27,13 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Build each demo with `ebe` and pack the `.js` and `.wasm` of each into `out`.
+/// Build each demo with `ebe` and pack the `.js` and `.wasm` of each into `out`, with its
+/// `.data` when the build preloads files.
 pub fn build(ebe: &Path, out: &Path) -> Result<PathBuf> {
     let root = util::repo_root();
     if std::env::var_os("EMSDK").is_none() {
-        return Err("set EMSDK to the Emscripten SDK: the demos are built for wasm32-emscripten".to_string());
+        return Err("set EMSDK to the Emscripten SDK: the demos are built for wasm32-emscripten"
+            .to_string());
     }
     let stage = out.join("site-demos");
     util::fresh_dir(&stage)?;
@@ -46,9 +48,16 @@ pub fn build(ebe: &Path, out: &Path) -> Result<PathBuf> {
         let web = dir.join(".ebe").join("web");
         for ext in ["js", "wasm"] {
             let name = format!("{demo}.{ext}");
-            let file = find(&web, &name)
-                .ok_or_else(|| format!("`ebe build --example {demo}` in vendor/{package} made no {name} in {}", web.display()))?;
+            let file = find(&web, &name).ok_or_else(|| {
+                format!(
+                    "`ebe build --example {demo}` in vendor/{package} made no {name} in {}",
+                    web.display()
+                )
+            })?;
             util::copy_file(&file, &stage.join(demo).join(&name))?;
+        }
+        if let Some(data) = find(&web, &format!("{demo}.data")) {
+            util::copy_file(&data, &stage.join(demo).join(format!("{demo}.data")))?;
         }
     }
     let file = out.join("site-demos.tar.gz");

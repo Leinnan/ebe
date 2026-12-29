@@ -258,7 +258,9 @@ impl Orientation {
         match self {
             Orientation::Portrait => &["UIInterfaceOrientationPortrait"],
             Orientation::PortraitUpsideDown => &["UIInterfaceOrientationPortraitUpsideDown"],
-            Orientation::Landscape => &["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
+            Orientation::Landscape => {
+                &["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]
+            }
             Orientation::LandscapeLeft => &["UIInterfaceOrientationLandscapeLeft"],
             Orientation::LandscapeRight => &["UIInterfaceOrientationLandscapeRight"],
         }
@@ -289,7 +291,8 @@ impl Orientation {
 pub fn java_package_problem(id: &str) -> Option<String> {
     let parts: Vec<&str> = id.split('.').collect();
     let good = |part: &str| {
-        part.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        part.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     if parts.len() >= 2 && parts.iter().all(|part| good(part)) {
         return None;
@@ -309,7 +312,10 @@ pub fn default_android_id(name: &str) -> String {
 /// `name` as one part of an Android app's id: lowercase, `_` for what a Java package cannot
 /// have, and a letter first.
 fn android_part(name: &str) -> String {
-    let mut part: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    let mut part: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect();
     if !part.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
         part.insert(0, 'a');
     }
@@ -322,7 +328,9 @@ pub fn minimum_system(manifest: &impl MetadataSource, target: MetadataTarget) ->
     let layers = manifest.root_metadata()?.for_target(target);
     match target {
         MetadataTarget::Ios => layers.iter().rev().find_map(|l| l.min_os.clone()),
-        MetadataTarget::Android => layers.iter().rev().find_map(|l| l.min_sdk).map(|api| api.to_string()),
+        MetadataTarget::Android => {
+            layers.iter().rev().find_map(|l| l.min_sdk).map(|api| api.to_string())
+        }
         _ => None,
     }
 }
@@ -332,9 +340,13 @@ impl MetadataLayer {
     fn for_target(&self, target: MetadataTarget) -> Vec<&MetadataLayer> {
         let mut out = vec![self];
         let os = match target {
-            MetadataTarget::Emscripten => return out.into_iter().chain(self.emscripten.as_deref()).collect(),
+            MetadataTarget::Emscripten => {
+                return out.into_iter().chain(self.emscripten.as_deref()).collect();
+            }
             MetadataTarget::Ios => return out.into_iter().chain(self.ios.as_deref()).collect(),
-            MetadataTarget::Android => return out.into_iter().chain(self.android.as_deref()).collect(),
+            MetadataTarget::Android => {
+                return out.into_iter().chain(self.android.as_deref()).collect();
+            }
             MetadataTarget::MacOs => self.macos.as_deref(),
             MetadataTarget::Linux => self.linux.as_deref(),
             MetadataTarget::Windows => self.windows.as_deref(),
@@ -358,7 +370,12 @@ impl MetadataLayer {
 }
 
 /// The metadata of `bin_name` for `target`. Paths are made absolute against `root`.
-pub fn resolve(manifest: &impl MetadataSource, root: &Path, bin_name: &str, target: MetadataTarget) -> Metadata {
+pub fn resolve(
+    manifest: &impl MetadataSource,
+    root: &Path,
+    bin_name: &str,
+    target: MetadataTarget,
+) -> Metadata {
     // the program of an example is called `examples/<name>` in a build
     if let Some(example) = bin_name.strip_prefix("examples/") {
         return resolve_example(manifest, root, example, target);
@@ -372,17 +389,32 @@ pub fn resolve(manifest: &impl MetadataSource, root: &Path, bin_name: &str, targ
 /// An example is an app of its own beside the package's, so it does not take the package's
 /// id: unless its own layers give one, its id is the package's (from `[metadata]`, or made
 /// from the package's name) with the example's name after it, `dev.example.engine.cube`.
-pub fn resolve_example(manifest: &impl MetadataSource, root: &Path, example: &str, target: MetadataTarget) -> Metadata {
+pub fn resolve_example(
+    manifest: &impl MetadataSource,
+    root: &Path,
+    example: &str,
+    target: MetadataTarget,
+) -> Metadata {
     let own = manifest.example_metadata(example);
     let mut meta = resolve_layers(manifest, root, example, own, target);
-    let id_of = |layer: Option<&MetadataLayer>| layer.and_then(|l| l.for_target(target).into_iter().rev().find_map(|l| l.id.clone()));
+    let id_of = |layer: Option<&MetadataLayer>| {
+        layer.and_then(|l| l.for_target(target).into_iter().rev().find_map(|l| l.id.clone()))
+    };
     if id_of(own).is_none() {
         let package = id_of(manifest.root_metadata());
         meta.id = match target {
             MetadataTarget::Android => {
-                format!("{}.{}", package.unwrap_or_else(|| default_android_id(manifest.package_name())), android_part(example))
+                format!(
+                    "{}.{}",
+                    package.unwrap_or_else(|| default_android_id(manifest.package_name())),
+                    android_part(example)
+                )
             }
-            _ => format!("{}.{}", package.unwrap_or_else(|| default_id(manifest.package_name())), default_id(example)),
+            _ => format!(
+                "{}.{}",
+                package.unwrap_or_else(|| default_id(manifest.package_name())),
+                default_id(example)
+            ),
         };
     }
     meta
@@ -402,13 +434,17 @@ fn resolve_layers(
     if let Some(own) = own {
         layers.extend(own.for_target(target));
     }
-    let last = |field: fn(&MetadataLayer) -> Option<&String>| layers.iter().rev().find_map(|l| field(l)).cloned();
+    let last = |field: fn(&MetadataLayer) -> Option<&String>| {
+        layers.iter().rev().find_map(|l| field(l)).cloned()
+    };
     let name = last(|l| l.name.as_ref()).unwrap_or_else(|| bin_name.to_string());
     let id = last(|l| l.id.as_ref()).unwrap_or_else(|| match target {
         MetadataTarget::Android => default_android_id(bin_name),
         _ => default_id(bin_name),
     });
-    let path = |field: fn(&MetadataLayer) -> Option<&PathBuf>| layers.iter().rev().find_map(|l| field(l)).map(|p| root.join(p));
+    let path = |field: fn(&MetadataLayer) -> Option<&PathBuf>| {
+        layers.iter().rev().find_map(|l| field(l)).map(|p| root.join(p))
+    };
     let version = last(|l| l.version.as_ref())
         .or_else(|| manifest.package_version().map(str::to_string))
         .unwrap_or_else(|| "0.0.0".to_string());
@@ -422,13 +458,21 @@ fn resolve_layers(
         icon: layers.iter().rev().find_map(|l| l.icon.as_ref()).map(|p| root.join(p)),
         categories: layers.iter().rev().find_map(|l| l.categories.clone()).unwrap_or_default(),
         resources: layers.iter().rev().find_map(|l| l.resources.clone()).unwrap_or_default(),
-        windows_subsystem: layers.iter().rev().find_map(|l| l.windows_subsystem).unwrap_or_default(),
+        windows_subsystem: layers
+            .iter()
+            .rev()
+            .find_map(|l| l.windows_subsystem)
+            .unwrap_or_default(),
         orientations: layers.iter().rev().find_map(|l| l.orientations.clone()).unwrap_or_default(),
         ios: IosMetadata {
             min_os: last(|l| l.min_os.as_ref()),
             team: last(|l| l.team.as_ref()),
             profile: last(|l| l.profile.as_ref()),
-            device_family: layers.iter().rev().find_map(|l| l.device_family.clone()).unwrap_or_default(),
+            device_family: layers
+                .iter()
+                .rev()
+                .find_map(|l| l.device_family.clone())
+                .unwrap_or_default(),
             plist: path(|l| l.plist.as_ref()),
             entitlements: path(|l| l.entitlements.as_ref()),
         },
@@ -436,7 +480,11 @@ fn resolve_layers(
             min_sdk: layers.iter().rev().find_map(|l| l.min_sdk),
             target_sdk: layers.iter().rev().find_map(|l| l.target_sdk),
             version_code: layers.iter().rev().find_map(|l| l.version_code),
-            permissions: layers.iter().rev().find_map(|l| l.permissions.clone()).unwrap_or_default(),
+            permissions: layers
+                .iter()
+                .rev()
+                .find_map(|l| l.permissions.clone())
+                .unwrap_or_default(),
             manifest: path(|l| l.manifest.as_ref()),
             meta_data: layers.iter().rev().find_map(|l| l.meta_data.clone()).unwrap_or_default(),
             keystore: path(|l| l.keystore.as_ref()),
@@ -448,7 +496,9 @@ fn resolve_layers(
 /// An identifier made from a program's name: what is not a letter, a digit, `.` or `-`
 /// becomes `-`.
 fn default_id(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect()
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' })
+        .collect()
 }
 
 /// The width and height of a PNG, from its header.
@@ -457,7 +507,8 @@ pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
         return None;
     }
-    let word = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let word =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Some((word(16), word(20)))
 }
 
@@ -513,9 +564,12 @@ pub fn problems(manifest: &impl MetadataSource, root: &Path) -> Vec<String> {
             }
         }
         if let Some(id) = &layer.id
-            && (id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            && (id.is_empty()
+                || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
         {
-            out.push(format!("the id `{id}` in `{where_}` may only have letters, digits, `.` and `-`"));
+            out.push(format!(
+                "the id `{id}` in `{where_}` may only have letters, digits, `.` and `-`"
+            ));
         }
         if let Some(organization) = &layer.organization
             && (organization.trim().is_empty()
@@ -527,7 +581,10 @@ pub fn problems(manifest: &impl MetadataSource, root: &Path) -> Vec<String> {
         }
         for resource in layer.resources.iter().flatten() {
             if !root.join(resource).exists() {
-                out.push(format!("the resource `{}` in `{where_}` does not exist", resource.display()));
+                out.push(format!(
+                    "the resource `{}` in `{where_}` does not exist",
+                    resource.display()
+                ));
             }
         }
         // an id that only Android gets is a Java package
@@ -537,12 +594,16 @@ pub fn problems(manifest: &impl MetadataSource, root: &Path) -> Vec<String> {
             out.push(format!("{problem} (it is `{where_}` that has this one)"));
         }
         if let Some(version) = &layer.min_os
-            && (version.split('.').count() > 3 || version.split('.').any(|part| part.parse::<u32>().is_err()))
+            && (version.split('.').count() > 3
+                || version.split('.').any(|part| part.parse::<u32>().is_err()))
         {
-            out.push(format!("`min_os = \"{version}\"` in `{where_}` is not a version of iOS, such as `16.0`"));
+            out.push(format!(
+                "`min_os = \"{version}\"` in `{where_}` is not a version of iOS, such as `16.0`"
+            ));
         }
         if let Some(team) = &layer.team
-            && (team.len() != 10 || !team.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+            && (team.len() != 10
+                || !team.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
         {
             out.push(format!(
                 "the team `{team}` in `{where_}` is not a team's identifier: ten capital letters and digits, as Apple's \
@@ -558,14 +619,18 @@ pub fn problems(manifest: &impl MetadataSource, root: &Path) -> Vec<String> {
             }
         }
         for permission in layer.permissions.iter().flatten() {
-            if permission.is_empty() || !permission.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+            if permission.is_empty()
+                || !permission.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
                 out.push(format!(
                     "the permission `{permission}` in `{where_}` is not a permission's name, such as `android.permission.INTERNET`"
                 ));
             }
         }
         for name in layer.meta_data.iter().flat_map(|values| values.keys()) {
-            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+            if name.is_empty()
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
                 out.push(format!(
                     "`{name}` under `meta_data` in `{where_}` is not a name, such as `com.google.android.gms.ads.APPLICATION_ID`"
                 ));
@@ -576,11 +641,18 @@ pub fn problems(manifest: &impl MetadataSource, root: &Path) -> Vec<String> {
         {
             out.push(format!("`min_sdk = {min}` in `{where_}` is above `target_sdk = {made_for}`"));
         }
-        for (key, file) in [("plist", &layer.plist), ("entitlements", &layer.entitlements), ("manifest", &layer.manifest)] {
+        for (key, file) in [
+            ("plist", &layer.plist),
+            ("entitlements", &layer.entitlements),
+            ("manifest", &layer.manifest),
+        ] {
             if let Some(file) = file
                 && !root.join(file).is_file()
             {
-                out.push(format!("the file `{}` (`{key}` in `{where_}`) does not exist", file.display()));
+                out.push(format!(
+                    "the file `{}` (`{key}` in `{where_}`) does not exist",
+                    file.display()
+                ));
             }
         }
     }
@@ -634,13 +706,19 @@ mod tests {
             self.bin.get(bin_name).and_then(|b| b.metadata.as_ref())
         }
         fn all_bin_metadata(&self) -> Vec<(&str, &MetadataLayer)> {
-            self.bin.iter().filter_map(|(k, b)| b.metadata.as_ref().map(|m| (k.as_str(), m))).collect()
+            self.bin
+                .iter()
+                .filter_map(|(k, b)| b.metadata.as_ref().map(|m| (k.as_str(), m)))
+                .collect()
         }
         fn example_metadata(&self, example: &str) -> Option<&MetadataLayer> {
             self.example.get(example).and_then(|e| e.metadata.as_ref())
         }
         fn all_example_metadata(&self) -> Vec<(&str, &MetadataLayer)> {
-            self.example.iter().filter_map(|(k, e)| e.metadata.as_ref().map(|m| (k.as_str(), m))).collect()
+            self.example
+                .iter()
+                .filter_map(|(k, e)| e.metadata.as_ref().map(|m| (k.as_str(), m)))
+                .collect()
         }
     }
 
@@ -731,7 +809,10 @@ id = "dev.example.editor"
         assert_eq!(web.icon.as_deref(), Some(Path::new("/p/demo.png")));
         // the base layers are below it, and a program of the same name is not
         let linux = resolve_example(&m, Path::new("/p"), "demo", MetadataTarget::Linux);
-        assert_eq!((linux.name.as_str(), linux.categories.as_slice()), ("Demo", ["Game".to_string()].as_slice()));
+        assert_eq!(
+            (linux.name.as_str(), linux.categories.as_slice()),
+            ("Demo", ["Game".to_string()].as_slice())
+        );
         let editor = resolve_example(&m, Path::new("/p"), "editor", MetadataTarget::Linux);
         assert_eq!(editor.name, "The Game");
     }
@@ -740,26 +821,47 @@ id = "dev.example.editor"
     fn an_example_is_an_app_under_the_package_id() {
         // without `[metadata]`, under the id made from the package's name
         let m = manifest("[package]\nname = \"my_engine\"\n");
-        assert_eq!(resolve(&m, Path::new("/p"), "examples/cube", MetadataTarget::Ios).id, "my-engine.cube");
-        assert_eq!(resolve(&m, Path::new("/p"), "examples/2d", MetadataTarget::Android).id, "com.example.my_engine.a2d");
+        assert_eq!(
+            resolve(&m, Path::new("/p"), "examples/cube", MetadataTarget::Ios).id,
+            "my-engine.cube"
+        );
+        assert_eq!(
+            resolve(&m, Path::new("/p"), "examples/2d", MetadataTarget::Android).id,
+            "com.example.my_engine.a2d"
+        );
         // under the package's own id, for the target
         let m = manifest(
             "[package]\nname = \"engine\"\n[metadata]\nid = \"dev.example.engine\"\n\
              [metadata.android]\nid = \"dev.example.engine_app\"\n\
              [example.cube.metadata.ios]\nid = \"dev.example.cube\"\n",
         );
-        assert_eq!(resolve(&m, Path::new("/p"), "examples/2d", MetadataTarget::MacOs).id, "dev.example.engine.2d");
-        assert_eq!(resolve(&m, Path::new("/p"), "examples/my-demo", MetadataTarget::Android).id, "dev.example.engine_app.my_demo");
+        assert_eq!(
+            resolve(&m, Path::new("/p"), "examples/2d", MetadataTarget::MacOs).id,
+            "dev.example.engine.2d"
+        );
+        assert_eq!(
+            resolve(&m, Path::new("/p"), "examples/my-demo", MetadataTarget::Android).id,
+            "dev.example.engine_app.my_demo"
+        );
         // and an example that names its own keeps it
-        assert_eq!(resolve(&m, Path::new("/p"), "examples/cube", MetadataTarget::Ios).id, "dev.example.cube");
-        assert_eq!(resolve(&m, Path::new("/p"), "examples/cube", MetadataTarget::Linux).id, "dev.example.engine.cube");
+        assert_eq!(
+            resolve(&m, Path::new("/p"), "examples/cube", MetadataTarget::Ios).id,
+            "dev.example.cube"
+        );
+        assert_eq!(
+            resolve(&m, Path::new("/p"), "examples/cube", MetadataTarget::Linux).id,
+            "dev.example.engine.cube"
+        );
     }
 
     #[test]
     fn defaults_without_metadata() {
         let m = manifest("[package]\nname = \"my_tool\"\n");
         let meta = resolve(&m, Path::new("/p"), "my_tool", MetadataTarget::Linux);
-        assert_eq!((meta.name.as_str(), meta.id.as_str(), meta.version.as_str()), ("my_tool", "my-tool", "0.0.0"));
+        assert_eq!(
+            (meta.name.as_str(), meta.id.as_str(), meta.version.as_str()),
+            ("my_tool", "my-tool", "0.0.0")
+        );
         assert!(!meta.is_described());
     }
 
@@ -793,7 +895,10 @@ permissions = ["android.permission.INTERNET"]
         );
         let root = Path::new("/p");
         let ios = resolve(&m, root, "my-game", MetadataTarget::Ios);
-        assert_eq!((ios.name.as_str(), ios.id.as_str(), ios.description.as_deref()), ("My Game", "dev.example.my-game", None));
+        assert_eq!(
+            (ios.name.as_str(), ios.id.as_str(), ios.description.as_deref()),
+            ("My Game", "dev.example.my-game", None)
+        );
         assert_eq!(ios.orientations, [Orientation::Landscape]);
         assert_eq!(ios.ios.min_os.as_deref(), Some("17.0"));
         assert_eq!(ios.ios.team.as_deref(), Some("ABCDE12345"));
@@ -827,9 +932,15 @@ permissions = ["android.permission.INTERNET"]
         assert_eq!(java_package_problem("dev.example.tool_2"), None);
         assert_eq!(Orientation::android_name(&[]), "fullUser");
         assert_eq!(Orientation::android_name(&[Orientation::Portrait]), "portrait");
-        assert_eq!(Orientation::android_name(&[Orientation::Portrait, Orientation::PortraitUpsideDown]), "userPortrait");
+        assert_eq!(
+            Orientation::android_name(&[Orientation::Portrait, Orientation::PortraitUpsideDown]),
+            "userPortrait"
+        );
         assert_eq!(Orientation::android_name(&[Orientation::LandscapeRight]), "reverseLandscape");
-        assert_eq!(Orientation::android_name(&[Orientation::Portrait, Orientation::Landscape]), "user");
+        assert_eq!(
+            Orientation::android_name(&[Orientation::Portrait, Orientation::Landscape]),
+            "user"
+        );
     }
 
     #[test]
@@ -857,7 +968,8 @@ permissions = ["android.permission.INTERNET"]
              [example.e.metadata]\nicon = \"lost.png\"\n",
         );
         let found = problems(&m, &dir);
-        let has = |text: &str| assert!(found.iter().any(|p| p.contains(text)), "{text} in {found:#?}");
+        let has =
+            |text: &str| assert!(found.iter().any(|p| p.contains(text)), "{text} in {found:#?}");
         has("the icon `small.png` in `[metadata]` is 64x64 pixels; an icon needs at least 256");
         has("the id `has space` in `[metadata]`");
         has("the icon `text.png` in `[metadata.windows]` is not a PNG file");
@@ -871,7 +983,8 @@ permissions = ["android.permission.INTERNET"]
              permissions = [\"use the camera\"]\n",
         );
         let found = problems(&m, &dir);
-        let has = |text: &str| assert!(found.iter().any(|p| p.contains(text)), "{text} in {found:#?}");
+        let has =
+            |text: &str| assert!(found.iter().any(|p| p.contains(text)), "{text} in {found:#?}");
         has("`min_os = \"sixteen\"` in `[metadata.ios]` is not a version of iOS");
         has("the team `me` in `[metadata.ios]` is not a team's identifier");
         has("the file `gone.plist` (`plist` in `[metadata.ios]`) does not exist");

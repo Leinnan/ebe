@@ -1,0 +1,510 @@
+//! HID devices (human interface devices): keypads, macro pads, LED controllers and other USB
+//! or Bluetooth devices that use the HID protocol, through the hidapi library inside SDL.
+
+use core::Deque;
+use sdl3::sys;
+
+/// The longest report descriptor hidapi returns, in bytes.
+const HID_MAX_REPORT_DESCRIPTOR_SIZE: usize = 4096;
+
+/// The longest string [HidDevice::manufacturer] and the other string getters read, in
+/// characters.
+const HID_MAX_STRING: usize = 256;
+
+/// The connection a HID device uses.
+#[copy]
+pub enum HidBus {
+    /// hidapi could not tell.
+    Unknown,
+    /// USB.
+    Usb,
+    /// Bluetooth or Bluetooth LE.
+    Bluetooth,
+    /// I2C.
+    I2c,
+    /// SPI.
+    Spi,
+}
+
+impl HidBus {
+    fn from_raw(raw: i32) -> HidBus {
+        if raw == HID_API_BUS_USB {
+            HidBus::Usb
+        } else if raw == HID_API_BUS_BLUETOOTH {
+            HidBus::Bluetooth
+        } else if raw == HID_API_BUS_I2C {
+            HidBus::I2c
+        } else if raw == HID_API_BUS_SPI {
+            HidBus::Spi
+        } else {
+            HidBus::Unknown
+        }
+    }
+}
+
+/// A HID device that [hid_devices] found. A device with several interfaces appears once for
+/// each interface, with its own `path`.
+pub struct HidDeviceInfo {
+    /// The path [HidDevice::open_path] opens. Its form depends on the system.
+    pub path: String,
+    /// The USB vendor ID.
+    pub vendor_id: u16,
+    /// The USB product ID.
+    pub product_id: u16,
+    /// The serial number, or an empty string when the device has none.
+    pub serial_number: String,
+    /// The device release number, in binary-coded decimal (`0x0102` is version 1.2).
+    pub release_number: u16,
+    /// The manufacturer's name, or an empty string.
+    pub manufacturer: String,
+    /// The product's name, or an empty string.
+    pub product: String,
+    /// The usage page of this interface's top-level collection, such as `0x01` (generic
+    /// desktop) or `0x0C` (consumer). Zero where the system does not report it.
+    pub usage_page: u16,
+    /// The usage within `usage_page`, such as `0x06` (keyboard).
+    pub usage: u16,
+    /// The USB interface number, or `-1` when the system does not report it.
+    pub interface_number: i32,
+    /// The connection the device uses.
+    pub bus: HidBus,
+}
+
+/// Copies what `raw` points to into a [HidDeviceInfo].
+fn info_from_raw(raw: *sys::SDL_hid_device_info) -> HidDeviceInfo {
+    let d = unchecked { raw.read() };
+    HidDeviceInfo {
+        path: from_c(d.path),
+        vendor_id: d.vendor_id,
+        product_id: d.product_id,
+        serial_number: from_wchar(d.serial_number),
+        release_number: d.release_number,
+        manufacturer: from_wchar(d.manufacturer_string),
+        product: from_wchar(d.product_string),
+        usage_page: d.usage_page,
+        usage: d.usage,
+        interface_number: d.interface_number,
+        bus: HidBus::from_raw(d.bus_type),
+    }
+}
+
+/// A NUL-terminated `wchar_t` string from hidapi as UTF-8: UTF-16 on Windows.
+#[cfg(os = "windows")]
+fn from_wchar(text: *u8) -> String {
+    if unchecked { text.is_null() } {
+        return String::new();
+    }
+    unchecked { core::os::from_wide_ptr(text as *u16) }
+}
+
+/// A NUL-terminated `wchar_t` string from hidapi as UTF-8: UTF-32 outside Windows.
+#[cfg(not(os = "windows"))]
+fn from_wchar(text: *u8) -> String {
+    let mut out = String::new();
+    if unchecked { text.is_null() } {
+        return out;
+    }
+    let units = text as *u32;
+    let mut i = 0;
+    loop {
+        let code = unchecked { units.add(i).read() };
+        if code == 0 {
+            return out;
+        }
+        out.push_char(core::char_from(code));
+        i += 1;
+    }
+}
+
+/// `text` as a NUL-terminated `wchar_t` string: UTF-16 on Windows. A `text` with a NUL in it
+/// becomes the empty string.
+#[cfg(os = "windows")]
+fn to_wchar(text: str) -> Vec<u16> {
+    match core::os::wide(text) {
+        Some(units) => units,
+        None => {
+            let mut empty: Vec<u16> = Vec::new();
+            empty.push(0);
+            empty
+        }
+    }
+}
+
+/// `text` as a NUL-terminated `wchar_t` string: UTF-32 outside Windows. A NUL in `text`
+/// ends it there.
+#[cfg(not(os = "windows"))]
+fn to_wchar(text: str) -> Vec<u32> {
+    let mut units: Vec<u32> = Vec::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        if c as u32 == 0 {
+            break;
+        }
+        units.push(c as u32);
+    }
+    units.push(0);
+    units
+}
+
+/// The `wchar_t` buffer a `get_*_string` call fills, `HID_MAX_STRING` characters long.
+#[cfg(os = "windows")]
+fn wchar_buffer() -> Vec<u16> {
+    let mut buffer: Vec<u16> = Vec::with_capacity(HID_MAX_STRING);
+    buffer.resize(HID_MAX_STRING, 0);
+    buffer
+}
+
+/// The `wchar_t` buffer a `get_*_string` call fills, `HID_MAX_STRING` characters long.
+#[cfg(not(os = "windows"))]
+fn wchar_buffer() -> Vec<u32> {
+    let mut buffer: Vec<u32> = Vec::with_capacity(HID_MAX_STRING);
+    buffer.resize(HID_MAX_STRING, 0);
+    buffer
+}
+
+/// The failure of a HID call: SDL's message when it set one, else `what failed`.
+fn hid_failure(what: str) -> String {
+    let message = error();
+    if message.is_empty() { format("{} failed", what) } else { message }
+}
+
+/// A count from a HID call, or its failure when the count is negative.
+fn hid_count(count: i32, what: str) -> Result<usize, String> {
+    if count < 0 { Err(hid_failure(what)) } else { Ok(count as usize) }
+}
+
+/// Starts SDL's HID library and makes [hid_devices] list every device.
+///
+/// SDL lists only game controllers unless the hint [HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS]
+/// is `"0"`. This function sets the hint to `"0"` when the program has not set it. The
+/// other HID functions start the library by themselves, but without changing the hint.
+///
+/// On macOS, opening a keyboard makes the system ask the user for Input Monitoring
+/// permission. Listing devices does not.
+pub fn hid_init() -> Result<(), String> {
+    if hint(HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS).is_none() {
+        set_hint(HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS, "0");
+    }
+    unchecked {
+        sys::SDL_ClearError();
+    }
+    let code = unchecked { sys::SDL_hid_init() };
+    if code < 0 { Err(hid_failure("starting HID")) } else { Ok(()) }
+}
+
+/// Stops SDL's HID library, once for each successful [hid_init]. Close every [HidDevice]
+/// first.
+pub fn hid_exit() {
+    unchecked {
+        sys::SDL_hid_exit();
+    }
+}
+
+/// A number that changes when a HID device is connected or disconnected. Compare it with
+/// the last value seen and list the devices again when it differs.
+///
+/// On a system that cannot detect changes, the number changes on every call. A program that
+/// polls it then lists the devices each time.
+pub fn hid_device_change_count() -> u32 {
+    unchecked { sys::SDL_hid_device_change_count() }
+}
+
+/// The connected HID devices with `vendor_id` and `product_id`. Zero matches any ID, so
+/// `hid_devices(0, 0)` lists every device.
+///
+/// Call [hid_init] first to list devices other than game controllers.
+pub fn hid_devices(vendor_id: u16, product_id: u16) -> Vec<HidDeviceInfo> {
+    let mut out: Vec<HidDeviceInfo> = Vec::new();
+    let first = unchecked { sys::SDL_hid_enumerate(vendor_id, product_id) };
+    let mut at = first;
+    while unchecked { !at.is_null() } {
+        out.push(info_from_raw(at));
+        at = unchecked { at.read().next };
+    }
+    if unchecked { !first.is_null() } {
+        unchecked {
+            sys::SDL_hid_free_enumeration(first);
+        }
+    }
+    out
+}
+
+/// An open HID device. A handle: close it once with `close`.
+///
+/// The first byte of every report written or read is the report ID. A device that uses no
+/// report IDs takes `0` there, and the rest of the bytes are the report.
+#[copy]
+pub struct HidDevice {
+    raw: *sys::SDL_hid_device,
+}
+
+impl HidDevice {
+    /// Opens the first device with `vendor_id` and `product_id`, and with `serial_number`
+    /// when it is given.
+    pub fn open(vendor_id: u16, product_id: u16, serial_number: Option<str>) -> Result<HidDevice, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let raw = match serial_number {
+            Some(serial) => {
+                let wide = to_wchar(serial);
+                unchecked { sys::SDL_hid_open(vendor_id, product_id, wide.as_ptr() as *u8) }
+            }
+            None => unchecked { sys::SDL_hid_open(vendor_id, product_id, null::<u8>()) },
+        };
+        if unchecked { raw.is_null() } {
+            Err(hid_failure(format("opening HID device {:04x}:{:04x}", vendor_id, product_id).as_str()))
+        } else {
+            Ok(HidDevice { raw: raw })
+        }
+    }
+
+    /// Opens the device at `path`, a [HidDeviceInfo]'s `path`.
+    pub fn open_path(path: str) -> Result<HidDevice, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let raw = unchecked { sys::SDL_hid_open_path(cstr(path)) };
+        if unchecked { raw.is_null() } {
+            Err(hid_failure(format("opening HID device {}", path).as_str()))
+        } else {
+            Ok(HidDevice { raw: raw })
+        }
+    }
+
+    /// A handle for a device opened through [sdl3::sys].
+    pub fn from_raw(raw: *sys::SDL_hid_device) -> HidDevice {
+        HidDevice { raw: raw }
+    }
+
+    /// The C pointer, for the functions of [sdl3::sys].
+    pub fn raw(self) -> *sys::SDL_hid_device {
+        self.raw
+    }
+
+    /// Sends an output report: the report ID, then the report. Returns how many bytes were
+    /// sent.
+    pub fn write(self, report: [u8]) -> Result<usize, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        hid_count(unchecked { sys::SDL_hid_write(self.raw, report.ptr(), report.len()) }, "HID write")
+    }
+
+    /// Reads an input report into `buffer`, waiting up to `timeout_ms` milliseconds for one:
+    /// `-1` waits as long as it takes, `0` only takes a report that has arrived already.
+    /// Returns the report's length, or `0` when none arrived in time.
+    ///
+    /// The first byte is the report ID only on a device that uses report IDs. On other
+    /// devices the report starts at the first byte.
+    pub fn read(self, buffer: [mut u8], timeout_ms: i32) -> Result<usize, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        hid_count(unchecked { sys::SDL_hid_read_timeout(self.raw, buffer.ptr(), buffer.len(), timeout_ms) }, "HID read")
+    }
+
+    /// Makes [HidDevice::read] with a timeout of `-1` return at once when no report has arrived, or wait
+    /// again.
+    pub fn set_nonblocking(self, nonblocking: bool) -> Result<(), String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let code = unchecked { sys::SDL_hid_set_nonblocking(self.raw, if nonblocking { 1 } else { 0 }) };
+        if code < 0 { Err(hid_failure("setting HID nonblocking mode")) } else { Ok(()) }
+    }
+
+    /// Sends a feature report: the report ID, then the report. Returns how many bytes were
+    /// sent, the report ID included.
+    pub fn send_feature_report(self, report: [u8]) -> Result<usize, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        hid_count(unchecked { sys::SDL_hid_send_feature_report(self.raw, report.ptr(), report.len()) }, "HID feature report")
+    }
+
+    /// Reads a feature report. Put the report ID in `buffer[0]` (`0` on a device without
+    /// report IDs). The report ID and the report replace the buffer's start. Returns how many
+    /// bytes were read, the report ID included.
+    pub fn get_feature_report(self, buffer: [mut u8]) -> Result<usize, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        hid_count(unchecked { sys::SDL_hid_get_feature_report(self.raw, buffer.ptr(), buffer.len()) }, "HID feature report")
+    }
+
+    /// Asks the device for an input report, as [HidDevice::get_feature_report] does for a feature report:
+    /// `buffer[0]` holds the report ID. Not every system supports this.
+    pub fn get_input_report(self, buffer: [mut u8]) -> Result<usize, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        hid_count(unchecked { sys::SDL_hid_get_input_report(self.raw, buffer.ptr(), buffer.len()) }, "HID input report")
+    }
+
+    /// The manufacturer's name the device reports.
+    pub fn manufacturer(self) -> Result<String, String> {
+        let buffer = wchar_buffer();
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let code = unchecked { sys::SDL_hid_get_manufacturer_string(self.raw, buffer.as_ptr() as *u8, HID_MAX_STRING) };
+        if code < 0 { Err(hid_failure("reading the HID manufacturer")) } else { Ok(from_wchar(buffer.as_ptr() as *u8)) }
+    }
+
+    /// The product's name the device reports.
+    pub fn product(self) -> Result<String, String> {
+        let buffer = wchar_buffer();
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let code = unchecked { sys::SDL_hid_get_product_string(self.raw, buffer.as_ptr() as *u8, HID_MAX_STRING) };
+        if code < 0 { Err(hid_failure("reading the HID product")) } else { Ok(from_wchar(buffer.as_ptr() as *u8)) }
+    }
+
+    /// The serial number the device reports.
+    pub fn serial_number(self) -> Result<String, String> {
+        let buffer = wchar_buffer();
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let code = unchecked { sys::SDL_hid_get_serial_number_string(self.raw, buffer.as_ptr() as *u8, HID_MAX_STRING) };
+        if code < 0 { Err(hid_failure("reading the HID serial number")) } else { Ok(from_wchar(buffer.as_ptr() as *u8)) }
+    }
+
+    /// The USB string descriptor at `index`.
+    pub fn indexed_string(self, index: i32) -> Result<String, String> {
+        let buffer = wchar_buffer();
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let code = unchecked { sys::SDL_hid_get_indexed_string(self.raw, index, buffer.as_ptr() as *u8, HID_MAX_STRING) };
+        if code < 0 { Err(hid_failure("reading a HID string")) } else { Ok(from_wchar(buffer.as_ptr() as *u8)) }
+    }
+
+    /// Returns the [HidDeviceInfo] that [hid_devices] lists for this device.
+    pub fn info(self) -> Result<HidDeviceInfo, String> {
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let raw = unchecked { sys::SDL_hid_get_device_info(self.raw) };
+        if unchecked { raw.is_null() } { Err(hid_failure("reading HID device information")) } else { Ok(info_from_raw(raw)) }
+    }
+
+    /// The device's report descriptor: the bytes that describe its reports.
+    pub fn report_descriptor(self) -> Result<Vec<u8>, String> {
+        let mut buffer: Vec<u8> = Vec::with_capacity(HID_MAX_REPORT_DESCRIPTOR_SIZE);
+        buffer.resize(HID_MAX_REPORT_DESCRIPTOR_SIZE, 0);
+        unchecked {
+            sys::SDL_ClearError();
+        }
+        let count = hid_count(unchecked { sys::SDL_hid_get_report_descriptor(self.raw, buffer.as_ptr(), HID_MAX_REPORT_DESCRIPTOR_SIZE) }, "reading the HID report descriptor")?;
+        buffer.truncate(count);
+        Ok(buffer)
+    }
+
+    /// Closes the device. The handle is not to be used again.
+    pub fn close(self) {
+        unchecked {
+            sys::SDL_hid_close(self.raw);
+        }
+    }
+}
+
+/// A connection that sends and receives HID reports. [HidDevice] implements it for a real
+/// device. [HidRecorder] implements it without a device, so a driver can be tested without
+/// hardware.
+pub trait HidTransport {
+    /// Sends an output report, as [HidDevice::write] does.
+    fn write_report(&mut self, report: [u8]) -> Result<usize, String>;
+    /// Reads an input report, as [HidDevice::read] does.
+    fn read_report(&mut self, buffer: [mut u8], timeout_ms: i32) -> Result<usize, String>;
+    /// Sends a feature report, as [HidDevice::send_feature_report] does.
+    fn send_feature(&mut self, report: [u8]) -> Result<usize, String>;
+    /// Reads a feature report, as [HidDevice::get_feature_report] does.
+    fn get_feature(&mut self, buffer: [mut u8]) -> Result<usize, String>;
+}
+
+impl HidTransport for HidDevice {
+    fn write_report(&mut self, report: [u8]) -> Result<usize, String> {
+        self.write(report)
+    }
+
+    fn read_report(&mut self, buffer: [mut u8], timeout_ms: i32) -> Result<usize, String> {
+        self.read(buffer, timeout_ms)
+    }
+
+    fn send_feature(&mut self, report: [u8]) -> Result<usize, String> {
+        self.send_feature_report(report)
+    }
+
+    fn get_feature(&mut self, buffer: [mut u8]) -> Result<usize, String> {
+        self.get_feature_report(buffer)
+    }
+}
+
+/// A [HidTransport] without a device, for tests. It records every report written to it and
+/// returns the reports the test queued when a driver reads.
+pub struct HidRecorder {
+    /// The output reports written, oldest first.
+    pub written: Vec<Vec<u8>>,
+    /// The feature reports sent, oldest first.
+    pub features_sent: Vec<Vec<u8>>,
+    inputs: Deque<Vec<u8>>,
+    feature_replies: Deque<Vec<u8>>,
+}
+
+impl HidRecorder {
+    /// A recorder with nothing written and nothing to read.
+    pub fn new() -> HidRecorder {
+        HidRecorder { written: Vec::new(), features_sent: Vec::new(), inputs: Deque::new(), feature_replies: Deque::new() }
+    }
+
+    /// Queues an input report for a later `read_report`.
+    pub fn push_input(&mut self, report: [u8]) {
+        self.inputs.push_back(report.to_vec());
+    }
+
+    /// Queues the answer to a later `get_feature`: the report ID, then the report.
+    pub fn push_feature_reply(&mut self, report: [u8]) {
+        self.feature_replies.push_back(report.to_vec());
+    }
+}
+
+/// Copies as much of `from` as fits into `to`, and returns how much that was.
+fn copy_report(from: [u8], to: [mut u8]) -> usize {
+    let count = if from.len() < to.len() { from.len() } else { to.len() };
+    let mut i = 0;
+    while i < count {
+        to[i] = from[i];
+        i += 1;
+    }
+    count
+}
+
+impl HidTransport for HidRecorder {
+    fn write_report(&mut self, report: [u8]) -> Result<usize, String> {
+        self.written.push(report.to_vec());
+        Ok(report.len())
+    }
+
+    /// The next queued input report, or `0` (nothing arrived in time) when none is queued.
+    fn read_report(&mut self, buffer: [mut u8], _timeout_ms: i32) -> Result<usize, String> {
+        match self.inputs.pop_front() {
+            Some(report) => Ok(copy_report(report.as_slice(), buffer)),
+            None => Ok(0),
+        }
+    }
+
+    fn send_feature(&mut self, report: [u8]) -> Result<usize, String> {
+        self.features_sent.push(report.to_vec());
+        Ok(report.len())
+    }
+
+    /// The next queued feature reply, or an error when none is queued.
+    fn get_feature(&mut self, buffer: [mut u8]) -> Result<usize, String> {
+        match self.feature_replies.pop_front() {
+            Some(report) => Ok(copy_report(report.as_slice(), buffer)),
+            None => Err("no feature report is queued".to_string()),
+        }
+    }
+}

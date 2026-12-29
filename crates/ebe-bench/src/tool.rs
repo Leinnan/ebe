@@ -165,7 +165,9 @@ impl Tools {
         cmd.args(args).current_dir(dir);
         // Measure the compiler, not a compilation cache or settings of the calling shell.
         cmd.env("RUSTC_WRAPPER", "").env("CARGO_BUILD_RUSTC_WRAPPER", "");
-        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+        for name in
+            ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]
+        {
             cmd.env_remove(name);
         }
         // Integer arithmetic wraps in Ebe; make the Rust ports the same program.
@@ -231,7 +233,12 @@ impl Tools {
     }
 
     /// Where a successful build put the program.
-    pub fn executable(&self, variant: &Variant, dir: &Path, stdout: &str) -> Result<PathBuf, String> {
+    pub fn executable(
+        &self,
+        variant: &Variant,
+        dir: &Path,
+        stdout: &str,
+    ) -> Result<PathBuf, String> {
         let path = match variant.lang {
             Lang::Ebe => {
                 let built = stdout
@@ -242,14 +249,12 @@ impl Tools {
             }
             Lang::Rust => {
                 let profile = if variant.args.contains(&"--release") { "release" } else { "debug" };
-                dir.join("target").join(profile).join(format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX))
+                dir.join("target")
+                    .join(profile)
+                    .join(format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX))
             }
         };
-        if path.is_file() {
-            Ok(path)
-        } else {
-            Err(format!("{} was not produced", path.display()))
-        }
+        if path.is_file() { Ok(path) } else { Err(format!("{} was not produced", path.display())) }
     }
 
     /// Whether the `ebe` binary was built with its LLVM backend.

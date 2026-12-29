@@ -35,7 +35,11 @@ fn project() -> (Workspace, Vec<(String, std::path::PathBuf)>) {
     (ws, outputs)
 }
 
-fn bundle(ws: &Workspace, outputs: &[(String, std::path::PathBuf)], target: MetadataTarget) -> ebe_engine::bundle::Bundled {
+fn bundle(
+    ws: &Workspace,
+    outputs: &[(String, std::path::PathBuf)],
+    target: MetadataTarget,
+) -> ebe_engine::bundle::Bundled {
     let manifest = ebe_engine::read_manifest(&ws.root).unwrap();
     let into = ws.path(".ebe/bundle/test");
     ebe_engine::bundle::bundle(&ws.root, &manifest, outputs, target, None, &into).unwrap()
@@ -71,7 +75,11 @@ fn a_mac_application_for_each_program() {
     assert!(tool.join("Resources/tool.icns").is_file());
     #[cfg(target_os = "macos")]
     {
-        let verified = std::process::Command::new("codesign").arg("-v").arg(ws.path(".ebe/bundle/test/The Game.app")).status().unwrap();
+        let verified = std::process::Command::new("codesign")
+            .arg("-v")
+            .arg(ws.path(".ebe/bundle/test/The Game.app"))
+            .status()
+            .unwrap();
         assert!(verified.success());
     }
 }
@@ -90,8 +98,13 @@ fn an_ios_app_for_each_program() {
     )
     .unwrap();
     // the project's own, as JSON, has the last word
-    std::fs::write(ws.path("own.plist"), "{\"FromThePackage\":\"no\",\"NSCameraUsageDescription\":\"To scan\"}\n").unwrap();
-    let manifest = format!("{MANIFEST}\n[metadata.ios]\nplist = \"own.plist\"\nmin_os = \"17.0\"\n");
+    std::fs::write(
+        ws.path("own.plist"),
+        "{\"FromThePackage\":\"no\",\"NSCameraUsageDescription\":\"To scan\"}\n",
+    )
+    .unwrap();
+    let manifest =
+        format!("{MANIFEST}\n[metadata.ios]\nplist = \"own.plist\"\nmin_os = \"17.0\"\n");
     std::fs::write(ws.path("ebe.toml"), manifest).unwrap();
     let manifest = ebe_engine::read_manifest(&ws.root).unwrap();
     let phone = ebe_engine::bundle::Phone {
@@ -101,8 +114,15 @@ fn an_ios_app_for_each_program() {
         ..Default::default()
     };
     let into = ws.path(".ebe/bundle/test");
-    let bundled =
-        ebe_engine::bundle::bundle(&ws.root, &manifest, &outputs, MetadataTarget::Ios, Some(&phone), &into).unwrap();
+    let bundled = ebe_engine::bundle::bundle(
+        &ws.root,
+        &manifest,
+        &outputs,
+        MetadataTarget::Ios,
+        Some(&phone),
+        &into,
+    )
+    .unwrap();
     let app = ws.path(".ebe/bundle/test/The Game.app");
     assert_eq!(bundled.made[0].1, app);
     // flat: the program, the plist and the resources side by side
@@ -122,7 +142,10 @@ fn an_ios_app_for_each_program() {
     ] {
         assert!(plist.contains(expected), "{expected} in {plist}");
     }
-    assert!(read(ws.path(".ebe/bundle/test/The Tool.app/Info.plist")).contains("<string>dev.example.tool</string>"));
+    assert!(
+        read(ws.path(".ebe/bundle/test/The Tool.app/Info.plist"))
+            .contains("<string>dev.example.tool</string>")
+    );
     let verified = std::process::Command::new("codesign").arg("-v").arg(&app).status().unwrap();
     assert!(verified.success());
 }
@@ -133,9 +156,11 @@ fn an_ios_app_for_each_program() {
 #[test]
 fn an_android_package_for_each_program() {
     use ebe_engine::toolchain;
-    let (Some(build_tools), Some(platform_jar), Some(java_home)) =
-        (toolchain::android_build_tools(), toolchain::android_platform_jar(36), toolchain::java_home())
-    else {
+    let (Some(build_tools), Some(platform_jar), Some(java_home)) = (
+        toolchain::android_build_tools(),
+        toolchain::android_platform_jar(36),
+        toolchain::java_home(),
+    ) else {
         eprintln!("no Android SDK or no Java kit here: not checked");
         return;
     };
@@ -163,15 +188,23 @@ fn an_android_package_for_each_program() {
         ..Default::default()
     };
     let into = ws.path(".ebe/bundle/test");
-    let bundled =
-        ebe_engine::bundle::bundle(&ws.root, &manifest, &outputs, MetadataTarget::Android, Some(&phone), &into).unwrap();
+    let bundled = ebe_engine::bundle::bundle(
+        &ws.root,
+        &manifest,
+        &outputs,
+        MetadataTarget::Android,
+        Some(&phone),
+        &into,
+    )
+    .unwrap();
     let apk = ws.path(".ebe/bundle/test/The Game.apk");
     assert_eq!(bundled.made[0].1, apk);
     assert!(ws.path(".ebe/bundle/test/The Tool.apk").is_file());
     // what the SDK's own tool reads from the package
     let aapt2 = build_tools.join(if cfg!(windows) { "aapt2.exe" } else { "aapt2" });
     let dump = |what: &[&str]| {
-        let out = std::process::Command::new(&aapt2).arg("dump").args(what).arg(&apk).output().unwrap();
+        let out =
+            std::process::Command::new(&aapt2).arg("dump").args(what).arg(&apk).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -191,15 +224,24 @@ fn an_android_package_for_each_program() {
     }
     // the program as the library the activity loads, the Java code, the resources
     let files = String::from_utf8_lossy(
-        &std::process::Command::new(build_tools.join(if cfg!(windows) { "zipalign.exe" } else { "zipalign" }))
-            .args(["-c", "-v", "-P", "16", "4"])
-            .arg(&apk)
-            .output()
-            .unwrap()
-            .stdout,
+        &std::process::Command::new(build_tools.join(if cfg!(windows) {
+            "zipalign.exe"
+        } else {
+            "zipalign"
+        }))
+        .args(["-c", "-v", "-P", "16", "4"])
+        .arg(&apk)
+        .output()
+        .unwrap()
+        .stdout,
     )
     .into_owned();
-    for expected in ["lib/arm64-v8a/libmain.so", "classes.dex", "assets/assets/levels/one.txt", "Verification succes"] {
+    for expected in [
+        "lib/arm64-v8a/libmain.so",
+        "classes.dex",
+        "assets/assets/levels/one.txt",
+        "Verification succes",
+    ] {
         assert!(files.contains(expected), "{expected} in {files}");
     }
 }
@@ -209,7 +251,9 @@ fn a_program_without_an_app_around_it_is_not_bundled_for_a_phone() {
     let (ws, outputs) = project();
     let manifest = ebe_engine::read_manifest(&ws.root).unwrap();
     let into = ws.path(".ebe/bundle/test");
-    let error = ebe_engine::bundle::bundle(&ws.root, &manifest, &outputs, MetadataTarget::Ios, None, &into).unwrap_err();
+    let error =
+        ebe_engine::bundle::bundle(&ws.root, &manifest, &outputs, MetadataTarget::Ios, None, &into)
+            .unwrap_err();
     assert!(error.contains("a program for iOS and not an app"), "{error}");
 }
 
@@ -227,9 +271,12 @@ fn a_linux_tree_with_desktop_entries() {
          Icon=dev.example.game\nTerminal=false\nCategories=Game;\nStartupWMClass=dev.example.game\n"
     );
     // a console program is started in a terminal
-    assert!(read(tree.join("share/applications/dev.example.tool.desktop")).contains("Terminal=true"));
+    assert!(
+        read(tree.join("share/applications/dev.example.tool.desktop")).contains("Terminal=true")
+    );
     for size in [16, 32, 48, 64, 128, 256, 512] {
-        let icon = tree.join(format!("share/icons/hicolor/{size}x{size}/apps/dev.example.game.png"));
+        let icon =
+            tree.join(format!("share/icons/hicolor/{size}x{size}/apps/dev.example.game.png"));
         let bytes = std::fs::read(&icon).unwrap();
         assert_eq!(ebe_engine::metadata::png_size(&bytes), Some((size, size)));
     }
@@ -245,8 +292,14 @@ fn a_linux_tree_with_desktop_entries() {
     assert_eq!(read(app.join("usr/share/game/assets/levels/one.txt")), "level one\n");
     #[cfg(unix)]
     {
-        assert_eq!(std::fs::read_link(app.join("AppRun")).unwrap(), std::path::Path::new("usr/bin/game"));
-        assert_eq!(std::fs::read_link(app.join(".DirIcon")).unwrap(), std::path::Path::new("dev.example.game.png"));
+        assert_eq!(
+            std::fs::read_link(app.join("AppRun")).unwrap(),
+            std::path::Path::new("usr/bin/game")
+        );
+        assert_eq!(
+            std::fs::read_link(app.join(".DirIcon")).unwrap(),
+            std::path::Path::new("dev.example.game.png")
+        );
         assert!(app.join("AppRun").is_file());
     }
     assert!(ws.path(".ebe/bundle/test/The Tool.AppDir/usr/bin/tool").is_file());

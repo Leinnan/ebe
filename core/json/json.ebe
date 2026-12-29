@@ -433,6 +433,7 @@ fn key_text(key: Ref) -> Result<String, Error> {
         Kind::Str | Kind::String => Ok(String::from(key.as_str().unwrap())),
         Kind::Int => Ok(format("{}", key.as_i64().unwrap())),
         Kind::Uint => Ok(format("{}", key.as_u64().unwrap())),
+        Kind::Tuple if key.info().is_newtype() => key_text(key.field_at(0)),
         _ => fail(format("a `{}` cannot be the key of a JSON object", key.info().name), 0),
     }
 }
@@ -476,6 +477,7 @@ fn write_value(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> 
         Kind::Str | Kind::String => write_string(value.as_str().unwrap(), out),
         Kind::Unit => out.push_str("null"),
         Kind::Struct => write_members(value, out, next)?,
+        Kind::Tuple if value.info().is_newtype() => write_value(value.field_at(0), out, next)?,
         Kind::Tuple => write_parts(value, out, next)?,
         Kind::Enum => {
             if is_nullable_info(value.info()) || is_patch_info(value.info()) {
@@ -825,12 +827,15 @@ impl Parser {
     /// refer to it as `name`. Members without a matching field are skipped. [Parser::fill_missing]
     /// fills the fields that the text does not contain.
     fn members(&mut self, builder: &mut Builder, owner: &TypeInfo, name: str) -> Result<(), Error> {
+        // a missing field is reported at the object, so its place is the `{`
+        self.skip_space();
         let at = self.pos;
         self.expect(b'{', "`{`")?;
         let case = fields_case(owner);
         let strict = json_flag(owner.attrs, "strict") || json_flag(owner.attrs, "deny_unknown_fields");
         if !self.eat(b'}') {
             loop {
+                self.skip_space();
                 let key_at = self.pos;
                 let key = self.string()?;
                 self.expect(b':', "`:`")?;
@@ -1094,6 +1099,12 @@ impl Parser {
                 self.members(&mut builder, info, info.name)?;
                 built(builder.finish(), at)?
             }
+            Kind::Tuple if info.is_newtype() => {
+                let mut builder = built(Builder::new(info), at)?;
+                let inner = self.value(builder.info_of(0))?;
+                built(builder.set(0, inner), at)?;
+                built(builder.finish(), at)?
+            }
             Kind::Tuple | Kind::Array => {
                 let mut builder = built(Builder::new(info), at)?;
                 self.parts(&mut builder)?;
@@ -1131,19 +1142,26 @@ impl Parser {
                         self.skip_space();
                         let key_at = self.pos;
                         let name = self.string()?;
+                        // a newtype as a key is read as the value of its field is
                         let key_info = info.args[0];
-                        let key = match key_info.kind {
+                        let held = if key_info.is_newtype() { key_info.fields[0].ty } else { key_info };
+                        let mut key = match held.kind {
                             Kind::String => reflect::Value::of(name),
                             Kind::Int => match name.as_str().parse_int() {
-                                Ok(n) => built(reflect::Value::from_i64(key_info, n), key_at)?,
-                                Err(_) => return fail(format("the key `{}` is not a `{}`", name, key_info.name), key_at),
+                                Ok(n) => built(reflect::Value::from_i64(held, n), key_at)?,
+                                Err(_) => return fail(format("the key `{}` is not a `{}`", name, held.name), key_at),
                             },
                             Kind::Uint => match name.as_str().parse_uint() {
-                                Ok(n) => built(reflect::Value::from_u64(key_info, n), key_at)?,
-                                Err(_) => return fail(format("the key `{}` is not a `{}`", name, key_info.name), key_at),
+                                Ok(n) => built(reflect::Value::from_u64(held, n), key_at)?,
+                                Err(_) => return fail(format("the key `{}` is not a `{}`", name, held.name), key_at),
                             },
                             _ => return fail(format("a `{}` cannot be read from the key of a JSON object", key_info.name), key_at),
                         };
+                        if key_info.is_newtype() {
+                            let mut builder = built(Builder::new(key_info), key_at)?;
+                            built(builder.set(0, key), key_at)?;
+                            key = built(builder.finish(), key_at)?;
+                        }
                         self.expect(b':', "`:`")?;
                         let value = self.value(info.args[1])?;
                         built(map.as_mut().insert(key, value), key_at)?;

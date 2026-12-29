@@ -483,6 +483,10 @@ fn normal_of_map(in: SurfaceIn, texel: vec3f, scale: f32) -> vec3f {
     let t = normalize(in.tangent.xyz - n * dot(n, in.tangent.xyz));
     let b = cross(n, t) * select(1.0, -1.0, in.tangent.w < 0.0);
     var tn = texel * 2.0 - vec3f(1.0);
+    // a map of two channels (BC5) has no blue, and a normal of the map never points inwards
+    if (texel.z == 0.0) {
+        tn.z = sqrt(max(1.0 - dot(tn.xy, tn.xy), 0.0));
+    }
     tn = vec3f(tn.xy * scale, tn.z);
     return normalize(t * tn.x + b * tn.y + n * tn.z);
 }
@@ -661,10 +665,10 @@ fn sun_shadow_in(c: i32, p: vec3f, n: vec3f) -> f32 {
     let off = n * (scene.sun_shadow.y * (0.5 + slope)) + scene.sun_direction.xyz * (scene.sun_shadow.x * (1.0 + slope * 2.0));
     let lp = scene.cascades[c] * vec4f(p + off * texel, 1.0);
     let ndc = lp.xyz / lp.w;
-    if (ndc.z > 1.0) {
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (ndc.z < 0.0 || ndc.z > 1.0 || any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) {
         return 1.0;
     }
-    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let reference = ndc.z;
 #ifdef CLUSTERED
 #ifndef DEPTH
@@ -1557,19 +1561,30 @@ fn distance_of_depth(stored: f32) -> f32 {
 // small shadows that maps are too coarse for, of things lying on other things.
 fn contact_shadow(p: vec3f, n: vec3f, l: vec3f) -> f32 {
     let reach = scene.soft.z;
-    if (reach <= 0.0 || dot(n, l) <= 0.0) {
+    if (reach <= 0.0 || dot(n, l) <= 0.08) {
         return 1.0;
     }
     let forward = -vec3f(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z);
-    let size = vec2f(textureDimensions(seen_depth));
-    let start = turn_at(p) * 0.15915494;
     let here = dot(p - view.position.xyz, forward);
+    // Screen-space contact shadows lose precision once pixels grow wider than the reach.
+    let dist_fade = smoothstep(20.0, 35.0, here);
+    if (dist_fade >= 1.0) {
+        return 1.0;
+    }
+    let size = vec2f(textureDimensions(seen_depth));
+    let my_clip = view.clip_from_world * vec4f(p, 1.0);
+    if (my_clip.w <= 0.0) {
+        return 1.0;
+    }
+    let my_px = vec2i((my_clip.xy / my_clip.w * vec2f(0.5, -0.5) + 0.5) * size);
+    let start = turn_at(p) * 0.15915494;
+    let start_p = p + n * (here * 0.001 + 0.003);
     // what is nearer than the ray by more than this is in front of it, not in its way
-    let thick = max(reach * 0.5, here * 0.01);
-    let bias = here * 0.002 + reach * 0.02;
+    let thick = clamp(max(reach * 0.5, here * 0.006), reach * 0.5, reach * 1.25);
+    let bias = here * 0.002 + reach * 0.03;
     for (var i = 0; i < 12; i++) {
         let t = (f32(i) + 0.25 + start) / 12.25;
-        let at = p + l * (reach * t);
+        let at = start_p + l * (reach * t);
         let clip = view.clip_from_world * vec4f(at, 1.0);
         if (clip.w <= 0.0) {
             break;
@@ -1578,11 +1593,16 @@ fn contact_shadow(p: vec3f, n: vec3f, l: vec3f) -> f32 {
         if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0) {
             break;
         }
-        let seen = distance_of_depth(textureLoad(seen_depth, vec2i((ndc * vec2f(0.5, -0.5) + 0.5) * size), 0).r);
+        let px = vec2i((ndc * vec2f(0.5, -0.5) + 0.5) * size);
+        // Never let a surface occlude itself inside its own depth pixel.
+        if (all(px == my_px)) {
+            continue;
+        }
+        let seen = distance_of_depth(textureLoad(seen_depth, px, 0).r);
         let behind = dot(at - view.position.xyz, forward) - seen;
         if (behind > bias && behind < thick) {
             // less sure of what is found at the end of the way
-            return smoothstep(0.7, 1.0, t);
+            return mix(smoothstep(0.7, 1.0, t), 1.0, dist_fade);
         }
     }
     return 1.0;
@@ -1698,18 +1718,21 @@ fn shade_light(surface: Surface, in: SurfaceIn) -> vec3f {
 #endif
 #endif
 #endif
+    // Shadow lookup offsets follow the geometric surface normal so bump/normal maps
+    // (such as corduroy ribs on snow) cannot stripe shadow edges.
+    let geom_n = select(s.normal, normalize(in.normal), length(in.normal) >= 0.5);
     var color = ambient_light_in(s, v, way, open, picture, thrown, vec4f(in.position, 1.0), baked);
     if (dot(scene.sun_color.rgb, scene.sun_color.rgb) > 0.0) {
         let lit = brdf(s, scene.sun_direction.xyz, v, scene.sun_color.rgb) * s.relief_shadow;
         if (dot(lit, lit) > 0.0) {
 #ifdef CLUSTERED
 #ifndef DEPTH
-            color += lit * min(sun_shadow(in.position, s.normal), contact_shadow(in.position, s.normal, scene.sun_direction.xyz));
+            color += lit * min(sun_shadow(in.position, geom_n), contact_shadow(in.position, geom_n, scene.sun_direction.xyz));
 #else
-            color += lit * sun_shadow(in.position, s.normal);
+            color += lit * sun_shadow(in.position, geom_n);
 #endif
 #else
-            color += lit * sun_shadow(in.position, s.normal);
+            color += lit * sun_shadow(in.position, geom_n);
 #endif
         }
     }
@@ -1723,7 +1746,7 @@ fn shade_light(surface: Surface, in: SurfaceIn) -> vec3f {
         let light = lights[clusters[first + i]];
         let lit = lamp_light(s, light, in.position, v);
         if (dot(lit, lit) > 0.0) {
-            color += lit * lamp_shadow(light, in.position, s.normal);
+            color += lit * lamp_shadow(light, in.position, geom_n);
         }
     }
 #endif

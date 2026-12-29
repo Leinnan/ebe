@@ -23,7 +23,8 @@ fn a_private_static_is_not_seen_by_other_packages() {
 
 #[test]
 fn a_static_is_not_changed_directly() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 use core::Cell;
 use core::sync::Mutex;
 
@@ -45,7 +46,8 @@ fn main() {
     let list = &NAMES;
     println("{} {}", list.len(), LIMIT);
 }
-"#);
+"#,
+    );
     has(
         &diags,
         "src/main.ebe:9: Error: `Cell<i32>` is not `Sync`, which a static has to be: every thread can \
@@ -66,19 +68,22 @@ fn main() {
     assert_eq!(diags.matches("Error:").count(), 7, "{diags}");
 
     // a value is not taken out of a static either
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 static NAMES: Vec<String> = Vec::new();
 fn main() {
     let taken = NAMES;
     println("{}", taken.len());
 }
-"#);
+"#,
+    );
     has(&diags, "src/main.ebe:4: Error: cannot move");
 }
 
 #[test]
 fn how_a_static_is_written() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 static NO_VALUE: i32;
 static NO_TYPE = 1;
 #[thread_local]
@@ -92,8 +97,12 @@ static SIZED: [u8; LENGTH] = [0; LENGTH];
 fn main() {
     let static = 1;
 }
-"#);
-    has(&diags, "src/main.ebe:2: Error: a static says what it starts as: `static NO_VALUE: Type = value;`");
+"#,
+    );
+    has(
+        &diags,
+        "src/main.ebe:2: Error: a static says what it starts as: `static NO_VALUE: Type = value;`",
+    );
     has(&diags, "src/main.ebe:3: Error:");
     has(&diags, "src/main.ebe:4: Error: `#[thread_local]` is only allowed on statics");
     has(&diags, "src/main.ebe:6: Error: `#[copy]` is only allowed on structs and enums");

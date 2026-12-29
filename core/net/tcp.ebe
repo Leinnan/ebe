@@ -13,24 +13,55 @@ fn bound(addresses: Vec<SocketAddr>, what: str, kind: i32) -> Result<Socket, Err
 /// share the port when `shared`.
 fn bound_with(addresses: Vec<SocketAddr>, what: str, kind: i32, shared: bool) -> Result<Socket, Error> {
     first_working(addresses, what, |address| {
-        let family = address.family();
-        let socket = Socket::new(family, kind)?;
-        if shared {
-            share_port(&socket)?;
-        } else if kind == STREAM && REUSE_LISTENER_ADDRESS {
-            // a server that is started again right away gets its port back
-            socket.set_flag(SOL_SOCKET, SO_REUSEADDR, true)?;
+        if PICKED_PORT_CAN_BE_TAKEN && address.port() == 0 && address.family() == AF_INET6 && address.ip().is_unspecified() {
+            for _ in 0..PORT_TRIES {
+                // the socket that finds the port is closed again before the port is used
+                let Ok(port) = free_ipv4_port(kind) else { break };
+                let socket = bound_to(address.with_port(port), kind, shared, false);
+                if socket.is_ok() {
+                    return socket;
+                }
+            }
         }
-        if family == AF_INET6 && address.ip().is_unspecified() {
-            // `::` takes IPv4 connections too
-            let _ = socket.set_flag(IPPROTO_IPV6, IPV6_V6ONLY, false);
-        }
-        let mut raw = address.to_raw(family);
-        match socket.bind(&mut raw) {
-            Ok(_) => Ok(socket),
-            Err(e) => Err(Error { kind: e.kind, code: e.code, detail: format("{}", address) }),
-        }
+        bound_to(address, kind, shared, true)
     })
+}
+
+/// Whether the system can pick a port for `::` that an IPv4 socket has already. Apple's looks
+/// only at IPv6 sockets, and connections to the port over IPv4 then reach the other socket.
+#[cfg(apple)]
+const PICKED_PORT_CAN_BE_TAKEN: bool = true;
+#[cfg(not(apple))]
+const PICKED_PORT_CAN_BE_TAKEN: bool = false;
+
+/// How many ports to try that are free for IPv4 and may not be for IPv6.
+const PORT_TRIES: i32 = 16;
+
+/// A port that no IPv4 socket has.
+fn free_ipv4_port(kind: i32) -> Result<u16, Error> {
+    let socket = bound_to(SocketAddr::v4(Ipv4Addr::unspecified(), 0), kind, false, false)?;
+    Ok(SocketAddr::from_raw(&socket.local()?).unwrap().port())
+}
+
+/// Binds a socket of `kind` to `address`. A listener with `reuse` gets a port back that it had
+/// right before.
+fn bound_to(address: SocketAddr, kind: i32, shared: bool, reuse: bool) -> Result<Socket, Error> {
+    let family = address.family();
+    let socket = Socket::new(family, kind)?;
+    if shared {
+        share_port(&socket)?;
+    } else if kind == STREAM && REUSE_LISTENER_ADDRESS && reuse {
+        socket.set_flag(SOL_SOCKET, SO_REUSEADDR, true)?;
+    }
+    if family == AF_INET6 && address.ip().is_unspecified() {
+        // `::` takes IPv4 connections too
+        let _ = socket.set_flag(IPPROTO_IPV6, IPV6_V6ONLY, false);
+    }
+    let mut raw = address.to_raw(family);
+    match socket.bind(&mut raw) {
+        Ok(_) => Ok(socket),
+        Err(e) => Err(Error { kind: e.kind, code: e.code, detail: format("{}", address) }),
+    }
 }
 
 /// A socket that waits for TCP connections on a port.

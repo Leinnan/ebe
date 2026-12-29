@@ -1,0 +1,72 @@
+//! The floor seen from above.
+
+use chrome::Chrome;
+use chrome::{ALLY, AMBER, DIM, FOE, GOOD, TEXT};
+use core::math3d::Vec2;
+use game::{Map, Sim};
+use gfx_core::{Color, Rect};
+use world::Entity;
+
+/// Draws the walls and the cover of `map` in the middle of `rect`, and returns where the
+/// floor's top left corner went and how many units a metre takes.
+pub fn floor_plan(chrome: &mut Chrome, map: &Map, rect: Rect) -> (Vec2, f32) {
+    let size = map.size;
+    let scale = (rect.width / size.x).min(rect.height / size.y);
+    let at = Vec2::new(rect.x + (rect.width - size.x * scale) * 0.5, rect.y + (rect.height - size.y * scale) * 0.5);
+    let block = |center: Vec2, half: Vec2| Rect::new(at.x + (center.x - half.x) * scale, at.y + (center.y - half.y) * scale, half.x * 2.0 * scale, half.y * 2.0 * scale);
+    for wall in map.walls.iter() {
+        // the four around the floor are its edge already
+        if wall.center.x > 0.0 && wall.center.y > 0.0 && wall.center.x < size.x && wall.center.y < size.y {
+            chrome.rect(block(wall.center, wall.half), Color::rgba(122, 146, 172, 235));
+        }
+    }
+    for one in map.crates.iter() {
+        chrome.rect(block(one.center, one.half), Color::rgba(140, 116, 78, 235));
+    }
+    (at, scale)
+}
+
+/// The map in the corner of a match: the objectives, the side of `player`, and the enemies
+/// that side has in view.
+pub fn minimap(chrome: &mut Chrome, sim: &Sim, player: Entity, rect: Rect) {
+    let size = sim.map.size;
+    let wide = (rect.width - 14.0) / size.x;
+    let fit = wide.min((rect.height - 14.0) / size.y);
+    let panel = Rect::new(rect.x, rect.y, size.x * fit + 14.0, size.y * fit + 14.0);
+    chrome.radar(panel, 14.0);
+    let (at, scale) = floor_plan(chrome, &sim.map, Rect::new(panel.x + 7.0, panel.y + 7.0, size.x * fit, size.y * fit));
+    let open = sim.exit_is_open();
+    for objective in sim.objectives.iter() {
+        let color = if objective.done {
+            GOOD
+        } else if objective.goal.is_exit() && !open {
+            DIM
+        } else {
+            AMBER
+        };
+        chrome.diamond(at + objective.at * scale, 5.5, color);
+    }
+    // nothing of the soldiers reaches past the frame of the map
+    let zoom = chrome.ui.scale();
+    chrome.ui.draw.push_scissor(Rect::new(panel.x * zoom, panel.y * zoom, panel.width * zoom, panel.height * zoom));
+    let team = sim.team(player);
+    for who in sim.soldiers().iter() {
+        if !sim.is_alive(*who) || !sim.in_view(team, *who) {
+            continue;
+        }
+        let Some(place) = sim.place(*who) else { continue };
+        let point = at + place.at * scale;
+        if *who == player {
+            let facing = place.facing.normalize_or_zero();
+            let across = Vec2::new(-facing.y, facing.x);
+            // a faint cone toward where it looks, and an arrow for the soldier
+            let reach = facing * 34.0;
+            chrome.poly([point, point + reach + across * 18.0, point + reach - across * 18.0].as_slice(), Color::rgba(230, 240, 255, 34));
+            chrome.poly([point + facing * 8.0, point - facing * 5.0 + across * 5.5, point - facing * 5.0 - across * 5.5].as_slice(), TEXT);
+        } else {
+            chrome.disc(point, 3.6, if sim.team(*who) == team { ALLY } else { FOE });
+        }
+    }
+    chrome.ui.draw.pop_scissor();
+    chrome.brackets(Rect::new(panel.x - 3.0, panel.y - 3.0, panel.width + 6.0, panel.height + 6.0), 14.0, 2.0, AMBER.with_alpha(0.7));
+}

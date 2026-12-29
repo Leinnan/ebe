@@ -82,16 +82,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         trace_exclude: Vec<String>,
     },
-    Fmt { paths: Vec<PathBuf>, check: bool },
+    Fmt {
+        paths: Vec<PathBuf>,
+        check: bool,
+    },
     /// Describe the public items of the project's packages, for `ebe doc`.
     /// Describe packages for `ebe doc`.
-    Doc { scope: ebe_engine::DocScope },
+    Doc {
+        scope: ebe_engine::DocScope,
+    },
     /// Semantic architecture, flow, slicing, error-flow, and source queries for `ebe inspect`.
-    Inspect { request: ebe_inspect_model::InspectRequest },
+    Inspect {
+        request: ebe_inspect_model::InspectRequest,
+    },
     /// Answer once the workspace on disk is no longer at revision `after` (what a build
     /// reported in `Response::revision`), with the new revision: how `ebe watch` learns that
     /// there is something to build. The answer may take as long as the files stay as they are.
-    Watch { after: u64 },
+    Watch {
+        after: u64,
+    },
     Status,
     Stop,
 }
@@ -108,6 +117,9 @@ pub struct WireDiagnostic {
     /// What kind of problem it is: `unknown-name`, `unused-variable`, ...
     #[serde(default)]
     pub code: Option<String>,
+    /// The replacements that fix it, when that is mechanical.
+    #[serde(default)]
+    pub fix: Vec<((u32, u32), String)>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

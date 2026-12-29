@@ -18,7 +18,7 @@ const EBE: &str = env!("CARGO_BIN_EXE_ebe");
 struct Project {
     base: PathBuf,
     root: PathBuf,
-    /// Stands in for `XDG_RUNTIME_DIR` (`LOCALAPPDATA` on Windows), so the test owns the
+    /// Stands in for `EBE_RUNTIME_DIR` (`LOCALAPPDATA` on Windows), so the test owns the
     /// directory of the daemon's endpoint.
     runtime: PathBuf,
 }
@@ -48,7 +48,7 @@ impl Project {
             .args(args)
             .current_dir(&self.root)
             .env("EBE_DAEMON_IDLE_SECS", "600")
-            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("EBE_RUNTIME_DIR", &self.runtime)
             .env("LOCALAPPDATA", &self.runtime);
         command
     }
@@ -87,7 +87,9 @@ fn the_socket_directory_is_private() {
     let out = p.ebe(&["run"]);
     assert_eq!(text(&out.stdout), "Hello, world!\n", "{}", text(&out.stderr));
     assert_eq!(mode(&dir), 0o700);
-    let sockets = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+    let sockets = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sock"));
     assert_eq!(sockets.count(), 1, "one socket");
 
@@ -97,7 +99,11 @@ fn the_socket_directory_is_private() {
     std::fs::write(&dir, "not a directory").unwrap();
     let out = p.ebe(&["check"]);
     assert!(!out.status.success());
-    assert!(text(&out.stderr).contains("refusing to use it for the daemon socket"), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("refusing to use it for the daemon socket"),
+        "{}",
+        text(&out.stderr)
+    );
 }
 
 #[test]
@@ -119,7 +125,9 @@ fn clean_removes_what_was_generated() {
     let out = p.ebe(&["clean"]);
     assert_eq!(text(&out.stdout), "Nothing to remove.\n", "{}", text(&out.stderr));
     assert!(p.ebe(&["build"]).status.success());
-    assert!(p.root.join(".ebe/build").join(format!("demo{}", std::env::consts::EXE_SUFFIX)).exists());
+    assert!(
+        p.root.join(".ebe/build").join(format!("demo{}", std::env::consts::EXE_SUFFIX)).exists()
+    );
     assert!(text(&p.ebe(&["daemon", "status"]).stdout).contains("serving"));
 
     let out = p.ebe(&["clean"]);
@@ -144,7 +152,9 @@ fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
 fn drains_blocked_link(name: &str, args: &[&str], expected: &str, clean: bool, race_start: bool) {
     let project = Project::new(name);
     let cc = project.base.join("gated-cc");
-    std::fs::write(&cc, r#"#!/bin/sh
+    std::fs::write(
+        &cc,
+        r#"#!/bin/sh
 touch "$EBE_TEST_LINK_GATE/entered"
 i=0
 while [ ! -f "$EBE_TEST_LINK_GATE/release" ]; do
@@ -153,27 +163,41 @@ while [ ! -f "$EBE_TEST_LINK_GATE/release" ]; do
     sleep 0.05
 done
 exec /usr/bin/cc "$@"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let build_args: &[&str] = if race_start { &["build", "--no-default-features"] } else { &["build"] };
-    let build = project.command(build_args)
+    let build_args: &[&str] =
+        if race_start { &["build", "--no-default-features"] } else { &["build"] };
+    let build = project
+        .command(build_args)
         .env("CC", &cc)
         .env("EBE_TEST_LINK_GATE", &project.base)
-        .stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().unwrap();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     wait_until("the linker", || project.base.join("entered").exists());
-    let socket = std::fs::read_dir(project.runtime.join("ebe")).unwrap().filter_map(Result::ok)
-        .map(|entry| entry.path()).find(|path| path.extension().is_some_and(|ext| ext == "sock")).unwrap();
+    let socket = std::fs::read_dir(project.runtime.join("ebe"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .unwrap();
 
-    let mut control = project.command(args)
-        .stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().unwrap();
+    let mut control =
+        project.command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     wait_until("the daemon to stop listening", || UnixStream::connect(&socket).is_err());
     assert!(control.try_wait().unwrap().is_none(), "control replied before the build finished");
     assert!(project.root.join(".ebe").exists());
 
     let queued = race_start.then(|| {
-        project.command(&["check", "--target", "wasm"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        project
+            .command(&["check", "--target", "wasm"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
     });
     std::fs::write(project.base.join("release"), "").unwrap();
     let built = build.wait_with_output().unwrap();
@@ -223,7 +247,8 @@ fn an_internal_error_is_reported_and_the_daemon_carries_on() {
     }
     let project = Project::new("ice");
     // the daemon this starts reads the variable for as long as it lives
-    let out = project.command(&["check"]).env("EBE_TEST_PANIC", "check:src/main.ebe").output().unwrap();
+    let out =
+        project.command(&["check"]).env("EBE_TEST_PANIC", "check:src/main.ebe").output().unwrap();
     let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
     assert!(!out.status.success());
     assert!(all.contains("internal compiler error while checking src/main.ebe"), "{all}");
@@ -240,7 +265,8 @@ fn an_internal_error_is_reported_and_the_daemon_carries_on() {
 
 /// The daemon's line in `ebe daemon status` for each compiler build that serves the project.
 fn daemon_lines(project: &Project, salt: &str) -> Vec<String> {
-    let out = project.command(&["daemon", "status"]).env("EBE_BUILD_ID_SALT", salt).output().unwrap();
+    let out =
+        project.command(&["daemon", "status"]).env("EBE_BUILD_ID_SALT", salt).output().unwrap();
     text(&out.stdout).lines().filter(|l| l.contains("serving")).map(str::to_string).collect()
 }
 
@@ -287,7 +313,11 @@ fn two_compiler_builds_have_a_daemon_each() {
 #[test]
 fn a_feature_the_project_lacks_starts_no_daemon() {
     let project = Project::new("nofeature");
-    std::fs::write(project.root.join("ebe.toml"), "[package]\nname = \"demo\"\n\n[features]\ndefault = [\"loud\"]\nloud = []\n").unwrap();
+    std::fs::write(
+        project.root.join("ebe.toml"),
+        "[package]\nname = \"demo\"\n\n[features]\ndefault = [\"loud\"]\nloud = []\n",
+    )
+    .unwrap();
     for command in ["build", "run", "test"] {
         let out = project.ebe(&[command, "--features", "nope"]);
         assert!(!out.status.success());
@@ -311,60 +341,176 @@ fn clean_stops_the_daemons_of_every_build() {
     }
     let project = Project::new("cleanall");
     assert!(project.ebe(&["check"]).status.success());
-    assert!(project.command(&["check"]).env("EBE_BUILD_ID_SALT", "other").output().unwrap().status.success());
+    assert!(
+        project
+            .command(&["check"])
+            .env("EBE_BUILD_ID_SALT", "other")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     assert_eq!(daemon_lines(&project, "").len(), 2);
     let out = project.ebe(&["clean"]);
-    assert!(text(&out.stdout).contains("Removed .ebe"), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("Removed .ebe"),
+        "{}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
     assert!(!project.root.join(".ebe").exists());
     assert!(daemon_lines(&project, "").is_empty());
 }
 
-/// A daemon keeps the `XDG_RUNTIME_DIR` of the terminal that started it. `ebe clean` in
-/// another environment computes another socket, and still stops that daemon.
+/// The sockets in `dir/ebe`.
+#[cfg(unix)]
+fn sockets(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir.join("ebe"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .collect()
+}
+
+/// The process of the daemon that `ebe daemon status` lists, which is the only one.
+#[cfg(unix)]
+fn daemon_pid(project: &Project) -> String {
+    let lines = daemon_lines(project, "");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    lines[0].split_once("(pid ").and_then(|(_, rest)| rest.split_once(')')).unwrap().0.to_owned()
+}
+
+/// A daemon started by a command with a runtime directory of its own (an agent in a sandbox)
+/// serves the commands that compute another socket: they read where it listens.
+#[cfg(unix)]
+#[test]
+fn a_command_reaches_a_daemon_that_listens_elsewhere() {
+    let p = Project::new("elsewhere");
+    let other = p.runtime.join("other");
+    let started = p.command(&["check"]).env("EBE_RUNTIME_DIR", &other).output().unwrap();
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    assert_eq!(sockets(&other).len(), 1);
+    let pid = daemon_pid(&p);
+
+    let waiting = Instant::now();
+    let out = p.ebe(&["run"]);
+    assert_eq!(text(&out.stdout), "Hello, world!\n", "{}", text(&out.stderr));
+    assert!(waiting.elapsed() < Duration::from_secs(60), "took {:?}", waiting.elapsed());
+    assert_eq!(daemon_pid(&p), pid, "the same daemon served");
+    assert!(sockets(&p.runtime).is_empty());
+}
+
+/// Neither `TMPDIR` nor `XDG_RUNTIME_DIR` chooses the directory of the socket, so commands
+/// that differ in them find one daemon and take the same locks.
+#[cfg(unix)]
+#[test]
+fn the_temporary_and_runtime_directories_do_not_move_the_socket() {
+    let p = Project::new("fixed-dir");
+    let one = p.runtime.join("one");
+    let two = p.runtime.join("two");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    // in the user's own directory, as a command without the override has it
+    let command = |args: &[&str], dir: &Path| {
+        p.command(args)
+            .env_remove("EBE_RUNTIME_DIR")
+            .env("TMPDIR", dir)
+            .env("XDG_RUNTIME_DIR", dir)
+            .output()
+            .unwrap()
+    };
+    let first = command(&["check"], &one);
+    let status = command(&["daemon", "status"], &two);
+    let stop = command(&["daemon", "stop"], &two);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert_eq!(
+        text(&status.stdout).lines().filter(|l| l.contains("serving")).count(),
+        1,
+        "{}",
+        text(&status.stdout)
+    );
+    assert!(text(&stop.stdout).contains("Daemon stopped"), "{}", text(&stop.stdout));
+    for dir in [&one, &two] {
+        assert_eq!(
+            std::fs::read_dir(dir).unwrap().count(),
+            0,
+            "nothing was put in {}",
+            dir.display()
+        );
+    }
+}
+
+/// A daemon keeps the `EBE_RUNTIME_DIR` of the command that started it. `ebe clean` without
+/// it computes another socket, and still stops that daemon.
 #[cfg(unix)]
 #[test]
 fn clean_stops_a_daemon_started_with_another_runtime_dir() {
     let p = Project::new("clean-runtime");
-    // a terminal, an editor or a subshell sets a runtime directory of its own
     let other = p.runtime.join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    let started = p.command(&["check"]).env("XDG_RUNTIME_DIR", &other).output().unwrap();
+    let started = p.command(&["check"]).env("EBE_RUNTIME_DIR", &other).output().unwrap();
     assert!(started.status.success(), "{}", text(&started.stderr));
-    let sockets = std::fs::read_dir(other.join("ebe")).unwrap().filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sock"));
-    assert_eq!(sockets.count(), 1, "the daemon listens in the other runtime directory");
+    assert_eq!(sockets(&other).len(), 1, "the daemon listens in the other runtime directory");
 
-    // this environment computes another socket, and stops the daemon anyway
     let out = p.ebe(&["clean"]);
     assert!(out.status.success(), "{} {}", text(&out.stdout), text(&out.stderr));
     assert_eq!(text(&out.stdout), "Removed .ebe\n", "{}", text(&out.stderr));
     assert!(!p.root.join(".ebe").exists());
 }
 
-/// The same with `TMPDIR`, which macOS reads for the temporary directory that holds the
-/// socket of a daemon when `XDG_RUNTIME_DIR` is unset.
+/// A daemon whose socket file is gone holds its workspace lock where nothing can reach it.
+/// The next command stops it and starts another.
 #[cfg(unix)]
 #[test]
-fn clean_stops_a_daemon_started_with_another_tmpdir() {
-    let p = Project::new("clean-tmpdir");
-    // the socket is short, so the directory of the endpoint stays near the root
-    let other = PathBuf::from(format!("/tmp/ebe-other-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&other);
-    std::fs::create_dir_all(&other).unwrap();
-    let started = p.command(&["check"]).env_remove("XDG_RUNTIME_DIR").env("TMPDIR", &other).output().unwrap();
-    assert!(started.status.success(), "{}", text(&started.stderr));
-    let sockets: Vec<PathBuf> = std::fs::read_dir(&other).unwrap().filter_map(Result::ok)
-        .flat_map(|entry| std::fs::read_dir(entry.path()).into_iter().flatten().flatten())
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
-        .collect();
-    assert_eq!(sockets.len(), 1, "the daemon listens under the other temporary directory");
+fn a_command_replaces_a_daemon_whose_socket_is_gone() {
+    let p = Project::new("replaced");
+    let out = p.ebe(&["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let pid = daemon_pid(&p);
+    let [socket] = &sockets(&p.runtime)[..] else { panic!("one socket") };
+    std::fs::remove_file(socket).unwrap();
 
-    let out = p.ebe(&["clean"]);
-    assert!(out.status.success(), "{} {}", text(&out.stdout), text(&out.stderr));
-    assert_eq!(text(&out.stdout), "Removed .ebe\n", "{}", text(&out.stderr));
-    assert!(!p.root.join(".ebe").exists());
-    let _ = std::fs::remove_dir_all(&other);
+    let waiting = Instant::now();
+    let out = p.ebe(&["run"]);
+    assert_eq!(text(&out.stdout), "Hello, world!\n", "{}", text(&out.stderr));
+    assert!(waiting.elapsed() < Duration::from_secs(60), "took {:?}", waiting.elapsed());
+    assert_ne!(daemon_pid(&p), pid);
+}
+
+/// A command that may not connect to the daemon, as in a sandbox, says at once which daemon
+/// it is and where it listens, and leaves it running.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_may_not_be_reached_is_reported_and_left_running() {
+    // SAFETY: `geteuid` has no preconditions. The superuser may connect to any socket.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let p = Project::new("denied");
+    let out = p.ebe(&["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let pid = daemon_pid(&p);
+    let [socket] = &sockets(&p.runtime)[..] else { panic!("one socket") };
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let waiting = Instant::now();
+    let out = p.ebe(&["check"]);
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    for part in [
+        "could not reach the Ebe daemon",
+        &format!("(pid {pid})"),
+        &socket.display().to_string(),
+        "ebe daemon stop",
+        "daemon.log",
+    ] {
+        assert!(stderr.contains(part), "no {part:?} in {stderr}");
+    }
+    assert!(waiting.elapsed() < Duration::from_secs(30), "took {:?}", waiting.elapsed());
+    assert!(p.ebe(&["check"]).status.success());
+    assert_eq!(daemon_pid(&p), pid);
 }
 
 /// A daemon whose socket file is gone holds its workspace lock where nothing can reach it.
@@ -376,7 +522,9 @@ fn clean_stops_a_daemon_whose_socket_is_gone() {
     let out = p.ebe(&["check"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let dir = p.runtime.join("ebe");
-    let sockets: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+    let sockets: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
         .collect();
@@ -404,7 +552,12 @@ fn old_builds_are_removed() {
         std::fs::write(dir.join("last-used"), b"").unwrap();
     }
     let week_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
-    std::fs::File::options().write(true).open(stale.join("last-used")).unwrap().set_modified(week_ago).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(stale.join("last-used"))
+        .unwrap()
+        .set_modified(week_ago)
+        .unwrap();
     std::fs::create_dir_all(project.root.join(".ebe/core")).unwrap();
     std::fs::write(project.root.join(".ebe/cache.redb"), b"").unwrap();
     assert!(project.ebe(&["check"]).status.success());
@@ -451,12 +604,24 @@ fn explicit_and_recent_build_configurations_are_workspace_state() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
     assert_eq!(current()["target"], "host");
-    let selected = p.ebe(&["lsp", "select", "web", "--features", "fast,editor", "--features", "fast", "--no-default-features"]);
+    let selected = p.ebe(&[
+        "lsp",
+        "select",
+        "web",
+        "--features",
+        "fast,editor",
+        "--features",
+        "fast",
+        "--no-default-features",
+    ]);
     assert!(selected.status.success(), "{}", text(&selected.stderr));
     let selected = current();
-    assert_eq!(selected, serde_json::json!({
-        "target": "wasm32-emscripten", "features": ["editor", "fast"], "noDefaultFeatures": true,
-    }));
+    assert_eq!(
+        selected,
+        serde_json::json!({
+            "target": "wasm32-emscripten", "features": ["editor", "fast"], "noDefaultFeatures": true,
+        })
+    );
     assert!(daemon_lines(&p, "").is_empty());
 
     assert!(p.ebe(&["check", "--target", "wasm"]).status.success());
@@ -469,12 +634,16 @@ fn explicit_and_recent_build_configurations_are_workspace_state() {
     let before = daemon_lines(&p, "");
     assert_eq!(before.len(), 3, "{before:?}");
 
-    let build = p.ebe(&["build", "--features", "fast", "--features", "editor", "--no-default-features"]);
+    let build =
+        p.ebe(&["build", "--features", "fast", "--features", "editor", "--no-default-features"]);
     assert!(build.status.success(), "{}", text(&build.stderr));
     assert_eq!(daemon_lines(&p, ""), before);
     std::fs::write(p.root.join("src/main.ebe"), "fn main() { let x: i32 = true; }").unwrap();
     assert!(!p.ebe(&["run"]).status.success());
-    assert_eq!(current(), serde_json::json!({"target": "host", "features": [], "noDefaultFeatures": false}));
+    assert_eq!(
+        current(),
+        serde_json::json!({"target": "host", "features": [], "noDefaultFeatures": false})
+    );
     assert!(!p.ebe(&["bundle", "--features", "editor"]).status.success());
     assert_eq!(current()["features"], serde_json::json!(["editor"]));
     assert!(p.ebe(&["daemon", "stop"]).status.success());
@@ -494,11 +663,16 @@ fn configured_builds_use_the_submitting_terminals_linker_environment() {
     let before = daemon_lines(&p, "");
     assert_eq!(before.len(), 1);
     let broken_cc = p.base.join("broken-cc");
-    std::fs::write(&broken_cc, "#!/bin/sh\necho configured-linker-was-used >&2\nexit 19\n").unwrap();
+    std::fs::write(&broken_cc, "#!/bin/sh\necho configured-linker-was-used >&2\nexit 19\n")
+        .unwrap();
     std::fs::set_permissions(&broken_cc, std::fs::Permissions::from_mode(0o700)).unwrap();
     let second = p.command(&args).env("CC", &broken_cc).output().unwrap();
     assert!(!second.status.success());
-    assert!(text(&second.stderr).contains("configured-linker-was-used"), "{}", text(&second.stderr));
+    assert!(
+        text(&second.stderr).contains("configured-linker-was-used"),
+        "{}",
+        text(&second.stderr)
+    );
     let after = daemon_lines(&p, "");
     assert_eq!(after.len(), 1);
     assert_ne!(before, after);
@@ -518,7 +692,12 @@ fn configured_builds_keep_their_daemon_when_another_variable_changes() {
     let before = daemon_lines(&p, "");
     assert_eq!(before.len(), 1);
     for run in ["1", "2"] {
-        let again = p.command(&args).env("HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET", run).env("TERM_SESSION_ID", run).output().unwrap();
+        let again = p
+            .command(&args)
+            .env("HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET", run)
+            .env("TERM_SESSION_ID", run)
+            .output()
+            .unwrap();
         assert!(again.status.success(), "{}", text(&again.stderr));
     }
     assert_eq!(daemon_lines(&p, ""), before);
@@ -533,17 +712,23 @@ fn different_feature_selections_build_side_by_side() {
     std::fs::write(&manifest, contents).unwrap();
 
     let build = |features: &[&str]| {
-        p.command(&["build", "--format", "json"]).args(features).stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped()).spawn().unwrap()
+        p.command(&["build", "--format", "json"])
+            .args(features)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
     };
     let default = build(&[]);
     let configured = build(&["--features", "editor"]);
     let executable = |build: std::process::Child| {
         let out = build.wait_with_output().unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
-        let output = text(&out.stdout).lines()
+        let output = text(&out.stdout)
+            .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find_map(|line| line["output"].as_str().map(PathBuf::from)).unwrap();
+            .find_map(|line| line["output"].as_str().map(PathBuf::from))
+            .unwrap();
         assert!(output.is_file(), "{}", output.display());
         output
     };

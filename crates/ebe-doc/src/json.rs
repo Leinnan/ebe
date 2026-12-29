@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use ebe_doc_model::{DocImpl, DocItem, DocMember, DocPackage, DocPiece, DocSource, Docs};
 use serde_json::{Map, Value, json};
 
-use crate::links::{Address, From, Linker, Style, Target, example_command, example_places, example_target, package_name, places, qualified};
+use crate::links::{
+    Address, From, Linker, Style, Target, example_command, example_places, example_target,
+    package_name, places, qualified,
+};
 use crate::{Page, markdown, markdown_html, summary_html, summary_text};
 
 /// The version of the format. It goes up whenever a reader of the old one would misread the
@@ -39,7 +42,8 @@ pub fn render_json(docs: &Docs, options: &JsonOptions) -> (Vec<Page>, Vec<String
     let mut symbols = Vec::new();
     for package in &docs.packages {
         let writer = Writer { docs, linker: &linker, package, generated: &generated };
-        pages.push(Page { path: package_file(&package.path), contents: compact(&writer.package()) });
+        pages
+            .push(Page { path: package_file(&package.path), contents: compact(&writer.package()) });
         summaries.push(writer.summary());
         writer.symbols(&mut symbols);
     }
@@ -52,10 +56,17 @@ pub fn render_json(docs: &Docs, options: &JsonOptions) -> (Vec<Page>, Vec<String
             put(&mut out, "version", library.version.as_ref().map(|v| json!(v)));
             put(&mut out, "description", library.description.as_ref().map(|d| json!(d)));
             put(&mut out, "dir", library.dir.as_ref().map(|d| json!(d)));
-            put(&mut out, "readme_html", library.readme.as_ref().map(|r| json!(markdown_html(r, None, true))));
+            put(
+                &mut out,
+                "readme_html",
+                library.readme.as_ref().map(|r| json!(markdown_html(r, None, true))),
+            );
             out.insert("deps".into(), json!(library.deps));
             if !library.examples.is_empty() {
-                let examples = library.examples.iter().map(|example| example_json(docs, &linker, library, example));
+                let examples = library
+                    .examples
+                    .iter()
+                    .map(|example| example_json(docs, &linker, library, example));
                 out.insert("examples".into(), Value::Array(examples.collect()));
             }
             Value::Object(out)
@@ -77,13 +88,19 @@ pub fn render_json(docs: &Docs, options: &JsonOptions) -> (Vec<Page>, Vec<String
     });
     let manifest = serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n";
     pages.insert(0, Page { path: "manifest.json".to_string(), contents: manifest });
-    pages.push(Page { path: "symbols.json".to_string(), contents: compact(&Value::Array(symbols)) });
+    pages
+        .push(Page { path: "symbols.json".to_string(), contents: compact(&Value::Array(symbols)) });
     (pages, linker.take_warnings(docs))
 }
 
 /// An example of a library: its id (`ebe:raylib/example.flappy` without `ebe:`), what it
 /// shows as Markdown and HTML, the command that runs it, its files and what it prints.
-fn example_json(docs: &Docs, linker: &Linker, library: &ebe_doc_model::DocLibrary, example: &ebe_doc_model::DocExample) -> Value {
+fn example_json(
+    docs: &Docs,
+    linker: &Linker,
+    library: &ebe_doc_model::DocLibrary,
+    example: &ebe_doc_model::DocExample,
+) -> Value {
     let mut out = Map::new();
     out.insert("id".into(), json!(example_target(&library.name, example).id()));
     out.insert("name".into(), json!(example.name));
@@ -180,7 +197,10 @@ impl Writer<'_> {
                 let mut f = Map::new();
                 f.insert("path".into(), json!(file.path));
                 if let Some(text) = &file.doc {
-                    f.insert("doc_html".into(), json!(markdown(text, Some((self.linker, self.from())))));
+                    f.insert(
+                        "doc_html".into(),
+                        json!(markdown(text, Some((self.linker, self.from())))),
+                    );
                 }
                 flag(&mut f, "generated", file.generated);
                 let items: Vec<&String> = package
@@ -238,12 +258,21 @@ impl Writer<'_> {
         flag(&mut out, "generated", self.is_generated(&item.source));
         let page = id.split('#').next().unwrap_or(id);
         let members = |prefix: &str, list: &[DocMember]| -> Option<Value> {
-            (!list.is_empty()).then(|| Value::Array(list.iter().map(|m| self.member(&format!("{page}#{prefix}.{}", m.name), m)).collect()))
+            (!list.is_empty()).then(|| {
+                Value::Array(
+                    list.iter()
+                        .map(|m| self.member(&format!("{page}#{prefix}.{}", m.name), m))
+                        .collect(),
+                )
+            })
         };
         put(&mut out, "fields", members("field", &item.fields));
         put(&mut out, "variants", members("variant", &item.variants));
         if !item.methods.is_empty() {
-            let methods = item.methods.iter().map(|m| self.item_member(m, &format!("{page}#method.{}", m.name), &item.name));
+            let methods = item
+                .methods
+                .iter()
+                .map(|m| self.item_member(m, &format!("{page}#method.{}", m.name), &item.name));
             out.insert("methods".into(), Value::Array(methods.collect()));
         }
         let impls = |list: &[DocImpl]| -> Option<Value> {
@@ -258,7 +287,10 @@ impl Writer<'_> {
     fn item_member(&self, method: &DocItem, id: &str, owner: &str) -> Value {
         let mut value = self.item(method, id);
         if let Value::Object(out) = &mut value {
-            out.insert("path".into(), json!(format!("{}::{}", qualified(&self.package.path, owner), method.name)));
+            out.insert(
+                "path".into(),
+                json!(format!("{}::{}", qualified(&self.package.path, owner), method.name)),
+            );
         }
         value
     }
@@ -270,7 +302,8 @@ impl Writer<'_> {
         out.insert("signature".into(), self.signature(&member.signature));
         self.doc(&mut out, member.doc.as_deref());
         if !member.fields.is_empty() {
-            let fields = member.fields.iter().map(|f| self.member(&format!("{id}.field.{}", f.name), f));
+            let fields =
+                member.fields.iter().map(|f| self.member(&format!("{id}.field.{}", f.name), f));
             out.insert("fields".into(), Value::Array(fields.collect()));
         }
         Value::Object(out)
@@ -317,11 +350,21 @@ impl Writer<'_> {
         let with_items: Vec<&ebe_doc_model::DocFile> = package
             .files
             .iter()
-            .filter(|f| package.items.iter().any(|i| i.source.as_ref().is_some_and(|s| s.file == f.path)))
+            .filter(|f| {
+                package.items.iter().any(|i| i.source.as_ref().is_some_and(|s| s.file == f.path))
+            })
             .collect();
-        flag(&mut out, "generated", !with_items.is_empty() && with_items.iter().all(|f| f.generated));
+        flag(
+            &mut out,
+            "generated",
+            !with_items.is_empty() && with_items.iter().all(|f| f.generated),
+        );
         let specific = |i: &DocItem| !i.cfg.is_empty() || !i.platforms.is_empty();
-        flag(&mut out, "platform_specific", package.items.iter().any(|i| specific(i) || i.methods.iter().any(specific)));
+        flag(
+            &mut out,
+            "platform_specific",
+            package.items.iter().any(|i| specific(i) || i.methods.iter().any(specific)),
+        );
         Value::Object(out)
     }
 
@@ -346,8 +389,15 @@ impl Writer<'_> {
 /// Where an item is: its own page, or a place on its package's.
 pub(crate) fn item_address(package: &str, item: &DocItem) -> Address {
     if item.kind.has_page() {
-        Address::page(Target::Item { package: package.to_string(), kind: item.kind, name: item.name.clone() })
+        Address::page(Target::Item {
+            package: package.to_string(),
+            kind: item.kind,
+            name: item.name.clone(),
+        })
     } else {
-        Address { target: Target::Package(package.to_string()), anchor: Some(format!("{}.{}", item.kind.word(), item.name)) }
+        Address {
+            target: Target::Package(package.to_string()),
+            anchor: Some(format!("{}.{}", item.kind.word(), item.name)),
+        }
     }
 }

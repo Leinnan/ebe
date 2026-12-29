@@ -43,13 +43,18 @@ const ENDPOINT_EXTENSION: &str = "sock";
 #[cfg(windows)]
 const ENDPOINT_EXTENSION: &str = "endpoint";
 
-/// The directory that holds the endpoints of this user's daemons.
-fn endpoint_dir() -> PathBuf {
+/// The directory that holds the endpoints and coordination locks of this user's daemons.
+///
+/// Every command has to compute the same one, whatever started it. A sandboxed agent, an
+/// editor or a subshell sets `TMPDIR` and `XDG_RUNTIME_DIR` of its own, and two commands that
+/// disagree neither find each other's daemon nor exclude each other's locks. So neither
+/// variable chooses it on Unix. `EBE_RUNTIME_DIR` does, for a sandbox that cannot write here.
+pub(crate) fn endpoint_dir() -> PathBuf {
     #[cfg(unix)]
     {
-        match std::env::var_os("XDG_RUNTIME_DIR") {
-            Some(dir) => PathBuf::from(dir).join("ebe"),
-            None => std::env::temp_dir().join(format!("ebe-{}", current_uid())),
+        match runtime_override() {
+            Some(dir) => dir.join("ebe"),
+            None => user_dir(),
         }
     }
     #[cfg(windows)]
@@ -63,11 +68,70 @@ fn endpoint_dir() -> PathBuf {
     }
 }
 
+/// The `EBE_RUNTIME_DIR` that says where this user's daemons listen. A relative path would
+/// name another directory in every working directory, and is ignored.
+#[cfg(unix)]
+fn runtime_override() -> Option<PathBuf> {
+    std::env::var_os("EBE_RUNTIME_DIR").map(PathBuf::from).filter(|dir| dir.is_absolute())
+}
+
+/// The per-user temporary directory as the system knows it, which `TMPDIR` does not change.
+#[cfg(target_vendor = "apple")]
+fn user_dir() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buffer = vec![0u8; 1024];
+    // SAFETY: the buffer is valid for the length that is passed with it.
+    let length = unsafe {
+        libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr().cast(), buffer.len())
+    };
+    // the length counts the terminating NUL
+    let temporary = if length == 0 || length > buffer.len() {
+        PathBuf::from("/tmp")
+    } else {
+        buffer.truncate(length - 1);
+        PathBuf::from(std::ffi::OsString::from_vec(buffer))
+    };
+    temporary.join(format!("ebe-{}", current_uid()))
+}
+
+/// The runtime directory of the user's session where the system keeps one, else `/tmp`.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn user_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = current_uid();
+    let session = PathBuf::from(format!("/run/user/{uid}"));
+    if std::fs::metadata(&session).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid) {
+        session.join("ebe")
+    } else {
+        PathBuf::from(format!("/tmp/ebe-{uid}"))
+    }
+}
+
+/// Where an earlier `ebe` put endpoints, chosen by the variables of the command.
+#[cfg(unix)]
+fn earlier_dirs() -> Vec<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("ebe"));
+    let temporary = std::env::temp_dir().join(format!("ebe-{}", current_uid()));
+    runtime.into_iter().chain([temporary]).filter(|dir| is_private_dir(dir)).collect()
+}
+
 /// The endpoints of every daemon of this user, of any workspace and compiler build; some
-/// may be left over from a daemon that is gone.
+/// may be left over from a daemon that is gone. Without `EBE_RUNTIME_DIR` they include those
+/// of daemons that an earlier `ebe` started, which an installer stops before replacing it.
 pub fn endpoints() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(endpoint_dir())
-        .into_iter()
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut dirs = vec![endpoint_dir()];
+    #[cfg(unix)]
+    if runtime_override().is_none() {
+        dirs.extend(earlier_dirs());
+    }
+    dirs.sort();
+    dirs.dedup();
+    let mut found: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .flatten()
         .map(|entry| entry.path())
@@ -84,6 +148,33 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Whether `dir` is a directory of this user's that nobody else can enter.
+#[cfg(unix)]
+fn is_private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_dir() && meta.uid() == current_uid() && meta.permissions().mode() & 0o077 == 0
+    })
+}
+
+/// Refuse an endpoint from a daemon's record that no daemon of this user can have made. The
+/// record is a file in the project, which may come from anyone.
+#[cfg(unix)]
+pub(crate) fn check_recorded(endpoint: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = std::fs::symlink_metadata(endpoint)?;
+    if meta.file_type().is_socket()
+        && meta.uid() == current_uid()
+        && endpoint.parent().is_some_and(is_private_dir)
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other("not a socket of yours in a private directory"))
+    }
+}
+
 /// Make sure the directory of a daemon endpoint exists, belongs to this user and is closed to
 /// everyone else.
 ///
@@ -97,17 +188,18 @@ pub fn secure_dir(endpoint: &Path) -> Result<(), String> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
         if std::fs::symlink_metadata(dir).is_err() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| {
+                format!(
+                    "cannot create {}: {e}. Set EBE_RUNTIME_DIR to a directory you can write to",
+                    dir.display()
+                )
+            })?;
         }
         let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         if !meta.is_dir() || meta.uid() != current_uid() {
             return Err(format!(
                 "{} is not a directory of yours; refusing to use it for the daemon socket. Remove \
-                 it, or set XDG_RUNTIME_DIR to a directory only you can write to",
+                 it, or set EBE_RUNTIME_DIR to a directory only you can write to",
                 dir.display()
             ));
         }
@@ -118,9 +210,13 @@ pub fn secure_dir(endpoint: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         if !std::fs::symlink_metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
-            return Err(format!("{} is not a directory; refusing to use it for the daemon", dir.display()));
+            return Err(format!(
+                "{} is not a directory; refusing to use it for the daemon",
+                dir.display()
+            ));
         }
     }
     Ok(())
@@ -161,8 +257,12 @@ pub fn bind(endpoint: &Path) -> Result<Bound, String> {
     let _ = std::fs::remove_file(endpoint);
     #[cfg(unix)]
     {
-        let listener = std::os::unix::net::UnixListener::bind(endpoint)
-            .map_err(|e| format!("cannot listen on {}: {e}", endpoint.display()))?;
+        let listener = std::os::unix::net::UnixListener::bind(endpoint).map_err(|e| {
+            format!(
+                "cannot listen on {}: {e}. Set EBE_RUNTIME_DIR to a directory you can write to",
+                endpoint.display()
+            )
+        })?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         Ok(Bound { listener })
     }
@@ -172,7 +272,8 @@ pub fn bind(endpoint: &Path) -> Result<Bound, String> {
             .map_err(|e| format!("cannot listen on the loopback interface: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let secret = random_secret().map_err(|e| format!("cannot make the daemon's secret: {e}"))?;
+        let secret =
+            random_secret().map_err(|e| format!("cannot make the daemon's secret: {e}"))?;
         // Written whole under another name and renamed, so a client never reads half of it.
         let partial = endpoint.with_extension("partial");
         std::fs::write(&partial, format!("{port} {}\n", hex(&secret)))
@@ -208,7 +309,10 @@ impl Listener {
     pub fn new(bound: Bound) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            Ok(Listener { listener: tokio::net::UnixListener::from_std(bound.listener)?, gate: Gate {} })
+            Ok(Listener {
+                listener: tokio::net::UnixListener::from_std(bound.listener)?,
+                gate: Gate {},
+            })
         }
         #[cfg(windows)]
         {
@@ -239,7 +343,8 @@ impl Gate {
         #[cfg(windows)]
         {
             matches!(
-                tokio::time::timeout(Duration::from_secs(2), server_proof(stream, &self.secret)).await,
+                tokio::time::timeout(Duration::from_secs(2), server_proof(stream, &self.secret))
+                    .await,
                 Ok(Ok(true))
             )
         }
@@ -260,7 +365,12 @@ fn random_secret() -> io::Result<Secret> {
     // SAFETY: the buffer is valid for its length, and no algorithm handle is needed with the
     // system-preferred generator.
     let status = unsafe {
-        BCryptGenRandom(std::ptr::null_mut(), secret.as_mut_ptr(), secret.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            secret.as_mut_ptr(),
+            secret.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
     };
     if status != 0 {
         return Err(io::Error::other(format!("BCryptGenRandom failed with status {status:#x}")));
@@ -289,7 +399,12 @@ fn unhex(text: &str) -> Option<Secret> {
 #[cfg(windows)]
 fn read_endpoint(endpoint: &Path) -> io::Result<(u16, Secret)> {
     let text = std::fs::read_to_string(endpoint)?;
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, format!("invalid daemon endpoint {}", endpoint.display()));
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid daemon endpoint {}", endpoint.display()),
+        )
+    };
     let (port, secret) = text.trim().split_once(' ').ok_or_else(invalid)?;
     Ok((port.parse().map_err(|_| invalid())?, unhex(secret).ok_or_else(invalid)?))
 }
@@ -327,7 +442,9 @@ fn client_proof(stream: &mut StdStream, secret: &Secret) -> io::Result<()> {
         line.push(byte[0]);
     }
     let line = String::from_utf8_lossy(&line);
-    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "the daemon could not prove it is yours");
+    let refused = || {
+        io::Error::new(io::ErrorKind::PermissionDenied, "the daemon could not prove it is yours")
+    };
     let (their_proof, theirs) = line.trim().split_once(' ').ok_or_else(refused)?;
     if !same(their_proof, &proof(secret, "daemon", &mine)) {
         return Err(refused());
@@ -354,7 +471,9 @@ async fn server_proof(stream: &mut Stream, secret: &Secret) -> io::Result<bool> 
 
     let Some(theirs) = unhex(&line(stream).await?) else { return Ok(false) };
     let mine = random_secret()?;
-    stream.write_all(format!("{} {}\n", proof(secret, "daemon", &theirs), hex(&mine)).as_bytes()).await?;
+    stream
+        .write_all(format!("{} {}\n", proof(secret, "daemon", &theirs), hex(&mine)).as_bytes())
+        .await?;
     let answer = line(stream).await?;
     Ok(same(answer.trim(), &proof(secret, "client", &mine)))
 }

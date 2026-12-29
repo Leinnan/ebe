@@ -158,7 +158,7 @@ other machines' results are unverified.
 
 ### TOOL-001: Retargeting a symlinked path dependency leaves a stale program until `ebe.toml` changes or `ebe clean`
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Test `a_symbolic_link_to_a_dependency_that_names_another_directory_is_followed` passes.
 - Severity: high (a successful build of the wrong sources, which would be critical; rated high because the trigger, retargeting a symbolic link, is narrow)
 - Kind: bug
 - Feature: Incremental builds: daemon + redb stage cache; Path dependencies
@@ -269,7 +269,7 @@ build memo's fingerprint.
 
 ### TOOL-002: The core library extracted into the machine-wide cache is never verified; an edit there changes every project and `ebe clean` / `ebe cache clean` do not undo it
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. A scratch cache directory was used.
 - Severity: high
 - Kind: bug
 - Feature: Machine-wide cache
@@ -343,7 +343,7 @@ re-extract on the next start.
 
 ### TOOL-003: `ebe fmt` is not idempotent on nested one-line blocks; `ebe fmt --check` fails right after `ebe fmt`
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: medium
 - Kind: bug
 - Feature: `ebe fmt`
@@ -405,7 +405,7 @@ over the corpus with whitespace collapsed.
 
 ### TOOL-004: Unknown sections and unknown `[package]` keys in `ebe.toml` are silently ignored
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Test `unknown_tables_and_package_keys_are_errors` passes.
 - Severity: medium
 - Kind: usability
 - Feature: Error experience
@@ -464,7 +464,7 @@ already have. If forward compatibility matters, make it a warning. Validate `ver
 
 ### TOOL-005: `--lto` is silently dropped with Cranelift, `--target-cpu generic` cannot override a profile, and the profile keys `cpu` and `lto` are undocumented
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Both back ends were run.
 - Severity: low
 - Kind: bug
 - Feature: `--backend llvm`, `--lto`, `--target-cpu`; `[profile.*]`
@@ -521,7 +521,7 @@ Make the CLI option `Option<TargetCpu>` end to end; warn (or fail) for `--lto` a
 
 ### TOOL-006: Manifest and dependency errors point at `ebe.toml:1:1`, cascade, and `ebe tree` exits 0 after printing errors
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Test `a_missing_dependency_is_one_error_at_its_entry` passes.
 - Severity: low
 - Kind: usability
 - Feature: Error experience; `ebe tree`; Path dependencies
@@ -594,7 +594,7 @@ message in the build; return failure from `tree` when errors were collected
 
 ### TOOL-007: A modified git-dependency checkout is used silently, also with `--locked`, although `ebe.lock` records a hash of its files
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `a_changed_checkout_is_restored_by_locked_and_fetch` passes.
 - Severity: low
 - Kind: bug
 - Feature: `ebe update`, `ebe fetch`, `ebe.lock`, `--offline`, `--locked`
@@ -653,7 +653,7 @@ checkouts read-only; document `EBE_VERIFY_DEPS`.
 
 ### TOOL-008: Every feature selection, including an invalid one, leaves its own daemon running for 15 minutes
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: performance
 - Feature: Daemon lifecycle; `[features]`
@@ -697,7 +697,7 @@ Correct the README sentence.
 
 ### TOOL-009: `ebe fmt --stdin --check` ignores `--check`
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: bug
 - Feature: `ebe fmt`
@@ -729,7 +729,7 @@ Honour `check` in the stdin branch, or make clap reject the combination.
 
 ### TOOL-010: A source file that starts with a UTF-8 byte order mark is rejected with a misleading error
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes.
 - Severity: low
 - Kind: usability
 - Feature: Error experience
@@ -767,7 +767,7 @@ drops it deliberately).
 
 ### TOOL-011: Coverage counts closing braces and skips some code lines
 
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The reproduction was run again and passes. Both back ends were run.
 - Severity: low
 - Kind: bug
 - Feature: `ebe test --coverage` (lcov)
@@ -833,7 +833,7 @@ expected `DA` list (`crates/ebe-engine/src/coverage.rs`).
 
 ### TOOL-012: `ebe doc show` does not accept the project's own name as a prefix, and broken-link warnings do not say where the link is
 
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. The prefix works. The warning for a link in the package documentation still gives no file and line.
 - Severity: low
 - Kind: usability
 - Feature: `ebe doc show`; `ebe doc`

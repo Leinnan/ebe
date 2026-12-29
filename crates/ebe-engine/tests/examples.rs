@@ -35,7 +35,8 @@ fn projects(group: &str) -> Vec<PathBuf> {
 fn manifest(project: &Path) -> String {
     let text = std::fs::read_to_string(project.join("ebe.toml")).unwrap();
     let mut doc: toml::Table = text.parse().unwrap();
-    if let Some(toml::Value::Table(deps)) = doc.get_mut("dependencies") {
+    for table in ["dependencies", "dev-dependencies"] {
+        let Some(toml::Value::Table(deps)) = doc.get_mut(table) else { continue };
         for (_, dep) in deps.iter_mut() {
             if let Some(toml::Value::String(path)) = dep.get_mut("path") {
                 let absolute = dunce::canonicalize(project.join(&*path)).unwrap();
@@ -76,7 +77,10 @@ fn copy(project: &Path) -> Workspace {
     for entry in std::fs::read_dir(project).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().to_string();
-        if entry.file_type().unwrap().is_dir() && !["src", ".ebe", "target"].contains(&name.as_str()) && !name.starts_with('.') {
+        if entry.file_type().unwrap().is_dir()
+            && !["src", ".ebe", "target"].contains(&name.as_str())
+            && !name.starts_with('.')
+        {
             symlink_dir(&entry.path(), &ws.path(&name));
         }
     }
@@ -208,9 +212,16 @@ fn examples_without_native_code_build() {
 #[test]
 fn a_replicated_fight_runs_across_two_processes() {
     let package = InPlace::open(&repo().join("vendor/netcode_world"));
-    let result = package.engine().build_bins(BuildOptions::default(), &Bins::Example("arena".to_string()));
-    let exe = result.output.clone().unwrap_or_else(|| panic!("the arena does not build:\n{}", render(&repo().join("vendor/netcode_world"), &result)));
+    let result =
+        package.engine().build_bins(BuildOptions::default(), &Bins::Example("arena".to_string()));
+    let exe = result.output.clone().unwrap_or_else(|| {
+        panic!(
+            "the arena does not build:\n{}",
+            render(&repo().join("vendor/netcode_world"), &result)
+        )
+    });
     let out = std::process::Command::new(&exe).args(["fight", "8"]).output().unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && text.contains("fight: as it should be"), "{text}");
 }

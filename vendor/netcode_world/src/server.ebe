@@ -42,11 +42,14 @@ struct Known {
     role_acked: u8,
     /// It is to go: despawned on the server, or no longer for this client.
     gone: bool,
+    /// The snapshot round this record was made in. An acknowledgment of an earlier one is
+    /// about a copy of the entity that the client has dropped since.
+    born: u32,
 }
 
 impl Known {
-    fn new(entity: Entity, role: Role) -> Known {
-        Known { entity, spawned: false, role, role_acked: 255, components: Vec::new(), priority: 0.0, gone: false, seen: 0 }
+    fn new(entity: Entity, role: Role, born: u32) -> Known {
+        Known { entity, spawned: false, role, role_acked: 255, components: Vec::new(), priority: 0.0, gone: false, seen: 0, born }
     }
 
     fn component(&mut self, number: u16) -> &mut KnownComponent {
@@ -88,6 +91,7 @@ struct SentEntry {
 }
 
 struct SentPacket {
+    round: u32,
     number: u16,
     used: bool,
     acked: bool,
@@ -101,15 +105,17 @@ struct View {
     known: Map<u64, Known>,
     sent: Vec<SentPacket>,
     next_packet: u16,
+    /// The entities kept from this client, whatever the targets of their [Replicate].
+    hidden: Map<u64, bool>,
 }
 
 impl View {
     fn new(client: ClientId) -> View {
         let mut sent = Vec::with_capacity(SENT_SLOTS);
         for _ in 0..SENT_SLOTS {
-            sent.push(SentPacket { number: 0, used: false, acked: false, entries: Vec::new() });
+            sent.push(SentPacket { round: 0, number: 0, used: false, acked: false, entries: Vec::new() });
         }
-        View { client, rooms: Vec::new(), known: Map::new(), sent, next_packet: 1 }
+        View { client, rooms: Vec::new(), known: Map::new(), sent, next_packet: 1, hidden: Map::new() }
     }
 
     fn acknowledge(&mut self, newest: u16, bits: u32) {
@@ -131,11 +137,14 @@ impl View {
             return;
         }
         self.sent[slot].acked = true;
+        let round = self.sent[slot].round;
         let entries = core::replace(&mut self.sent[slot].entries, Vec::new());
         for entry in entries.iter() {
             let gone = match self.known.get_mut(&entry.bits) {
                 Some(known) => {
-                    if entry.despawn {
+                    if round < known.born {
+                        false
+                    } else if entry.despawn {
                         known.gone
                     } else {
                         if !known.gone {
@@ -319,6 +328,29 @@ impl NetServer {
         }
     }
 
+    /// Hides `entity` from `client`, or shows it again. A hidden entity is despawned on that
+    /// client and nothing about it is sent, even when [Replicate] names the client. A game with fog of
+    /// war hides what a player cannot see, so that a changed client cannot show it either.
+    /// Every entity is visible until hidden. The host client shares the server's world, so
+    /// hiding from [HOST] does nothing.
+    pub fn set_visible(&mut self, client: ClientId, entity: Entity, visible: bool) {
+        let Some(i) = self.view_index(client) else { return };
+        let bits = entity.to_bits();
+        if visible {
+            self.views[i].hidden.remove(&bits);
+        } else {
+            self.views[i].hidden.insert(bits, true);
+        }
+    }
+
+    /// Whether `entity` is not hidden from `client` by [NetServer::set_visible].
+    pub fn is_visible(&self, client: ClientId, entity: Entity) -> bool {
+        match self.view_index(client) {
+            Some(i) => !self.views[i].hidden.contains_key(&entity.to_bits()),
+            None => true,
+        }
+    }
+
     /// Take in what arrived: connections, acknowledgements, and messages, which go into
     /// `world` as [FromClient] values.
     pub fn update(&mut self, world: &mut World, now: f64) {
@@ -469,6 +501,7 @@ impl NetServer {
         });
         let room = self.net.max_unreliable();
         for vi in 0..self.views.len() {
+            self.views[vi].hidden.retain(|bits, _off| world.is_alive(Entity::from_bits(*bits)));
             self.replicate_view(world, vi, tick, targets.as_slice(), room);
         }
     }
@@ -483,13 +516,16 @@ impl NetServer {
                 None => continue,
             };
             let bits = t._0.to_bits();
+            if self.views[vi].hidden.contains_key(&bits) {
+                continue;
+            }
             let view = &mut self.views[vi];
             let fresh = match view.known.get(&bits) {
                 Some(k) => k.gone,
                 None => true,
             };
             if fresh {
-                view.known.insert(bits, Known::new(t._0, role));
+                view.known.insert(bits, Known::new(t._0, role, round));
             }
             let known = view.known.get_mut(&bits).unwrap();
             known.seen = round;
@@ -598,6 +634,7 @@ impl NetServer {
     }
 
     fn start_packet(&mut self, vi: usize, tick: Tick) -> Packet {
+        let round = self.round;
         let view = &mut self.views[vi];
         let number = view.next_packet;
         view.next_packet = number.wrapping_add(1);
@@ -605,7 +642,7 @@ impl NetServer {
         w.write_u8(TAG_SNAPSHOT);
         w.write_u16(number);
         w.write_varint(tick as u64);
-        Packet { w, record: SentPacket { number, used: true, acked: false, entries: Vec::new() } }
+        Packet { w, record: SentPacket { round, number, used: true, acked: false, entries: Vec::new() } }
     }
 
     /// The components of an entity a client is to be sent. Values too large for a

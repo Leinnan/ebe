@@ -7,8 +7,7 @@ use common::{errors, run};
 
 #[test]
 fn a_program_can_report_a_json_error_from_main() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::json;
 
 #[reflect]
@@ -21,11 +20,14 @@ fn main() -> Result<(), AppError> {
     println("{}", config.port);
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 1);
     assert_eq!(out.stdout, "");
-    assert!(out.stderr.contains("Json(the number does not fit in a `u16` at line 1, column 10)"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("Json(the number does not fit in a `u16` at line 1, column 10)"),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]

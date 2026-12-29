@@ -6,17 +6,45 @@ mod kind;
 mod lexer;
 mod parser;
 
-pub use rowan::{GreenNode, GreenNodeData, NodeOrToken, TextRange, TextSize, TokenAtOffset, WalkEvent};
+pub use rowan::{
+    GreenNode, GreenNodeData, NodeOrToken, TextRange, TextSize, TokenAtOffset, WalkEvent,
+};
 
 pub use crate::ast::AstNode;
 pub use crate::encode::{decode_green, encode_green};
 pub use crate::kind::{EbeLanguage, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 pub use crate::lexer::{BYTE_ORDER_MARK, Token, lex};
 
+/// The error for a `let` condition that is joined to something else with `&&`, which the parser
+/// finds where the `let` comes second and the checker where it comes first.
+pub const LET_CHAIN: &str = "a `let` cannot be combined with `&&`; test the rest in a nested `if`, \
+                             or use a `match` with a guard";
+
+/// The same for `||`.
+pub const LET_ALTERNATIVE: &str = "a `let` cannot be combined with `||`; use a `match`, or test each case \
+                                   in an `if` of its own";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxError {
     pub message: String,
     pub range: TextRange,
+    /// What is known of an error about a construct that Ebe does not have.
+    pub foreign: Option<Box<Foreign>>,
+}
+
+/// A construct of another language, mostly Rust, that the parser recognized and passed over.
+/// The tree holds what was to be written in its place as far as it can.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Foreign {
+    /// The replacements that write it in Ebe, when that is mechanical.
+    pub edits: Vec<(TextRange, String)>,
+    /// Parts of the checker's messages that would only follow from this error.
+    pub hides: Vec<String>,
+    /// Like `hides`, but only within the function or the item that the error is in.
+    pub local: Vec<String>,
+    /// The tree does not mean what was written, so the rest of the function cannot be
+    /// checked.
+    pub partial: bool,
 }
 
 /// Result of parsing one source file: an immutable green tree plus syntax errors.
@@ -64,6 +92,18 @@ impl Parse {
         }
         out
     }
+}
+
+/// Whether there is a token of `kind` anywhere below `node`. It looks at the green tree,
+/// which costs a small part of what walking the nodes does.
+pub fn contains_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
+    fn go(node: &GreenNodeData, kind: rowan::SyntaxKind) -> bool {
+        node.children().any(|child| match child {
+            NodeOrToken::Node(node) => go(node, kind),
+            NodeOrToken::Token(token) => token.kind() == kind,
+        })
+    }
+    go(node.green(), kind.into())
 }
 
 pub fn parse(text: &str) -> Parse {

@@ -42,10 +42,98 @@ let Pair { first, second } = pair;
 checks mutability: assigning through a `&T`, or taking `&mut` of an immutable variable, is
 an error.
 
-**The compiler does not check that a reference is valid.** Ebe has no lifetimes, so the
-programmer must make sure that no reference outlives its value. A reference becomes
+**The compiler does not check that every reference is valid.** Ebe has no lifetimes, so
+the programmer must make sure that no reference outlives its value. A reference becomes
 invalid when its value is moved, dropped or reallocated. For example, a `&T` into a `Vec`
-becomes invalid when a `push` makes the `Vec` reallocate its elements.
+becomes invalid when a `push` makes the `Vec` reallocate its elements. The compiler reports
+only the cases that the next two sections describe.
+
+### Dangling references that the compiler reports
+
+A *dangling reference* points at memory whose value is gone. The same applies to a `str`, a
+slice, and a struct or closure that holds a reference. The compiler reports one when the
+code proves it.
+
+A function that returns a reference into its own local variables is an error:
+
+```ebe
+fn title() -> str {
+    let text = String::from("Report");
+    text.as_str()   // error: returns a reference into `text`
+}
+```
+
+The error covers a reference to a local variable, to a temporary and to a parameter taken by
+value. It covers memory that such a value owns, such as an element of a local `Vec`. It
+also covers a reference inside the result, as in `Some(&local)` or `Box::new(&local)`.
+
+A use of a reference after its value was moved, dropped or replaced is the warning
+`dangling-reference`:
+
+```ebe
+let mut name = String::from("old");
+let view = name.as_str();
+name = String::from("new");
+println("{}", view);   // warning: `name` got a new value
+```
+
+The compiler follows a reference through the functions that receive and return it. It reads
+their bodies for this.
+
+The compiler says nothing when it cannot prove the error. These are the main cases:
+
+* A reference that passes through a raw pointer, a function pointer, a `dyn` call, a trait
+  method of a type parameter or a `static`.
+* A reference that is stored through a `&mut`, or pushed into a collection.
+* A variable after a `&mut` of it was taken, such as after a call of a `&mut self` method.
+* A variable whose value can change through a `&`, such as a `Cell` or a `Mutex` that holds a
+  reference, after a `&` of it was taken.
+* An error that depends on which way a condition goes.
+
+A program that compiles without these reports can still have dangling references.
+
+### References across a change
+
+A `Vec`, a `String` or a `Map` can move its elements to new memory when it grows. A
+reference that points into the old memory is then *stale*. The warning `stale-reference`
+reports the use of such a reference:
+
+```ebe
+let mut v: Vec<i32> = Vec::new();
+v.push(1);
+let first = &v[0];
+for i in 0..100 {
+    v.push(i);
+}
+println("{}", *first);   // warning: `push` may have moved or freed that memory
+```
+
+It is a warning because a call such as `push` does not always move the elements. Take the
+reference again after the change, copy the value, or keep an index instead of a reference.
+
+The compiler reads the body of each called function to find out whether it can move or free
+memory. Functions and types that you write are covered in the same way as `core`. These changes
+are reported:
+
+* A call that can grow a collection, such as `push`, `insert`, `reserve` or `push_str`.
+* `clear`, which drops the elements that a reference points at.
+* A new value for a field, such as `doc.title = String::new()`, when a reference points
+  into the old one.
+* A function that you write and that does one of these through a `&mut` parameter.
+
+The warning is reported when the change is on any way to the use, such as in one branch of
+an `if`. These cases are not reported:
+
+* Methods that keep the memory, such as `pop`, `remove`, `sort` and `truncate`. A reference
+  can then point at another element.
+* A reference taken from a collection whose room was reserved, with `reserve` or
+  `with_capacity`, in the same function.
+* A field that a called function replaces only on some of its ways, as when it is filled
+  on first use.
+* A change through a `&mut` that can point at more than one value.
+* A change through a raw pointer in the function itself, a function pointer, a `dyn` call, a trait
+  method of a type parameter or a `static`.
+* A reference that is kept inside a collection, and a value shared with `Arc`.
 
 Raw pointers are for implementing data structures and for calling C:
 
@@ -79,15 +167,77 @@ These built-in functions are related to raw pointers and types:
 | `slice_from_raw(ptr, len)` | A slice of `len` elements that starts at `ptr`. |
 | `str_from_raw(ptr, len)` | A `str` of `len` bytes that starts at `ptr`. The bytes must be valid UTF-8 and must stay alive and unchanged for as long as the `str` is used. |
 | `forget(value)` | Takes ownership of `value` without running its destructor. |
+| `core::leak(value)` | Moves `value` into memory that lives as long as the program and returns a `&mut` to it. The [leak check](debugging-memory.md#memory-that-stays-allocated-on-purpose) does not report it. |
+| `Box::into_raw(boxed)` | Gives up a box and returns the pointer to its value, for C. `Box::from_raw` takes it back (see [memory that C holds](debugging-memory.md#memory-that-c-holds)). |
 
 ### Finding memory errors
 
 A development build allocates memory through a debug allocator. It stops the program with
 a report when unchecked code frees a block twice, writes past the end of a block or uses
-memory after freeing it. It also reports memory that leaked. `EBE_ALLOC=guard` catches more
-errors at the instruction that makes them. See
+memory after freeing it. It also reports memory that leaked. `EBE_ALLOC=guard-sample` and
+`EBE_ALLOC=guard` catch more errors at the instruction that makes them. See
 [*Debugging memory*](debugging-memory.md) for what the allocator catches, its
 settings and its leak reports.
+
+## Parent links: `Weak`
+
+An `Arc<T>` from `core::sync` is a reference-counted pointer, so a value can have several
+owners. Two values that own each other through `Arc`s are never dropped. In a tree, let the
+parent own its children and let each child refer to its parent with a `Weak<T>`. A `Weak` is
+a reference that does not own the value.
+
+```ebe
+use core::sync::{Arc, Weak};
+
+struct Folder {
+    name: String,
+    parent: Weak<Folder>,
+    children: Vec<Arc<Folder>>,
+}
+
+fn file(name: str, parent: &Weak<Folder>) -> Arc<Folder> {
+    let parent = parent.clone();
+    Arc::new(Folder { name: String::from(name), parent, children: Vec::new() })
+}
+
+fn parent_name(folder: &Arc<Folder>) -> String {
+    match folder.parent.upgrade() {
+        Some(parent) => parent.name.clone(),
+        None => String::from("nothing"),
+    }
+}
+
+fn main() {
+    let root = Arc::new_cyclic(|me: &Weak<Folder>| {
+        let mut children = Vec::new();
+        children.push(file("notes", me));
+        Folder { name: String::from("home"), parent: Weak::new(), children }
+    });
+    let notes = root.children[0].clone();
+    println("{} is in {}", notes.name, parent_name(&notes));
+    drop_folder(root);
+    println("{} is in {}", notes.name, parent_name(&notes));
+}
+
+fn drop_folder(_folder: Arc<Folder>) {}
+```
+
+```text
+notes is in home
+notes is in nothing
+```
+
+* `downgrade()` returns a `Weak` for the value of an `Arc`.
+* `upgrade()` returns `Some` with a new owner while the value is alive, and `None` after the
+  last `Arc` is dropped. A `Weak` allows no other access to the value.
+* `Arc::new_cyclic` builds a value that needs a `Weak` to itself, such as a parent that
+  creates its own children. `upgrade()` returns `None` until `new_cyclic` returns.
+* `Weak::new()` returns a `Weak` that refers to no value.
+* The value is dropped with its last `Arc`. Its memory is freed with its last reference of
+  either kind.
+
+A value behind an `Arc` cannot be changed. To set a parent after both values exist, declare
+the field as a `Mutex<Weak<Folder>>`.
 
 ## Cleanup: `drop` and `defer`
 

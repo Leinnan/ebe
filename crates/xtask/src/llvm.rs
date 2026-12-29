@@ -37,20 +37,31 @@ pub fn check_static(prefix: &Path) -> Result<()> {
     }
     let version = util::output(Command::new(&config).arg("--version"))?.trim().to_string();
     if !version.starts_with(SERIES) {
-        return Err(format!("the LLVM at {} is {version}; Ebe links LLVM {SERIES}x", prefix.display()));
+        return Err(format!(
+            "the LLVM at {} is {version}; Ebe links LLVM {SERIES}x",
+            prefix.display()
+        ));
     }
     let mode = util::output(Command::new(&config).arg("--shared-mode"))?.trim().to_string();
     if mode != "static" {
-        return Err(format!("the LLVM at {} has shared libraries ({mode}); a release links LLVM statically", prefix.display()));
+        return Err(format!(
+            "the LLVM at {} has shared libraries ({mode}); a release links LLVM statically",
+            prefix.display()
+        ));
     }
     let libdir = prefix.join("lib");
     let shared = std::fs::read_dir(&libdir)
         .map_err(|e| format!("{}: {e}", libdir.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .find(|name| name.starts_with("libLLVM") && (name.contains(".so") || name.ends_with(".dylib")));
+        .find(|name| {
+            name.starts_with("libLLVM") && (name.contains(".so") || name.ends_with(".dylib"))
+        });
     if let Some(shared) = shared {
-        return Err(format!("the LLVM at {} has the shared library {shared}; a release links LLVM statically", prefix.display()));
+        return Err(format!(
+            "the LLVM at {} has the shared library {shared}; a release links LLVM statically",
+            prefix.display()
+        ));
     }
     Ok(())
 }
@@ -76,7 +87,9 @@ pub fn fetch(tag: &str, target: &str, dir: &Path) -> Result<PathBuf> {
         .ok_or_else(|| format!("SHA256SUMS of {tag} has no line for {name}.tar.gz"))?;
     let got = util::sha256_file(&archive)?;
     if want != got {
-        return Err(format!("{name}.tar.gz has checksum {got}, where SHA256SUMS of {tag} says {want}"));
+        return Err(format!(
+            "{name}.tar.gz has checksum {got}, where SHA256SUMS of {tag} says {want}"
+        ));
     }
     crate::archive::extract_tar_gz(&archive, dir)?;
     let _ = std::fs::remove_file(&archive);
@@ -94,11 +107,26 @@ pub fn build(out: &Path, work: &Path, target: &str, jobs: Option<usize>) -> Resu
         let tag = format!("llvmorg-{VERSION}");
         util::run(
             Command::new("git")
-                .args(["clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", "--branch", &tag])
+                .args([
+                    "clone",
+                    "--quiet",
+                    "--depth",
+                    "1",
+                    "--filter=blob:none",
+                    "--sparse",
+                    "--branch",
+                    &tag,
+                ])
                 .arg("https://github.com/llvm/llvm-project.git")
                 .arg(&source),
         )?;
-        util::run(Command::new("git").current_dir(&source).args(["sparse-checkout", "set", "llvm", "cmake", "third-party"]))?;
+        util::run(Command::new("git").current_dir(&source).args([
+            "sparse-checkout",
+            "set",
+            "llvm",
+            "cmake",
+            "third-party",
+        ]))?;
     }
     let build = work.join(format!("build-{target}"));
     std::fs::create_dir_all(&build).map_err(|e| e.to_string())?;
@@ -166,17 +194,23 @@ pub fn build(out: &Path, work: &Path, target: &str, jobs: Option<usize>) -> Resu
     let licences = prefix.join("LICENSES");
     util::copy_file(&source.join("llvm").join("LICENSE.TXT"), &licences.join("LLVM-LICENSE.txt"))?;
     if target.contains("linux") {
-        let libstdcxx = util::output(Command::new("g++").arg("-print-file-name=libstdc++.a"))?.trim().to_string();
+        let libstdcxx = util::output(Command::new("g++").arg("-print-file-name=libstdc++.a"))?
+            .trim()
+            .to_string();
         let libstdcxx = PathBuf::from(libstdcxx);
         if !libstdcxx.is_absolute() || !libstdcxx.is_file() {
             return Err("g++ does not know where libstdc++.a is: install the static C++ runtime (libstdc++-dev)".to_string());
         }
         util::copy_file(&libstdcxx, &prefix.join("lib").join("libstdc++.a"))?;
-        let notice = ["/usr/share/doc/libstdc++6/copyright", "/usr/share/doc/gcc-12-base/copyright", "/usr/share/doc/gcc-11-base/copyright"]
-            .iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
-            .ok_or("no copyright file of libstdc++ to ship with it (looked in /usr/share/doc)")?;
+        let notice = [
+            "/usr/share/doc/libstdc++6/copyright",
+            "/usr/share/doc/gcc-12-base/copyright",
+            "/usr/share/doc/gcc-11-base/copyright",
+        ]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .ok_or("no copyright file of libstdc++ to ship with it (looked in /usr/share/doc)")?;
         util::copy_file(notice, &licences.join("LIBSTDCXX-COPYRIGHT.txt"))?;
     }
     check_static(&prefix)?;

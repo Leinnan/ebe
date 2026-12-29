@@ -7,8 +7,7 @@ use common::run;
 
 #[test]
 fn exit_code_from_extern_call() {
-    let out = run(
-        r#"
+    let out = run(r#"
 extern "C" {
     fn puts(s: *u8) -> i32;
 }
@@ -19,8 +18,7 @@ fn main() {
     unchecked { puts(c"hello from ebe"); }
     if add(2, 3) != 5 { unchecked { puts(c"bad"); } }
 }
-"#,
-    );
+"#);
     // C's standard output writes a newline as CRLF on Windows
     assert_eq!(out.stdout.replace("\r\n", "\n"), "hello from ebe\n");
     assert_eq!(out.code, 0);
@@ -28,8 +26,7 @@ fn main() {
 
 #[test]
 fn question_mark_in_main_reports_the_error() {
-    let out = run(
-        r#"
+    let out = run(r#"
 enum ParseError { Empty, BadDigit(u8) }
 enum AppError { Parse(ParseError) }
 
@@ -54,8 +51,7 @@ fn main() -> Result<(), AppError> {
     println("unreachable");
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.stdout, "42\n");
     assert_eq!(out.stderr, "Error: Parse(BadDigit(120))\n");
     assert_eq!(out.code, 1);

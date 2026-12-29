@@ -13,12 +13,15 @@ use ebe_sema::dependencies::Dependencies;
 use ebe_sema::scope::Env;
 use ebe_sema::ty::{DefId, Severity, Ty};
 
-use ebe_native::{NativeEnv, NativeLib, NativePackage};
+use crate::progress::{Progress, Stage as Doing};
 use crate::runner::TestInfo;
 use crate::workspace::{Binary, TestScope};
+use crate::{
+    BuildTimingDetails, Checked, Counters, Engine, FileDiagnostic, Session, Span, Timings, View,
+    Workspace, micros, par, workspace,
+};
+use ebe_native::{NativeEnv, NativeLib, NativePackage};
 use serde::{Deserialize, Serialize};
-use crate::progress::{Progress, Stage as Doing};
-use crate::{BuildTimingDetails, Checked, Counters, Engine, FileDiagnostic, Session, Span, Timings, View, Workspace, micros, par, workspace};
 
 /// Number of object files that generated instances are spread over. An edit that changes
 /// one instance only recompiles its shard, and the shards are compiled side by side.
@@ -50,7 +53,7 @@ fn jump_consistent_hash(mut key: u64, num_buckets: u64) -> u64 {
 type Shard = (Vec<(String, Arc<mono::Made>)>, Vec<Arc<mono::MadeStatic>>);
 
 /// Bump to invalidate cached object code after a code generator change.
-const CODEGEN_VERSION: &str = "25";
+const CODEGEN_VERSION: &str = "37";
 
 #[derive(Clone, Copy)]
 pub(crate) struct LinkRecord {
@@ -80,7 +83,11 @@ fn archive_groups(units: &[Unit]) -> Vec<(&str, Vec<usize>)> {
 
 /// Where the archive of these units goes, named after its members; `None` while one of them
 /// has no object yet.
-fn archive_path<'a>(dir: &Path, group: &str, members: impl Iterator<Item = &'a Unit>) -> Option<PathBuf> {
+fn archive_path<'a>(
+    dir: &Path,
+    group: &str,
+    members: impl Iterator<Item = &'a Unit>,
+) -> Option<PathBuf> {
     let mut fp = Fingerprint::new("object archive");
     fp.str(group);
     for unit in members {
@@ -108,7 +115,11 @@ fn dev_shared_native(options: BuildOptions, target: Target) -> bool {
 /// named after what it is made from; a program finds it by its absolute directory. When the
 /// archive has a name in the machine-wide cache, so has the library, which is then taken
 /// from there or kept there.
-fn dev_shared_library(lib: &NativeLib, archive: &Path, backend: ebe_codegen::Backend) -> Result<PathBuf, String> {
+fn dev_shared_library(
+    lib: &NativeLib,
+    archive: &Path,
+    backend: ebe_codegen::Backend,
+) -> Result<PathBuf, String> {
     let mut fp = Fingerprint::new("dev shared library");
     match &lib.content_key {
         Some(key) => fp.str("archive content").hash(key),
@@ -147,7 +158,9 @@ fn dev_shared_library(lib: &NativeLib, archive: &Path, backend: ebe_codegen::Bac
         ..Default::default()
     };
     let made = ebe_codegen::link_with(backend, &[archive.to_path_buf()], &inputs, &temporary)
-        .and_then(|()| std::fs::rename(&temporary, &library).map_err(|e| format!("{}: {e}", library.display())));
+        .and_then(|()| {
+            std::fs::rename(&temporary, &library).map_err(|e| format!("{}: {e}", library.display()))
+        });
     if let Err(error) = made {
         let _ = std::fs::remove_file(&temporary);
         return Err(format!("cannot make the shared library of `{}`: {error}", lib.package));
@@ -163,7 +176,8 @@ fn dev_shared_library(lib: &NativeLib, archive: &Path, backend: ebe_codegen::Bac
 fn remove_older_libraries(dir: &Path, library: &Path, stem: &str, extension: &str) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name =
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if path != library && name.starts_with(stem) && name.ends_with(extension) {
                 let _ = std::fs::remove_file(path);
             }
@@ -195,7 +209,7 @@ pub fn other_target_dir() -> Option<PathBuf> {
     if target.is_host() {
         None
     } else if target.is_wasm() {
-        Some(PathBuf::from("web"))
+        Some(PathBuf::from(if target.has_threads() { "web-threads" } else { "web" }))
     } else {
         Some(Path::new("target").join(target.triple()))
     }
@@ -229,7 +243,10 @@ pub fn core_doctest_build_dir(root: &Path, options: BuildOptions) -> PathBuf {
     if let Some(other) = other_target_dir() {
         return root.join(".ebe").join(other).join("core-doctest").join(&*options.variant_name());
     }
-    root.join(".ebe").join("core-doctest").join(&*options.variant_name()).join(options.backend_name())
+    root.join(".ebe")
+        .join("core-doctest")
+        .join(&*options.variant_name())
+        .join(options.backend_name())
 }
 
 /// Where `ebe test --doc --core` writes its copy of the core library.
@@ -335,10 +352,11 @@ struct PatchPlan {
 fn source_name(symbol: &str, env: &Env, body: &Body) -> String {
     let short = symbol.rsplit_once('_').map_or(symbol, |(_, name)| name).to_string();
     let sig = env.fn_sig(body.def);
-    let owner = sig.and_then(|sig| sig.parent).or_else(|| match sig.and_then(|sig| sig.self_ty.as_ref()) {
-        Some(Ty::Adt(id, _)) => Some(*id),
-        _ => None,
-    });
+    let owner =
+        sig.and_then(|sig| sig.parent).or_else(|| match sig.and_then(|sig| sig.self_ty.as_ref()) {
+            Some(Ty::Adt(id, _)) => Some(*id),
+            _ => None,
+        });
     match owner.and_then(|id| env.adt(id)) {
         Some(adt) => format!("{}::{short}", adt.name),
         None => short,
@@ -358,7 +376,9 @@ fn pretty_symbol(symbol: &str) -> String {
         }
     }
     match rest.rsplit_once('_') {
-        Some((name, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_string(),
+        Some((name, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            name.to_string()
+        }
         _ => rest.to_string(),
     }
 }
@@ -384,12 +404,17 @@ fn signature_key(env: &Env, body: &Body) -> Hash {
             "{} {:?} {:?} {:?} {:?} {:?}",
             sig.name,
             sig.params.iter().map(|p| &p.1).collect::<Vec<_>>(),
-            sig.ret,
+            // what a caller gets, also where the signature only says `impl`
+            env.reveal(&sig.ret),
             sig.parent,
             sig.trait_decl,
             sig.self_kind
         ),
-        None => format!("{:?} {:?}", body.locals.iter().take(body.arg_count as usize + 1).map(|l| &l.ty).collect::<Vec<_>>(), body.def),
+        None => format!(
+            "{:?} {:?}",
+            body.locals.iter().take(body.arg_count as usize + 1).map(|l| &l.ty).collect::<Vec<_>>(),
+            body.def
+        ),
     };
     ebe_cache::hash(text.as_bytes())
 }
@@ -476,6 +501,16 @@ impl BuildResult {
     pub fn has_errors(&self) -> bool {
         self.error.is_some()
             || self.diagnostics.values().flatten().any(|d| d.severity == Severity::Error)
+    }
+}
+
+/// The packages a build needs that no file of the program may import.
+fn require_for(s: &mut Session<'_>, options: BuildOptions, target: Target) {
+    if options.hot {
+        s.require_core("core/hot");
+    }
+    if target == Target::Tests {
+        s.require_core(ebe_sema::scope::TESTING);
     }
 }
 
@@ -569,22 +604,35 @@ fn phone_app(root: &Path, ws: &Workspace) -> Result<Option<crate::bundle::Phone>
     // a package after those it depends on: it has the last word
     let mut packages = native_packages(root, ws, false);
     packages.reverse();
-    let starts = packages.iter().any(|p| if target.is_ios() { p.cfg.entry.is_some() } else { p.cfg.activity.is_some() });
+    let starts = packages
+        .iter()
+        .any(|p| if target.is_ios() { p.cfg.entry.is_some() } else { p.cfg.activity.is_some() });
     if !starts {
         return Ok(None);
     }
-    let minimum =
-        if target.is_ios() { ebe_codegen::toolchain::ios_minimum()? } else { ebe_codegen::toolchain::android_api()? };
+    let minimum = if target.is_ios() {
+        ebe_codegen::toolchain::ios_minimum()?
+    } else {
+        ebe_codegen::toolchain::android_api()?
+    };
     Ok(Some(crate::bundle::Phone {
         simulator: target.is_simulator(),
         minimum,
         plists: packages.iter().filter_map(|p| Some(p.dir.join(p.cfg.plist.as_ref()?))).collect(),
         activity: packages.iter().rev().find_map(|p| p.cfg.activity.clone()),
-        java: packages.iter().flat_map(|p| p.cfg.java.iter().map(|file| p.dir.join(file))).collect(),
-        build_tools: target.is_android().then(ebe_codegen::toolchain::android_build_tools).flatten(),
+        java: packages
+            .iter()
+            .flat_map(|p| p.cfg.java.iter().map(|file| p.dir.join(file)))
+            .collect(),
+        build_tools: target
+            .is_android()
+            .then(ebe_codegen::toolchain::android_build_tools)
+            .flatten(),
         platform_jar: target
             .is_android()
-            .then(|| ebe_codegen::toolchain::android_platform_jar(crate::bundle::android_target_sdk()))
+            .then(|| {
+                ebe_codegen::toolchain::android_platform_jar(crate::bundle::android_target_sdk())
+            })
             .flatten(),
         java_home: target.is_android().then(ebe_codegen::toolchain::java_home).flatten(),
         debuggable: false,
@@ -594,9 +642,18 @@ fn phone_app(root: &Path, ws: &Workspace) -> Result<Option<crate::bundle::Phone>
             let mut frameworks = Vec::new();
             for p in &packages {
                 for file in &p.cfg.xcframeworks {
-                    let found =
-                        ebe_native::xcframework(&p.package, &p.dir, file, target.is_simulator(), p.cfg.xcframeworks_hint.as_deref())?;
-                    frameworks.push(crate::bundle::PhoneFramework { name: found.name, dir: found.dir, dynamic: found.dynamic });
+                    let found = ebe_native::xcframework(
+                        &p.package,
+                        &p.dir,
+                        file,
+                        target.is_simulator(),
+                        p.cfg.xcframeworks_hint.as_deref(),
+                    )?;
+                    frameworks.push(crate::bundle::PhoneFramework {
+                        name: found.name,
+                        dir: found.dir,
+                        dynamic: found.dynamic,
+                    });
                 }
             }
             frameworks
@@ -631,7 +688,11 @@ fn phone_app(root: &Path, ws: &Workspace) -> Result<Option<crate::bundle::Phone>
 }
 
 fn ensure_native(
-    root: &Path, ws: &Workspace, progress: &Progress, dev: bool, details: &mut BuildTimingDetails,
+    root: &Path,
+    ws: &Workspace,
+    progress: &Progress,
+    dev: bool,
+    details: &mut BuildTimingDetails,
 ) -> Result<Vec<NativeLib>, String> {
     progress.begin(Doing::Native, 0);
     let target = ebe_sema::target::current();
@@ -673,7 +734,12 @@ fn ensure_native(
             progress.detail(&format!("cargo ({package}): {said}"));
         }
         ebe_native::Event::CargoFinished { package, elapsed } => {
-            *details.lock().unwrap_or_else(|e| e.into_inner()).cargo.entry(package.to_string()).or_default() += micros(elapsed);
+            *details
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cargo
+                .entry(package.to_string())
+                .or_default() += micros(elapsed);
         }
         ebe_native::Event::Sources { total } => progress.begin(Doing::Native, total),
         ebe_native::Event::Compiling { package, source } => {
@@ -693,7 +759,9 @@ fn ensure_native(
         ebe_native::Event::SourcesFinished { elapsed } => {
             details.lock().unwrap_or_else(|e| e.into_inner()).native_compile += micros(elapsed);
         }
-        ebe_native::Event::Archiving { package } => progress.detail(&format!("archiving {package}")),
+        ebe_native::Event::Archiving { package } => {
+            progress.detail(&format!("archiving {package}"))
+        }
         ebe_native::Event::ArchiveFinished { elapsed } => {
             details.lock().unwrap_or_else(|e| e.into_inner()).native_archive += micros(elapsed);
         }
@@ -725,11 +793,21 @@ impl Engine {
     }
 
     /// `build_bins`, saying in `progress` how far the build is.
-    pub fn build_bins_reporting(&self, options: BuildOptions, bins: &Bins, progress: &Progress) -> BuildResult {
+    pub fn build_bins_reporting(
+        &self,
+        options: BuildOptions,
+        bins: &Bins,
+        progress: &Progress,
+    ) -> BuildResult {
         let dev = bins.are_examples();
-        self.build_preparing_native(Target::Program, options, bins, false, progress, |root, ws, details| {
-            ensure_native(root, ws, progress, dev, details)
-        })
+        self.build_preparing_native(
+            Target::Program,
+            options,
+            bins,
+            false,
+            progress,
+            |root, ws, details| ensure_native(root, ws, progress, dev, details),
+        )
     }
 
     /// Compile what changed since the last hot build of the program `bins` selects into a
@@ -740,12 +818,22 @@ impl Engine {
     }
 
     /// `build_hot_patch`, saying in `progress` how far the build is.
-    pub fn build_hot_patch_reporting(&self, options: BuildOptions, bins: &Bins, progress: &Progress) -> BuildResult {
+    pub fn build_hot_patch_reporting(
+        &self,
+        options: BuildOptions,
+        bins: &Bins,
+        progress: &Progress,
+    ) -> BuildResult {
         let options = BuildOptions { hot: true, ..options };
         let dev = bins.are_examples();
-        self.build_preparing_native(Target::Program, options, bins, true, progress, |root, ws, details| {
-            ensure_native(root, ws, progress, dev, details)
-        })
+        self.build_preparing_native(
+            Target::Program,
+            options,
+            bins,
+            true,
+            progress,
+            |root, ws, details| ensure_native(root, ws, progress, dev, details),
+        )
     }
 
     /// Compile what is on disk and link an executable that runs its `#[test]` functions.
@@ -755,9 +843,14 @@ impl Engine {
 
     /// `build_tests`, saying in `progress` how far the build is.
     pub fn build_tests_reporting(&self, options: BuildOptions, progress: &Progress) -> BuildResult {
-        self.build_preparing_native(Target::Tests, options, &Bins::All, false, progress, |root, ws, details| {
-            ensure_native(root, ws, progress, true, details)
-        })
+        self.build_preparing_native(
+            Target::Tests,
+            options,
+            &Bins::All,
+            false,
+            progress,
+            |root, ws, details| ensure_native(root, ws, progress, true, details),
+        )
     }
 
     /// The programs of the project, the root package's first.
@@ -775,10 +868,16 @@ impl Engine {
         bins: &Bins,
         patch: bool,
         progress: &Progress,
-        mut prepare_native: impl FnMut(&Path, &Workspace, &mut BuildTimingDetails) -> Result<Vec<NativeLib>, String>,
+        mut prepare_native: impl FnMut(
+            &Path,
+            &Workspace,
+            &mut BuildTimingDetails,
+        ) -> Result<Vec<NativeLib>, String>,
     ) -> BuildResult {
         let mut result = BuildResult::default();
-        if let Ok(profile) = crate::profile::resolve(&self.workspace().manifest, options.profile_name()) {
+        if let Ok(profile) =
+            crate::profile::resolve(&self.workspace().manifest, options.profile_name())
+        {
             options = profile.tune(options);
         }
         options.cpu_given = false;
@@ -823,7 +922,13 @@ impl Engine {
         let mut first_attempt = 0;
         if memoized {
             progress.begin(Doing::Scan, 0);
-            match self.memoized_build(options, bins, &mut prepare_native, &mut scanned, &mut first_attempt) {
+            match self.memoized_build(
+                options,
+                bins,
+                &mut prepare_native,
+                &mut scanned,
+                &mut first_attempt,
+            ) {
                 Ok(result) => return result,
                 Err(native) => carried = native,
             }
@@ -840,12 +945,7 @@ impl Engine {
             };
             s.progress = Some(progress.clone());
             progress.begin(Doing::Check, 0);
-            if options.hot {
-                s.require_core("core/hot");
-            }
-            if target == Target::Tests {
-                s.require_core(ebe_sema::scope::TESTING);
-            }
+            require_for(&mut s, options, target);
             result.revision = s.st.disk_revision;
             // what cannot be instantiated shows when the link is planned
             result.diagnostics = s.checked_diagnostics();
@@ -858,8 +958,16 @@ impl Engine {
                 let built: Option<Vec<PathBuf>> = match bins {
                     Bins::Examples => None,
                     Bins::Example(name) => {
-                        let dir = s.ws.manifest.example.get(name).map(|e| e.package_path()).filter(|p| !p.is_empty());
-                        let dir = dir.as_deref().map_or(name.as_str(), |p| p.split('/').next().unwrap_or(p)).to_string();
+                        let dir =
+                            s.ws.manifest
+                                .example
+                                .get(name)
+                                .map(|e| e.package_path())
+                                .filter(|p| !p.is_empty());
+                        let dir = dir
+                            .as_deref()
+                            .map_or(name.as_str(), |p| p.split('/').next().unwrap_or(p))
+                            .to_string();
                         Some(vec![examples.join(format!("{dir}.ebe")), examples.join(dir)])
                     }
                     _ => Some(Vec::new()),
@@ -867,10 +975,14 @@ impl Engine {
                 result.diagnostics.retain(|path, _| {
                     !workspace::is_test_file(&path.to_string_lossy())
                         && (!path.starts_with(&examples)
-                            || built.as_ref().is_none_or(|keep| keep.iter().any(|k| path.starts_with(k))))
+                            || built
+                                .as_ref()
+                                .is_none_or(|keep| keep.iter().any(|k| path.starts_with(k))))
                 });
             }
-            if result.has_errors() {
+            // a denied lint does not end the build here: what the link plan finds is
+            // reported with it
+            if result.diagnostics.values().flatten().any(FileDiagnostic::is_broken) {
                 return result;
             }
             let native = if native_configured(&s.ws) {
@@ -885,6 +997,7 @@ impl Engine {
                 };
                 s = self.refreshed_disk_session();
                 s.progress = Some(progress.clone());
+                require_for(&mut s, options, target);
                 result.revision = s.st.disk_revision;
                 if s.st.disk_revision != revision {
                     result.diagnostics.clear();
@@ -911,7 +1024,9 @@ impl Engine {
                         if s.ws.manifest.lib.is_some() && *bins == Bins::All {
                             all.push((Target::Library, None));
                             let env = s.packages().env.clone();
-                            let has_main = env.package_scope("").is_some_and(|scope| scope.values.contains_key("main"));
+                            let has_main = env
+                                .package_scope("")
+                                .is_some_and(|scope| scope.values.contains_key("main"));
                             found.retain(|b| has_main || !b.package.is_empty());
                         }
                         all.extend(found.into_iter().map(|b| (Target::Program, Some(b))));
@@ -931,7 +1046,10 @@ impl Engine {
                 if let Some(bin) = bin {
                     progress.detail(&bin.name);
                 }
-                let made = s.timed(|t| &mut t.mono, |s| s.plan_link(&native, target, bin.as_ref(), options, &identity, patch));
+                let made = s.timed(
+                    |t| &mut t.mono,
+                    |s| s.plan_link(&native, target, bin.as_ref(), options, &identity, patch),
+                );
                 match made {
                     Ok(made) => prepared.push(made),
                     Err(BuildError::Diagnostic(path, d)) => {
@@ -968,9 +1086,14 @@ impl Engine {
             break;
         }
         let Some(plans) = plan else {
-            result.error = Some("the workspace kept changing during build preparation; try again".into());
+            result.error =
+                Some("the workspace kept changing during build preparation; try again".into());
             return result;
         };
+        // what is left is a denied lint, which makes no program either
+        if result.has_errors() {
+            return result;
+        }
         for mut plan in plans {
             result.notes.append(&mut plan.notes);
             let linked = plan.run(progress);
@@ -1016,7 +1139,11 @@ impl Engine {
     fn prepare_native(
         &self,
         ws: &Workspace,
-        prepare: &mut impl FnMut(&Path, &Workspace, &mut BuildTimingDetails) -> Result<Vec<NativeLib>, String>,
+        prepare: &mut impl FnMut(
+            &Path,
+            &Workspace,
+            &mut BuildTimingDetails,
+        ) -> Result<Vec<NativeLib>, String>,
     ) -> Result<Vec<NativeLib>, String> {
         let started = Instant::now();
         let mut details = BuildTimingDetails::default();
@@ -1031,7 +1158,11 @@ impl Engine {
         }
         if let Ok(native) = &native {
             st.counters.native += native.iter().filter(|lib| lib.built.is_some()).count() as u32;
-            st.counters.c_files += native.iter().filter_map(|lib| lib.built).map(|(files, _)| files as u32).sum::<u32>();
+            st.counters.c_files += native
+                .iter()
+                .filter_map(|lib| lib.built)
+                .map(|(files, _)| files as u32)
+                .sum::<u32>();
         }
         native
     }
@@ -1045,7 +1176,11 @@ impl Engine {
         &self,
         options: BuildOptions,
         bins: &Bins,
-        prepare_native: &mut impl FnMut(&Path, &Workspace, &mut BuildTimingDetails) -> Result<Vec<NativeLib>, String>,
+        prepare_native: &mut impl FnMut(
+            &Path,
+            &Workspace,
+            &mut BuildTimingDetails,
+        ) -> Result<Vec<NativeLib>, String>,
         scanned: &mut bool,
         attempts: &mut usize,
     ) -> Result<BuildResult, Option<Carried>> {
@@ -1060,7 +1195,9 @@ impl Engine {
         let memo = match s.st.memos.get(&key) {
             Some((_, memo)) => memo.clone(),
             None => {
-                let Some((_, bytes)) = s.engine.cache.get(Stage::Links, &key) else { return Err(None) };
+                let Some((_, bytes)) = s.engine.cache.get(Stage::Links, &key) else {
+                    return Err(None);
+                };
                 let Ok(memo) = postcard::from_bytes::<BuildMemo>(&bytes) else { return Err(None) };
                 Arc::new(memo)
             }
@@ -1072,7 +1209,11 @@ impl Engine {
             *attempts = 1;
             let native = self.prepare_native(&ws, prepare_native);
             let native = match native {
-                Ok(libs) if !libs.iter().any(|lib| lib.built.is_some() || lib.rust_built.is_some()) => libs,
+                Ok(libs)
+                    if !libs.iter().any(|lib| lib.built.is_some() || lib.rust_built.is_some()) =>
+                {
+                    libs
+                }
                 // what was compiled, or the error, is the build's to report
                 other => return Err(Some((revision, other))),
             };
@@ -1080,14 +1221,16 @@ impl Engine {
         } else {
             (s, Vec::new())
         };
-        let carried = || if native.is_empty() { None } else { Some((revision, Ok(native.clone()))) };
+        let carried =
+            || if native.is_empty() { None } else { Some((revision, Ok(native.clone()))) };
         if s.st.disk_revision != revision || s.memo_inputs(options, bins, &native) != memo.inputs {
             return Err(carried());
         }
         let unchanged = |files: &[(PathBuf, Option<FileStamp>)]| {
             files.iter().all(|(path, stamp)| ebe_cache::file_stamp(path).ok() == *stamp)
         };
-        if !unchanged(&memo.extra) || !unchanged(&memo.libraries)
+        if !unchanged(&memo.extra)
+            || !unchanged(&memo.libraries)
             || !memo.outputs.iter().all(|(_, path, stamp)| output_stamp(path) == Some(*stamp))
         {
             return Err(carried());
@@ -1095,7 +1238,11 @@ impl Engine {
         Ok(BuildResult {
             diagnostics: memo.diagnostics.clone(),
             output: memo.outputs.first().map(|(_, path, _)| path.clone()),
-            outputs: memo.outputs.iter().map(|(name, path, _)| (name.clone(), path.clone())).collect(),
+            outputs: memo
+                .outputs
+                .iter()
+                .map(|(name, path, _)| (name.clone(), path.clone()))
+                .collect(),
             example_mains: memo.example_mains.clone(),
             libraries: memo.libraries.iter().map(|(path, _)| path.clone()).collect(),
             revision,
@@ -1139,7 +1286,11 @@ impl Session<'_> {
     /// libraries, and the environment the compiler, `cc` and `pkg-config` see.
     fn memo_inputs(&self, options: BuildOptions, bins: &Bins, native: &[NativeLib]) -> Hash {
         let mut fp = Fingerprint::new("build memo");
-        fp.str(&format!("{options:?} {bins:?} {:?}", self.engine.scope)).str(ebe_sema::target::current().name());
+        fp.str(&format!("{options:?} {bins:?} {:?}", self.engine.scope))
+            .str(ebe_sema::target::current().name());
+        // the memo names its outputs and the included files by where they are: in a copy of
+        // the project directory they are still those of the directory it was copied from
+        fp.str(&self.engine.root.to_string_lossy());
         if let Some(context) = &self.engine.build_context {
             fp.str(context);
         }
@@ -1150,15 +1301,27 @@ impl Session<'_> {
         for lib in native {
             fp.str(&format!(
                 "{} {:?} {:?} {:?} {:?} {:?}",
-                lib.package, lib.archive, lib.rust_archive, lib.libs, lib.frameworks, lib.link_flags
+                lib.package,
+                lib.archive,
+                lib.rust_archive,
+                lib.libs,
+                lib.frameworks,
+                lib.link_flags
             ));
         }
         let mut vars: Vec<(String, String)> = std::env::vars()
             .filter(|(key, _)| {
-                (key.starts_with("EBE_") && !matches!(key.as_str(), "EBE_DAEMON_IDLE_SECS" | "EBE_TIMING_DETAILS"))
+                (key.starts_with("EBE_")
+                    && !matches!(key.as_str(), "EBE_DAEMON_IDLE_SECS" | "EBE_TIMING_DETAILS"))
                     || matches!(
                         key.as_str(),
-                        "CC" | "PATH" | "SDKROOT" | "MACOSX_DEPLOYMENT_TARGET" | "EMSDK" | "EMCC" | "EMAR" | "PKG_CONFIG_PATH"
+                        "CC" | "PATH"
+                            | "SDKROOT"
+                            | "MACOSX_DEPLOYMENT_TARGET"
+                            | "EMSDK"
+                            | "EMCC"
+                            | "EMAR"
+                            | "PKG_CONFIG_PATH"
                     )
             })
             .collect();
@@ -1170,11 +1333,18 @@ impl Session<'_> {
     }
 
     /// Keep what a successful build of programs made, for a later daemon's first build.
-    fn remember_build(&mut self, options: BuildOptions, bins: &Bins, native: &[NativeLib], result: &BuildResult) {
+    fn remember_build(
+        &mut self,
+        options: BuildOptions,
+        bins: &Bins,
+        native: &[NativeLib],
+        result: &BuildResult,
+    ) {
         // the memo this daemon wrote last is still the one, unless a file changed since or a
         // program was linked again
         let key = memo_key(options, bins, &self.engine.trace_exclude());
-        let outputs: Vec<Option<FileStamp>> = result.outputs.iter().map(|(_, path)| output_stamp(path)).collect();
+        let outputs: Vec<Option<FileStamp>> =
+            result.outputs.iter().map(|(_, path)| output_stamp(path)).collect();
         let written = (self.st.disk_revision, outputs);
         if self.st.memos.get(&key).is_some_and(|(seen, _)| *seen == written) {
             return;
@@ -1190,11 +1360,15 @@ impl Session<'_> {
         }
         let target = crate::metadata::MetadataTarget::for_target(ebe_sema::target::current());
         for (name, _) in &result.outputs {
-            if let Some(icon) = crate::metadata::resolve(&self.ws.manifest, &self.engine.root, name, target).icon {
+            if let Some(icon) =
+                crate::metadata::resolve(&self.ws.manifest, &self.engine.root, name, target).icon
+            {
                 extra.insert(icon);
             }
         }
-        let Some(outputs) = result.outputs.iter()
+        let Some(outputs) = result
+            .outputs
+            .iter()
             .map(|(name, path)| Some((name.clone(), path.clone(), output_stamp(path)?)))
             .collect::<Option<Vec<_>>>()
         else {
@@ -1202,7 +1376,13 @@ impl Session<'_> {
         };
         let memo = BuildMemo {
             inputs: self.memo_inputs(options, bins, native),
-            extra: extra.into_iter().map(|path| { let s = stamp(&path); (path, s) }).collect(),
+            extra: extra
+                .into_iter()
+                .map(|path| {
+                    let s = stamp(&path);
+                    (path, s)
+                })
+                .collect(),
             outputs,
             libraries: result.libraries.iter().map(|path| (path.clone(), stamp(path))).collect(),
             diagnostics: result.diagnostics.clone(),
@@ -1248,7 +1428,9 @@ impl From<Vec<mono::MonoError>> for BuildError {
 /// The diagnostics for what monomorphisation could not make. Each is put where code that is
 /// not generic first asks for the instance; the uses on the way from there to the instance,
 /// which may be in other files, are lines of the message.
-fn instantiation_diagnostics(errors: Vec<mono::MonoError>) -> (Vec<(String, FileDiagnostic)>, Vec<String>) {
+fn instantiation_diagnostics(
+    errors: Vec<mono::MonoError>,
+) -> (Vec<(String, FileDiagnostic)>, Vec<String>) {
     /// More uses than this are not told one by one: a long chain is mostly a repetition.
     const SHOWN: usize = 6;
     let mut placed: Vec<(String, FileDiagnostic)> = Vec::new();
@@ -1263,7 +1445,9 @@ fn instantiation_diagnostics(errors: Vec<mono::MonoError>) -> (Vec<(String, File
         };
         let mut message = error.message;
         let skipped = trace.len().saturating_sub(SHOWN);
-        for (index, u) in trace.iter().enumerate() {
+        // a constant's own error is at the constant, with no use to tell
+        let uses = trace.iter().filter(|u| !u.within.is_empty());
+        for (index, u) in uses.enumerate() {
             // the first of them and the last ones, nearest to the problem
             if index >= 1 && index <= skipped {
                 if index == 1 {
@@ -1276,7 +1460,8 @@ fn instantiation_diagnostics(errors: Vec<mono::MonoError>) -> (Vec<(String, File
                 false => format!("\n  {} needs {} at {}:{}", u.within, u.uses, u.file, u.line),
             });
         }
-        let d = FileDiagnostic::new(first.span, Severity::Error, message);
+        let mut d = FileDiagnostic::error(first.span, message);
+        d.notes.extend(error.note.map(|at| (at, "the operation that fails".to_string())));
         if !placed.iter().any(|(path, old)| *path == first.file && *old == d) {
             placed.push((first.file, d));
         }
@@ -1287,7 +1472,11 @@ fn instantiation_diagnostics(errors: Vec<mono::MonoError>) -> (Vec<(String, File
 /// What `ebe test` calls a test: `package::function`, the bare function in the project's
 /// root package.
 pub(crate) fn test_name(package: &str, function: &str) -> String {
-    if package.is_empty() { function.to_string() } else { format!("{}::{function}", package.replace('/', "::")) }
+    if package.is_empty() {
+        function.to_string()
+    } else {
+        format!("{}::{function}", package.replace('/', "::"))
+    }
 }
 
 /// A `#[test]` function of a file, for an editor's lenses.
@@ -1337,7 +1526,11 @@ impl Session<'_> {
                     continue;
                 }
                 let Some(info) = scope.def_info.get(&sig.id) else { continue };
-                out.push(TestLens { name: test_name(&scope.path, &sig.name), span: info.name_span, ignored: attr.ignore.is_some() });
+                out.push(TestLens {
+                    name: test_name(&scope.path, &sig.name),
+                    span: info.name_span,
+                    ignored: attr.ignore.is_some(),
+                });
             }
         }
         out.sort_by_key(|t| t.span);
@@ -1349,10 +1542,9 @@ impl Session<'_> {
     /// The root package's program, whether or not it is one: what tests are told they are.
     fn root_binary(&self) -> Binary {
         let (declared, implicit) = self.ws.manifest.declared_binaries();
-        implicit.or_else(|| declared.into_iter().find(|b| b.package.is_empty())).unwrap_or_else(|| Binary {
-            name: self.ws.manifest.package.name.clone(),
-            package: String::new(),
-        })
+        implicit.or_else(|| declared.into_iter().find(|b| b.package.is_empty())).unwrap_or_else(
+            || Binary { name: self.ws.manifest.package.name.clone(), package: String::new() },
+        )
     }
 
     /// Where the icons made for the programs are kept.
@@ -1392,7 +1584,10 @@ impl Session<'_> {
             }
             found.insert(name.clone(), package);
         }
-        Ok(found.into_iter().map(|(name, package)| Binary { name: example_binary_name(&name), package }).collect())
+        Ok(found
+            .into_iter()
+            .map(|(name, package)| Binary { name: example_binary_name(&name), package })
+            .collect())
     }
 
     /// The programs of the project that `bins` selects, the root package's first.
@@ -1404,10 +1599,18 @@ impl Session<'_> {
                 let wanted = example_binary_name(name);
                 return match all.iter().find(|b| b.name == wanted) {
                     Some(found) => Ok(vec![found.clone()]),
-                    None if all.is_empty() => Err(format!("this package has no example `{name}`: it has no `examples/` directory")),
+                    None if all.is_empty() => Err(format!(
+                        "this package has no example `{name}`: it has no `examples/` directory"
+                    )),
                     None => Err(format!(
                         "this package has no example `{name}`; its examples are {}",
-                        all.iter().map(|b| format!("`{}`", &b.name[ebe_sema::scope::EXAMPLES.len() + 1..])).collect::<Vec<_>>().join(", ")
+                        all.iter()
+                            .map(|b| format!(
+                                "`{}`",
+                                &b.name[ebe_sema::scope::EXAMPLES.len() + 1..]
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )),
                 };
             }
@@ -1417,7 +1620,8 @@ impl Session<'_> {
         let (mut all, implicit) = self.ws.manifest.declared_binaries();
         // the root package is a program when it has a `main`, and when nothing else is
         if let Some(root) = implicit {
-            let has_main = env.package_scope("").is_some_and(|scope| scope.values.contains_key("main"));
+            let has_main =
+                env.package_scope("").is_some_and(|scope| scope.values.contains_key("main"));
             if has_main || all.is_empty() {
                 all.push(root);
             }
@@ -1452,12 +1656,18 @@ impl Session<'_> {
             Bins::All => Ok(all.clone()),
             Bins::Named(name) => match all.iter().find(|b| &b.name == name) {
                 Some(found) => Ok(vec![found.clone()]),
-                None => Err(format!("this project has no program named `{name}`; its programs are {}", list())),
+                None => Err(format!(
+                    "this project has no program named `{name}`; its programs are {}",
+                    list()
+                )),
             },
             Bins::Default => match all.as_slice() {
                 [only] => Ok(vec![only.clone()]),
                 [first, ..] if first.package.is_empty() => Ok(vec![first.clone()]),
-                _ => Err(format!("this project has more than one program; say which with `--bin`: {}", list())),
+                _ => Err(format!(
+                    "this project has more than one program; say which with `--bin`: {}",
+                    list()
+                )),
             },
             Bins::Example(_) | Bins::Examples => unreachable!("examples are chosen above"),
         }
@@ -1468,9 +1678,13 @@ impl Session<'_> {
             BuildError::Other(if package.is_empty() {
                 "no `main` function found; add `fn main() { ... }` to a file in `src/`".to_string()
             } else if let Some(rest) = package.strip_prefix("examples/") {
-                format!("no `main` function found in the example's package `{rest}`; add `fn main() {{ ... }}` to it, in `examples/`")
+                format!(
+                    "no `main` function found in the example's package `{rest}`; add `fn main() {{ ... }}` to it, in `examples/`"
+                )
             } else {
-                format!("no `main` function found in package `{package}`; add `fn main() {{ ... }}` to a file in `src/{package}/`")
+                format!(
+                    "no `main` function found in package `{package}`; add `fn main() {{ ... }}` to a file in `src/{package}/`"
+                )
             })
         };
         let scope = env.package_scope(package).ok_or_else(missing)?;
@@ -1503,7 +1717,10 @@ impl Session<'_> {
             let path = self.logical_of(id.file).unwrap_or_default();
             return Err(BuildError::Diagnostic(
                 path,
-                FileDiagnostic::new(span, Severity::Error, "`main` is not called from code, so it cannot be `#[track_caller]`"),
+                FileDiagnostic::error(
+                    span,
+                    "`main` is not called from code, so it cannot be `#[track_caller]`",
+                ),
             ));
         }
         if !params_ok || !sig.generics.is_empty() || !ret_ok {
@@ -1511,9 +1728,8 @@ impl Session<'_> {
             let path = self.logical_of(id.file).unwrap_or_default();
             return Err(BuildError::Diagnostic(
                 path,
-                FileDiagnostic::new(
+                FileDiagnostic::error(
                     span,
-                    Severity::Error,
                     "`main` must take no parameters or `args: Vec<String>`, and return `()`, \
                      `process::ExitCode`, `Result<(), E>` or `Result<ExitCode, E>`",
                 ),
@@ -1594,6 +1810,8 @@ impl Session<'_> {
         if !unhashed.is_empty() {
             par::map(&unhashed, |&i| checked[i].1.mir_fingerprint(0));
         }
+        // worked out on every core: it looks every body up
+        par::map(&checked, |(_, c, _)| c.run_fingerprint(&env));
         let mut bodies: HashMap<DefId, &Body> = HashMap::new();
         let mut fingerprints: HashMap<DefId, (Hash, Hash)> = HashMap::new();
         let mut whole: Vec<&Body> = Vec::new();
@@ -1602,7 +1820,9 @@ impl Session<'_> {
             // as a build has it, with the examples, which a build of them reaches from their `main`
             let own = match self.engine.scope {
                 TestScope::Project => path.starts_with("src/") || path.starts_with("examples/"),
-                TestScope::Core | TestScope::CoreDoc => path.starts_with("core/") && workspace::is_test_file(path),
+                TestScope::Core | TestScope::CoreDoc => {
+                    path.starts_with("core/") && workspace::is_test_file(path)
+                }
             };
             for (index, body) in c.mir.iter().enumerate() {
                 bodies.insert(body.def, body);
@@ -1621,6 +1841,8 @@ impl Session<'_> {
             if let Some(hash) = self.file_id(path).and_then(|id| env.file_interface_hash(id)) {
                 world.str(path).hash(&hash);
             }
+            // what constants run, wherever they are
+            world.hash(&c.run_fingerprint(&env));
             for (index, body) in c.mir.iter().enumerate() {
                 if !body.generics.is_empty() {
                     world.hash(&c.mir_fingerprint(index));
@@ -1629,7 +1851,8 @@ impl Session<'_> {
         }
         let world = world.finish();
 
-        let baseline_valid = self.st.check_instance_world == Some(world) && !self.st.check_instance_baseline.is_empty();
+        let baseline_valid = self.st.check_instance_world == Some(world)
+            && !self.st.check_instance_baseline.is_empty();
         if !baseline_valid {
             let collected = mono::collect(
                 &[],
@@ -1655,7 +1878,8 @@ impl Session<'_> {
                 // Everything was validated clean together; unchanged files need no further
                 // work until the generic world changes.
                 self.st.check_instance_world = Some(world);
-                self.st.check_instance_baseline = checked.iter().map(|(path, _, fp)| (path.clone(), *fp)).collect();
+                self.st.check_instance_baseline =
+                    checked.iter().map(|(path, _, fp)| (path.clone(), *fp)).collect();
                 self.st.check_instance_files.clear();
             }
             self.st.check_instances = Some((key, found.clone()));
@@ -1674,7 +1898,8 @@ impl Session<'_> {
             fp.str(path);
             for body in &file_wholes[which] {
                 if body.const_asserts {
-                    let index = checked[which].1.mir.iter().position(|b| b.def == body.def).unwrap_or(0);
+                    let index =
+                        checked[which].1.mir.iter().position(|b| b.def == body.def).unwrap_or(0);
                     fp.hash(&checked[which].1.mir_fingerprint(index));
                 }
                 for name in mono::instantiation_symbols(body, &env) {
@@ -1682,7 +1907,8 @@ impl Session<'_> {
                 }
             }
             let file_key = fp.finish();
-            let cached = self.st.check_instance_files.get(path).is_some_and(|(old, _)| *old == file_key);
+            let cached =
+                self.st.check_instance_files.get(path).is_some_and(|(old, _)| *old == file_key);
             if !cached {
                 dirty.push(which);
             }
@@ -1746,9 +1972,16 @@ impl Session<'_> {
         // the caches and objects of a program other than the root package's are its own:
         // it reaches other functions of the same files
         let own_bin = bin.filter(|b| !b.package.is_empty()).map(|b| b.name.clone());
-        let variant = format!("{}/{}{}", options.variant_name(), options.backend_name(), if options.hot { "/hot" } else { "" });
+        let variant = format!(
+            "{}/{}{}",
+            options.variant_name(),
+            options.backend_name(),
+            if options.hot { "/hot" } else { "" }
+        );
         if options.hot && options.backend != ebe_codegen::Backend::Cranelift {
-            return Err(BuildError::Other("a hot build is made with Cranelift; leave out `--backend llvm`".to_string()));
+            return Err(BuildError::Other(
+                "a hot build is made with Cranelift; leave out `--backend llvm`".to_string(),
+            ));
         }
         let packages = self.packages();
         let env = packages.env.clone();
@@ -1758,8 +1991,14 @@ impl Session<'_> {
             return Err(BuildError::Other("this core library cannot count coverage".to_string()));
         }
         lang.trace = options.instrument == ebe_codegen::Instrument::Trace;
-        if lang.trace && (lang.trace_enter.is_none() || lang.trace_exit.is_none() || lang.trace_write.is_none()) {
-            return Err(BuildError::Other("this core library cannot record call traces".to_string()));
+        if lang.trace
+            && (lang.trace_enter.is_none()
+                || lang.trace_exit.is_none()
+                || lang.trace_write.is_none())
+        {
+            return Err(BuildError::Other(
+                "this core library cannot record call traces".to_string(),
+            ));
         }
         // A file name cannot contain NUL, so removing a source can prune every variant.
         let cache_key = |name: &str| {
@@ -1777,14 +2016,16 @@ impl Session<'_> {
             deps: ws.deps.iter().map(|(name, dep)| (name.clone(), dep.root.clone())).collect(),
         });
         let mut codegen = Fingerprint::new("codegen");
-        codegen.str(CODEGEN_VERSION).str(&variant).str(identity)
-            .hash(&serialized_hash(&lang));
+        codegen.str(CODEGEN_VERSION).str(&variant).str(identity).hash(&serialized_hash(&lang));
         // what decides a unit's object besides its code: the directories its debug
         // information names are added for each unit, so that a file of the core library or
         // of a dependency has the same object in every project that has it in the same place
         let unit_codegen = UnitCodegen { hash: codegen.finish(), paths: paths.clone() };
         if let Some(paths) = &paths {
-            codegen.str("debug").str(&paths.root.to_string_lossy()).str(&paths.core.to_string_lossy());
+            codegen
+                .str("debug")
+                .str(&paths.root.to_string_lossy())
+                .str(&paths.core.to_string_lossy());
             for (name, dir) in &paths.deps {
                 codegen.str(name).str(&dir.to_string_lossy());
             }
@@ -1833,12 +2074,10 @@ impl Session<'_> {
         };
 
         // system libraries: `#[link(name = "...")]` first, then what the manifests ask for
-        let mut inputs = ebe_codegen::LinkInputs { dir: Some(self.engine.root.clone()), ..Default::default() };
-        let declared: BTreeSet<String> = env
-            .scopes()
-            .flat_map(|s| s.fns.values())
-            .filter_map(|f| f.link_lib.clone())
-            .collect();
+        let mut inputs =
+            ebe_codegen::LinkInputs { dir: Some(self.engine.root.clone()), ..Default::default() };
+        let declared: BTreeSet<String> =
+            env.scopes().flat_map(|s| s.fns.values()).filter_map(|f| f.link_lib.clone()).collect();
         inputs.libs.extend(declared);
         // A package can refer to symbols supplied by another package or by the program.
         // If any package cannot link on its own, use the normal archive link for all of them.
@@ -1869,10 +2108,17 @@ impl Session<'_> {
             // the package needs: the program's link reads none of them, which is most of the
             // time a link of a program on such a package takes. The system libraries stay:
             // the package's Ebe code may call them itself (as `tls` calls OpenSSL).
-            if let Some(library) = shared_libraries.as_ref().and_then(|libraries| libraries[index].as_ref()) {
+            if let Some(library) =
+                shared_libraries.as_ref().and_then(|libraries| libraries[index].as_ref())
+            {
                 let dir = library.parent().unwrap_or(Path::new(".")).to_string_lossy().into_owned();
                 if !inputs.flags.contains(&dir) {
-                    inputs.flags.extend(["-Xlinker".to_string(), "-rpath".to_string(), "-Xlinker".to_string(), dir]);
+                    inputs.flags.extend([
+                        "-Xlinker".to_string(),
+                        "-rpath".to_string(),
+                        "-Xlinker".to_string(),
+                        dir,
+                    ]);
                 }
                 inputs.archives.push(library.clone());
                 for name in &lib.libs {
@@ -1905,7 +2151,8 @@ impl Session<'_> {
         // what `[example.<name>.native]` adds to the link of that example
         if target == Target::Program
             && let Some(example) = bin.and_then(|b| b.name.strip_prefix("examples/"))
-            && let Some(native) = self.ws.manifest.example.get(example).and_then(|e| e.native.as_ref())
+            && let Some(native) =
+                self.ws.manifest.example.get(example).and_then(|e| e.native.as_ref())
         {
             let cfg = native.for_target(ebe_sema::target::current());
             for name in &cfg.libs {
@@ -1927,13 +2174,24 @@ impl Session<'_> {
             }
         }
         let name = match target {
-            Target::Program => bin.map_or_else(|| self.ws.manifest.package.name.clone(), |b| b.name.clone()),
+            Target::Program => {
+                bin.map_or_else(|| self.ws.manifest.package.name.clone(), |b| b.name.clone())
+            }
             Target::Tests if self.engine.scope == TestScope::Core => "core-test".to_string(),
             Target::Tests if self.engine.scope == TestScope::CoreDoc => "core-doctest".to_string(),
             Target::Tests => format!("{}-test", self.ws.manifest.package.name),
-            Target::Library => self.ws.manifest.lib.as_ref().and_then(|l| l.name.clone()).unwrap_or_else(|| self.ws.manifest.package.name.clone()),
+            Target::Library => self
+                .ws
+                .manifest
+                .lib
+                .as_ref()
+                .and_then(|l| l.name.clone())
+                .unwrap_or_else(|| self.ws.manifest.package.name.clone()),
         };
-        if target == Target::Program && ebe_sema::target::current().is_android() && native.iter().any(|lib| lib.starts_app) {
+        if target == Target::Program
+            && ebe_sema::target::current().is_android()
+            && native.iter().any(|lib| lib.starts_app)
+        {
             // An Android app is a Java activity that loads the program as a library: it is
             // linked as one, under the name it has in the app's package.
             inputs.kind = ebe_codegen::LinkKind::Shared { file: "libmain.so".to_string() };
@@ -1964,12 +2222,19 @@ impl Session<'_> {
         // windows of its own starts without a console
         let described = self.ws.manifest.metadata.is_some()
             || self.ws.manifest.bin.get(&program.name).is_some_and(|b| b.metadata.is_some())
-            || program.name.strip_prefix("examples/").and_then(|e| self.ws.manifest.example.get(e)).is_some_and(|e| e.metadata.is_some());
+            || program
+                .name
+                .strip_prefix("examples/")
+                .and_then(|e| self.ws.manifest.example.get(e))
+                .is_some_and(|e| e.metadata.is_some());
         let mut resources = None;
         let mut notes = Vec::new();
         if ebe_sema::target::current().is_windows() && target == Target::Program {
             if metadata.windows_subsystem == crate::metadata::Subsystem::Gui {
-                inputs.flags.extend(["-Wl,/SUBSYSTEM:WINDOWS".to_string(), "-Wl,/ENTRY:mainCRTStartup".to_string()]);
+                inputs.flags.extend([
+                    "-Wl,/SUBSYSTEM:WINDOWS".to_string(),
+                    "-Wl,/ENTRY:mainCRTStartup".to_string(),
+                ]);
             }
             if described && ebe_codegen::cc().contains("gcc") {
                 notes.push(format!(
@@ -1980,15 +2245,18 @@ impl Session<'_> {
                     Some(icon) => icon.pngs(&crate::app::ico::SIZES)?,
                     None => Vec::new(),
                 };
-                let pngs: Vec<(u32, &[u8])> = pngs.iter().map(|(s, p)| (*s, p.as_slice())).collect();
-                resources = Some(crate::app::winres::write(&metadata, &executable_name(&name), &pngs));
+                let pngs: Vec<(u32, &[u8])> =
+                    pngs.iter().map(|(s, p)| (*s, p.as_slice())).collect();
+                resources =
+                    Some(crate::app::winres::write(&metadata, &executable_name(&name), &pngs));
             }
         }
 
         // What is gathered so far decides everything below. When it is what the executable
         // was last linked from, there is nothing to plan: finding the instances a program
         // needs is the expensive part of a build in which nothing changed.
-        let profile = crate::profile::resolve(&self.ws.manifest, options.profile_name()).map_err(BuildError::Other)?;
+        let profile = crate::profile::resolve(&self.ws.manifest, options.profile_name())
+            .map_err(BuildError::Other)?;
         if profile.base != options.profile {
             return Err(BuildError::Other(format!(
                 "`[profile.{}]` changed what it inherits from while the command ran; run it again",
@@ -2026,31 +2294,44 @@ impl Session<'_> {
         };
         let app_fp = {
             let mut fp = Fingerprint::new("app");
-            fp.hash(&serialized_hash(&metadata)).hash(&icon.as_ref().map(|i| i.hash()).unwrap_or_default());
+            fp.hash(&serialized_hash(&metadata))
+                .hash(&icon.as_ref().map(|i| i.hash()).unwrap_or_default());
             fp.hash(&resources.as_deref().map(ebe_cache::hash).unwrap_or_default());
             fp.finish()
         };
         plan_fp.hash(&app_fp);
         let plan_fp = plan_fp.finish();
         let directory = match target {
-            Target::Tests if self.engine.scope == TestScope::Core => core_test_build_dir(&self.engine.root, options),
-            Target::Tests if self.engine.scope == TestScope::CoreDoc => core_doctest_build_dir(&self.engine.root, options),
+            Target::Tests if self.engine.scope == TestScope::Core => {
+                core_test_build_dir(&self.engine.root, options)
+            }
+            Target::Tests if self.engine.scope == TestScope::CoreDoc => {
+                core_doctest_build_dir(&self.engine.root, options)
+            }
             _ => target.directory(&self.engine.root, options),
         };
         // the object files are this compiler build's own, beside its cache: another build
         // linking the same program would otherwise delete them as stale
         let dot_ebe = self.engine.root.join(".ebe");
-        let mut objects = self.engine.own.join("obj").join(directory.strip_prefix(&dot_ebe).unwrap_or(&directory));
+        let mut objects = self
+            .engine
+            .own
+            .join("obj")
+            .join(directory.strip_prefix(&dot_ebe).unwrap_or(&directory));
         if let Some(own) = &own_bin {
             objects = objects.join(format!("bin-{own}"));
         }
         let output = directory.join(output_name(target, &name));
-        let last_link = self.last_link(&link_key)
-            .filter(|record| output_stamp(&output) == Some(record.output));
+        let last_link =
+            self.last_link(&link_key).filter(|record| output_stamp(&output) == Some(record.output));
         let base = match patch {
             true => match self.st.hot_bases.get(&link_key) {
                 Some(base) if output_stamp(&base.program).is_some() => Some(base.clone()),
-                _ => return Err(BuildError::Restart("there is no hot build of the program to patch".to_string())),
+                _ => {
+                    return Err(BuildError::Restart(
+                        "there is no hot build of the program to patch".to_string(),
+                    ));
+                }
             },
             false => None,
         };
@@ -2111,10 +2392,13 @@ impl Session<'_> {
 
         self.st.counters.plans += 1;
         let main_body = match target {
-            Target::Program => user_main.map(|id| glue::build_main_with(id, &env, &lang, options.hot)),
+            Target::Program => {
+                user_main.map(|id| glue::build_main_with(id, &env, &lang, options.hot))
+            }
             Target::Library => None,
             Target::Tests => Some({
-                let named: Vec<(DefId, String)> = tests.iter().map(|t| (t.1, t.0.name.clone())).collect();
+                let named: Vec<(DefId, String)> =
+                    tests.iter().map(|t| (t.1, t.0.name.clone())).collect();
                 glue::build_test_main(&named, &env, &lang)
             }),
         };
@@ -2131,7 +2415,12 @@ impl Session<'_> {
         let others: BTreeSet<String> = match bin {
             Some(bin) => {
                 let (declared, _) = self.ws.manifest.declared_binaries();
-                declared.into_iter().map(|b| b.package).chain([String::new()]).filter(|p| *p != bin.package).collect()
+                declared
+                    .into_iter()
+                    .map(|b| b.package)
+                    .chain([String::new()])
+                    .filter(|p| *p != bin.package)
+                    .collect()
             }
             None => BTreeSet::new(),
         };
@@ -2150,11 +2439,16 @@ impl Session<'_> {
             // they reach
             let own = match self.engine.scope {
                 TestScope::Project => path.starts_with("src/"),
-                TestScope::Core | TestScope::CoreDoc => path.starts_with("core/") && workspace::is_test_file(path),
+                TestScope::Core | TestScope::CoreDoc => {
+                    path.starts_with("core/") && workspace::is_test_file(path)
+                }
             };
             let own = own
                 && (others.is_empty()
-                    || c.mir.first().and_then(|b| env.scope_of(b.def.file)).is_none_or(|scope| !others.contains(&scope.path)));
+                    || c.mir
+                        .first()
+                        .and_then(|b| env.scope_of(b.def.file))
+                        .is_none_or(|scope| !others.contains(&scope.path)));
             for (index, body) in c.mir.iter().enumerate() {
                 bodies.insert(body.def, body);
                 fingerprints.insert(body.def, (c.mir_fingerprint(index), *file_fp));
@@ -2165,7 +2459,8 @@ impl Session<'_> {
             }
         }
         // a library has no `main`: its project's own code, compiled whole, is all it starts from
-        let mut roots = main_body.as_ref().map_or_else(Vec::new, |body| mono::references(body, &env));
+        let mut roots =
+            main_body.as_ref().map_or_else(Vec::new, |body| mono::references(body, &env));
         // what instrumented functions call, which only the code generator puts in them
         if let (true, Some(register)) = (lang.coverage, lang.coverage_register) {
             roots.push(Instance::Fn(register, Vec::new()));
@@ -2173,6 +2468,9 @@ impl Session<'_> {
         if let (true, Some(enter), Some(exit)) = (lang.trace, lang.trace_enter, lang.trace_exit) {
             roots.push(Instance::Fn(enter, Vec::new()));
             roots.push(Instance::Fn(exit, Vec::new()));
+        }
+        if let (true, Some(panic)) = (profile.checks_overflow(), lang.panic_overflow) {
+            roots.push(Instance::Fn(panic, Vec::new()));
         }
         // the icon a window can show: 256 pixels, smaller than what systems show of a program
         if let Some(icon) = &mut icon {
@@ -2202,9 +2500,17 @@ impl Session<'_> {
         let item_fps: HashMap<String, Hash> = if options.hot {
             items
                 .iter()
-                .map(|(symbol, item)| (symbol.clone(), *item.made.code_hash.get_or_init(|| code_hash(&item.made.body))))
+                .map(|(symbol, item)| {
+                    (
+                        symbol.clone(),
+                        *item.made.code_hash.get_or_init(|| code_hash(&item.made.body)),
+                    )
+                })
                 .chain(main_item.iter().map(|item| {
-                    (item.symbol.clone(), *item.made.code_hash.get_or_init(|| code_hash(&item.made.body)))
+                    (
+                        item.symbol.clone(),
+                        *item.made.code_hash.get_or_init(|| code_hash(&item.made.body)),
+                    )
                 }))
                 .chain(statics.iter().map(|(symbol, data)| {
                     (symbol.clone(), *data.fingerprint.get_or_init(|| serialized_hash(&data.data)))
@@ -2244,7 +2550,10 @@ impl Session<'_> {
                     let body = code.body();
                     if ebe_sema::hir::closure_owner(body.def).is_none() {
                         let name = source_name(symbol, &env, body);
-                        hot_fns.insert(symbol.clone(), (signature_key(&env, body), code.code_hash(), name));
+                        hot_fns.insert(
+                            symbol.clone(),
+                            (signature_key(&env, body), code.code_hash(), name),
+                        );
                     }
                 }
             }
@@ -2252,13 +2561,16 @@ impl Session<'_> {
         let project_adts: HashMap<DefId, (String, Hash)> = if options.hot {
             env.scopes()
                 .flat_map(|scope| scope.adts.values())
-                .filter(|adt| self.logical_of(adt.id.file).is_some_and(|path| !path.starts_with("core/")))
+                .filter(|adt| {
+                    self.logical_of(adt.id.file).is_some_and(|path| !path.starts_with("core/"))
+                })
                 .map(|adt| (adt.id, (adt.name.clone(), layout_key(adt))))
                 .collect()
         } else {
             HashMap::new()
         };
-        let main_symbol = user_main.map(|id| Instance::Fn(id, Vec::new()).symbol(&env)).unwrap_or_default();
+        let main_symbol =
+            user_main.map(|id| Instance::Fn(id, Vec::new()).symbol(&env)).unwrap_or_default();
 
         // A patch holds the objects of the files that changed since the hot build, and the
         // generated functions and statics that build did not have; the rest is the program's.
@@ -2271,44 +2583,68 @@ impl Session<'_> {
                 hash_link_inputs(&mut fp, &inputs);
                 fp.finish()
             } {
-                return Err(BuildError::Restart("the native libraries or the link settings changed".to_string()));
+                return Err(BuildError::Restart(
+                    "the native libraries or the link settings changed".to_string(),
+                ));
             }
             for (symbol, (signature, _)) in &base.fns {
                 match hot_fns.get(symbol) {
                     None => {
                         let name = pretty_symbol(symbol);
-                        return Err(BuildError::Restart(format!("`{name}` moved or was removed, or something before it in its file")));
+                        return Err(BuildError::Restart(format!(
+                            "`{name}` moved or was removed, or something before it in its file"
+                        )));
                     }
                     Some((new, _, name)) if new != signature => {
-                        return Err(BuildError::Restart(format!("the signature of `{name}` changed")));
+                        return Err(BuildError::Restart(format!(
+                            "the signature of `{name}` changed"
+                        )));
                     }
                     Some(_) => {}
                 }
             }
             for (id, (name, layout)) in &base.adts {
-                if project_adts.get(id).is_none_or(|(new_name, new_layout)| new_name != name || new_layout != layout) {
-                    return Err(BuildError::Restart(format!("the fields or variants of `{name}` changed")));
+                if project_adts
+                    .get(id)
+                    .is_none_or(|(new_name, new_layout)| new_name != name || new_layout != layout)
+                {
+                    return Err(BuildError::Restart(format!(
+                        "the fields or variants of `{name}` changed"
+                    )));
                 }
             }
             for (symbol, fp) in &item_fps {
                 if base.items.get(symbol).is_some_and(|old| old != fp) {
-                    let what = if symbol.starts_with(ebe_mir::mir::STATIC_BLOCK_PREFIX) { "a static" } else { "generic or generated code" };
-                    return Err(BuildError::Restart(format!("{what} changed (`{}`)", pretty_symbol(symbol))));
+                    let what = if symbol.starts_with(ebe_mir::mir::STATIC_BLOCK_PREFIX) {
+                        "a static"
+                    } else {
+                        "generic or generated code"
+                    };
+                    return Err(BuildError::Restart(format!(
+                        "{what} changed (`{}`)",
+                        pretty_symbol(symbol)
+                    )));
                 }
             }
             let mut changed: Vec<(String, String)> = hot_fns
                 .iter()
-                .filter(|(symbol, (_, code, _))| base.latest.get(*symbol).is_none_or(|old| old != code))
+                .filter(|(symbol, (_, code, _))| {
+                    base.latest.get(*symbol).is_none_or(|old| old != code)
+                })
                 .map(|(symbol, (_, _, name))| (symbol.clone(), name.clone()))
                 .collect();
             changed.sort();
             let main_changed = changed.iter().any(|(symbol, _)| *symbol == base.main);
             if main_changed {
                 // it was called before the patch, and would go on in its old code
-                return Err(BuildError::Restart("`main` changed, and it is running already".to_string()));
+                return Err(BuildError::Restart(
+                    "`main` changed, and it is running already".to_string(),
+                ));
             }
             // the files whose objects changed, and what they hold that a patch can replace
-            units.retain(|unit| base.units.get(&unit.key).is_none_or(|old| *old != unit.fingerprint(&unit_codegen)));
+            units.retain(|unit| {
+                base.units.get(&unit.key).is_none_or(|old| *old != unit.fingerprint(&unit_codegen))
+            });
             let symbols: Vec<String> = units
                 .iter()
                 .filter(|u| u.patchable)
@@ -2335,26 +2671,35 @@ impl Session<'_> {
                 }
                 fp.finish()
             };
-            if (units.is_empty() && kept_items.is_empty() && kept_statics.is_empty()) || fingerprint == base.latest_patch {
+            if (units.is_empty() && kept_items.is_empty() && kept_statics.is_empty())
+                || fingerprint == base.latest_patch
+            {
                 return Err(BuildError::Unchanged);
             }
             hot_items = Some(kept_items);
             hot_statics = Some(kept_statics);
             let number = base.patches + 1;
-            let library = objects.join("patch").join(format!("patch-{number}.{}", if ebe_sema::target::current().is_apple() { "bundle" } else { "so" }));
+            let library = objects.join("patch").join(format!(
+                "patch-{number}.{}",
+                if ebe_sema::target::current().is_apple() { "bundle" } else { "so" }
+            ));
             inputs.kind = ebe_codegen::LinkKind::Patch { loader: base.program.clone() };
             patch_plan = Some(PatchPlan {
                 library,
                 symbols,
                 changed: changed.into_iter().map(|(_, name)| name).collect(),
                 main_changed,
-                code: hot_fns.iter().map(|(symbol, (_, code, _))| (symbol.clone(), *code)).collect(),
+                code: hot_fns
+                    .iter()
+                    .map(|(symbol, (_, code, _))| (symbol.clone(), *code))
+                    .collect(),
                 fingerprint,
             });
         }
 
         let items: &BTreeMap<String, Item> = hot_items.as_ref().unwrap_or(&items);
-        let statics: &BTreeMap<String, Arc<mono::MadeStatic>> = hot_statics.as_ref().unwrap_or(&statics);
+        let statics: &BTreeMap<String, Arc<mono::MadeStatic>> =
+            hot_statics.as_ref().unwrap_or(&statics);
 
         // Isolate `main` / test-runner `main` in its own tiny unit so adding or renaming a
         // test or changing `main` never dirties a 256-item generic shard.
@@ -2399,33 +2744,47 @@ impl Session<'_> {
                 }
                 _ => fnv(&item.symbol),
             };
-            shards.entry(jump_consistent_hash(key, count)).or_default().0.push((item.symbol.clone(), item.made.clone()));
+            shards
+                .entry(jump_consistent_hash(key, count))
+                .or_default()
+                .0
+                .push((item.symbol.clone(), item.made.clone()));
         }
         for data in statics.values() {
-            shards.entry(jump_consistent_hash(fnv(&data.data.symbol), count)).or_default().1.push(data.clone());
+            shards
+                .entry(jump_consistent_hash(fnv(&data.data.symbol), count))
+                .or_default()
+                .1
+                .push(data.clone());
         }
         for (shard, (members, data)) in shards {
             let key = match &own_bin {
-                _ if patch_plan.is_some() => cache_key(&format!("{}:hot-patch-{shard}", target.key())),
+                _ if patch_plan.is_some() => {
+                    cache_key(&format!("{}:hot-patch-{shard}", target.key()))
+                }
                 Some(own) => cache_key(&format!("{}:{own}:shard-{shard}", target.key())),
                 None => cache_key(&format!("{}:shard-{shard}", target.key())),
             };
-            let fns = members.into_iter().map(|(symbol, made)| (symbol, Code::Made(made))).collect();
+            let fns =
+                members.into_iter().map(|(symbol, made)| (symbol, Code::Made(made))).collect();
             units.push(Unit::new(Stage::Instances, key, fns, data));
         }
 
         let lto_active = options.backend == ebe_codegen::Backend::Llvm
             && options.lto == ebe_codegen::Lto::Full
             && !options.hot;
-        // LLVM optimises one unit at a time unless whole-program LTO is enabled: give each the
-        // small functions it calls from others.
-        if options.backend == ebe_codegen::Backend::Llvm
-            && options.profile == ebe_codegen::BuildProfile::Release
-            && !options.hot
-            && !lto_active
-            && std::env::var_os("EBE_NO_CROSS_INLINE").is_none()
-        {
-            let imports = inline_imports(&units, &env);
+        // LLVM optimises one unit at a time unless whole-program LTO is enabled, and Cranelift's
+        // calls are inlined on MIR a unit at a time: give each unit the small functions that
+        // its optimised code calls from others.
+        if !options.hot && !lto_active && std::env::var_os("EBE_NO_CROSS_INLINE").is_none() {
+            // only for the functions that are optimised: a change of how one package is
+            // built must leave the objects of the others as they are
+            let optimized = |code: &Code| {
+                let file = code.body().def.file;
+                let owner = env.scope_of(file).map_or("", |scope| scope.owner.as_str());
+                opt_level(&profile.config_for(owner), code, &env) != ebe_codegen::OptLevel::None
+            };
+            let imports = inline_imports(&units, &env, &optimized);
             for (unit, imports) in units.iter_mut().zip(imports) {
                 unit.imports = imports;
             }
@@ -2435,10 +2794,15 @@ impl Session<'_> {
         let mut by_owner: HashMap<&str, FnConfig> = HashMap::new();
         let mut coverage_map = crate::coverage::CoverageMap::default();
         let mut trace_map = crate::trace::TraceMap::default();
-        let trace_exclude = if options.instrument == ebe_codegen::Instrument::Trace { self.engine.trace_exclude() } else { Vec::new() };
+        let trace_exclude = if options.instrument == ebe_codegen::Instrument::Trace {
+            self.engine.trace_exclude()
+        } else {
+            Vec::new()
+        };
         // a traced function is shown by the name `ebe inspect` gives it inside its package:
         // `Circle::Shape::area`, where the bare `area` is the name of every impl's method
-        let trace_names = (options.instrument == ebe_codegen::Instrument::Trace).then(|| crate::inspect::build_symbol_ids(&env));
+        let trace_names = (options.instrument == ebe_codegen::Instrument::Trace)
+            .then(|| crate::inspect::build_symbol_ids(&env));
         let mut owners_by_file: HashMap<ebe_sema::FileId, &str> = HashMap::new();
         for unit in &mut units {
             unit.configs = unit
@@ -2447,33 +2811,33 @@ impl Session<'_> {
                 .chain(&unit.imports)
                 .map(|(_, code)| {
                     let def = code.body().def;
-                    let owner = *owners_by_file
-                        .entry(def.file)
-                        .or_insert_with(|| env.scope_of(def.file).map_or("", |scope| scope.owner.as_str()));
-                    let mut config = *by_owner.entry(owner).or_insert_with(|| profile.config_for(owner));
-                    // `#[optimize]` of the function, or of the one a closure is written in
+                    let owner = *owners_by_file.entry(def.file).or_insert_with(|| {
+                        env.scope_of(def.file).map_or("", |scope| scope.owner.as_str())
+                    });
+                    let mut config =
+                        *by_owner.entry(owner).or_insert_with(|| profile.config_for(owner));
                     let written_in = ebe_sema::hir::closure_owner(def).unwrap_or(def);
-                    if let Some(optimize) = code.optimize(&env) {
-                        config.opt = match optimize {
-                            ebe_sema::item_tree::Optimize::None => ebe_codegen::OptLevel::None,
-                            ebe_sema::item_tree::Optimize::Speed => ebe_codegen::OptLevel::Speed,
-                            ebe_sema::item_tree::Optimize::Size => ebe_codegen::OptLevel::Size,
-                        };
-                    }
+                    config.opt = opt_level(&config, code, &env);
                     // Include the test entry itself in call traces. Coverage measures the code
                     // exercised by the tests. With nothing recorded this makes no difference.
                     if options.instrument != ebe_codegen::Instrument::None
                         && owner.is_empty()
                         && !code.body().lines.starts.is_empty()
-                        && (options.instrument == ebe_codegen::Instrument::Trace || !env.is_test_code(written_in))
+                        && (options.instrument == ebe_codegen::Instrument::Trace
+                            || !env.is_test_code(written_in))
                     {
                         config.instrument = options.instrument;
                         if !trace_exclude.is_empty() {
                             let body = code.body();
-                            let package = env.scope_of(body.def.file).map_or("", |s| s.path.as_str());
+                            let package =
+                                env.scope_of(body.def.file).map_or("", |s| s.path.as_str());
                             if crate::trace::excluded(&trace_exclude, package, &body.name) {
                                 config.instrument = ebe_codegen::Instrument::None;
-                                trace_map.excluded.push(if package.is_empty() { body.name.clone() } else { format!("{package}::{}", body.name) });
+                                trace_map.excluded.push(if package.is_empty() {
+                                    body.name.clone()
+                                } else {
+                                    format!("{package}::{}", body.name)
+                                });
                             }
                         }
                     }
@@ -2483,7 +2847,9 @@ impl Session<'_> {
             // the counters / trace entries of each instrumented function, beside its code
             for ((symbol, code), config) in unit.fns.iter().zip(&unit.configs) {
                 if config.instrument == ebe_codegen::Instrument::Coverage {
-                    coverage_map.functions.extend(crate::coverage::MappedFn::new(symbol, code.body()));
+                    coverage_map
+                        .functions
+                        .extend(crate::coverage::MappedFn::new(symbol, code.body()));
                     let words = ebe_mir::passes::counter_words(code.body());
                     let data = Static {
                         symbol: ebe_mir::passes::counter_symbol(symbol),
@@ -2493,7 +2859,8 @@ impl Session<'_> {
                     unit.statics.push(Arc::new(mono::MadeStatic::new(data, Vec::new())));
                 } else if config.instrument == ebe_codegen::Instrument::Trace {
                     let body = code.body();
-                    let pkg = env.scope_of(body.def.file).map_or_else(String::new, |s| s.path.clone());
+                    let pkg =
+                        env.scope_of(body.def.file).map_or_else(String::new, |s| s.path.clone());
                     let prefix = format!("{}::", crate::inspect::pkg_prefix(&pkg));
                     let mut name = trace_names
                         .as_ref()
@@ -2517,22 +2884,37 @@ impl Session<'_> {
         // where the blocks the counters count are, for `ebe test --coverage` to report on
         if lang.coverage {
             coverage_map.functions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-            let json = serde_json::to_vec(&coverage_map).map_err(|e| BuildError::Other(e.to_string()))?;
+            let json =
+                serde_json::to_vec(&coverage_map).map_err(|e| BuildError::Other(e.to_string()))?;
             std::fs::create_dir_all(&directory)
                 .and_then(|()| std::fs::write(directory.join(crate::coverage::MAP_FILE), json))
-                .map_err(|e| BuildError::Other(format!("cannot write {}: {e}", directory.join(crate::coverage::MAP_FILE).display())))?;
+                .map_err(|e| {
+                    BuildError::Other(format!(
+                        "cannot write {}: {e}",
+                        directory.join(crate::coverage::MAP_FILE).display()
+                    ))
+                })?;
         }
         if lang.trace {
             trace_map.functions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
             trace_map.excluded.sort();
             trace_map.excluded.dedup();
-            let json = serde_json::to_vec(&trace_map).map_err(|e| BuildError::Other(e.to_string()))?;
+            let json =
+                serde_json::to_vec(&trace_map).map_err(|e| BuildError::Other(e.to_string()))?;
             std::fs::create_dir_all(&directory)
                 .and_then(|()| std::fs::write(directory.join(crate::trace::MAP_FILE), json))
-                .map_err(|e| BuildError::Other(format!("cannot write {}: {e}", directory.join(crate::trace::MAP_FILE).display())))?;
+                .map_err(|e| {
+                    BuildError::Other(format!(
+                        "cannot write {}: {e}",
+                        directory.join(crate::trace::MAP_FILE).display()
+                    ))
+                })?;
         }
         let fingerprints = par::map(&units, |unit| unit.fingerprint(&unit_codegen));
-        let mut obj_readers: Option<(Option<ebe_cache::StageReader>, Option<ebe_cache::StageReader>)> = None;
+        let mut obj_readers: Option<(
+            Option<ebe_cache::StageReader>,
+            Option<ebe_cache::StageReader>,
+        )> = None;
         for (unit, base) in units.iter_mut().zip(fingerprints) {
             unit.base = base;
             let object = self.cached_object(unit.stage, &unit.key, base, &env, &mut obj_readers);
@@ -2542,8 +2924,10 @@ impl Session<'_> {
         // so untouched content-addressed archives on disk are reused without decoding every
         // object from redb or rewriting them.
         let patching = patch_plan.is_some();
-        if !patching && self.st.loaded_object_dirs.insert(objects.clone())
-            && let Some((_, bytes)) = self.engine.cache.get(Stage::Links, &object_files_key(&link_key))
+        if !patching
+            && self.st.loaded_object_dirs.insert(objects.clone())
+            && let Some((_, bytes)) =
+                self.engine.cache.get(Stage::Links, &object_files_key(&link_key))
             && let Ok(files) = postcard::from_bytes::<Vec<(PathBuf, FileStamp)>>(&bytes)
         {
             for (path, stamp) in files {
@@ -2592,8 +2976,11 @@ impl Session<'_> {
         };
         for (unit, file) in units.iter_mut().zip(on_disk) {
             unit.file = file;
-            if unit.file.is_none() && unit.object.as_ref().is_some_and(|object| object.value.is_none()) {
-                let object = self.stored_object(unit.stage, &unit.key, unit.base, &env, &mut obj_readers);
+            if unit.file.is_none()
+                && unit.object.as_ref().is_some_and(|object| object.value.is_none())
+            {
+                let object =
+                    self.stored_object(unit.stage, &unit.key, unit.base, &env, &mut obj_readers);
                 unit.set_object(object);
             }
             if unit.object.is_some() {
@@ -2609,12 +2996,22 @@ impl Session<'_> {
             HotBase {
                 program: output.clone(),
                 inputs: fp.finish(),
-                latest: hot_fns.iter().map(|(symbol, (_, code, _))| (symbol.clone(), *code)).collect(),
+                latest: hot_fns
+                    .iter()
+                    .map(|(symbol, (_, code, _))| (symbol.clone(), *code))
+                    .collect(),
                 latest_patch: [0; 32],
-                fns: hot_fns.into_iter().map(|(symbol, (signature, code, _))| (symbol, (signature, code))).collect(),
+                fns: hot_fns
+                    .into_iter()
+                    .map(|(symbol, (signature, code, _))| (symbol, (signature, code)))
+                    .collect(),
                 items: item_fps,
                 adts: project_adts,
-                units: units.iter().filter(|u| u.stage == Stage::Objects).map(|u| (u.key.clone(), u.base)).collect(),
+                units: units
+                    .iter()
+                    .filter(|u| u.stage == Stage::Objects)
+                    .map(|u| (u.key.clone(), u.base))
+                    .collect(),
                 main: main_symbol,
                 patches: 0,
             }
@@ -2669,14 +3066,17 @@ impl Session<'_> {
         env: &Env,
         readers: &mut Option<(Option<ebe_cache::StageReader>, Option<ebe_cache::StageReader>)>,
     ) -> Option<Arc<Object>> {
-        self.timed(|t| &mut t.cache_read, |s| {
-            if let Some(object) = s.remembered_where(stage, key, base, |object: &Object| {
-                object.dependencies.matches(env)
-            }) {
-                return Some(object);
-            }
-            s.stored_object(stage, key, base, env, readers)
-        })
+        self.timed(
+            |t| &mut t.cache_read,
+            |s| {
+                if let Some(object) = s.remembered_where(stage, key, base, |object: &Object| {
+                    object.dependencies.matches(env)
+                }) {
+                    return Some(object);
+                }
+                s.stored_object(stage, key, base, env, readers)
+            },
+        )
     }
 
     /// Object code from the persistent cache, if its fingerprint still matches.
@@ -2728,14 +3128,20 @@ impl Session<'_> {
             let unit = &plan.units[*index];
             let Some(object) = &unit.object else { continue };
             self.count(unit.stage);
-            let payload = self.timed(|t| &mut t.cache_write, |_| {
-                let mut payload = postcard::to_stdvec(&*object.dependencies)
-                    .expect("object dependencies serialize");
-                payload.extend_from_slice(object.code());
-                payload
-            });
+            let payload = self.timed(
+                |t| &mut t.cache_write,
+                |_| {
+                    let mut payload = postcard::to_stdvec(&*object.dependencies)
+                        .expect("object dependencies serialize");
+                    payload.extend_from_slice(object.code());
+                    payload
+                },
+            );
             self.st.pending.push(ebe_cache::Entry {
-                stage: unit.stage, key: unit.key.clone(), fingerprint: unit.base, payload,
+                stage: unit.stage,
+                key: unit.key.clone(),
+                fingerprint: unit.base,
+                payload,
             });
             self.remember(unit.stage, &unit.key, unit.base, object.clone());
         }
@@ -2746,7 +3152,9 @@ impl Session<'_> {
             self.st.framework_links.insert(plan.link_key.clone());
         }
         if let Some(files) = plan.object_files.take() {
-            if self.persist && let Ok(payload) = postcard::to_stdvec(&files) {
+            if self.persist
+                && let Ok(payload) = postcard::to_stdvec(&files)
+            {
                 self.st.pending.push(ebe_cache::Entry {
                     stage: Stage::Links,
                     key: object_files_key(&plan.link_key),
@@ -2770,16 +3178,16 @@ impl Session<'_> {
         // Written after every build that had to plan, linked or not: the plan is what the
         // next build compares itself with.
         let Some(output) = plan.output_stamp else { return };
-        self.st.links.insert(plan.link_key.clone(), LinkRecord {
-            link: plan.link_fp,
-            plan: plan.plan_fp,
-            output,
-        });
+        self.st.links.insert(
+            plan.link_key.clone(),
+            LinkRecord { link: plan.link_fp, plan: plan.plan_fp, output },
+        );
         self.st.pending.push(ebe_cache::Entry {
             stage: Stage::Links,
             key: plan.link_key,
             fingerprint: plan.link_fp,
-            payload: postcard::to_stdvec(&(plan.plan_fp, output)).expect("serializing link metadata"),
+            payload: postcard::to_stdvec(&(plan.plan_fp, output))
+                .expect("serializing link metadata"),
         });
     }
 }
@@ -2836,54 +3244,36 @@ struct Unit {
     /// Its functions are called through slots that a patch can change (a hot build's own
     /// code), all but closures, which their callers make.
     patchable: bool,
-    /// Small functions of other units that its code calls, compiled into it as well for the
-    /// optimiser to inline and then dropped (an LLVM release build's; see [inline_imports]).
+    /// Small functions of other units that its code calls, compiled into it as well to be
+    /// inlined and then dropped (in a build that optimises; see [inline_imports]).
     imports: Vec<(String, Code)>,
 }
 
-/// The most statements a function can have for a copy of it to go into the units that call
-/// it, for LLVM to inline: accessors, operators, `Vec::push` and the like.
-const INLINE_STATEMENTS: usize = 48;
-
-/// Straight-line (single-block) functions such as quaternion or matrix kernels get a higher
-/// statement budget so math operations inline cleanly across files.
-const INLINE_LEAF_STATEMENTS: usize = 96;
-
-/// Tiny wrappers (<= this many statements and <= 2 blocks) do not spend one of the
-/// [INLINE_DEPTH] hops, up to [INLINE_MAX_HOPS], so chains like `normalize -> length -> dot ->
-/// to_vec4` inline all the way through without pulling in large transitive graphs.
-const INLINE_WRAPPER_STATEMENTS: usize = 24;
-
-/// How many non-wrapper calls deep the copies go: a copy of `push` brings `reserve` with it.
-const INLINE_DEPTH: usize = 3;
-
-/// Hard hop cap including tiny wrappers.
-const INLINE_MAX_HOPS: usize = 8;
+/// How much `code`, built as its package's `config` says, is optimised: `#[optimize]` of the
+/// function, or of the one a closure is written in, goes over the package's setting.
+fn opt_level(config: &FnConfig, code: &Code, env: &Env) -> ebe_codegen::OptLevel {
+    match code.optimize(env) {
+        Some(ebe_sema::item_tree::Optimize::None) => ebe_codegen::OptLevel::None,
+        Some(ebe_sema::item_tree::Optimize::Speed) => ebe_codegen::OptLevel::Speed,
+        Some(ebe_sema::item_tree::Optimize::Size) => ebe_codegen::OptLevel::Size,
+        None => config.opt,
+    }
+}
 
 /// For each unit, the small functions of other units that its functions call (and that those
-/// call, [INLINE_DEPTH] deep): code that LLVM, which optimises a unit at a time, could not
-/// inline otherwise.
-fn inline_imports(units: &[Unit], env: &Env) -> Vec<Vec<(String, Code)>> {
-    let stmt_count = |body: &Body| body.blocks.iter().map(|b| b.stmts.len() + 1).sum::<usize>();
-    let is_wrapper = |body: &Body| body.blocks.len() <= 2 && stmt_count(body) <= INLINE_WRAPPER_STATEMENTS;
-    let small = |body: &Body| {
-        if let Some(sig) = env.fn_sig(body.def)
-            && (sig.cold || sig.inline == Some(ebe_sema::item_tree::Inline::Never))
-        {
-            return false;
-        }
-        let stmts = stmt_count(body);
-        if body.blocks.len() == 1 {
-            stmts <= INLINE_LEAF_STATEMENTS
-        } else {
-            body.blocks.len() <= 16 && stmts <= INLINE_STATEMENTS
-        }
-    };
+/// call, [ebe_mir::inline::INLINE_DEPTH] deep): code that could not be inlined otherwise,
+/// since each unit is compiled on its own. Only `optimized` functions copy and are copied.
+fn inline_imports(
+    units: &[Unit],
+    env: &Env,
+    optimized: &(dyn Fn(&Code) -> bool + Sync),
+) -> Vec<Vec<(String, Code)>> {
+    use ebe_mir::inline::{INLINE_DEPTH, INLINE_MAX_HOPS, is_inlinable, is_wrapper};
     let mut pool: HashMap<&str, (&Code, bool)> = HashMap::new();
     for unit in units {
         for (symbol, code) in &unit.fns {
             let body = code.body();
-            if small(body) {
+            if optimized(code) && is_inlinable(body, env) {
                 pool.insert(symbol.as_str(), (code, is_wrapper(body)));
             }
         }
@@ -2915,6 +3305,7 @@ fn inline_imports(units: &[Unit], env: &Env) -> Vec<Vec<(String, Code)>> {
         let mut frontier: Vec<(String, usize, usize)> = unit
             .fns
             .iter()
+            .filter(|(_, code)| optimized(code))
             .flat_map(|(_, code)| callees(code.body()))
             .map(|s| (s, 0, 0))
             .collect();
@@ -2976,7 +3367,12 @@ impl Object {
 }
 
 impl Unit {
-    fn new(stage: Stage, key: String, fns: Vec<(String, Code)>, statics: Vec<Arc<mono::MadeStatic>>) -> Self {
+    fn new(
+        stage: Stage,
+        key: String,
+        fns: Vec<(String, Code)>,
+        statics: Vec<Arc<mono::MadeStatic>>,
+    ) -> Self {
         Self {
             stage,
             key,
@@ -3055,7 +3451,9 @@ impl Unit {
     /// instance shard (which a change anywhere in the program can touch).
     fn archive_group(&self) -> &str {
         match self.stage {
-            Stage::Objects => self.name().rsplit_once('/').map_or(self.name(), |(package, _)| package),
+            Stage::Objects => {
+                self.name().rsplit_once('/').map_or(self.name(), |(package, _)| package)
+            }
             _ => &self.key,
         }
     }
@@ -3187,7 +3585,8 @@ impl WebPage {
     /// Give the page Emscripten wrote at `page` its title and icon, written beside it as
     /// `<stem>-icon.png`.
     fn apply(&self, page: &Path, stem: &str) -> Result<(), String> {
-        let mut html = std::fs::read_to_string(page).map_err(|e| format!("{}: {e}", page.display()))?;
+        let mut html =
+            std::fs::read_to_string(page).map_err(|e| format!("{}: {e}", page.display()))?;
         let escaped = self.title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         if let (Some(start), Some(end)) = (html.find("<title>"), html.find("</title>")) {
             if start < end {
@@ -3199,9 +3598,15 @@ impl WebPage {
         let icon_file = page.with_file_name(format!("{stem}-icon.png"));
         match &self.icon {
             Some(png) => {
-                std::fs::write(&icon_file, png).map_err(|e| format!("{}: {e}", icon_file.display()))?;
+                std::fs::write(&icon_file, png)
+                    .map_err(|e| format!("{}: {e}", icon_file.display()))?;
                 if let Some(head) = html.find("</head>") {
-                    html.insert_str(head, &format!("<link rel=\"icon\" type=\"image/png\" href=\"{stem}-icon.png\">\n"));
+                    html.insert_str(
+                        head,
+                        &format!(
+                            "<link rel=\"icon\" type=\"image/png\" href=\"{stem}-icon.png\">\n"
+                        ),
+                    );
                 }
             }
             None => {
@@ -3219,19 +3624,34 @@ impl LinkPlan {
     fn link_patch(&mut self, patch: &PatchPlan) -> Result<PathBuf, String> {
         let started = Instant::now();
         let dir = patch.library.parent().map(Path::to_path_buf).unwrap_or_default();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let mut object_paths = Vec::new();
         for (index, unit) in self.units.iter().enumerate() {
             let Some(object) = &unit.object else { continue };
-            let path = dir.join(format!("{}-{index}.o", patch.library.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
-            std::fs::write(&path, object.code()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            let path = dir.join(format!(
+                "{}-{index}.o",
+                patch
+                    .library
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+            std::fs::write(&path, object.code())
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             object_paths.push(path);
         }
         if object_paths.is_empty() {
             return Err("a patch with nothing in it".to_string());
         }
         self.link_inputs_time += started.elapsed();
-        timed_linker(&mut self.linker_time, self.options.backend, &object_paths, &self.inputs, &patch.library)?;
+        timed_linker(
+            &mut self.linker_time,
+            self.options.backend,
+            &object_paths,
+            &self.inputs,
+            &patch.library,
+        )?;
         let list = patch.library.with_extension(format!(
             "{}.symbols",
             patch.library.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
@@ -3249,8 +3669,7 @@ impl LinkPlan {
             return Ok(self.directory.join(output_name(self.target, &self.name)));
         }
         let codegen_start = Instant::now();
-        self.compiled =
-            (0..self.units.len()).filter(|i| self.units[*i].object.is_none()).collect();
+        self.compiled = (0..self.units.len()).filter(|i| self.units[*i].object.is_none()).collect();
         progress.begin(Doing::Codegen, self.compiled.len());
         progress.detail(&self.name);
         let (env, lang) = (&self.env, &self.lang);
@@ -3263,14 +3682,19 @@ impl LinkPlan {
         let units = &self.units;
         let objects = par::map(&order, |index| {
             let unit = &units[*index];
-            assert_eq!(unit.configs.len(), unit.fns.len() + unit.imports.len(), "a configuration for each function");
+            assert_eq!(
+                unit.configs.len(),
+                unit.fns.len() + unit.imports.len(),
+                "a configuration for each function"
+            );
             let fns: Vec<UnitFn> = unit
                 .fns
                 .iter()
                 .map(|(symbol, code)| UnitFn {
                     symbol,
                     body: code.body(),
-                    patchable: unit.patchable && ebe_sema::hir::closure_owner(code.body().def).is_none(),
+                    patchable: unit.patchable
+                        && ebe_sema::hir::closure_owner(code.body().def).is_none(),
                     import: false,
                     config: FnConfig::DEV,
                 })
@@ -3289,7 +3713,16 @@ impl LinkPlan {
                 let _doing = crate::ice::enter(format!("compiling {}", unit.name()));
                 crate::ice::inject("codegen", unit.name());
                 let (object, dependencies) = Dependencies::record(env, || {
-                    ebe_codegen::compile_unit_with(options, unit.name(), &fns, &statics, env, lang, paths, included)
+                    ebe_codegen::compile_unit_with(
+                        options,
+                        unit.name(),
+                        &fns,
+                        &statics,
+                        env,
+                        lang,
+                        paths,
+                        included,
+                    )
                 });
                 object.map(|value| Object::new(dependencies, value))
             };
@@ -3393,7 +3826,8 @@ impl LinkPlan {
                 {
                     return Ok((path, *stamp));
                 }
-                let codes: Vec<&[u8]> = members.iter()
+                let codes: Vec<&[u8]> = members
+                    .iter()
                     .map(|i| units[*i].object.as_ref().expect("compiled object").code())
                     .collect();
                 let temporary = path.with_extension("a.tmp");
@@ -3414,7 +3848,8 @@ impl LinkPlan {
                 let path = obj_dir.join(unit.file_name().expect("compiled object"));
                 let code = object.code();
                 let matches = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                    meta.is_file() && meta.len() == code.len() as u64
+                    meta.is_file()
+                        && meta.len() == code.len() as u64
                         && std::fs::read(&path).is_ok_and(|bytes| bytes == code)
                 });
                 if !matches {
@@ -3445,7 +3880,8 @@ impl LinkPlan {
         // the linker takes the resources as they are
         if let Some(resources) = &self.resources {
             let path = obj_dir.join("app.res");
-            std::fs::write(&path, resources).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            std::fs::write(&path, resources)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             wanted.insert(path.clone());
             object_paths.push(path);
         }
@@ -3461,14 +3897,22 @@ impl LinkPlan {
             // Emscripten writes the page, its script and the module (and the preloaded files)
             // next to each other, named after the page: link in the object directory, then
             // move them all into place
-            let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let stem =
+                output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let page = obj_dir.join(format!("{stem}.html"));
-            timed_linker(&mut self.linker_time, options.backend, &object_paths, &self.inputs, &page)?;
+            timed_linker(
+                &mut self.linker_time,
+                options.backend,
+                &object_paths,
+                &self.inputs,
+                &page,
+            )?;
             for ext in ["js", "wasm", "data", "html"] {
                 let made = obj_dir.join(format!("{stem}.{ext}"));
                 let target = output.with_extension(ext);
                 if made.exists() {
-                    std::fs::rename(&made, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+                    std::fs::rename(&made, &target)
+                        .map_err(|e| format!("{}: {e}", target.display()))?;
                 } else {
                     let _ = std::fs::remove_file(&target);
                 }
@@ -3481,12 +3925,24 @@ impl LinkPlan {
             return Ok(output);
         }
         let temporary = obj_dir.join("link.tmp");
-        let mut linked = timed_linker(&mut self.linker_time, options.backend, &object_paths, &self.inputs, &temporary);
+        let mut linked = timed_linker(
+            &mut self.linker_time,
+            options.backend,
+            &object_paths,
+            &self.inputs,
+            &temporary,
+        );
         if linked.is_err() && !self.retry_frameworks.is_empty() {
             // the program's own code calls the frameworks the C packages' libraries carry
             let mut inputs = self.inputs.clone();
             inputs.frameworks.append(&mut self.retry_frameworks);
-            linked = timed_linker(&mut self.linker_time, options.backend, &object_paths, &inputs, &temporary);
+            linked = timed_linker(
+                &mut self.linker_time,
+                options.backend,
+                &object_paths,
+                &inputs,
+                &temporary,
+            );
             self.needs_frameworks = linked.is_ok();
         }
         if let Err(error) = linked {
@@ -3570,7 +4026,8 @@ fn publish(temporary: &Path, output: &Path) -> Result<(), String> {
         if aside.exists() {
             continue;
         }
-        std::fs::rename(output, &aside).map_err(|e| format!("cannot replace {}: {e}", output.display()))?;
+        std::fs::rename(output, &aside)
+            .map_err(|e| format!("cannot replace {}: {e}", output.display()))?;
         break;
     }
     std::fs::rename(temporary, output).map_err(|e| e.to_string())
@@ -3592,7 +4049,11 @@ mod tests {
         fold_feature_native_config(&mut off, &ebe_sema::cfg::Features::default());
         assert_eq!(off.defines, ["NO_BLE=1"]);
         assert!(off.frameworks.is_empty(), "a framework off feature must not be linked");
-        assert!(off.feature_defines.is_empty() && off.feature_defines_off.is_empty() && off.feature_frameworks.is_empty());
+        assert!(
+            off.feature_defines.is_empty()
+                && off.feature_defines_off.is_empty()
+                && off.feature_frameworks.is_empty()
+        );
 
         let mut on = base;
         let features = ebe_sema::cfg::Features {
@@ -3609,7 +4070,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ebe-page-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let page = dir.join("game.html");
-        std::fs::write(&page, "<html><head><title>Emscripten-Generated Code</title></head><body></body></html>").unwrap();
+        std::fs::write(
+            &page,
+            "<html><head><title>Emscripten-Generated Code</title></head><body></body></html>",
+        )
+        .unwrap();
         let web = WebPage { title: "Rock & Roll".to_string(), icon: Some(b"png".to_vec()) };
         web.apply(&page, "game").unwrap();
         let html = std::fs::read_to_string(&page).unwrap();
@@ -3621,7 +4086,10 @@ mod tests {
         // without an icon, an old one goes
         std::fs::write(&page, "<html><head></head></html>").unwrap();
         WebPage { title: "Game".to_string(), icon: None }.apply(&page, "game").unwrap();
-        assert_eq!(std::fs::read_to_string(&page).unwrap(), "<html><head><title>Game</title>\n</head></html>");
+        assert_eq!(
+            std::fs::read_to_string(&page).unwrap(),
+            "<html><head><title>Game</title>\n</head></html>"
+        );
         assert!(!dir.join("game-icon.png").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3639,7 +4107,11 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
         fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("ebe.toml"), "[package]\nname = \"app\"\n[native]\nsources = [\"value.c\"]\n").unwrap();
+        fs::write(
+            root.join("ebe.toml"),
+            "[package]\nname = \"app\"\n[native]\nsources = [\"value.c\"]\n",
+        )
+        .unwrap();
         fs::write(root.join("value.c"), "int value(void) { return 7; }").unwrap();
         let source = "extern \"C\" { fn value() -> i32; }\nfn main() { println(\"{}\", unchecked { value() }); }";
         fs::write(root.join("src/main.ebe"), source).unwrap();
@@ -3652,19 +4124,28 @@ mod tests {
             let (engine, first, second) = (&engine, &first, &second);
             let running = scope.spawn(move || {
                 let mut held = false;
-                engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, first, |root, ws, details| {
-                    let native = ensure_native(root, ws, first, false, details);
-                    if !held {
-                        held = true;
-                        first.begin(Doing::Native, 7);
-                        reached.send(()).unwrap();
-                        released.recv_timeout(Duration::from_secs(10)).unwrap();
-                    }
-                    native
-                })
+                engine.build_preparing_native(
+                    Target::Program,
+                    BuildOptions::default(),
+                    &Bins::All,
+                    false,
+                    first,
+                    |root, ws, details| {
+                        let native = ensure_native(root, ws, first, false, details);
+                        if !held {
+                            held = true;
+                            first.begin(Doing::Native, 7);
+                            reached.send(()).unwrap();
+                            released.recv_timeout(Duration::from_secs(10)).unwrap();
+                        }
+                        native
+                    },
+                )
             });
             in_native.recv_timeout(Duration::from_secs(10)).unwrap();
-            let waiting = scope.spawn(move || engine.build_bins_reporting(BuildOptions::default(), &Bins::All, second));
+            let waiting = scope.spawn(move || {
+                engine.build_bins_reporting(BuildOptions::default(), &Bins::All, second)
+            });
             let deadline = Instant::now() + Duration::from_secs(10);
             while !second.snapshot().queued {
                 assert!(Instant::now() < deadline, "the second build never waited");
@@ -3672,7 +4153,13 @@ mod tests {
             }
             assert_eq!(
                 second.snapshot(),
-                crate::Snapshot { stage: Doing::Native, done: 0, total: 7, detail: String::new(), queued: true }
+                crate::Snapshot {
+                    stage: Doing::Native,
+                    done: 0,
+                    total: 7,
+                    detail: String::new(),
+                    queued: true
+                }
             );
             first.tick();
             assert_eq!(second.snapshot().done, 1);
@@ -3691,7 +4178,11 @@ mod tests {
         let (timings, counters) = (engine.timings(), engine.counters());
         assert!(timings.queued >= micros(wait), "{timings:?}");
         assert!(timings.native < timings.queued, "{timings:?}");
-        assert_eq!((counters.native, counters.c_files, counters.objects), (0, 0, 0), "{counters:?}");
+        assert_eq!(
+            (counters.native, counters.c_files, counters.objects),
+            (0, 0, 0),
+            "{counters:?}"
+        );
     }
 
     #[test]
@@ -3709,7 +4200,10 @@ mod tests {
         let manifest = root.join("ebe.toml");
         let native_manifest = |value| {
             // Change the length too so edits within one filesystem clock tick are visible.
-            format!("[package]\nname = \"app\"\n[native]\nsources = [\"value.c\"]\ndefines = [\"VALUE={value}\"]\n#{}\n", " ".repeat(value))
+            format!(
+                "[package]\nname = \"app\"\n[native]\nsources = [\"value.c\"]\ndefines = [\"VALUE={value}\"]\n#{}\n",
+                " ".repeat(value)
+            )
         };
         let valid = "extern \"C\" { fn value() -> i32; }\nfn main() { println(\"{}\", unchecked { value() }); }";
         fs::write(&source, valid).unwrap();
@@ -3727,11 +4221,18 @@ mod tests {
                 fs::write(source, "fn main() { missing(); }").unwrap();
                 edited.send(()).unwrap();
             });
-            engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |_, _, _| {
-                paused.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(10)).unwrap();
-                Err("obsolete native failure".into())
-            })
+            engine.build_preparing_native(
+                Target::Program,
+                BuildOptions::default(),
+                &Bins::All,
+                false,
+                &Progress::new(),
+                |_, _, _| {
+                    paused.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Err("obsolete native failure".into())
+                },
+            )
         });
         assert!(result.error.is_none(), "{result:?}");
         assert!(result.output.is_none());
@@ -3739,13 +4240,20 @@ mod tests {
 
         fs::write(&source, valid).unwrap();
         let mut attempts = 0;
-        let result = engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |root, ws, details| {
-            attempts += 1;
-            if attempts == 1 {
-                fs::write(&manifest, native_manifest(2)).unwrap();
-            }
-            ensure_native(root, ws, &Progress::new(), false, details)
-        });
+        let result = engine.build_preparing_native(
+            Target::Program,
+            BuildOptions::default(),
+            &Bins::All,
+            false,
+            &Progress::new(),
+            |root, ws, details| {
+                attempts += 1;
+                if attempts == 1 {
+                    fs::write(&manifest, native_manifest(2)).unwrap();
+                }
+                ensure_native(root, ws, &Progress::new(), false, details)
+            },
+        );
         assert_eq!(attempts, 2);
         assert!(!result.has_errors(), "{result:?}");
         let output = Command::new(result.output.unwrap()).output().unwrap();
@@ -3753,11 +4261,18 @@ mod tests {
         assert_eq!(output.stdout, b"2\n");
 
         let mut attempts = 0;
-        let result = engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |_, _, _| {
-            attempts += 1;
-            fs::write(&manifest, native_manifest(attempts + 2)).unwrap();
-            Ok(Vec::new())
-        });
+        let result = engine.build_preparing_native(
+            Target::Program,
+            BuildOptions::default(),
+            &Bins::All,
+            false,
+            &Progress::new(),
+            |_, _, _| {
+                attempts += 1;
+                fs::write(&manifest, native_manifest(attempts + 2)).unwrap();
+                Ok(Vec::new())
+            },
+        );
         assert_eq!(attempts, 3);
         assert!(result.output.is_none());
         assert!(result.error.unwrap().contains("workspace kept changing"));

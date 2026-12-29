@@ -1,0 +1,135 @@
+//! What a menu is made of: rows and buttons that the pointer, the keys, a gamepad and a
+//! finger all work, and the hints along the bottom that say how.
+
+use core::math3d::Vec2;
+use ebegine::draw2d::Facing;
+use ebegine::ui::{ButtonStyle, Focus, Look, Nav};
+use gfx_core::{Color, Rect};
+
+/// Seconds a button takes to light up once the focus is on it.
+const LIGHT_UP: f32 = 0.12;
+
+/// What was asked of a setting's row.
+#[copy]
+pub enum Nudge {
+    None,
+    /// The value before this one.
+    Less,
+    /// The value after this one.
+    More,
+    /// The row was clicked or chosen, which goes round the values.
+    Next,
+}
+
+impl Chrome {
+    // the pointer's and the keys' work on a button, which draws nothing itself
+    fn touched(&mut self, id: str, rect: Rect, focus: &mut Focus, index: i32) -> bool {
+        let clear = Color::rgba(0, 0, 0, 0);
+        let style = ButtonStyle { appear: false, ..ButtonStyle::new(Look::flat(clear), clear, 8.0) };
+        self.ui.menu_button(id, rect, "", style, focus, index)
+    }
+
+    // how lit the button at `index` is
+    fn lit(&self, focus: &Focus, index: i32) -> f32 {
+        if focus.is(index) { (focus.moved / LIGHT_UP).min(1.0) } else { 0.0 }
+    }
+
+    /// A row of a menu: `label`, and under it `detail`. True when clicked or chosen.
+    pub fn row(&mut self, id: str, rect: Rect, label: str, detail: str, focus: &mut Focus, index: i32) -> bool {
+        let chosen = self.touched(id, rect, focus, index);
+        let on = self.lit(focus, index);
+        let shown = Rect::new(rect.x + on * 10.0, rect.y, rect.width, rect.height);
+        self.key(shown, on, AMBER);
+        let color = TEXT.lerp(Color::rgb(255, 255, 255), on);
+        let top = if detail.is_empty() { (rect.height - 24.0) * 0.5 - 2.0 } else { 6.0 };
+        self.title(label, Vec2::new(shown.x + 22.0, shown.y + top), 23.0, color, Align::Left, 1.2);
+        if !detail.is_empty() {
+            self.label(detail, Vec2::new(shown.x + 22.0, shown.y + rect.height - 22.0), 16.0, MUTED.lerp(AMBER, on * 0.7), Align::Left);
+        }
+        if on > 0.0 {
+            let nudge = (self.time() * 6.0).sin() * 2.0;
+            self.chevron(Rect::new(shown.x + shown.width - 30.0 + nudge, shown.y + rect.height * 0.5 - 8.0, 10.0, 16.0), Facing::Right, AMBER);
+        }
+        chosen
+    }
+
+    /// A button with `label` in its middle.
+    pub fn button(&mut self, id: str, rect: Rect, label: str, focus: &mut Focus, index: i32) -> bool {
+        let chosen = self.touched(id, rect, focus, index);
+        let on = self.lit(focus, index);
+        self.key(rect, on, AMBER);
+        let color = TEXT.lerp(Color::rgb(255, 255, 255), on);
+        self.title(label, Vec2::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5 - 14.0), 22.0, color, Align::Center, 1.2);
+        if on > 0.0 {
+            self.brackets(Rect::new(rect.x - 6.0, rect.y - 6.0, rect.width + 12.0, rect.height + 12.0), 12.0, 2.0, AMBER.with_alpha(on));
+        }
+        chosen
+    }
+
+    // the frame of a setting's row, its arrows, and what they ask for
+    fn setting(&mut self, id: str, rect: Rect, label: str, nav: &Nav, focus: &mut Focus, index: i32) -> Nudge {
+        let clear = Color::rgba(0, 0, 0, 0);
+        let style = ButtonStyle { appear: false, ..ButtonStyle::new(Look::flat(clear), clear, 8.0) };
+        let left = Rect::new(rect.x + rect.width - 250.0, rect.y, 44.0, rect.height);
+        let right = Rect::new(rect.x + rect.width - 54.0, rect.y, 44.0, rect.height);
+        // the arrows ask first, so that a click on one is not also a click on the row
+        let back = self.ui.button(format("{}<", id).as_str(), left, "", style);
+        let on_by_arrow = self.ui.button(format("{}>", id).as_str(), right, "", style);
+        let chosen = self.touched(id, rect, focus, index);
+        let on = self.lit(focus, index);
+        self.key(rect, on, AMBER);
+        self.title(label, Vec2::new(rect.x + 22.0, rect.y + rect.height * 0.5 - 13.0), 20.0, TEXT, Align::Left, 1.0);
+        let middle = rect.y + rect.height * 0.5;
+        let arrow = DIM.lerp(AMBER, on);
+        self.chevron(Rect::new(left.x + 17.0, middle - 8.0, 10.0, 16.0), Facing::Left, arrow);
+        self.chevron(Rect::new(right.x + 17.0, middle - 8.0, 10.0, 16.0), Facing::Right, arrow);
+        if back || (focus.is(index) && nav.dx < 0) {
+            Nudge::Less
+        } else if on_by_arrow || (focus.is(index) && nav.dx > 0) {
+            Nudge::More
+        } else if chosen {
+            Nudge::Next
+        } else {
+            Nudge::None
+        }
+    }
+
+    /// A setting that is one of several words. It returns what was asked of it.
+    pub fn choice(&mut self, id: str, rect: Rect, label: str, value: str, nav: &Nav, focus: &mut Focus, index: i32) -> Nudge {
+        let asked = self.setting(id, rect, label, nav, focus, index);
+        self.title(value, Vec2::new(rect.x + rect.width - 130.0, rect.y + rect.height * 0.5 - 12.0), 19.0, AMBER, Align::Center, 1.0);
+        asked
+    }
+
+    /// A setting that is so many steps of `of`, shown as a bar.
+    pub fn level(&mut self, id: str, rect: Rect, label: str, value: i32, of: i32, nav: &Nav, focus: &mut Focus, index: i32) -> Nudge {
+        let asked = self.setting(id, rect, label, nav, focus, index);
+        self.bar(Rect::new(rect.x + rect.width - 198.0, rect.y + rect.height * 0.5 - 8.0, 136.0, 16.0), value as f32 / of as f32, of, AMBER);
+        asked
+    }
+
+    /// Hints along the bottom right of `area`, each a key or a button and what it does.
+    /// A finger needs none.
+    pub fn hints(&mut self, area: Rect, hints: [(str, str, str)]) {
+        let pad = match self.device {
+            Device::Keys => false,
+            Device::Pad => true,
+            Device::Touch => return,
+        };
+        let mut x = area.x + area.width - 28.0;
+        let y = area.y + area.height - 38.0;
+        let mut i = hints.len();
+        while i > 0 {
+            i -= 1;
+            let (key, button, does) = (hints[i].0, hints[i].1, hints[i].2);
+            let name = if pad { button } else { key };
+            x -= self.label_width(does, 16.0);
+            self.label(does, Vec2::new(x, y + 1.0), 16.0, MUTED, Align::Left);
+            let wide = (self.title_width(name, 13.0, 0.5) + 16.0).max(24.0);
+            x -= wide + 8.0;
+            self.plate(Rect::new(x, y - 2.0, wide, 24.0), 6.0, Color::rgba(44, 56, 72, 255), Color::rgba(28, 36, 48, 255), EDGE);
+            self.title(name, Vec2::new(x + wide * 0.5, y + 2.0), 13.0, TEXT, Align::Center, 0.5);
+            x -= 22.0;
+        }
+    }
+}

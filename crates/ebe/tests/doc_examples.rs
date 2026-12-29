@@ -57,13 +57,22 @@ fn vendor_docs(names: &[&str]) {
 
 /// The vendored packages that build Rust with cargo, which takes minutes the first time: run
 /// them with `vendor_docs_built_with_cargo`.
-const WITH_CARGO: &[&str] =
-    &["ebegine", "ebegine_box3d", "ebegine_cloth", "ebegine_imgui", "iroh", "netcode_iroh", "wgpu", "wgpu_sdl3"];
+const WITH_CARGO: &[&str] = &[
+    "box3d_ragdoll",
+    "ebegine",
+    "ebegine_box3d",
+    "ebegine_cloth",
+    "ebegine_imgui",
+    "iroh",
+    "netcode_iroh",
+    "wgpu",
+    "wgpu_sdl3",
+];
 
 /// The vendored packages that build raylib, GLFW, libui or Raven, which need the system's
 /// windowing libraries: run them with `vendor_docs_with_windowing_libraries`.
 const WITH_WINDOWING: &[&str] =
-    &["box3d_ragdoll", "box3d_raylib", "engine3d", "gamekit", "imgui_glfw", "imgui_raylib", "libui", "raven", "raylib"];
+    &["box3d_raylib", "imgui_glfw", "imgui_raylib", "libui", "raven", "raylib"];
 
 #[test]
 fn the_examples_in_vendored_packages_docs_pass() {
@@ -74,7 +83,9 @@ fn the_examples_in_vendored_packages_docs_pass() {
         .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
         .collect();
     names.sort();
-    names.retain(|name| !WITH_CARGO.contains(&name.as_str()) && !WITH_WINDOWING.contains(&name.as_str()));
+    names.retain(|name| {
+        !WITH_CARGO.contains(&name.as_str()) && !WITH_WINDOWING.contains(&name.as_str())
+    });
     vendor_docs(&names.iter().map(String::as_str).collect::<Vec<_>>());
 }
 

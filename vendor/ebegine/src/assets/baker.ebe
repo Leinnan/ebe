@@ -15,6 +15,10 @@ use ebegine::files;
 use ebegine::shader::Library;
 use gfx_core::Image;
 
+/// The version of the files that only ebegine reads, such as cooked models. A bake makes them
+/// again when it changes.
+pub const COOKED_FORMAT: u32 = 1;
+
 /// One processing rule in a [BakeManifest].
 #[reflect]
 pub struct BakeRule {
@@ -94,6 +98,12 @@ pub struct BakeManifest {
     /// Optional sprite-atlas packing jobs.
     #[default]
     pub atlas: Vec<BakeAtlas>,
+    /// Optional text file (relative to root) naming entries of the pak, one a line, in the
+    /// order the game reads them. They go first and in that order, so that a disk reads them
+    /// in one pass. The `files` of a load report
+    /// ([load_report_json](ebegine::kit::load_report_json)) are those names.
+    #[default]
+    pub order: String,
 }
 
 /// Summary of a bake run.
@@ -205,7 +215,7 @@ pub fn bake_manifest_for_target(root_dir: str, manifest: &BakeManifest, target: 
             Err(e) => return Err(format("read {}: {}", src_path, e)),
         };
 
-        let fingerprint = format("{}:{}", target, fingerprint_of(src_bytes.as_slice(), rule));
+        let fingerprint = format("{}:{}:{}", COOKED_FORMAT, target, fingerprint_of(src_bytes.as_slice(), rule));
         let up_to_date = match cache.get(&out_rel) {
             Some(prev) => prev.as_str() == fingerprint.as_str() && fs::exists(dst_path.as_str()),
             None => false,
@@ -218,7 +228,10 @@ pub fn bake_manifest_for_target(root_dir: str, manifest: &BakeManifest, target: 
                 // A failed bake must not leave the old cache describing replaced files.
                 save_cache(cache_path.as_str(), &next_cache)?;
             }
-            let out_bytes = process_entry(rule, src_bytes.as_slice(), dst_path.as_str(), &custom)?;
+            let out_bytes = match process_entry(rule, src_bytes.as_slice(), dst_path.as_str(), &custom) {
+                Ok(bytes) => bytes,
+                Err(why) => return Err(format("{}: {}", src_path, why)),
+            };
             if let Some(parent) = parent_dir(dst_path.as_str()) {
                 ensure_dir(parent)?;
             }
@@ -316,7 +329,14 @@ pub fn bake_manifest_for_target(root_dir: str, manifest: &BakeManifest, target: 
 
     let mut packed = 0usize;
     if !manifest.pak.is_empty() {
+        if !manifest.order.is_empty() {
+            let listed = join_path(root_dir, manifest.order.as_str());
+            let text = fs::read_to_string(listed.as_str()).map_err(|why| format("read {}: {}", listed, why))?;
+            pak_items = in_order(pak_items, text.as_str());
+        }
         let mut writer = zip::Writer::new();
+        // stored entries can be read in place from the mapped pak
+        writer.set_alignment(PAK_ALIGNMENT);
         for (entry_name, disk_path, deflate) in pak_items.iter() {
             let bytes = match fs::read(disk_path.as_str()) {
                 Ok(b) => b,
@@ -346,6 +366,39 @@ pub fn bake_manifest_for_target(root_dir: str, manifest: &BakeManifest, target: 
 
     save_cache(cache_path.as_str(), &next_cache)?;
     Ok(BakeReport { baked, skipped, packed })
+}
+
+const PAK_ALIGNMENT: u16 = 16;
+
+// the entries that `order` names, in its order, then the rest as they were
+fn in_order(items: Vec<(String, String, bool)>, order: str) -> Vec<(String, String, bool)> {
+    let mut place: Map<String, usize> = Map::new();
+    for line in order.split("\n") {
+        let name = line.trim();
+        if !name.is_empty() {
+            let key = String::from(name);
+            if !place.contains_key(&key) {
+                place.insert(key, place.len());
+            }
+        }
+    }
+    let mut first: Vec<(usize, usize)> = Vec::new();
+    let mut rest: Vec<usize> = Vec::new();
+    for i in 0..items.len() {
+        match place.get(&items[i].0) {
+            Some(at) => first.push((*at, i)),
+            None => rest.push(i),
+        }
+    }
+    first.sort();
+    let mut sorted: Vec<(String, String, bool)> = Vec::with_capacity(items.len());
+    for (_, i) in first.iter() {
+        sorted.push((items[*i].0.clone(), items[*i].1.clone(), items[*i].2));
+    }
+    for i in rest.iter() {
+        sorted.push((items[*i].0.clone(), items[*i].1.clone(), items[*i].2));
+    }
+    sorted
 }
 
 fn process_entry(rule: &BakeRule, src: [u8], dst_path: str, custom: &|&BakeRule, [u8]| -> Result<Vec<u8>, String>) -> Result<Option<Vec<u8>>, String> {
@@ -449,7 +502,7 @@ pub fn pack_atlas(
     }
 
     let mut placed: Vec<(usize, u32, u32)> = Vec::new();
-    let mut atlas_h = 0u32;
+    let mut atlas_h: u32;
     loop {
         placed.clear();
         let mut cursor_x = 0u32;

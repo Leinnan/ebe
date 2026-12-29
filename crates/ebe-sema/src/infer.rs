@@ -22,6 +22,7 @@ pub struct InferTable {
     vars: Vec<(VarKind, Option<Ty>)>,
     undo: Vec<(u32, Option<Ty>)>,
     snapshot_depth: u32,
+    bindings: u64,
 }
 
 impl InferTable {
@@ -47,7 +48,36 @@ impl InferTable {
         self.snapshot_depth -= 1;
     }
 
+    /// Keep everything bound since `snapshot`.
+    pub fn commit(&mut self, _snapshot: Snapshot) {
+        self.snapshot_depth -= 1;
+        if self.snapshot_depth == 0 {
+            self.undo.clear();
+        }
+    }
+
+    /// How many times a variable has been bound: it grows whenever something is learnt.
+    pub fn bindings(&self) -> u64 {
+        self.bindings
+    }
+
+    /// Whether `ty` has a variable in it that is not bound yet.
+    pub fn is_open(&self, ty: &Ty) -> bool {
+        match self.shallow_ref(ty) {
+            Ty::Infer(_) => true,
+            head if !head.has_infer() => false,
+            head => {
+                let mut open = false;
+                head.walk(&mut |t| {
+                    open = open || matches!(t, Ty::Infer(v) if self.is_open(&Ty::Infer(*v)))
+                });
+                open
+            }
+        }
+    }
+
     fn set_binding(&mut self, var: u32, val: Ty) {
+        self.bindings += 1;
         let prev = self.vars[var as usize].1.replace(val);
         if self.snapshot_depth > 0 {
             self.undo.push((var, prev));
@@ -113,6 +143,7 @@ impl InferTable {
                 d.trait_ref.args.iter().any(|t| self.occurs(var, t))
                     || d.assoc.iter().any(|t| self.occurs(var, t))
             }
+            Ty::Opaque(o) => o.args.iter().any(|t| self.occurs(var, t)),
             _ => false,
         }
     }
@@ -197,8 +228,19 @@ impl InferTable {
                     && x.trait_ref.args.iter().zip(&y.trait_ref.args).all(|(x, y)| self.unify(x, y))
                     && x.assoc.iter().zip(&y.assoc).all(|(x, y)| self.unify(x, y))
             }
+            (Ty::Opaque(x), Ty::Opaque(y)) => {
+                x.def == y.def
+                    && x.index == y.index
+                    && x.args.len() == y.args.len()
+                    && x.args.iter().zip(&y.args).all(|(x, y)| self.unify(x, y))
+            }
             _ => a == b,
         }
+    }
+
+    /// Whether `ty` is the type of a literal number that nothing has given a type yet.
+    pub fn is_number_var(&self, ty: &Ty) -> bool {
+        matches!(*self.shallow_ref(ty), Ty::Infer(v) if !matches!(self.vars[v as usize].0, VarKind::General))
     }
 
     /// Settle the type of a literal that is still open on its default, `i32` or `f64`.

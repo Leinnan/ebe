@@ -177,6 +177,8 @@ export function packagePlan(pkg: ApiPackage): PackagePlan {
 export interface TypePlan {
   fields: ApiItem['fields'];
   variants: ApiItem['variants'];
+  /** The constants of a trait. */
+  consts: ApiItem[];
   /** Methods, or for a trait its required methods. */
   methods: ApiItem[];
   provided: ApiItem[];
@@ -194,8 +196,9 @@ export function typePlan(item: ApiItem): TypePlan {
   const plan: TypePlan = {
     fields: item.fields,
     variants: item.variants,
-    methods: trait ? methods.filter((m) => !m.provided) : methods,
-    provided: trait ? methods.filter((m) => m.provided) : [],
+    consts: trait ? methods.filter((m) => m.kind === 'const') : [],
+    methods: trait ? methods.filter((m) => m.kind !== 'const' && !m.provided) : methods,
+    provided: trait ? methods.filter((m) => m.kind !== 'const' && m.provided) : [],
     impls: item.impls ?? [],
     implementors: item.implementors ?? [],
     toc: [],
@@ -209,6 +212,7 @@ export function typePlan(item: ApiItem): TypePlan {
   };
   section('fields', 'Fields', plan.fields);
   section('variants', 'Variants', plan.variants);
+  section('constants', 'Constants', plan.consts);
   section(trait ? 'required-methods' : 'methods', trait ? 'Required methods' : 'Methods', plan.methods);
   section('provided-methods', 'Provided methods', plan.provided);
   if (plan.impls.length) plan.toc.push({ depth: 2, id: 'implementations', text: 'Trait implementations' });

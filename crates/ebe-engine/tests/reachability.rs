@@ -108,7 +108,10 @@ fn the_core_library_gives_only_what_the_program_reaches() {
     assert!(!defines(&exe, "unix_millis"));
     assert!(!defines(&exe, "from_secs_f64"));
 
-    ws.write("src/main.ebe", "use core::time;\nfn main() { println(\"{}\", time::unix_millis() > 0); }\n");
+    ws.write(
+        "src/main.ebe",
+        "use core::time;\nfn main() { println(\"{}\", time::unix_millis() > 0); }\n",
+    );
     let exe = build(&ws);
     assert_eq!(run(&ws), "true\n");
     assert!(defines(&exe, "unix_millis"));
@@ -125,10 +128,15 @@ fn starting_to_use_a_function_compiles_it() {
     ws.write("src/main.ebe", &MAIN.replace("geo::geo_used_directly()", "geo::geo_never_used()"));
     engine.reset_counters();
     let result = engine.build();
-    let Some(exe) = result.output.clone() else { panic!("build failed:\n{}", render(&ws.root, &result)) };
+    let Some(exe) = result.output.clone() else {
+        panic!("build failed:\n{}", render(&ws.root, &result))
+    };
     let c = engine.counters();
     assert_eq!((c.parse, c.checked), (1, 1), "{c:?}");
-    assert_eq!(c.objects, 2, "the edited file and the file whose share of the program changed: {c:?}");
+    assert_eq!(
+        c.objects, 2,
+        "the edited file and the file whose share of the program changed: {c:?}"
+    );
     let out = std::process::Command::new(&exe).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3 5\n");
     let exe = program_bytes(&exe);
@@ -168,18 +176,22 @@ fn a_build_in_which_nothing_changed_plans_nothing() {
 /// fingerprint of what the object was compiled from.
 fn objects(root: &Path) -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
     use object::{Object, ObjectSection};
-    common::object_files(&ebe_engine::state_dir(root, &ebe_engine::build_id(root)).join("obj").join("build"))
-        .into_iter()
-        .map(|(name, bytes)| {
-            let file = object::File::parse(&*bytes).unwrap();
-            let sections = file
-                .sections()
-                .filter(|s| !s.name().unwrap_or_default().contains("debug"))
-                .map(|s| (s.name().unwrap_or_default().to_string(), s.data().unwrap_or_default().to_vec()))
-                .collect();
-            (name, sections)
-        })
-        .collect()
+    common::object_files(
+        &ebe_engine::state_dir(root, &ebe_engine::build_id(root)).join("obj").join("build"),
+    )
+    .into_iter()
+    .map(|(name, bytes)| {
+        let file = object::File::parse(&*bytes).unwrap();
+        let sections = file
+            .sections()
+            .filter(|s| !s.name().unwrap_or_default().contains("debug"))
+            .map(|s| {
+                (s.name().unwrap_or_default().to_string(), s.data().unwrap_or_default().to_vec())
+            })
+            .collect();
+        (name, sections)
+    })
+    .collect()
 }
 
 #[test]
@@ -189,7 +201,9 @@ fn the_same_sources_give_the_same_objects() {
         "src/main.ebe".to_string(),
         (0..12).map(|n| format!("use part{n};\n")).collect::<String>()
             + "fn main() {\n    let mut sum = 0;\n"
-            + &(0..12).map(|n| format!("    sum = sum + part{n}::value({n});\n")).collect::<String>()
+            + &(0..12)
+                .map(|n| format!("    sum = sum + part{n}::value({n});\n"))
+                .collect::<String>()
             + "    println(\"{}\", sum);\n}\n",
     )];
     for n in 0..12 {
@@ -199,7 +213,8 @@ fn the_same_sources_give_the_same_objects() {
                 .to_string(),
         ));
     }
-    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let files: Vec<(&str, &str)> =
+        files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
     let (first, second) = (Workspace::new(&files), Workspace::new(&files));
     assert_eq!(run(&first), "234\n");
     assert_eq!(run(&second), "234\n");

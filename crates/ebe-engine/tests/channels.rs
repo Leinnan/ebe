@@ -10,7 +10,8 @@ fn has(diags: &str, needle: &str) {
 
 #[test]
 fn what_a_channel_may_carry_between_threads() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 use core::thread;
 use core::sync::channel;
 
@@ -22,8 +23,15 @@ fn main() {
     thread::spawn(|| { let _s = &sender; return; });
     thread::spawn_with(receiver, |r| { let _r = r; });
 }
-"#);
-    has(&diags, "src/main.ebe:10: Error: `Sender<Window>` is not `Send`, which a `send` closure asks of `sender`");
-    has(&diags, "src/main.ebe:11: Error: `Receiver<Window>` is not `Send`, which `spawn_with` asks of `T`");
+"#,
+    );
+    has(
+        &diags,
+        "src/main.ebe:10: Error: `Sender<Window>` is not `Send`, which a `send` closure asks of `sender`",
+    );
+    has(
+        &diags,
+        "src/main.ebe:11: Error: `Receiver<Window>` is not `Send`, which `spawn_with` asks of `T`",
+    );
     has(&diags, "holds a `Window`, whose field `handle` holds a `*u8`");
 }

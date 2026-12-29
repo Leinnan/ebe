@@ -3,6 +3,8 @@
 
 use core::{Ordering, replace, swap};
 use core::env;
+use core::sync::Arc;
+use core::time::{Duration, Instant};
 use core::thread;
 use core::math3d::{Aabb3, Mat4, Vec2, Vec3, Vec4};
 use ebegine::gpu;
@@ -189,6 +191,8 @@ struct Kind {
     // where the shader of each variant compiled so far is among the renderer's, by the
     // variant's bits; -1 for one that does not compile
     shaders: Map<u32, i64>,
+    // the modules the kind was made from, for the variants compiled when first drawn
+    library: Arc<Library>,
 }
 
 impl Kind {
@@ -228,11 +232,11 @@ impl Kind {
         defines
     }
 
-    // what any material of the kind may be drawn as, compiled when the kind is made so
-    // that what is wrong with its module is known at once: solid, with holes, blended and
-    // added, then a shadow map's depth for solid things and for ones with holes; for a
-    // kind that skins bend, the six again with bones. Where views are drawn after a
-    // prepass, what that draws solid things and ones with holes with as well.
+    // what any material of the kind may be drawn as: solid, with holes, blended and added,
+    // then a shadow map's depth for solid things and for ones with holes; for a kind that
+    // skins bend, the six again with bones. Where views are drawn after a prepass, what that
+    // draws solid things and ones with holes with as well. Each is compiled when a frame
+    // first needs it, which in a browser is when the kind is made: a frame cannot wait there.
     fn always(&self, prepass: bool) -> Vec<u32> {
         let mut all: Vec<u32> = Vec::new();
         for bones in [0u32, Variant::SKINNED] {
@@ -357,6 +361,48 @@ struct Copier {
     copy_layout: BindLayout,
     levels: ComputePipeline,
     levels_layout: BindLayout,
+}
+
+impl Copier {
+    // its shaders are put together in `library`
+    fn new(gpu: &Gpu, library: &mut Library) -> Result<Copier, Error> {
+        if !library.has("seen_depth") {
+            library.add("seen_depth", SEEN_WGSL);
+        }
+        if !library.has("seen_levels") {
+            library.add("seen_levels", SEEN_LEVELS_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let copy_shader = match library.build(gpu, "seen_depth", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let levels_shader = match library.build(gpu, "seen_levels", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let copy_layout = gpu.bind_layout("seen depth", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Depth), LayoutEntry::written(1, Format::R32Float)].as_slice());
+        let levels_layout = gpu.bind_layout("seen levels", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Float), LayoutEntry::written(1, Format::R32Float)].as_slice());
+        let copy = match gpu.compute_pipeline(&ComputePipelineDesc { label: "seen depth", entry: "cs_seen", ..ComputePipelineDesc::new(&copy_shader, [&copy_layout].as_slice()) }) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let levels = match gpu.compute_pipeline(&ComputePipelineDesc { label: "seen levels", entry: "cs_levels", ..ComputePipelineDesc::new(&levels_shader, [&levels_layout].as_slice()) }) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        Ok(Copier { copy, copy_layout, levels, levels_layout })
+    }
+}
+
+// builds a part of the renderer on a thread, from copies of the device and of the modules
+fn later<T: Send>(gpu: &Gpu, library: &Library, build: send once |&Gpu, &mut Library| -> Result<T, Error>) -> Later<T> {
+    let gpu = gpu.clone();
+    let mut library = library.clone();
+    Later::new(|| match build(&gpu, &mut library) {
+        Ok(made) => Ok(made),
+        Err(error) => Err(String::from(error.message())),
+    })
 }
 
 // a scene's group as it was while it read other textures of its view
@@ -531,7 +577,7 @@ const COLLECT_ON_THREADS: usize = 8192;
 
 // how many threads collect a list of `instances`: one where it is small, or where there are
 // no threads to have
-#[cfg(not(arch = "wasm32"))]
+#[cfg(threads)]
 fn collect_threads(instances: usize) -> usize {
     if instances < COLLECT_ON_THREADS {
         return 1;
@@ -539,7 +585,7 @@ fn collect_threads(instances: usize) -> usize {
     thread::available_parallelism().min(instances / (COLLECT_ON_THREADS / 2)).max(1)
 }
 
-#[cfg(arch = "wasm32")]
+#[cfg(not(threads))]
 fn collect_threads(instances: usize) -> usize {
     1
 }
@@ -885,23 +931,25 @@ pub struct Renderer {
     no_depth: Texture,
     // what copies a view's depth into floats: the pipeline, the layout of what it reads,
     // and the group of each depth target it has copied
-    copier: Option<Copier>,
+    copier: Option<Later<Copier>>,
+    // the layout of a decal's textures
+    decal_layout: Option<BindLayout>,
     seen_groups: Vec<SeenGroup>,
-    occluder: Option<Occluder>,
-    mirrorer: Option<Mirrorer>,
-    bouncer: Option<Mirrorer>,
+    occluder: Option<Later<Occluder>>,
+    mirrorer: Option<Later<Mirrorer>>,
+    bouncer: Option<Later<Mirrorer>>,
     // what finds the mist a view sees, and the cells of the view that is being drawn
-    mister: Option<MistMaker>,
+    mister: Option<Later<MistMaker>>,
     mist_now: Vec4,
     // what lays decals in a view drawn after a prepass, and whether the view being drawn
     // had them laid so: their flat drawings are then left out
-    decaler: Option<Decaler>,
+    decaler: Option<Later<Decaler>>,
     decaled: bool,
     // which of the see-through things are drawn: all (WEIGHING_ALL), those that are added
     // into weighted sums (WEIGHING_SUMMED), or those that add light (WEIGHING_ADDED), set by
     // `render_view`; and what puts the sums over the picture
     weighing: u32,
-    weigher: Option<Weigher>,
+    weigher: Option<Later<Weigher>>,
     // while a material with holes is drawn without its alpha as coverage, until that shader
     // is compiled
     uncovered: bool,
@@ -984,7 +1032,7 @@ pub struct Renderer {
     // where the GPU culls, its compute pipeline and rooms ([SceneSettings::gpu_culling]),
     // the meshes it draws indirectly, the arguments of the last cull's draws, and whether
     // what is being collected leaves out what the GPU draws
-    culler: Option<Culler>,
+    culler: Option<Later<Culler>>,
     pool: MeshPool,
     last_culled: Option<(Buffer, Vec<CulledDraw>)>,
     // whether the last cull on the GPU had a second turn
@@ -1024,6 +1072,11 @@ pub struct Renderer {
     // which way the level of detail the pipeline asked for next is drawn fades
     // ([fade_side]): set around `pipeline_place`
     dither_now: u32,
+    // whether a frame leaves out what has no pipeline yet, and whether `warm` is handing
+    // the pipelines it wants to the compiling threads
+    skips_unready: bool,
+    defers_shaders: bool,
+    asking: bool,
     // how many pixels the error of a level of detail may cover, how far before a change of
     // level it fades (0 for not at all), and what the last view of colours chose levels by
     lod_error: f32,
@@ -1052,7 +1105,7 @@ impl Renderer {
         let stored = if gpu.tier().at_least(Tier::High) && gpu.caps().storage_buffers { Some(Stored::new(gpu)) } else { None };
         // the GPU finds what is in view itself where its indirect draws can start anywhere
         let caps = gpu.caps();
-        let culler = if stored.is_some() && caps.compute && caps.indirect && caps.indirect_first_instance { Some(Culler::new(gpu, library)?) } else { None };
+        let culler = if stored.is_some() && caps.compute && caps.indirect && caps.indirect_first_instance { Some(later(gpu, library, |gpu, library| Culler::new(gpu, library))) } else { None };
         let clustered = stored.is_some();
         let scene_layout = if clustered {
             gpu.bind_layout(
@@ -1152,66 +1205,27 @@ impl Renderer {
         scenes.push(SceneRoom { buffer: scene, more, reads: ViewReads::none(), group, depth_group, spare: Vec::new() });
         // what copies a view's depth for the scene's shaders to read, and what finds in it
         // how much of the light from all around comes, what is mirrored, and what light
-        // the picture throws back
-        let mut copier: Option<Copier> = None;
-        let mut occluder: Option<Occluder> = None;
-        let mut mirrorer: Option<Mirrorer> = None;
-        let mut bouncer: Option<Mirrorer> = None;
-        let mut mister: Option<MistMaker> = None;
-        let mut decaler: Option<Decaler> = None;
+        // the picture throws back; each is built on a thread, which the first view that needs
+        // it waits for
+        let mut copier: Option<Later<Copier>> = None;
+        let mut occluder: Option<Later<Occluder>> = None;
+        let mut mirrorer: Option<Later<Mirrorer>> = None;
+        let mut bouncer: Option<Later<Mirrorer>> = None;
+        let mut mister: Option<Later<MistMaker>> = None;
+        let mut decaler: Option<Later<Decaler>> = None;
+        let mut decal_layout: Option<BindLayout> = None;
         if clustered {
-            if !library.has("seen_depth") {
-                library.add("seen_depth", SEEN_WGSL);
-            }
-            if !library.has("seen_levels") {
-                library.add("seen_levels", SEEN_LEVELS_WGSL);
-            }
-            let no_defines: Vec<str> = Vec::new();
-            let copy_shader = match library.build(gpu, "seen_depth", no_defines.as_slice()) {
-                Ok(shader) => shader,
-                Err(error) => return Err(Error::Shader(error)),
-            };
-            let levels_shader = match library.build(gpu, "seen_levels", no_defines.as_slice()) {
-                Ok(shader) => shader,
-                Err(error) => return Err(Error::Shader(error)),
-            };
-            let copy_layout = gpu.bind_layout("seen depth", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Depth), LayoutEntry::written(1, Format::R32Float)].as_slice());
-            let levels_layout = gpu.bind_layout("seen levels", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Float), LayoutEntry::written(1, Format::R32Float)].as_slice());
-            let copy = match gpu.compute_pipeline(&ComputePipelineDesc { label: "seen depth", entry: "cs_seen", ..ComputePipelineDesc::new(&copy_shader, [&copy_layout].as_slice()) }) {
-                Ok(pipeline) => pipeline,
-                Err(error) => return Err(Error::Gpu(error)),
-            };
-            let levels = match gpu.compute_pipeline(&ComputePipelineDesc { label: "seen levels", entry: "cs_levels", ..ComputePipelineDesc::new(&levels_shader, [&levels_layout].as_slice()) }) {
-                Ok(pipeline) => pipeline,
-                Err(error) => return Err(Error::Gpu(error)),
-            };
-            copier = Some(Copier { copy, copy_layout, levels, levels_layout });
-            occluder = match Occluder::new(gpu, library) {
-                Ok(occluder) => Some(occluder),
-                Err(error) => return Err(error),
-            };
-            mirrorer = match Mirrorer::new(gpu, library, false) {
-                Ok(mirrorer) => Some(mirrorer),
-                Err(error) => return Err(error),
-            };
-            bouncer = match Mirrorer::new(gpu, library, true) {
-                Ok(bouncer) => Some(bouncer),
-                Err(error) => return Err(error),
-            };
-            mister = match MistMaker::new(gpu, library) {
-                Ok(mister) => Some(mister),
-                Err(error) => return Err(error),
-            };
-            decaler = match Decaler::new(gpu, library) {
-                Ok(decaler) => Some(decaler),
-                Err(error) => return Err(error),
-            };
+            copier = Some(later(gpu, library, |gpu, library| Copier::new(gpu, library)));
+            occluder = Some(later(gpu, library, |gpu, library| Occluder::new(gpu, library)));
+            mirrorer = Some(later(gpu, library, |gpu, library| Mirrorer::new(gpu, library, false)));
+            bouncer = Some(later(gpu, library, |gpu, library| Mirrorer::new(gpu, library, true)));
+            mister = Some(later(gpu, library, |gpu, library| MistMaker::new(gpu, library)));
+            decaler = Some(later(gpu, library, |gpu, library| Decaler::new(gpu, library)));
+            // what `decal` binds with, ahead of the decaler itself
+            decal_layout = Some(decal_group_layout(gpu));
         }
         // on every tier: what puts the weighted sums of see-through things over a picture
-        let weigher = match Weigher::new(gpu, library) {
-            Ok(weigher) => Some(weigher),
-            Err(error) => return Err(error),
-        };
+        let weigher = Some(later(gpu, library, |gpu, library| Weigher::new(gpu, library)));
         if !library.has("scene") {
             library.add("scene", SCENE_WGSL);
         }
@@ -1257,6 +1271,7 @@ impl Renderer {
             atlas,
             no_depth,
             copier,
+            decal_layout,
             seen_groups: Vec::new(),
             occluder,
             mirrorer,
@@ -1339,6 +1354,9 @@ impl Renderer {
             bindless_now: false,
             crowd_now: false,
             dither_now: 0,
+            skips_unready: false,
+            defers_shaders: false,
+            asking: false,
             lod_error: 1.0,
             lod_fade: 0.0,
             lod_eye: None,
@@ -1382,9 +1400,12 @@ impl Renderer {
     /// Creates a material kind from a module of `library`. The package's notes on materials
     /// describe such a module.
     ///
-    /// The call compiles the shaders that every material of the kind may need, and waits once for
-    /// the GPU to check them. An error in the module is therefore returned here. Shaders that only
-    /// materials with features need are compiled by [Renderer::prepare].
+    /// The call compiles the shader that draws a solid material of the kind, so that an error in
+    /// the module is returned here. The other shaders of materials without features (masked,
+    /// blended, shadows, skinned, the prepass) are each compiled when a frame first needs one, or
+    /// all at once by [Renderer::compile_variants] or [Renderer::warm]. In a browser they are all
+    /// compiled here, because a frame cannot wait there. Shaders that only materials with features
+    /// need are compiled by [Renderer::prepare].
     pub fn kind(&mut self, gpu: &Gpu, library: &mut Library, desc: &KindDesc) -> Result<KindId, Error> {
         if !library.has("scene") {
             library.add("scene", SCENE_WGSL);
@@ -1469,14 +1490,22 @@ impl Renderer {
             bindless: false,
             features,
             shaders: Map::new(),
+            library: Arc::new(library.clone()),
         };
         let index = self.kinds.len();
         let mut wanted: Vec<Wanted> = Vec::new();
-        for bits in kind.always(self.stored.is_some()).iter() {
+        for bits in self.compiled_with_kind(&kind).iter() {
             wanted.push(Wanted { kind: index, bits: *bits | self.tier_bits });
         }
         self.kinds.push(kind);
         let before = self.shaders.len();
+        #[cfg(not(arch = "wasm32"))]
+        if self.defers_shaders {
+            for one in wanted.iter() {
+                self.want_variant(one.kind, one.bits);
+            }
+            return Ok(KindId { index });
+        }
         let (_, mut failed) = self.compile(gpu, library, wanted.as_slice());
         if failed.len() > 0 {
             // a kind that does not compile is no kind
@@ -1485,6 +1514,162 @@ impl Renderer {
             return Err(Error::Shader(failed.remove(0)));
         }
         Ok(KindId { index })
+    }
+
+    #[cfg(not(arch = "wasm32"))]
+    fn compiled_with_kind(&self, _kind: &Kind) -> Vec<u32> {
+        [0u32].as_slice().to_vec()
+    }
+
+    #[cfg(arch = "wasm32")]
+    fn compiled_with_kind(&self, kind: &Kind) -> Vec<u32> {
+        kind.always(self.stored.is_some())
+    }
+
+    /// Compiles every shader that materials without features can need and that is not compiled
+    /// yet, for every kind, so that no later frame stops to compile one. A game calls it behind
+    /// a loading screen. Returns the number of compiled shaders, and the first error of a shader
+    /// that does not compile. [Renderer::take_errors] returns the errors of the others.
+    ///
+    /// ```ebe no_run
+    /// # use ebegine::app::{App, AppDesc};
+    /// # use ebegine::render::Renderer;
+    /// # use ebegine::shader::Library;
+    /// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+    /// # let mut library = Library::new();
+    /// let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+    /// renderer.compile_variants(app.gpu())?;
+    /// ```
+    pub fn compile_variants(&mut self, gpu: &Gpu) -> Result<usize, Error> {
+        let mut count = 0;
+        let mut first: Option<shader::Error> = None;
+        for index in 0..self.kinds.len() {
+            let mut wanted: Vec<Wanted> = Vec::new();
+            for bits in self.kinds[index].always(self.stored.is_some()).iter() {
+                wanted.push(Wanted { kind: index, bits: *bits | self.tier_bits });
+            }
+            let library = self.kinds[index].library.clone();
+            let (compiled, failed) = self.compile(gpu, &*library, wanted.as_slice());
+            count += compiled;
+            for error in failed.into_iter() {
+                if first.is_none() {
+                    first = Some(error);
+                } else {
+                    self.errors.push(String::from(error.message()));
+                }
+            }
+        }
+        match first {
+            Some(error) => Err(Error::Shader(error)),
+            None => Ok(count),
+        }
+    }
+
+    /// Makes the pipelines that draw `materials` into `targets`, so that the first frame that
+    /// shows them does not stop to make them. Each material gets a pipeline for every target,
+    /// and one for a shadow map when it casts shadows. A material of a skinned kind gets them
+    /// with bones too.
+    ///
+    /// The call compiles the shaders these need, and the pipelines side by side on separate
+    /// threads. A game calls it behind a loading screen, once the materials exist. Returns the number of pipelines made. [Renderer::take_errors]
+    /// returns what failed.
+    ///
+    /// It covers the passes of [Renderer::draw_solid], [Renderer::draw_blended] and
+    /// [Renderer::draw_shadows]. The passes that [Renderer::render_view] adds (a prepass,
+    /// weighted transparency) make their pipelines when first drawn.
+    ///
+    /// ```ebe no_run
+    /// # use ebegine::app::{App, AppDesc};
+    /// # use ebegine::gpu::Format;
+    /// # use ebegine::render::{Material, Renderer, Target};
+    /// # fn load(app: &App, renderer: &mut Renderer, materials: Vec<Material>) {
+    /// let screen = Target::new(app.format(), Some(Format::Depth24));
+    /// renderer.warm(app.gpu(), materials.as_slice(), [screen].as_slice());
+    /// # }
+    /// ```
+    pub fn warm(&mut self, gpu: &Gpu, materials: [Material], targets: [Target]) -> usize {
+        let before = self.pipelines.len();
+        let timer = LoadTimer::start();
+        let shadow_target = Target::new(Format::R8, Some(Format::Depth24));
+        let shadow_key = self.target_key(shadow_target);
+        let stage = replace(&mut self.stage, STAGE_PLAIN);
+        let more = replace(&mut self.more, ViewMore::plain());
+        for material in materials.iter() {
+            self.want(material);
+        }
+        // every pipeline is handed to the compiling threads first, to be made side by side,
+        // and then waited for
+        for asking in [true, false] {
+            self.asking = asking;
+            // the second time round, with the shaders the first asked for
+            for _ in 0..2 {
+                self.compile_wanted(gpu);
+                for material in materials.iter() {
+                    let features = material.features | (if material.lightmapped { LIGHTMAPPED } else { 0 });
+                    self.bindless_now = self.bindless.room_of(material.id).is_some();
+                    for skinned in [false, true] {
+                        if skinned && !self.kinds[material.kind].skinned {
+                            break;
+                        }
+                        for target in targets.iter() {
+                            let key = self.target_key(*target);
+                            let _ = self.pipeline_place(gpu, key, *target, material, false, skinned, features);
+                        }
+                        if material.casts_shadows() {
+                            let _ = self.pipeline_place(gpu, shadow_key, shadow_target, material, true, skinned, features);
+                        }
+                    }
+                    self.bindless_now = false;
+                }
+                if self.wanted.len() == 0 {
+                    break;
+                }
+            }
+        }
+        self.stage = stage;
+        self.more = more;
+        timer.done("warm", format("{} materials", materials.len()).as_str());
+        self.pipelines.len() - before
+    }
+
+    // compiles what was asked for, each kind from its own modules
+    fn compile_wanted(&mut self, gpu: &Gpu) {
+        let wanted = replace(&mut self.wanted, Vec::new());
+        for index in 0..self.kinds.len() {
+            let mine: Vec<Wanted> = wanted.iter().filter(|one| one.kind == index).map(|one| *one).collect();
+            if mine.len() == 0 {
+                continue;
+            }
+            let library = self.kinds[index].library.clone();
+            let (_, failed) = self.compile(gpu, &*library, mine.as_slice());
+            for error in failed.iter() {
+                self.errors.push(String::from(error.message()));
+            }
+        }
+    }
+
+    // compiles a standard variant that a frame needs now, and returns where it is; `None`
+    // for a variant that only `prepare` compiles
+    #[cfg(not(arch = "wasm32"))]
+    fn compile_now(&mut self, gpu: &Gpu, kind: usize, bits: u32) -> Option<i64> {
+        let standard = self.kinds[kind].always(self.stored.is_some()).iter().any(|one| *one | self.tier_bits == bits);
+        if !standard || self.defers_shaders {
+            return None;
+        }
+        let library = self.kinds[kind].library.clone();
+        let (_, failed) = self.compile(gpu, &*library, [Wanted { kind, bits }].as_slice());
+        for error in failed.iter() {
+            self.errors.push(String::from(error.message()));
+        }
+        match self.kinds[kind].shaders.get(&bits) {
+            Some(place) => Some(*place),
+            None => None,
+        }
+    }
+
+    #[cfg(arch = "wasm32")]
+    fn compile_now(&mut self, _gpu: &Gpu, _kind: usize, _bits: u32) -> Option<i64> {
+        None
     }
 
     /// Recompiles every custom material kind whose WGSL module is in `library`, for hot reload.
@@ -1542,10 +1727,63 @@ impl Renderer {
             }
             i += 1;
         }
+        let kept = Arc::new(library.clone());
+        for kind in self.kinds.iter_mut() {
+            let module = kind.module.as_str();
+            if module != "unlit" && module != "pbr" && module != "layered" && library.has(module) {
+                kind.library = kept.clone();
+            }
+        }
         self.pipelines.clear();
         self.pipeline_places.clear();
         self.bindless_places.clear();
         Ok(count)
+    }
+
+    /// Chooses what a frame does with a mesh whose pipeline is not made yet. By default the
+    /// frame waits while the GPU driver compiles it, which can take hundreds of milliseconds
+    /// the first time on a machine. With `true` the frame goes on without the mesh, which
+    /// appears once a thread has made the pipeline. A browser compiles behind the frame
+    /// either way.
+    ///
+    /// Use it where a late mesh is better than a late frame. [Gpu::pipelines_pending] tells
+    /// how many are being made, so a loading screen can wait until it is zero.
+    pub fn set_skip_unready_pipelines(&mut self, skip: bool) {
+        self.skips_unready = skip;
+    }
+
+    /// Chooses when the shaders of materials are compiled. By default [Renderer::kind] compiles
+    /// the shader of a solid material, and a frame compiles each other variant it needs, a few
+    /// milliseconds each. With `true` neither compiles: the variant is requested, and a draw that
+    /// needs it goes on without the mesh. [Renderer::prepare_within] then compiles the requested
+    /// shaders a few at a time.
+    ///
+    /// Use it to warm a renderer while the program draws something else, such as a menu: create
+    /// the kinds, draw one frame that shows nothing on screen, and call [Renderer::prepare_within]
+    /// once per frame until [Renderer::pending] is zero. Draw again to request what the first
+    /// frame did not reach. An error in a kind's module is then returned by
+    /// [Renderer::prepare_within], not by [Renderer::kind].
+    ///
+    /// A browser ignores it in [Renderer::kind], because a frame cannot wait there.
+    ///
+    /// ```ebe no_run
+    /// # use ebegine::app::{App, AppDesc};
+    /// # use ebegine::render::{KindDesc, Renderer};
+    /// # use ebegine::shader::Library;
+    /// # use core::time::Duration;
+    /// # fn main() {
+    /// # let app = App::new(&AppDesc::new("Game", 1280, 720)).unwrap();
+    /// # let mut library = Library::new();
+    /// # library.add("glow", "");
+    /// let mut renderer = Renderer::new(app.gpu(), &mut library).unwrap();
+    /// renderer.set_deferred_shaders(true);
+    /// let glow = renderer.kind(app.gpu(), &mut library, &KindDesc::new("glow")).unwrap();
+    /// // each frame, until nothing is pending
+    /// renderer.prepare_within(app.gpu(), Duration::from_millis(4)).unwrap();
+    /// # }
+    /// ```
+    pub fn set_deferred_shaders(&mut self, deferred: bool) {
+        self.defers_shaders = deferred;
     }
 
     /// Returns the bit of the feature `name` of a kind, for [MaterialDesc::with_features], or 0 if
@@ -1662,6 +1900,27 @@ impl Renderer {
             self.errors.push(String::from(error.message()));
         }
         Err(Error::Shader(first))
+    }
+
+    /// Compiles requested shaders, as [Renderer::prepare] does, until `budget` has passed. It
+    /// compiles at least one if any is requested, so a budget of zero compiles one. Returns the
+    /// number of compiled shaders. The error is that of the first shader that does not compile.
+    pub fn prepare_within(&mut self, gpu: &Gpu, budget: Duration) -> Result<usize, Error> {
+        let started = Instant::now();
+        let mut count = 0;
+        while self.wanted.len() > 0 {
+            let one = self.wanted.remove(0);
+            let library = self.kinds[one.kind].library.clone();
+            let (compiled, mut failed) = self.compile(gpu, &*library, [one].as_slice());
+            count += compiled;
+            if failed.len() > 0 {
+                return Err(Error::Shader(failed.remove(0)));
+            }
+            if started.elapsed() >= budget {
+                break;
+            }
+        }
+        Ok(count)
     }
 
     // compiles variants of kinds, with one wait a kind for the GPU's word on all of its:
@@ -2057,9 +2316,11 @@ impl Renderer {
             Some(stored) => stored.begin(gpu),
             None => {}
         }
-        match &mut self.culler {
-            Some(culler) => culler.begin(),
-            None => {}
+        // one that nothing has used yet is as it was built
+        if let Some(culler) = &mut self.culler {
+            if let Some(culler) = culler.used() {
+                culler.begin();
+            }
         }
     }
 
@@ -2324,10 +2585,8 @@ impl Renderer {
     // of its size, and makes each smaller level `seen` has of the one above it: in one
     // pass of compute work called `name`
     fn copy_depth(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, depth: &Texture, seen: &Texture) {
-        let copier = match &self.copier {
-            Some(copier) => copier,
-            None => return,
-        };
+        let Some(copier) = &mut self.copier else { return };
+        let Some(copier) = copier.get(&mut self.errors) else { return };
         let (depth_id, seen_id) = (depth.view().id(), seen.view().id());
         let mut place = self.seen_groups.len();
         for at in 0..self.seen_groups.len() {
@@ -2810,7 +3069,11 @@ impl Renderer {
     // pass ([Culler]): the indirect draws that follow, one for each material and mesh;
     // `None` where there are none, or the GPU cannot
     fn cull(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, view: &View, list: &DrawList, hidden: Option<(&Texture, Mat4, Mat4)>) -> Option<Culled> {
-        if self.culler.is_none() || self.stored.is_none() {
+        let built = match &mut self.culler {
+            Some(culler) => culler.get(&mut self.errors).is_some(),
+            None => false,
+        };
+        if !built || self.stored.is_none() {
             return None;
         }
         // the items it draws, in the order drawn: the cut-out ones after, by material, then mesh
@@ -2864,10 +3127,8 @@ impl Renderer {
             Some(stored) => (stored.records_of(at.records), stored.visible_of(visible)),
             None => return None,
         };
-        let (args, offset, late) = match &mut self.culler {
-            Some(culler) => culler.cull(gpu, encoder, graph, name, view.frustum, candidates.as_slice(), batches.as_slice(), &records, &visible_buffer, hidden),
-            None => return None,
-        };
+        let culler = self.culler.as_mut()?.used()?;
+        let (args, offset, late) = culler.cull(gpu, encoder, graph, name, view.frustum, candidates.as_slice(), batches.as_slice(), &records, &visible_buffer, hidden);
         for d in 0..draws.len() {
             draws[d].args = offset + d as u64 * ARGS_WORDS * 4;
             draws[d].late = offset + (draws.len() + d) as u64 * ARGS_WORDS * 4;
@@ -2882,13 +3143,14 @@ impl Renderer {
         kept.extend_from_slice(draws.as_slice());
         self.last_culled = Some((args.clone(), kept));
         self.last_late = late.is_some();
-        Some(Culled { draws, args, group, tested, late, multi: false })
+        Some(Culled { draws, args, group, late, multi: false })
     }
 
     // after the first turn of `culled` is drawn into `depth`: the view's `hzb` made of it,
     // and the second turn of the cull, if it has one, tested against that
     fn cull_late(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, culled: &Culled, depth: &Texture, hzb: &Texture) {
         let Some(culler) = &mut self.culler else { return };
+        let Some(culler) = culler.used() else { return };
         culler.build_hzb(gpu, encoder, graph, format("{} hzb", name).as_str(), depth, hzb);
         match &culled.late {
             Some(late) => culler.late(gpu, encoder, graph, format("{} cull late", name).as_str(), late, hzb),
@@ -3193,9 +3455,13 @@ impl Renderer {
         }
         // which of the kind's shaders
         let bits = (if shadow { shadow_bits(material.queue) } else if stage == STAGE_PREPASS { prepass_bits(material.queue) } else { queue_bits(material.queue) }) | (if skinned { Variant::SKINNED } else { 0 }) | ((features & (LIGHTMAPPED - 1)) << Variant::FEATURE_SHIFT) | (if features & LIGHTMAPPED != 0 && !shadow && stage != STAGE_PREPASS { Variant::LIGHTMAP } else { 0 }) | (if covered { Variant::COVERAGE } else { 0 }) | (if weighted { Variant::WEIGHTED } else { 0 }) | (if bindless { Variant::BINDLESS } else { 0 }) | (if dither != 0 { Variant::DITHERED } else { 0 }) | (if self.crowd_now { Variant::CROWD } else { 0 }) | self.tier_bits;
-        let compiled = match self.kinds[material.kind].shaders.get(&bits) {
+        let known = match self.kinds[material.kind].shaders.get(&bits) {
             Some(place) => Some(*place),
             None => None,
+        };
+        let compiled = match known {
+            Some(place) => Some(place),
+            None => self.compile_now(gpu, material.kind, bits),
         };
         let shader = match compiled {
             Some(place) => {
@@ -3275,6 +3541,7 @@ impl Renderer {
                 }
             }
         }
+        let unwaited = self.asking || self.skips_unready;
         let made = if shadow {
             // depth alone, from both sides: a fragment stage only where there are holes to cut
             let masked = match material.queue {
@@ -3282,9 +3549,10 @@ impl Renderer {
                 _ => false,
             };
             let no_targets: Vec<ColorTarget> = Vec::new();
-            let depth = Some(DepthState { write: true, compare: Compare::LessEqual, ..DepthState::new(Format::Depth24) });
+            let depth = Some(DepthState { write: true, compare: Compare::LessEqual, bias: 2, slope_bias: 1.75, bias_clamp: 0.0, ..DepthState::new(Format::Depth24) });
             let fragment_entry = if masked { "fs_depth" } else { "" };
-            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), fragment_entry, depth, cull: Cull::None, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), no_targets.as_slice()) })
+            let shadow_cull = if masked { Cull::None } else { material.cull };
+            pipeline_of(gpu, unwaited, &PipelineDesc { label: kind.module.as_str(), fragment_entry, depth, cull: shadow_cull, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), no_targets.as_slice()) })
         } else if stage == STAGE_PREPASS {
             // depth, and beside it the normals and how far things moved
             let depth = match target.depth {
@@ -3292,7 +3560,7 @@ impl Renderer {
                 None => None,
             };
             let targets = [ColorTarget::new(Format::Rgba16Float), ColorTarget::new(Format::Rg16Float)];
-            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), fragment_entry: "fs_prepass", depth, cull: material.cull, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
+            pipeline_of(gpu, unwaited, &PipelineDesc { label: kind.module.as_str(), fragment_entry: "fs_prepass", depth, cull: material.cull, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
         } else if weighted {
             // the sums of colour and cover, and how much of what is behind is left, tested
             // against depth but leaving it as it is
@@ -3301,7 +3569,7 @@ impl Renderer {
                 None => None,
             };
             let targets = [ColorTarget::blended(Format::Rgba16Float, Blend::Sum), ColorTarget::blended(Format::Rgba8, Blend::Multiply)];
-            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), depth, cull: material.cull, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
+            pipeline_of(gpu, unwaited, &PipelineDesc { label: kind.module.as_str(), depth, cull: material.cull, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
         } else {
             // after a prepass, what filled depth there is drawn where it is exactly as
             // deep as depth says, and nowhere else
@@ -3315,8 +3583,10 @@ impl Renderer {
                 None => None,
             };
             let targets = [color];
-            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), depth, cull: material.cull, samples: target.samples, alpha_to_coverage: covered, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
+            pipeline_of(gpu, unwaited, &PipelineDesc { label: kind.module.as_str(), depth, cull: material.cull, samples: target.samples, alpha_to_coverage: covered, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
         };
+        // not made yet: nothing is kept, so that a later frame asks again
+        let Some(made) = made else { return -1 };
         let place = match made {
             Ok(pipeline) => {
                 self.pipelines.push(pipeline);
@@ -3333,6 +3603,11 @@ impl Renderer {
         self.pipeline_places.insert(key, place);
         place
     }
+}
+
+// the pipeline of `desc`: with `unwaited`, `None` while a thread makes it
+fn pipeline_of(gpu: &Gpu, unwaited: bool, desc: &PipelineDesc) -> Option<Result<Pipeline, gpu::Error>> {
+    if unwaited { gpu.pipeline_when_ready(desc) } else { Some(gpu.pipeline_now(desc)) }
 }
 
 fn same_view(a: &View, b: &View) -> bool {

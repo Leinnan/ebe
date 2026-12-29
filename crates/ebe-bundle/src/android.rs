@@ -20,7 +20,8 @@ use crate::bundle::{Phone, file_name, fresh, tree_files, write, xml, zip_files};
 use crate::metadata::{Metadata, Orientation};
 
 /// The launcher icon's side in each density's directory.
-pub(crate) const MIPMAPS: [(&str, u32); 5] = [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)];
+pub(crate) const MIPMAPS: [(&str, u32); 5] =
+    [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)];
 
 /// The API level apps are made for when `target_sdk` does not say.
 pub const TARGET_SDK: u32 = 36;
@@ -94,7 +95,11 @@ pub fn manifest(meta: &Metadata, phone: &Phone, icon: bool, for_gradle: bool) ->
         out.push_str("        <profileable android:shell=\"true\" />\n");
     }
     for (name, value) in &meta.android.meta_data {
-        out.push_str(&format!("        <meta-data android:name=\"{}\" android:value=\"{}\" />\n", xml(name), xml(value)));
+        out.push_str(&format!(
+            "        <meta-data android:name=\"{}\" android:value=\"{}\" />\n",
+            xml(name),
+            xml(value)
+        ));
     }
     out.push_str(&format!(
         "        <activity android:name=\"{activity}\"\n\
@@ -122,7 +127,11 @@ pub fn manifest(meta: &Metadata, phone: &Phone, icon: bool, for_gradle: bool) ->
 fn run(command: &mut Command, what: &str) -> Result<String, String> {
     let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
     if !out.status.success() {
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         return Err(format!("{what} failed: {}", said.trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -137,7 +146,9 @@ struct Tools {
 
 impl Tools {
     fn of(phone: &Phone) -> Result<Tools, String> {
-        let missing = |what: &str, how: &str| format!("an Android app is made with {what}, which was not found: {how}");
+        let missing = |what: &str, how: &str| {
+            format!("an Android app is made with {what}, which was not found: {how}")
+        };
         Ok(Tools {
             build_tools: phone.build_tools.clone().ok_or_else(|| {
                 missing("the build tools of the Android SDK (`aapt2`, `d8`, `zipalign`, `apksigner`)", "install \"Android SDK Build-Tools\" with Android Studio's SDK manager, or set ANDROID_HOME")
@@ -152,11 +163,19 @@ impl Tools {
     }
 
     fn tool(&self, name: &str) -> Command {
-        Command::new(self.build_tools.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }))
+        Command::new(self.build_tools.join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        }))
     }
 
     fn java(&self, name: &str) -> Command {
-        Command::new(self.java_home.join("bin").join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }))
+        Command::new(self.java_home.join("bin").join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        }))
     }
 
     /// A tool of the SDK that is a Java program, such as `d8`.
@@ -174,7 +193,12 @@ fn java_sources(named: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         if path.is_dir() {
             let mut files = Vec::new();
             tree_files(path, "", &mut files)?;
-            out.extend(files.into_iter().map(|(_, file)| file).filter(|file| file.extension().is_some_and(|e| e == "java")));
+            out.extend(
+                files
+                    .into_iter()
+                    .map(|(_, file)| file)
+                    .filter(|file| file.extension().is_some_and(|e| e == "java")),
+            );
         } else if path.is_file() {
             out.push(path.clone());
         } else {
@@ -195,7 +219,9 @@ fn dex(tools: &Tools, phone: &Phone, min_sdk: u32, cache: &Path) -> Result<PathB
         ));
     }
     let mut hasher = blake3::Hasher::new();
-    for part in [tools.build_tools.as_os_str(), tools.platform_jar.as_os_str(), tools.java_home.as_os_str()] {
+    for part in
+        [tools.build_tools.as_os_str(), tools.platform_jar.as_os_str(), tools.java_home.as_os_str()]
+    {
         hasher.update(part.as_encoded_bytes());
         hasher.update(&[0]);
     }
@@ -216,12 +242,25 @@ fn dex(tools: &Tools, phone: &Phone, min_sdk: u32, cache: &Path) -> Result<PathB
     let classes = work.join("classes");
     std::fs::create_dir_all(&classes).map_err(|e| format!("{}: {e}", classes.display()))?;
     // the file of arguments keeps a long list of sources off the command line
-    let listed: String = sources.iter().map(|s| format!("\"{}\"\n", s.to_string_lossy().replace('\\', "/"))).collect();
+    let listed: String = sources
+        .iter()
+        .map(|s| format!("\"{}\"\n", s.to_string_lossy().replace('\\', "/")))
+        .collect();
     write(&work.join("sources.txt"), listed.as_bytes())?;
     run(
         tools
             .java("javac")
-            .args(["-source", "11", "-target", "11", "-Xlint:-options", "-nowarn", "-encoding", "UTF-8", "-proc:none"])
+            .args([
+                "-source",
+                "11",
+                "-target",
+                "11",
+                "-Xlint:-options",
+                "-nowarn",
+                "-encoding",
+                "UTF-8",
+                "-proc:none",
+            ])
             .arg("-classpath")
             .arg(&tools.platform_jar)
             .arg("-d")
@@ -251,13 +290,18 @@ fn dex(tools: &Tools, phone: &Phone, min_sdk: u32, cache: &Path) -> Result<PathB
         // another build made it meanwhile
         let _ = std::fs::remove_dir_all(&work);
     }
-    if made.is_file() { Ok(made) } else { Err(format!("d8 wrote no `classes.dex` in {}", dir.display())) }
+    if made.is_file() {
+        Ok(made)
+    } else {
+        Err(format!("d8 wrote no `classes.dex` in {}", dir.display()))
+    }
 }
 
 /// The key apps are signed with while they are developed: the one the Android tools share,
 /// made as they make it when it is not there.
 fn debug_keystore(tools: &Tools) -> Result<PathBuf, String> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok_or("no home directory for the debug key")?;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .ok_or("no home directory for the debug key")?;
     let store = PathBuf::from(home).join(".android").join("debug.keystore");
     if store.is_file() {
         return Ok(store);
@@ -323,15 +367,28 @@ pub(crate) fn android_apk(
     let mut link = tools.tool("aapt2");
     link.arg("link").arg("--output-to-dir").arg("-o").arg(&linked);
     link.arg("-I").arg(&tools.platform_jar).arg("--manifest").arg(&manifest_file);
-    link.args(["--min-sdk-version", &min_sdk.to_string(), "--target-sdk-version", &target_sdk.to_string()]);
-    link.args(["--version-code", &meta.version_code().to_string(), "--version-name", &meta.version]);
+    link.args([
+        "--min-sdk-version",
+        &min_sdk.to_string(),
+        "--target-sdk-version",
+        &target_sdk.to_string(),
+    ]);
+    link.args([
+        "--version-code",
+        &meta.version_code().to_string(),
+        "--version-name",
+        &meta.version,
+    ]);
     if phone.debuggable {
         link.arg("--debug-mode");
     }
     if let Some(icon) = icon {
         let res = work.join("res");
         for (density, side) in MIPMAPS {
-            write(&res.join(format!("mipmap-{density}")).join("ic_launcher.png"), &icon.exactly(side)?)?;
+            write(
+                &res.join(format!("mipmap-{density}")).join("ic_launcher.png"),
+                &icon.exactly(side)?,
+            )?;
         }
         // aapt2 writing into a directory makes only the directory itself on Windows (it looks
         // for `\\` in names that have `/`), so the folders the icon goes in are made for it
@@ -340,7 +397,10 @@ pub(crate) fn android_apk(
             std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         }
         let compiled = work.join("res.zip");
-        run(tools.tool("aapt2").arg("compile").arg("--dir").arg(&res).arg("-o").arg(&compiled), "aapt2 compile")?;
+        run(
+            tools.tool("aapt2").arg("compile").arg("--dir").arg(&res).arg("-o").arg(&compiled),
+            "aapt2 compile",
+        )?;
         link.arg(&compiled);
     }
     run(&mut link, "aapt2 link")?;
@@ -352,7 +412,9 @@ pub(crate) fn android_apk(
     files.push((LIBRARY.to_string(), exe.to_path_buf()));
     for resource in &meta.resources {
         let from = root.join(resource);
-        let own = from.file_name().ok_or_else(|| format!("the resource `{}` has no name", resource.display()))?;
+        let own = from
+            .file_name()
+            .ok_or_else(|| format!("the resource `{}` has no name", resource.display()))?;
         let inner = format!("assets/{}", own.to_string_lossy());
         if from.is_dir() {
             tree_files(&from, &inner, &mut files)?;
@@ -360,11 +422,13 @@ pub(crate) fn android_apk(
             files.push((inner, from));
         }
     }
-    // the system maps the resource table from the package, which it can only as it is
     let unsigned = work.join("unsigned.apk");
-    write(&unsigned, &zip_files(&files, |name| name == "resources.arsc").map_err(|e| format!("the app of `{name}`: {e}"))?)?;
+    write(&unsigned, &zip_files(&files, stored).map_err(|e| format!("the app of `{name}`: {e}"))?)?;
     let aligned = work.join("aligned.apk");
-    run(tools.tool("zipalign").args(["-P", "16", "-f", "4"]).arg(&unsigned).arg(&aligned), "zipalign")?;
+    run(
+        tools.tool("zipalign").args(["-P", "16", "-f", "4"]).arg(&unsigned).arg(&aligned),
+        "zipalign",
+    )?;
     let apk = into.join(format!("{}.apk", file_name(&meta.name)));
     let _ = std::fs::remove_file(&apk);
     let store = debug_keystore(&tools)?;
@@ -375,7 +439,14 @@ pub(crate) fn android_apk(
             .arg("sign")
             .arg("--ks")
             .arg(&store)
-            .args(["--ks-pass", "pass:android", "--key-pass", "pass:android", "--ks-key-alias", "androiddebugkey"])
+            .args([
+                "--ks-pass",
+                "pass:android",
+                "--key-pass",
+                "pass:android",
+                "--ks-key-alias",
+                "androiddebugkey",
+            ])
             .arg("--out")
             .arg(&apk)
             .arg(&aligned),
@@ -393,9 +464,25 @@ pub(crate) fn android_apk(
     Ok(apk)
 }
 
+/// Whether a file goes into the package without compression. The system maps the resource
+/// table from the package, which it can only as it is. A game reads a pak or another zip
+/// archive in ranges, and a range of a compressed asset is inflated from the file's start.
+fn stored(name: &str) -> bool {
+    name == "resources.arsc" || name.ends_with(".pak") || name.ends_with(".zip")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archives_that_a_game_reads_in_ranges_are_stored() {
+        assert!(stored("assets/level.pak"));
+        assert!(stored("assets/levels/one.zip"));
+        assert!(stored("resources.arsc"));
+        assert!(!stored("assets/level.ron"));
+        assert!(!stored("classes.dex"));
+    }
     use crate::metadata::Subsystem;
 
     fn meta() -> Metadata {
@@ -418,7 +505,11 @@ mod tests {
 
     #[test]
     fn the_manifest_says_what_metadata_does() {
-        let phone = Phone { minimum: "28".into(), activity: Some("org.ebe.app.EbeActivity".into()), ..Phone::default() };
+        let phone = Phone {
+            minimum: "28".into(),
+            activity: Some("org.ebe.app.EbeActivity".into()),
+            ..Phone::default()
+        };
         let text = manifest(&meta(), &phone, false, false);
         for expected in [
             "package=\"dev.example.rock\"",
@@ -431,17 +522,36 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected} in {text}");
         }
-        assert!(!text.contains("android:icon") && !text.contains("uses-permission") && !text.contains("profileable"), "{text}");
+        assert!(
+            !text.contains("android:icon")
+                && !text.contains("uses-permission")
+                && !text.contains("profileable"),
+            "{text}"
+        );
     }
 
     #[test]
     fn a_manifest_for_gradle_leaves_to_the_build_script_what_it_says() {
-        let phone = Phone { minimum: "28".into(), activity: Some("org.ebe.app.EbeActivity".into()), ..Phone::default() };
+        let phone = Phone {
+            minimum: "28".into(),
+            activity: Some("org.ebe.app.EbeActivity".into()),
+            ..Phone::default()
+        };
         let text = manifest(&meta(), &phone, true, true);
-        for left_out in ["package=", "android:versionCode", "android:versionName", "<uses-sdk", "extractNativeLibs"] {
+        for left_out in [
+            "package=",
+            "android:versionCode",
+            "android:versionName",
+            "<uses-sdk",
+            "extractNativeLibs",
+        ] {
             assert!(!text.contains(left_out), "{left_out} in {text}");
         }
-        assert!(text.contains("<activity android:name=\"org.ebe.app.EbeActivity\"") && text.contains("android:icon"), "{text}");
+        assert!(
+            text.contains("<activity android:name=\"org.ebe.app.EbeActivity\"")
+                && text.contains("android:icon"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -452,9 +562,12 @@ mod tests {
         meta.android.target_sdk = Some(35);
         meta.android.version_code = Some(7);
         meta.android.permissions = vec!["android.permission.INTERNET".into()];
-        meta.android.meta_data.insert("com.example.ads.APPLICATION_ID".into(), "ca-app~\"1\"".into());
+        meta.android
+            .meta_data
+            .insert("com.example.ads.APPLICATION_ID".into(), "ca-app~\"1\"".into());
         meta.android.profileable = true;
-        let phone = Phone { minimum: "28".into(), activity: Some("a.B".into()), ..Phone::default() };
+        let phone =
+            Phone { minimum: "28".into(), activity: Some("a.B".into()), ..Phone::default() };
         let text = manifest(&meta, &phone, true, false);
         for expected in [
             "android:hasCode=\"true\">\n        <profileable android:shell=\"true\" />\n        <meta-data",

@@ -35,6 +35,10 @@ pub struct Body {
     /// whose pointers C may call (see [crate::mono::Instance::CEntry]).
     #[serde(default)]
     pub c_abi: bool,
+    /// A reference made in this body may be used after it returns: the result can hold one, or
+    /// a parameter is a `&mut` to what can.
+    #[serde(default)]
+    pub refs_may_leave: bool,
     /// Calls `const_assert` in this body. Checking those is part of instantiation, but
     /// most bodies have none, so the collector does not walk every block looking for one.
     #[serde(default)]
@@ -84,6 +88,59 @@ pub enum Stmt {
     Assign(Place, Rvalue),
     /// Mark a local as moved-out without generating code (used after destructuring).
     Forget(LocalIdx),
+    /// The scope of a local whose address was taken ends. A development build fills its storage
+    /// with a pattern, so that a reference left behind reads the same every time.
+    StorageDead(LocalIdx),
+}
+
+impl Body {
+    /// Whether the function returns from the end of `block` without calling anything first,
+    /// so that nothing can look at its frame any more.
+    pub fn only_returns_after(&self, block: BlockIdx) -> bool {
+        let mut at = block;
+        // a chain of jumps, which the bound keeps from going around
+        for _ in 0..self.blocks.len() {
+            match &self.blocks[at as usize].term {
+                Term::Return => return true,
+                Term::Goto(next) => at = *next,
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+impl Stmt {
+    /// Calls `f` with each local that the statement moves out of as a whole, and that the
+    /// statement does not also write. The storage of such a local is dead.
+    pub fn for_each_moved_out(&self, mut f: impl FnMut(LocalIdx)) {
+        match self {
+            Stmt::Forget(local) => f(*local),
+            Stmt::StorageDead(_) => {}
+            Stmt::Assign(dest, rvalue) => {
+                let mut moved = |op: &Operand| op.moved_out(dest.local, &mut f);
+                match rvalue {
+                    Rvalue::Use(op) | Rvalue::Repeat(op, _) => moved(op),
+                    Rvalue::Aggregate { fields, .. } | Rvalue::Array(fields) => {
+                        fields.iter().for_each(moved)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+impl Operand {
+    /// Calls `f` with the local this operand moves out of, unless it is `written`.
+    pub fn moved_out(&self, written: LocalIdx, f: &mut impl FnMut(LocalIdx)) {
+        if let Operand::Move(place) = self
+            && place.proj.is_empty()
+            && place.local != written
+        {
+            f(place.local);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -125,13 +182,22 @@ pub enum Const {
     CStr(Vec<u8>),
     /// The contents of a file put in the program by `include_str` (a `str`, when `text`)
     /// or `include_bytes` (a `[u8]`). The code generator reads them by their hash.
-    Include { hash: [u8; 32], len: u64, text: bool },
+    Include {
+        hash: [u8; 32],
+        len: u64,
+        text: bool,
+    },
     Unit,
     Fn(DefId, Vec<Ty>),
     /// The code of a closure: the function compiled from its body, which takes the captured
     /// variables as its first parameter. `params` includes that parameter.
-    Closure { def: DefId, targs: Vec<Ty>, params: Vec<Ty>, ret: Ty },
-    VariantCtor(DefId, Vec<Ty>, u32),
+    Closure {
+        def: DefId,
+        targs: Vec<Ty>,
+        params: Vec<Ty>,
+        ret: Ty,
+    },
+    VariantCtor(DefId, Vec<Ty>, Option<u32>),
     Null(Ty),
     SizeOf(Ty),
     AlignOf(Ty),
@@ -203,6 +269,8 @@ pub enum ConstValue {
     ApiInfo(DefId),
     /// The address of a function.
     FnAddr(crate::mono::Instance),
+    /// The address of the method table of the first type as the second, a `dyn` type.
+    Vtable(Ty, Ty),
     /// A null pointer.
     Null,
     SizeOf(Ty),
@@ -213,7 +281,10 @@ pub enum ConstValue {
     Zeroed,
     /// A `str` or `[u8]` of the contents of a file, which the code generator is handed by
     /// their hash.
-    Include { hash: [u8; 32], len: u64 },
+    Include {
+        hash: [u8; 32],
+        len: u64,
+    },
 }
 
 /// Data with a linker symbol: a value of type `ty`. It is read-only unless its symbol says
@@ -262,7 +333,11 @@ pub enum Rvalue {
     UnOp(UnOp, Operand),
     /// Cast from the first type to the second.
     Cast(Operand, Ty, Ty),
-    Aggregate { ty: Ty, variant: Option<u32>, fields: Vec<Operand> },
+    Aggregate {
+        ty: Ty,
+        variant: Option<u32>,
+        fields: Vec<Operand>,
+    },
     Array(Vec<Operand>),
     Repeat(Operand, u64),
     Discriminant(Place),
@@ -270,21 +345,107 @@ pub enum Rvalue {
     Len(Place),
     /// Data pointer of a `str` or `[T]` value.
     DataPtr(Operand),
+    /// A pointer to a `dyn` value of the second type, made of a pointer to a value of the
+    /// first. The first may be a `dyn` type of a subtrait, which only shows for certain
+    /// after type parameters are replaced.
+    Unsize(Operand, Ty, Ty),
     /// Build a `str` or `[T]` view from a pointer and a length.
-    MakeSlice { ptr: Operand, len: Operand },
+    MakeSlice {
+        ptr: Operand,
+        len: Operand,
+    },
     /// `ptr + offset * size_of(elem)`.
-    PtrOffset { ptr: Operand, offset: Operand, elem: Ty },
+    PtrOffset {
+        ptr: Operand,
+        offset: Operand,
+        elem: Ty,
+    },
     /// An operation on the `ty` value `ptr` points at that happens as one step for every
     /// thread. `args` are the values it takes; the result is the value from before, or
     /// nothing for a store.
-    Atomic { op: AtomicOp, ty: Ty, ptr: Operand, args: Vec<Operand> },
+    Atomic {
+        op: AtomicOp,
+        ty: Ty,
+        ptr: Operand,
+        args: Vec<Operand>,
+    },
     /// An operation on integers of type `ty` that arithmetic does not express; see `IntOp`.
-    Int { op: IntOp, ty: Ty, args: Vec<Operand> },
+    Int {
+        op: IntOp,
+        ty: Ty,
+        args: Vec<Operand>,
+    },
     /// An operation on all four lanes of values of the `#[simd]` struct `ty` at once; what
     /// it gives has the type of the place it is assigned to. See `SimdOp`.
-    Simd { op: SimdOp, ty: Ty, args: Vec<Operand> },
+    Simd {
+        op: SimdOp,
+        ty: Ty,
+        args: Vec<Operand>,
+    },
     /// The frame pointer of the function, as a `*u8`.
     FrameAddress,
+}
+
+impl Rvalue {
+    /// The place whose address or length is asked about, if the operation is one of those.
+    pub fn place_mut(&mut self) -> Option<&mut Place> {
+        match self {
+            Rvalue::Ref(place) | Rvalue::Discriminant(place) | Rvalue::Len(place) => Some(place),
+            _ => None,
+        }
+    }
+
+    /// Calls `f` with each value the operation takes.
+    pub fn for_each_operand<'a>(&'a self, f: &mut impl FnMut(&'a Operand)) {
+        match self {
+            Rvalue::Use(a)
+            | Rvalue::UnOp(_, a)
+            | Rvalue::Cast(a, _, _)
+            | Rvalue::Repeat(a, _)
+            | Rvalue::DataPtr(a)
+            | Rvalue::Unsize(a, _, _) => f(a),
+            Rvalue::BinOp(_, a, b)
+            | Rvalue::MakeSlice { ptr: a, len: b }
+            | Rvalue::PtrOffset { ptr: a, offset: b, .. } => {
+                f(a);
+                f(b);
+            }
+            Rvalue::Aggregate { fields, .. } | Rvalue::Array(fields) => fields.iter().for_each(f),
+            Rvalue::Atomic { ptr, args, .. } => {
+                f(ptr);
+                args.iter().for_each(f);
+            }
+            Rvalue::Int { args, .. } | Rvalue::Simd { args, .. } => args.iter().for_each(f),
+            Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::FrameAddress => {}
+        }
+    }
+
+    /// [Rvalue::for_each_operand], to change them.
+    pub fn for_each_operand_mut(&mut self, f: &mut impl FnMut(&mut Operand)) {
+        match self {
+            Rvalue::Use(a)
+            | Rvalue::UnOp(_, a)
+            | Rvalue::Cast(a, _, _)
+            | Rvalue::Repeat(a, _)
+            | Rvalue::DataPtr(a)
+            | Rvalue::Unsize(a, _, _) => f(a),
+            Rvalue::BinOp(_, a, b)
+            | Rvalue::MakeSlice { ptr: a, len: b }
+            | Rvalue::PtrOffset { ptr: a, offset: b, .. } => {
+                f(a);
+                f(b);
+            }
+            Rvalue::Aggregate { fields, .. } | Rvalue::Array(fields) => {
+                fields.iter_mut().for_each(f)
+            }
+            Rvalue::Atomic { ptr, args, .. } => {
+                f(ptr);
+                args.iter_mut().for_each(f);
+            }
+            Rvalue::Int { args, .. } | Rvalue::Simd { args, .. } => args.iter_mut().for_each(f),
+            Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::FrameAddress => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -294,6 +455,9 @@ pub enum Glue {
     /// `fn(&T, &T) -> i32`: negative, zero or positive as the first value orders before,
     /// with or after the second.
     Cmp,
+    /// `fn(&T, &T) -> u32`, what the relational operators ask of a value that can hold a
+    /// NaN: the number of the `Ordering` variant, or 3 when the two have no order.
+    PartialCmp,
     /// `fn(&T, u64) -> u64`
     Hash,
     /// `fn(&T, &mut String)`
@@ -309,6 +473,10 @@ pub enum Glue {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Callee {
     Fn(DefId, Vec<Ty>),
+    /// `<`, `<=`, `>` or `>=` on two references to values of a type that is not known yet,
+    /// with a `bool` result. An instance replaces it, because what it does depends on
+    /// whether the type can hold a NaN. Only generic bodies have it.
+    Order(BinOp, Ty),
     /// A method as its trait declares it, in generic code that calls it for one of its type
     /// parameters. An instance of the code calls the method of the type it is made for:
     /// no trace of this is left by the time code is generated.
@@ -321,19 +489,32 @@ pub enum Callee {
     /// C-shaped (`ebe_sema::scope::c_shaped`), the call follows C's calling convention.
     Value(Operand),
     /// `const_assert(cond, [msg])`: evaluated and removed during monomorphisation.
-    ConstAssert,
+    /// `const_assert`, with the block where working out its condition begins.
+    ConstAssert(BlockIdx),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Term {
     Goto(BlockIdx),
-    Switch { value: Operand, cases: Vec<(u64, BlockIdx)>, default: BlockIdx },
+    Switch {
+        value: Operand,
+        cases: Vec<(u64, BlockIdx)>,
+        default: BlockIdx,
+    },
     Return,
     Unreachable,
     /// `target == None` means the call never returns.
-    Call { callee: Callee, args: Vec<Operand>, dest: Place, target: Option<BlockIdx> },
+    Call {
+        callee: Callee,
+        args: Vec<Operand>,
+        dest: Place,
+        target: Option<BlockIdx>,
+    },
     /// Run the destructor of the value in `place` (if its type has one), then continue.
-    Drop { place: Place, target: BlockIdx },
+    Drop {
+        place: Place,
+        target: BlockIdx,
+    },
 }
 
 impl Term {
@@ -357,6 +538,14 @@ impl Term {
         let mut out = Vec::new();
         self.for_each_successor(|b| out.push(b));
         out
+    }
+}
+
+impl Rvalue {
+    /// `a op b` without overflow checks: for the arithmetic the compiler makes itself, which
+    /// either wraps on purpose or cannot overflow.
+    pub fn wrapping(op: IntOp, ty: Ty, a: Operand, b: Operand) -> Rvalue {
+        Rvalue::Int { op, ty, args: vec![a, b] }
     }
 }
 
@@ -392,7 +581,11 @@ pub fn operand_ty(locals: &[LocalDecl], op: &Operand, env: &Env) -> Ty {
 pub fn const_ty(c: &Const, env: &Env) -> Ty {
     match c {
         Const::Int(_, ty) | Const::Float(_, ty) | Const::Null(ty) => ty.clone(),
-        Const::Bool(_) | Const::DebugAssertions | Const::DevelopmentBuild | Const::NeedsDrop(_) | Const::IsCopy(_) => Ty::Bool,
+        Const::Bool(_)
+        | Const::DebugAssertions
+        | Const::DevelopmentBuild
+        | Const::NeedsDrop(_)
+        | Const::IsCopy(_) => Ty::Bool,
         Const::Char(_) => Ty::Char,
         Const::Str(_) | Const::TypeName(_) => Ty::Str,
         Const::TypeId(_) => Ty::U64,
@@ -437,7 +630,7 @@ pub fn const_ty(c: &Const, env: &Env) -> Ty {
         Const::VariantCtor(adt, targs, variant) => {
             let params = env
                 .adt(*adt)
-                .map(|a| a.fields(Some(*variant)).iter().map(|f| f.ty.subst(targs)).collect())
+                .map(|a| a.fields(*variant).iter().map(|f| f.ty.subst(targs)).collect())
                 .unwrap_or_default();
             Ty::FnPtr(params, Box::new(Ty::Adt(*adt, targs.clone())))
         }

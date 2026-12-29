@@ -1,0 +1,318 @@
+//! The interface's toolkit on ebegine's `Ui` and `Draw2d`: panels, bars, rings and text in
+//! the game's look, drawn by one shape program (`assets/shaders/chrome.wgsl`), with two
+//! faces, a heading one and a body one.
+//!
+//! A screen draws between [Chrome::begin] and [Chrome::present]. Several may draw in one
+//! frame, one over another: the first begins it and the game presents it once. Places are
+//! in units, 720 of which are the height of the screen.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::draw2d::{EffectId, Facing, Fill, Shape, ShapeStyle};
+use ebegine::gpu::{ColorAttachment, Encoder, Format, Gpu, PassDesc, TextureView};
+use ebegine::input;
+use ebegine::input::{Input, PadSnapshot};
+use ebegine::shader::Library;
+use ebegine::text::Font;
+use ebegine::ui::{Family, Ui};
+use gfx_core::{Color, Rect};
+
+/// The height of the screen in units, however many pixels it has.
+pub const UNITS_HIGH: f32 = 720.0;
+
+const PANEL: f32 = 0.0;
+const BUTTON: f32 = 1.0;
+const BAR: f32 = 2.0;
+const BRACKETS: f32 = 3.0;
+const GLOW: f32 = 4.0;
+const STRIPES: f32 = 5.0;
+const RADAR: f32 = 6.0;
+const DOWN: f32 = 1.5707964;
+
+/// What the player last touched, which the button hints follow.
+#[copy]
+pub enum Device {
+    Keys,
+    Pad,
+    Touch,
+}
+
+/// Where text stands against its place.
+#[copy]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+pub struct Chrome {
+    pub ui: Ui,
+    shader: EffectId,
+    heading: Family,
+    pub device: Device,
+    /// Multiplies the alpha of everything drawn, to fade a part in.
+    pub alpha: f32,
+    open: bool,
+    painted: bool,
+    time: f32,
+}
+
+impl Chrome {
+    /// A toolkit that draws into targets of `targets`, with `body` and `heading` the bytes
+    /// of its two fonts and `shader` the source of its shapes.
+    pub fn new(gpu: &Gpu, targets: Format, body: Vec<u8>, heading: Vec<u8>, shader: str) -> Result<Chrome, String> {
+        let mut body = Font::new(gpu, body).map_err(|e| format("{}", e.message()))?;
+        body.set_field(34.0);
+        body.kerning = true;
+        let mut heading = Font::new(gpu, heading).map_err(|e| format("{}", e.message()))?;
+        heading.set_field(30.0);
+        heading.kerning = true;
+        let mut ui = Ui::new(gpu, targets, body).map_err(|e| String::from(e.message()))?;
+        let heading = ui.add_family(heading);
+        let mut library = Library::new();
+        library.add("outpost/chrome", shader);
+        let shader = ui.draw.shape_program(gpu, &mut library, "outpost/chrome", 0, 0).map_err(|e| String::from(e.message()))?;
+        Ok(Chrome { ui, shader, heading, device: Device::Keys, alpha: 1.0, open: false, painted: false, time: 0.0 })
+    }
+
+    /// Starts the frame's interface for a target of `width` by `height` pixels, if nothing
+    /// has started it yet.
+    pub fn begin(&mut self, gpu: &Gpu, input: &Input, pads: [PadSnapshot], width: u32, height: u32, dt: f32) {
+        self.alpha = 1.0;
+        if self.open {
+            return;
+        }
+        self.open = true;
+        self.time += dt;
+        self.ui.set_scale((height as f32 / UNITS_HIGH).max(0.5));
+        self.ui.begin(gpu, input, width, height, dt);
+        self.watch(input, pads);
+    }
+
+    // which device the player is on
+    fn watch(&mut self, input: &Input, pads: [PadSnapshot]) {
+        let keys = [input::KEY_W, input::KEY_A, input::KEY_S, input::KEY_D, input::KEY_UP, input::KEY_DOWN, input::KEY_LEFT, input::KEY_RIGHT, input::KEY_ENTER, input::KEY_ESCAPE, input::KEY_SPACE, input::KEY_TAB, input::KEY_B, input::KEY_R];
+        if input.touches().len() > 0 {
+            self.device = Device::Touch;
+        } else if keys.iter().any(|k| input.key_pressed(*k)) || input.mouse_pressed(input::MOUSE_BUTTON_LEFT) {
+            self.device = Device::Keys;
+        }
+        for pad in pads.iter() {
+            let pushed = pad.axes[input::PAD_AXIS_LEFT_X as usize].abs() > 0.5 || pad.axes[input::PAD_AXIS_LEFT_Y as usize].abs() > 0.5 || pad.axes[input::PAD_AXIS_RIGHT_X as usize].abs() > 0.5;
+            if pushed || pad.pressed.iter().any(|p| *p) {
+                self.device = Device::Pad;
+            }
+        }
+    }
+
+    /// Says that the frame's target holds the world, which the interface is then drawn over.
+    pub fn paint(&mut self) {
+        self.painted = true;
+    }
+
+    /// Draws the frame's interface into `target`: over the world, or over [theme::INK].
+    pub fn present(&mut self, gpu: &Gpu, encoder: &Encoder, target: &TextureView) {
+        if !self.open {
+            self.painted = false;
+            return;
+        }
+        self.ui.end();
+        let attachment = if self.painted { ColorAttachment::keep(target) } else { ColorAttachment::clear(target, INK.to_vec4()) };
+        let mut pass = encoder.render_pass(&PassDesc::new([attachment].as_slice()));
+        self.ui.flush(gpu, &pass);
+        pass.end();
+        self.open = false;
+        self.painted = false;
+    }
+
+    /// The whole screen, in units.
+    pub fn screen(&self) -> Rect {
+        self.ui.screen_rect()
+    }
+
+    /// Seconds since the toolkit was made.
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    /// `color` with [Chrome::alpha] taken into account.
+    pub fn fade(&self, color: Color) -> Color {
+        color.with_alpha(color.a as f32 / 255.0 * self.alpha.clamp(0.0, 1.0))
+    }
+
+    // shapes
+
+    fn shape(&mut self, rect: Rect, size: f32, kind: f32, amount: f32, more: f32, top: Color, bottom: Color, stroke: f32, rim: Color) {
+        let style = ShapeStyle { fill: Fill::Linear(self.fade(top), self.fade(bottom), DOWN), stroke, stroke_color: self.fade(rim), softness: 1.0 };
+        self.ui.draw.set_effect(Some(self.shader));
+        self.ui.draw.shape(rect, Shape::Custom(Vec4::new(size, kind, amount, more)), style);
+        self.ui.draw.set_effect(None);
+    }
+
+    /// A panel with its corners cut by `cut`.
+    pub fn panel(&mut self, rect: Rect, cut: f32) {
+        self.shape(rect, cut, PANEL, 0.0, 0.0, PANEL_TOP, PANEL_BOTTOM, 1.0, EDGE);
+    }
+
+    /// A panel in other colours, rimmed with `rim`.
+    pub fn plate(&mut self, rect: Rect, cut: f32, top: Color, bottom: Color, rim: Color) {
+        self.shape(rect, cut, PANEL, 0.0, 0.0, top, bottom, 1.0, rim);
+    }
+
+    /// The body of a button, lit by `on` from 0 to 1 in `accent`.
+    pub fn key(&mut self, rect: Rect, on: f32, accent: Color) {
+        let top = PANEL_TOP.lerp(Color::rgba(58, 78, 100, 244), on);
+        let bottom = PANEL_BOTTOM.lerp(Color::rgba(28, 40, 56, 244), on);
+        let rim = EDGE.lerp(accent, on);
+        self.shape(rect, 12.0, BUTTON, on, 0.0, top, bottom, 1.0 + on * 0.5, rim);
+    }
+
+    /// `fraction` of `rect` filled with `color`, in `segments` slanted pieces.
+    pub fn bar(&mut self, rect: Rect, fraction: f32, segments: i32, color: Color) {
+        self.shape(rect, 0.0, BAR, fraction.clamp(0.0, 1.0), segments as f32, color, color, 0.0, TRACK);
+    }
+
+    /// The four corners of `rect`, `arm` long.
+    pub fn brackets(&mut self, rect: Rect, arm: f32, thick: f32, color: Color) {
+        self.shape(rect, arm, BRACKETS, 0.0, 0.0, color, color, thick, color);
+    }
+
+    /// A soft light filling the ellipse of `rect`.
+    pub fn glow(&mut self, rect: Rect, color: Color, falloff: f32) {
+        self.shape(rect, 0.0, GLOW, 0.0, falloff, color, color, 0.0, color);
+    }
+
+    /// Hazard stripes across `rect`.
+    pub fn stripes(&mut self, rect: Rect, color: Color) {
+        self.shape(rect, 0.0, STRIPES, 0.6, 14.0, color, color, 0.0, color);
+    }
+
+    /// The ground of a map seen from above, with a sweep going round it.
+    pub fn radar(&mut self, rect: Rect, cut: f32) {
+        self.shape(rect, cut, RADAR, 0.0, 22.0, Color::rgba(14, 24, 32, 226), Color::rgba(10, 17, 24, 232), 0.0, Color::rgb(96, 170, 190));
+    }
+
+    pub fn rect(&mut self, rect: Rect, color: Color) {
+        let color = self.fade(color);
+        self.ui.draw.rect(rect, color);
+    }
+
+    /// From `top` at the top of `rect` to `bottom` at its bottom.
+    pub fn shade_down(&mut self, rect: Rect, top: Color, bottom: Color) {
+        let (top, bottom) = (self.fade(top), self.fade(bottom));
+        self.ui.draw.rect_gradient_v(rect, top, bottom);
+    }
+
+    /// From `left` at the left of `rect` to `right` at its right.
+    pub fn shade_across(&mut self, rect: Rect, left: Color, right: Color) {
+        let (left, right) = (self.fade(left), self.fade(right));
+        self.ui.draw.rect_gradient_h(rect, left, right);
+    }
+
+    pub fn line(&mut self, a: Vec2, b: Vec2, thick: f32, color: Color) {
+        let color = self.fade(color);
+        self.ui.draw.line(a, b, thick, color);
+    }
+
+    pub fn disc(&mut self, center: Vec2, radius: f32, color: Color) {
+        let color = self.fade(color);
+        self.ui.draw.shape(Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), Shape::Ellipse, ShapeStyle::solid(color));
+    }
+
+    /// An arc of a ring from `from` to `to`, in radians clockwise from straight up.
+    pub fn arc(&mut self, center: Vec2, radius: f32, from: f32, to: f32, thick: f32, color: Color) {
+        let color = self.fade(color);
+        self.ui.draw.shape(Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), Shape::Arc(from, to, thick), ShapeStyle::solid(color));
+    }
+
+    /// A ring of which `fraction` is filled, from the top.
+    pub fn ring(&mut self, center: Vec2, radius: f32, thick: f32, fraction: f32, color: Color) {
+        self.arc(center, radius, 0.0, f32::TAU, thick, TRACK);
+        if fraction > 0.001 {
+            self.arc(center, radius, 0.0, f32::TAU * fraction.min(1.0), thick, color);
+        }
+    }
+
+    /// A filled shape with no more than four corners, or any convex one.
+    pub fn poly(&mut self, points: [Vec2], color: Color) {
+        let color = self.fade(color);
+        self.ui.draw.polygon(points, color);
+    }
+
+    pub fn diamond(&mut self, center: Vec2, half: f32, color: Color) {
+        let color = self.fade(color);
+        self.ui.draw.shape(Rect::new(center.x - half, center.y - half, half * 2.0, half * 2.0), Shape::Diamond, ShapeStyle::solid(color));
+    }
+
+    pub fn chevron(&mut self, rect: Rect, facing: Facing, color: Color) {
+        let color = self.fade(color);
+        self.ui.draw.shape(rect, Shape::Chevron(3.0, facing), ShapeStyle::solid(color));
+    }
+
+    // text
+
+    /// Text in the body face, `at` its top left, top middle or top right as `align` says.
+    pub fn label(&mut self, text: str, at: Vec2, size: f32, color: Color, align: Align) {
+        self.write(text, at, size, color, align, false, 0.4);
+    }
+
+    /// Text in the heading face, with `track` units between its letters.
+    pub fn title(&mut self, text: str, at: Vec2, size: f32, color: Color, align: Align, track: f32) {
+        self.write(text, at, size, color, align, true, track);
+    }
+
+    /// The width of `text` in the heading face.
+    pub fn title_width(&mut self, text: str, size: f32, track: f32) -> f32 {
+        self.ui.use_family(self.heading);
+        self.ui.spacing = track;
+        let width = self.ui.measure(text, size).x;
+        self.ui.use_family(Family::new(0));
+        width
+    }
+
+    pub fn label_width(&mut self, text: str, size: f32) -> f32 {
+        self.ui.spacing = 0.4;
+        self.ui.measure(text, size).x
+    }
+
+    fn write(&mut self, text: str, at: Vec2, size: f32, color: Color, align: Align, heading: bool, track: f32) {
+        if heading {
+            self.ui.use_family(self.heading);
+        }
+        self.ui.spacing = track;
+        let color = self.fade(color);
+        let width = match align {
+            Align::Left => 0.0,
+            Align::Center => self.ui.measure(text, size).x * 0.5,
+            Align::Right => self.ui.measure(text, size).x,
+        };
+        let at = Vec2::new(self.ui.snap(at.x - width), self.ui.snap(at.y));
+        self.ui.text(text, at, size, color);
+        self.ui.use_family(Family::new(0));
+        self.ui.spacing = 0.4;
+    }
+
+    /// Text in the heading face that is read over anything: with a dark edge under it.
+    pub fn shout(&mut self, text: str, middle: Vec2, size: f32, color: Color, track: f32) {
+        self.ui.use_family(self.heading);
+        self.ui.spacing = track;
+        let color = self.fade(color);
+        let shade = self.fade(Color::rgba(4, 6, 10, 215));
+        let measured = self.ui.measure(text, size);
+        let at = Vec2::new(self.ui.snap(middle.x - measured.x * 0.5), self.ui.snap(middle.y));
+        self.ui.text(text, Vec2::new(at.x, at.y + (size / 14.0).max(1.0)), size, shade);
+        self.ui.text(text, at, size, color);
+        self.ui.use_family(Family::new(0));
+        self.ui.spacing = 0.4;
+    }
+
+    /// Body text broken into lines no wider than `width`; it returns the height they take.
+    pub fn paragraph(&mut self, text: str, at: Vec2, width: f32, size: f32, color: Color) -> f32 {
+        self.ui.spacing = 0.4;
+        let lines = self.ui.wrap(text, size, width);
+        let step = (size * 1.3).round();
+        for i in 0..lines.len() {
+            self.label(lines[i].as_str(), Vec2::new(at.x, at.y + i as f32 * step), size, color, Align::Left);
+        }
+        lines.len() as f32 * step
+    }
+}

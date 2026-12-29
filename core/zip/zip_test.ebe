@@ -122,3 +122,28 @@ fn ranged_archive_rejects_short_reads() {
     });
     assert(a.is_err());
 }
+
+#[test]
+fn stored_entries_start_where_the_alignment_asks() {
+    let mut w = Writer::new();
+    w.set_alignment(64);
+    // names of several lengths, so that each needs another padding
+    let names = ["a", "bb.bin", "a/longer/name.dat", "n234567890123456789012345678901234567890123456789012345678"];
+    for i in 0..names.len() {
+        let mut bytes: Vec<u8> = Vec::new();
+        for n in 0..i + 3 {
+            bytes.push((n + i) as u8);
+        }
+        w.add(names[i], bytes.as_slice(), Method::Stored).unwrap();
+        w.add(format("{}.z", names[i]).as_str(), bytes.as_slice(), Method::Deflated).unwrap();
+    }
+    let archive = Archive::new(w.finish().unwrap()).unwrap();
+    for i in 0..names.len() {
+        let index = archive.find(names[i]).unwrap();
+        let (start, len) = archive.data_range(index).unwrap();
+        assert_eq(start % 64, 0);
+        assert_eq(len, i as u64 + 3);
+        assert_eq(archive.read(index).unwrap()[0], i as u8);
+        assert_eq(archive.read_file(format("{}.z", names[i]).as_str()).unwrap().len(), i + 3);
+    }
+}

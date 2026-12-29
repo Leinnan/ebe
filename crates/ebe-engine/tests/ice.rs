@@ -42,7 +42,9 @@ fn internal_errors_name_the_file_and_the_stage() {
         let text = messages(&ws, &result);
         assert!(result.output.is_none());
         assert!(
-            text.contains("internal compiler error while checking src/main.ebe: injected by EBE_TEST_PANIC"),
+            text.contains(
+                "internal compiler error while checking src/main.ebe: injected by EBE_TEST_PANIC"
+            ),
             "{text}"
         );
         assert!(text.contains("(at "), "{text}");

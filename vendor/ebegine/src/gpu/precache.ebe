@@ -1,0 +1,589 @@
+//! Recording the pipelines that a program makes, and making them ahead of time.
+//!
+//! A GPU driver compiles a shader for its hardware when a pipeline is first made, which can
+//! take hundreds of milliseconds. Drivers keep what they compiled, so it happens once on a
+//! machine: at the first launch. A _pipeline list_ moves that work to the program's start,
+//! where separate threads compile several pipelines at a time.
+//!
+//! Record the list while you play the game, with [Gpu::record_pipelines] and
+//! [Gpu::recorded_pipelines], or set `EBEGINE_RECORD_PIPELINES` to a file name for an
+//! [App](ebegine::app::App) to do both. Ship the file with the game and give it to
+//! [Gpu::precache_pipelines] at start. [Gpu::pipeline] then takes the pipeline that a thread
+//! made, or waits for the thread that is making it.
+//!
+//! ```ebe
+//! # const LISTED: str = "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i), f32(i & 1u), 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }";
+//! let targets = [ColorTarget::new(Format::Rgba8)];
+//! let first = Gpu::headless()?;
+//! first.record_pipelines();
+//! let shader = first.shader("white", LISTED)?;
+//! first.pipeline(&PipelineDesc::new(&shader, [].as_slice(), [].as_slice(), targets.as_slice()))?;
+//! let list = first.recorded_pipelines();
+//!
+//! // the next run of the game, which makes what the list holds on other threads
+//! let next = Gpu::headless()?;
+//! next.precache_pipelines(list.as_slice())?      // => 1
+//! let shader = next.shader("white", LISTED)?;
+//! // taken from the thread, not compiled again
+//! next.pipeline(&PipelineDesc::new(&shader, [].as_slice(), [].as_slice(), targets.as_slice()))?;
+//! ```
+
+use core::compress;
+use core::json;
+use core::replace;
+use core::thread;
+use core::sync::{Atomic, Condvar, Mutex};
+use core::thread::{Builder, available_parallelism};
+use ebegine::kit::LoadTimer;
+use wgpu;
+
+// the version of a list's layout; a list of another one is refused
+const LIST_VERSION: u32 = 1;
+
+#[reflect]
+struct VertexBuffer {
+    stride: u32,
+    instanced: bool,
+    attrs: Vec<VertexAttr>,
+}
+
+#[reflect]
+struct RenderRecipe {
+    shader: i64,
+    vertex: String,
+    fragment: String,
+    layouts: Vec<Vec<LayoutEntry>>,
+    buffers: Vec<VertexBuffer>,
+    targets: Vec<ColorTarget>,
+    depth: Option<DepthState>,
+    cull: Cull,
+    front_face: FrontFace,
+    fill_mode: FillMode,
+    topology: Topology,
+    samples: u32,
+    alpha_to_coverage: bool,
+}
+
+#[reflect]
+struct ComputeRecipe {
+    shader: i64,
+    entry: String,
+    layouts: Vec<Vec<LayoutEntry>>,
+}
+
+// all that a pipeline is made of, with its shader named by the hash of its source
+#[reflect]
+enum Recipe {
+    Render(RenderRecipe),
+    Compute(ComputeRecipe),
+}
+
+#[reflect]
+struct Listed {
+    label: String,
+    // whether the thread that records asked for it, which a frame then waited for
+    first: bool,
+    recipe: Recipe,
+}
+
+#[reflect]
+struct Source {
+    hash: i64,
+    wgsl: String,
+}
+
+#[reflect]
+struct PipelineList {
+    version: u32,
+    shaders: Vec<Source>,
+    pipelines: Vec<Listed>,
+}
+
+// a pipeline made ahead of its use
+enum Built {
+    Render(wgpu::RenderPipeline),
+    Compute(wgpu::ComputePipeline),
+}
+
+// what a pipeline that is not made yet is made from
+struct Work {
+    label: String,
+    recipe: Recipe,
+    wgsl: String,
+}
+
+enum Slot {
+    // in the queue, for a compiling thread or for the first who cannot wait for one
+    Queued(Work),
+    Running,
+    Made(Built),
+    Failed(String),
+}
+
+// what a look for a pipeline found
+enum Found {
+    Made(Built),
+    Failed(String),
+    // a thread is making it, or will, and the look did not wait
+    Making,
+    Unknown,
+}
+
+struct BookState {
+    recording: bool,
+    // the thread that asked to record, which is taken to be the one that draws
+    drawing: u64,
+    list: PipelineList,
+    // the recipes and the shaders that are in the list
+    listed: Set<String>,
+    sources: Set<i64>,
+    // the pipelines made ahead, by their recipes
+    slots: Map<String, Slot>,
+    // the recipes of those in the queue, in the order to make them in
+    queue: Deque<String>,
+    // how many compiling threads run
+    threads: usize,
+}
+
+// what a [Gpu] and its clones record and have made ahead
+struct PipelineBook {
+    // whether a pipeline's recipe is of any interest; reading it costs nothing
+    active: Atomic<bool>,
+    // how many pipelines the list holds
+    count: Atomic<u64>,
+    state: Mutex<BookState>,
+    // told when a pipeline that was running is made
+    made: Condvar,
+}
+
+impl PipelineBook {
+    fn new() -> PipelineBook {
+        let list = PipelineList { version: LIST_VERSION, shaders: Vec::new(), pipelines: Vec::new() };
+        PipelineBook { active: Atomic::new(false), count: Atomic::new(0), state: Mutex::new(BookState { recording: false, drawing: 0, list, listed: Set::new(), sources: Set::new(), slots: Map::new(), queue: Deque::new(), threads: 0 }), made: Condvar::new() }
+    }
+
+    // adds a recipe to the list, once, while the program records
+    fn record(&self, key: str, label: str, shader: &Shader, recipe: Recipe) {
+        let mut state = self.state.lock();
+        if !state.recording {
+            return;
+        }
+        let key = String::from(key);
+        if state.listed.contains(&key) {
+            return;
+        }
+        state.listed.insert(key);
+        state.add_source(shader.hash, shader.source.as_str());
+        let first = thread::current_id() == state.drawing;
+        state.list.pipelines.push(Listed { label: String::from(label), first, recipe });
+        self.count.store(state.list.pipelines.len() as u64);
+    }
+
+    // the pipeline of a recipe; when `wait` asks to, one that is queued is made here and
+    // one that a thread is making is waited for
+    fn find(&self, gpu: &Gpu, key: str, wait: bool) -> Found {
+        let key = String::from(key);
+        let work = {
+            let mut state = self.state.lock();
+            loop {
+                match state.slots.get(&key) {
+                    Some(Slot::Made(built)) => return Found::Made(built.clone()),
+                    Some(Slot::Failed(why)) => return Found::Failed(why.clone()),
+                    Some(Slot::Queued(_)) => {
+                        if !wait {
+                            return Found::Making;
+                        }
+                        break;
+                    }
+                    Some(Slot::Running) => {
+                        if !wait {
+                            return Found::Making;
+                        }
+                    }
+                    None => return Found::Unknown,
+                }
+                self.made.wait(&mut state);
+            }
+            // no thread has started it, and waiting for one would take longer
+            match state.slots.insert(key.clone(), Slot::Running) {
+                Some(Slot::Queued(work)) => work,
+                _ => return Found::Unknown,
+            }
+        };
+        self.make(gpu, key, work)
+    }
+
+    // makes a pipeline marked as running, and keeps what came of it
+    fn make(&self, gpu: &Gpu, key: String, work: Work) -> Found {
+        let Work { label, recipe, wgsl } = work;
+        let timer = LoadTimer::start();
+        let made = build(gpu, label.as_str(), &recipe, wgsl.as_str());
+        timer.done("pipeline ahead", label.as_str());
+        let mut state = self.state.lock();
+        let found = match made {
+            Ok(built) => {
+                state.slots.insert(key, Slot::Made(built.clone()));
+                Found::Made(built)
+            }
+            Err(why) => {
+                state.slots.insert(key, Slot::Failed(why.clone()));
+                Found::Failed(why)
+            }
+        };
+        self.made.notify_all();
+        found
+    }
+
+    // makes what is queued, until nothing is
+    fn compile_queued(&self, gpu: &Gpu) {
+        loop {
+            let (key, work) = {
+                let mut state = self.state.lock();
+                let Some(key) = state.queue.pop_front() else {
+                    state.threads -= 1;
+                    return;
+                };
+                // one that a waiting thread took is no longer marked as queued
+                match state.slots.get(&key) {
+                    Some(Slot::Queued(_)) => {}
+                    _ => continue,
+                }
+                let Some(Slot::Queued(work)) = state.slots.insert(key.clone(), Slot::Running) else { continue };
+                (key, work)
+            };
+            let _ = self.make(gpu, key, work);
+        }
+    }
+}
+
+// starts the threads that compile what is queued. They are not the shared job threads: a
+// compile is mostly waiting for the driver, which would keep other jobs off them.
+fn start_compiling(gpu: &Gpu) {
+    let mut state = gpu.book.state.lock();
+    let wanted = available_parallelism().min(state.queue.len());
+    while state.threads < wanted {
+        let gpu = gpu.clone();
+        match Builder::new().name("pipelines").spawn(|| gpu.book.compile_queued(&gpu)) {
+            Ok(thread) => thread.detach(),
+            // those there are make the rest, or whoever waits for one
+            Err(_) => break,
+        }
+        state.threads += 1;
+    }
+}
+
+impl BookState {
+    fn add_source(&mut self, hash: i64, wgsl: str) {
+        if !self.sources.contains(&hash) {
+            self.sources.insert(hash);
+            self.list.shaders.push(Source { hash, wgsl: String::from(wgsl) });
+        }
+    }
+}
+
+// FNV-1a, halved so that it fits the integers of JSON
+fn hash_of(bytes: [u8]) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in bytes.iter() {
+        hash = (hash ^ (*byte as u64)).wrapping_mul(0x100000001b3);
+    }
+    (hash >> 1) as i64
+}
+
+fn entries_of(layouts: [&BindLayout]) -> Vec<Vec<LayoutEntry>> {
+    let mut all: Vec<Vec<LayoutEntry>> = Vec::with_capacity(layouts.len());
+    for layout in layouts.iter() {
+        all.push(layout.entries.clone());
+    }
+    all
+}
+
+fn render_recipe(desc: &PipelineDesc) -> Recipe {
+    let mut buffers: Vec<VertexBuffer> = Vec::with_capacity(desc.buffers.len());
+    for buffer in desc.buffers.iter() {
+        buffers.push(VertexBuffer { stride: buffer.stride, instanced: buffer.instanced, attrs: buffer.attrs.to_vec() });
+    }
+    Recipe::Render(RenderRecipe {
+        shader: desc.shader.hash,
+        vertex: String::from(desc.vertex_entry),
+        fragment: String::from(desc.fragment_entry),
+        layouts: entries_of(desc.layouts),
+        buffers,
+        targets: desc.targets.to_vec(),
+        depth: desc.depth,
+        cull: desc.cull,
+        front_face: desc.front_face,
+        fill_mode: desc.fill_mode,
+        topology: desc.topology,
+        samples: desc.samples,
+        alpha_to_coverage: desc.alpha_to_coverage,
+    })
+}
+
+fn compute_recipe(desc: &ComputePipelineDesc) -> Recipe {
+    Recipe::Compute(ComputeRecipe { shader: desc.shader.hash, entry: String::from(desc.entry), layouts: entries_of(desc.layouts) })
+}
+
+fn key_of(recipe: &Recipe) -> String {
+    match json::to_string(recipe) {
+        Ok(key) => key,
+        // a recipe holds no number that JSON cannot
+        Err(_) => String::new(),
+    }
+}
+
+fn layouts_of(gpu: &Gpu, label: str, entries: &Vec<Vec<LayoutEntry>>) -> Vec<BindLayout> {
+    let mut layouts: Vec<BindLayout> = Vec::with_capacity(entries.len());
+    for of_one in entries.iter() {
+        layouts.push(gpu.bind_layout(label, of_one.as_slice()));
+    }
+    layouts
+}
+
+// makes the pipeline of a recipe; it waits for the GPU's word on it where a thread can
+fn build(gpu: &Gpu, label: str, recipe: &Recipe, wgsl: str) -> Result<Built, String> {
+    let wait = gpu.can_compile_behind();
+    let shader = if wait {
+        gpu.shader(label, wgsl).map_err(|why| String::from(why.message()))?
+    } else {
+        gpu.shader_now(label, wgsl)
+    };
+    match recipe {
+        Recipe::Render(render) => {
+            let layouts = layouts_of(gpu, label, &render.layouts);
+            let refs: Vec<&BindLayout> = layouts.iter().collect();
+            let mut buffers: Vec<VertexLayout> = Vec::with_capacity(render.buffers.len());
+            for buffer in render.buffers.iter() {
+                buffers.push(VertexLayout { stride: buffer.stride, instanced: buffer.instanced, attrs: buffer.attrs.as_slice() });
+            }
+            let desc = PipelineDesc {
+                label,
+                shader: &shader,
+                vertex_entry: render.vertex.as_str(),
+                fragment_entry: render.fragment.as_str(),
+                layouts: refs.as_slice(),
+                buffers: buffers.as_slice(),
+                targets: render.targets.as_slice(),
+                depth: render.depth,
+                cull: render.cull,
+                front_face: render.front_face,
+                fill_mode: render.fill_mode,
+                topology: render.topology,
+                samples: render.samples,
+                alpha_to_coverage: render.alpha_to_coverage,
+            };
+            match gpu.make_pipeline(&desc, wait) {
+                Ok(Pipeline { raw }) => Ok(Built::Render(raw)),
+                Err(why) => Err(String::from(why.message())),
+            }
+        }
+        Recipe::Compute(compute) => {
+            let layouts = layouts_of(gpu, label, &compute.layouts);
+            let refs: Vec<&BindLayout> = layouts.iter().collect();
+            let desc = ComputePipelineDesc { label, shader: &shader, entry: compute.entry.as_str(), layouts: refs.as_slice() };
+            match gpu.make_compute_pipeline(&desc, wait) {
+                Ok(ComputePipeline { raw }) => Ok(Built::Compute(raw)),
+                Err(why) => Err(String::from(why.message())),
+            }
+        }
+    }
+}
+
+impl Gpu {
+    /// Starts recording the pipelines that are made from now on, for
+    /// [Gpu::recorded_pipelines]. Make the call before the renderer and the other parts of the
+    /// game that make pipelines.
+    pub fn record_pipelines(&self) {
+        {
+            let mut state = self.book.state.lock();
+            state.recording = true;
+            state.drawing = thread::current_id();
+        }
+        self.book.active.store(true);
+    }
+
+    /// Returns the list of the pipelines recorded so far, to write to a file and give to
+    /// [Gpu::precache_pipelines] in the next run. A list that was precached while recording is
+    /// part of it, so that a session that sees less of the game loses nothing. Delete the file
+    /// to start over, for example after an engine update.
+    ///
+    /// The pipelines that the thread of [Gpu::record_pipelines] asked for come first, and
+    /// [Gpu::precache_pipelines] makes them in that order: a frame waits for those, while a
+    /// renderer makes others ahead on its own threads.
+    pub fn recorded_pipelines(&self) -> Vec<u8> {
+        let mut state = self.book.state.lock();
+        // each half keeps the order in which it was asked for
+        let listed = replace(&mut state.list.pipelines, Vec::new());
+        let mut others: Vec<Listed> = Vec::new();
+        for one in listed.into_iter() {
+            if one.first {
+                state.list.pipelines.push(one);
+            } else {
+                others.push(one);
+            }
+        }
+        for one in others.into_iter() {
+            state.list.pipelines.push(one);
+        }
+        match json::to_string(&state.list) {
+            Ok(text) => compress::gzip_compress(text.as_str().bytes(), 6),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Returns how many pipelines the recorded list holds. It grows while a program records,
+    /// so it tells when the list is worth writing again.
+    pub fn recorded_count(&self) -> usize {
+        self.book.count.load() as usize
+    }
+
+    /// Hands the pipelines of a list from [Gpu::recorded_pipelines] to compiling threads, and
+    /// returns how many it took on. [Gpu::pipeline] and the other calls that make a
+    /// pipeline take what a thread made when the options and the shader are the same, wait for
+    /// one that is being made, and make one that no thread has started. A pipeline whose
+    /// shader has changed since the list was recorded is made and never used.
+    /// [Gpu::pipelines_pending] tells how far the threads are.
+    ///
+    /// In a browser the call makes each pipeline itself, and the browser compiles them behind
+    /// it.
+    ///
+    /// Returns an error when `list` is not a pipeline list, or is one of another version of
+    /// ebegine.
+    pub fn precache_pipelines(&self, list: [u8]) -> Result<usize, Error> {
+        let bytes = compress::gzip_decompress(list).map_err(|why| Error::Pipeline(format("pipeline list: {}", why)))?;
+        let Ok(text) = String::from_utf8(bytes.as_slice()) else { return Err(Error::Pipeline(String::from("pipeline list: it is not text"))) };
+        let list: PipelineList = json::from_str(text.as_str()).map_err(|why| Error::Pipeline(format("pipeline list: {}", why)))?;
+        if list.version != LIST_VERSION {
+            return Err(Error::Pipeline(format("pipeline list: version {} is not {}; record it again", list.version, LIST_VERSION)));
+        }
+        let PipelineList { version: _, shaders, pipelines } = list;
+        let mut sources: Map<i64, String> = Map::new();
+        for source in shaders.into_iter() {
+            let Source { hash, wgsl } = source;
+            sources.insert(hash, wgsl);
+        }
+        self.book.active.store(true);
+        let mut started = 0;
+        for listed in pipelines.into_iter() {
+            let Listed { label, first, recipe } = listed;
+            let hash = match &recipe {
+                Recipe::Render(render) => render.shader,
+                Recipe::Compute(compute) => compute.shader,
+            };
+            let Some(wgsl) = sources.get(&hash) else { continue };
+            let key = key_of(&recipe);
+            let mut state = self.book.state.lock();
+            if state.recording && !state.listed.contains(&key) {
+                if let Ok(copy) = json::from_str::<Recipe>(key.as_str()) {
+                    state.listed.insert(key.clone());
+                    state.add_source(hash, wgsl.as_str());
+                    state.list.pipelines.push(Listed { label: label.clone(), first, recipe: copy });
+                    self.book.count.store(state.list.pipelines.len() as u64);
+                }
+            }
+            if state.slots.contains_key(&key) {
+                continue;
+            }
+            let slot = if self.can_compile_behind() {
+                state.queue.push_back(key.clone());
+                Slot::Queued(Work { label, recipe, wgsl: wgsl.clone() })
+            } else {
+                match build(self, label.as_str(), &recipe, wgsl.as_str()) {
+                    Ok(built) => Slot::Made(built),
+                    Err(why) => Slot::Failed(why),
+                }
+            };
+            state.slots.insert(key, slot);
+            started += 1;
+        }
+        start_compiling(self);
+        Ok(started)
+    }
+
+    /// Returns how many pipelines of [Gpu::precache_pipelines] and
+    /// [Gpu::pipeline_when_ready] are still being made.
+    pub fn pipelines_pending(&self) -> usize {
+        let state = self.book.state.lock();
+        let mut pending = 0;
+        for slot in state.slots.values() {
+            match slot {
+                Slot::Queued(_) | Slot::Running => pending += 1,
+                _ => {}
+            }
+        }
+        pending
+    }
+
+    /// Returns the pipeline of `desc` when it is made, and `None` while a thread makes it. The
+    /// first call for a pipeline hands it to a thread, so a frame that asks does not wait: draw
+    /// something else, or nothing, until a later frame gets the pipeline.
+    ///
+    /// In a browser the call makes the pipeline at once, like [Gpu::pipeline_now].
+    pub fn pipeline_when_ready(&self, desc: &PipelineDesc) -> Option<Result<Pipeline, Error>> {
+        if !self.can_compile_behind() {
+            return Some(self.pipeline_now(desc));
+        }
+        self.book.active.store(true);
+        let recipe = render_recipe(desc);
+        let key = key_of(&recipe);
+        match self.book.find(self, key.as_str(), false) {
+            Found::Made(Built::Render(raw)) => {
+                self.book.record(key.as_str(), desc.label, desc.shader, recipe);
+                Some(Ok(Pipeline { raw }))
+            }
+            Found::Made(Built::Compute(_)) => Some(self.pipeline_now(desc)),
+            Found::Failed(why) => Some(Err(Error::Pipeline(why))),
+            Found::Making => None,
+            Found::Unknown => {
+                {
+                    let mut state = self.book.state.lock();
+                    // asked for now, so made before what was only listed
+                    state.queue.push_front(key.clone());
+                    state.slots.insert(key, Slot::Queued(Work { label: String::from(desc.label), recipe, wgsl: String::from(desc.shader.source.as_str()) }));
+                }
+                start_compiling(self);
+                None
+            }
+        }
+    }
+
+    // whether this system has threads that make pipelines and can wait for the GPU's word
+    #[cfg(not(arch = "wasm32"))]
+    fn can_compile_behind(&self) -> bool {
+        true
+    }
+
+    #[cfg(arch = "wasm32")]
+    fn can_compile_behind(&self) -> bool {
+        false
+    }
+
+    // the render pipeline of `desc`: the one made ahead, or one made now
+    fn render_pipeline_of(&self, desc: &PipelineDesc, wait: bool) -> Result<Pipeline, Error> {
+        if !self.book.active.load() {
+            return self.make_pipeline(desc, wait);
+        }
+        let recipe = render_recipe(desc);
+        let key = key_of(&recipe);
+        self.book.record(key.as_str(), desc.label, desc.shader, recipe);
+        match self.book.find(self, key.as_str(), true) {
+            Found::Made(Built::Render(raw)) => Ok(Pipeline { raw }),
+            // made now, which says what is wrong with it
+            _ => self.make_pipeline(desc, wait),
+        }
+    }
+
+    // the same for a compute pipeline
+    fn compute_pipeline_of(&self, desc: &ComputePipelineDesc, wait: bool) -> Result<ComputePipeline, Error> {
+        if !self.book.active.load() {
+            return self.make_compute_pipeline(desc, wait);
+        }
+        let recipe = compute_recipe(desc);
+        let key = key_of(&recipe);
+        self.book.record(key.as_str(), desc.label, desc.shader, recipe);
+        match self.book.find(self, key.as_str(), true) {
+            Found::Made(Built::Compute(raw)) => Ok(ComputePipeline { raw }),
+            _ => self.make_compute_pipeline(desc, wait),
+        }
+    }
+}

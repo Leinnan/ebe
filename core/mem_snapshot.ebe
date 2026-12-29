@@ -1,0 +1,449 @@
+// Live memory by allocation site, as a value: [heap_snapshot] and the difference of two
+// snapshots. `mem_sites.ebe` groups the blocks.
+//
+// A snapshot's own memory must not show in a later one, or two snapshots would differ by the
+// first. So while a thread builds one, the allocator marks that thread's new blocks as
+// hidden. One word holds the thread, so snapshots are built one at a time.
+
+/// Why a heap snapshot is empty.
+#[copy]
+pub enum HeapSkip {
+    /// A release build has no debug allocator.
+    ReleaseBuild,
+    /// The program runs with `EBE_ALLOC=system`.
+    SystemAllocator,
+    /// The browser has no debug allocator.
+    Unsupported,
+    /// There was no memory for the snapshot.
+    OutOfMemory,
+}
+
+/// One call in the stack of an allocation site.
+pub struct HeapFrame {
+    /// The name of the function that made the call.
+    pub function: String,
+    /// The file of the call, or empty where the program has no line numbers.
+    pub file: String,
+    /// The line of the call, or 0 where it is not known.
+    pub line: usize,
+}
+
+/// The live blocks that one allocation site holds.
+pub struct HeapSite {
+    /// The type of the values in the blocks, such as `u64` or `Box<Node>`, or empty for blocks
+    /// of bytes. The buffer of a `Vec<Node>` shows as `Node`.
+    pub type_name: String,
+    /// The calls that allocated the blocks, the innermost first. It starts at the first
+    /// function that is not in `core`. It is empty on Windows for ARM.
+    pub frames: Vec<HeapFrame>,
+    /// The number of blocks.
+    pub blocks: usize,
+    /// The bytes that the program asked for, together.
+    pub bytes: usize,
+}
+
+/// The live memory of a program at one moment, by allocation site. [heap_snapshot] makes one.
+/// `{}` prints the totals and the largest sites. A snapshot does not count the memory of
+/// snapshots.
+pub struct HeapSnapshot {
+    /// The number of blocks in use.
+    pub blocks: usize,
+    /// The bytes of those blocks, as the program asked for them.
+    pub bytes: usize,
+    /// The most bytes that were in use at one time since the program started.
+    pub peak_bytes: usize,
+    /// The number of allocations since the program started. A resize counts as one.
+    pub allocations: usize,
+    /// The sites, the one with the most bytes first.
+    pub sites: Vec<HeapSite>,
+    /// Why the snapshot holds nothing. The numbers are 0 then and mean nothing.
+    pub skipped: Option<HeapSkip>,
+}
+
+/// The gain or loss of one allocation site between two snapshots.
+pub struct HeapSiteGrowth {
+    /// The type of the values in the blocks, as in [HeapSite].
+    pub type_name: String,
+    /// The calls that allocated the blocks, as in [HeapSite].
+    pub frames: Vec<HeapFrame>,
+    /// The blocks gained, negative when the site has fewer.
+    pub blocks: isize,
+    /// The bytes gained, negative when the site has fewer.
+    pub bytes: isize,
+}
+
+/// The difference of two heap snapshots. [HeapSnapshot::since] makes one. `{}` prints the
+/// totals and the sites that grew the most.
+pub struct HeapGrowth {
+    /// The blocks gained, together.
+    pub blocks: isize,
+    /// The bytes gained, together.
+    pub bytes: isize,
+    /// The sites that changed, the largest growth first and the largest loss last.
+    pub sites: Vec<HeapSiteGrowth>,
+    /// Why there is no difference: one of the two snapshots holds nothing.
+    pub skipped: Option<HeapSkip>,
+}
+
+/// Returns the live blocks and bytes of the program, in total and by allocation site. Other
+/// threads can allocate meanwhile.
+///
+/// Only a development build with the debug allocator has these numbers. Otherwise `skipped`
+/// holds the reason. The snapshot allocates, and the time it takes grows with the number of
+/// live blocks.
+///
+/// ```ebe
+/// use core::heap_snapshot;
+///
+/// let before = heap_snapshot();
+/// let numbers: Vec<u64> = Vec::with_capacity(100);
+/// let grown = heap_snapshot().since(&before);
+/// numbers.capacity()                              // => 100
+/// grown.bytes >= 800 || grown.skipped.is_some()   // => true
+/// ```
+pub fn heap_snapshot() -> HeapSnapshot {
+    let _hidden = hide_allocations();
+    if !development_build() {
+        return no_snapshot(HeapSkip::ReleaseBuild);
+    }
+    if !debug_heap() {
+        return no_snapshot(if DEBUG_HEAP_HERE { HeapSkip::SystemAllocator } else { HeapSkip::Unsupported });
+    }
+    unchecked { snapshot_of_sites() }
+}
+
+fn no_snapshot(why: HeapSkip) -> HeapSnapshot {
+    HeapSnapshot { blocks: 0, bytes: 0, peak_bytes: 0, allocations: 0, sites: Vec::new(), skipped: Some(why) }
+}
+
+fn mix_word(key: u64, word: usize) -> u64 {
+    (key ^ word as u64).wrapping_mul(0x100_0000_01b3)
+}
+
+fn mix_text(key: u64, text: str) -> u64 {
+    let mut key = key;
+    for b in text.bytes() {
+        key = mix_word(key, b as usize);
+    }
+    // so that `ab` and `c` differ from `a` and `bc`
+    mix_word(key, 256)
+}
+
+/// A number that stands for a type and a stack.
+fn site_id(type_name: str, frames: [HeapFrame]) -> u64 {
+    let mut key = mix_text(0xcbf2_9ce4_8422_2325, type_name);
+    for i in 0..frames.len() {
+        let frame = &frames[i];
+        key = mix_word(mix_text(mix_text(key, frame.function.as_str()), frame.file.as_str()), frame.line);
+    }
+    key
+}
+
+unchecked fn snapshot_of_sites() -> HeapSnapshot {
+    let found = group_sites();
+    if found.groups.is_null() {
+        free_sites(&found);
+        return no_snapshot(HeapSkip::OutOfMemory);
+    }
+    // the site that allocated first comes first among equals
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..found.count {
+        order.push(i);
+    }
+    let groups = found.groups;
+    order.sort_by_key(|i| unchecked { (*groups.add(*i)).record.add(COPIED_SERIAL).read() });
+    let full = every_frame_wanted();
+    let mut sites: Vec<HeapSite> = Vec::new();
+    for i in order.iter() {
+        let group = found.groups.add(*i);
+        let (wrapper, name) = type_of_site(group);
+        let type_name = if wrapper == "" { String::from(name) } else { format("{}<{}>", wrapper, name) };
+        let frames = frames_of_site((*group).record.add(COPIED_FRAMES), full);
+        sites.push(HeapSite { type_name, frames, blocks: (*group).blocks, bytes: (*group).bytes });
+    }
+    sites.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    let snapshot = HeapSnapshot {
+        blocks: found.live.count,
+        bytes: found.bytes,
+        peak_bytes: found.live.peak_bytes,
+        allocations: found.live.allocations,
+        sites,
+        skipped: None,
+    };
+    free_sites(&found);
+    snapshot
+}
+
+/// The calls of a recorded stack that a report shows.
+unchecked fn frames_of_site(recorded: *usize, full: bool) -> Vec<HeapFrame> {
+    let stack = slice_from_raw(recorded, ALLOCATED_FRAMES);
+    let count = stack_depth(stack);
+    let mut flags: [u8; 12] = [0; 12];
+    let mut starts: [usize; 12] = [0; 12];
+    for i in 0..count {
+        let frame = frame_at(stack[i]);
+        flags[i] = frame_flags(&frame);
+        starts[i] = if frame.start != 0 { frame.start } else { stack[i] };
+    }
+    let (from, to) = shown_of(flags.as_slice()[0..count], full);
+    let mut kept: [usize; 12] = [0; 12];
+    let len = fold_calls(starts.as_slice()[0..count], from, to, kept.as_mut_slice());
+    let mut frames: Vec<HeapFrame> = Vec::new();
+    for i in 0..len {
+        let frame = frame_at(stack[kept[i]]);
+        // no name: no stack is worth showing
+        if frame.name != "" {
+            frames.push(HeapFrame { function: String::from(frame.name), file: String::from(frame.file), line: frame.line });
+        }
+    }
+    frames
+}
+
+fn copy_frames(frames: &Vec<HeapFrame>) -> Vec<HeapFrame> {
+    let mut copy: Vec<HeapFrame> = Vec::new();
+    for frame in frames.iter() {
+        copy.push(frame.clone());
+    }
+    copy
+}
+
+impl HeapSnapshot {
+    /// Returns what each allocation site gained and lost since `earlier`. A site that only
+    /// one of the two snapshots has counts from 0, or to 0.
+    ///
+    /// ```ebe
+    /// use core::heap_snapshot;
+    ///
+    /// let before = heap_snapshot();
+    /// for i in 0..100 {
+    ///     let _text = format("number {}", i);
+    /// }
+    /// heap_snapshot().since(&before).blocks   // => 0
+    /// ```
+    pub fn since(&self, earlier: &HeapSnapshot) -> HeapGrowth {
+        let _hidden = hide_allocations();
+        let skipped = match self.skipped {
+            Some(why) => Some(why),
+            None => earlier.skipped,
+        };
+        if skipped.is_some() {
+            return HeapGrowth { blocks: 0, bytes: 0, sites: Vec::new(), skipped };
+        }
+        let mut before: Map<u64, usize> = Map::new();
+        for i in 0..earlier.sites.len() {
+            let site = &earlier.sites[i];
+            before.insert(site_id(site.type_name.as_str(), site.frames.as_slice()), i);
+        }
+        let mut matched: Vec<bool> = Vec::new();
+        matched.resize(earlier.sites.len(), false);
+        let mut sites: Vec<HeapSiteGrowth> = Vec::new();
+        for site in self.sites.iter() {
+            let mut blocks = site.blocks as isize;
+            let mut bytes = site.bytes as isize;
+            if let Some(at) = before.get(&site_id(site.type_name.as_str(), site.frames.as_slice())) {
+                matched[*at] = true;
+                blocks -= earlier.sites[*at].blocks as isize;
+                bytes -= earlier.sites[*at].bytes as isize;
+            }
+            if blocks != 0 || bytes != 0 {
+                let frames = copy_frames(&site.frames);
+                sites.push(HeapSiteGrowth { type_name: site.type_name.clone(), frames, blocks, bytes });
+            }
+        }
+        for i in 0..earlier.sites.len() {
+            if !matched[i] {
+                let site = &earlier.sites[i];
+                sites.push(HeapSiteGrowth {
+                    type_name: site.type_name.clone(),
+                    frames: copy_frames(&site.frames),
+                    blocks: -(site.blocks as isize),
+                    bytes: -(site.bytes as isize),
+                });
+            }
+        }
+        sites.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        HeapGrowth {
+            blocks: self.blocks as isize - earlier.blocks as isize,
+            bytes: self.bytes as isize - earlier.bytes as isize,
+            sites,
+            skipped: None,
+        }
+    }
+}
+
+impl Clone for HeapSnapshot {
+    fn clone(&self) -> HeapSnapshot {
+        let _hidden = hide_allocations();
+        let mut sites: Vec<HeapSite> = Vec::new();
+        for site in self.sites.iter() {
+            sites.push(HeapSite {
+                type_name: site.type_name.clone(),
+                frames: copy_frames(&site.frames),
+                blocks: site.blocks,
+                bytes: site.bytes,
+            });
+        }
+        HeapSnapshot {
+            blocks: self.blocks,
+            bytes: self.bytes,
+            peak_bytes: self.peak_bytes,
+            allocations: self.allocations,
+            sites,
+            skipped: self.skipped,
+        }
+    }
+}
+
+impl Clone for HeapGrowth {
+    fn clone(&self) -> HeapGrowth {
+        let _hidden = hide_allocations();
+        let mut sites: Vec<HeapSiteGrowth> = Vec::new();
+        for site in self.sites.iter() {
+            sites.push(HeapSiteGrowth {
+                type_name: site.type_name.clone(),
+                frames: copy_frames(&site.frames),
+                blocks: site.blocks,
+                bytes: site.bytes,
+            });
+        }
+        HeapGrowth { blocks: self.blocks, bytes: self.bytes, sites, skipped: self.skipped }
+    }
+}
+
+impl Fmt for HeapSkip {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(match *self {
+            HeapSkip::ReleaseBuild => "a release build has no debug allocator",
+            HeapSkip::SystemAllocator => "EBE_ALLOC=system turns the debug allocator off",
+            HeapSkip::Unsupported => "there is no debug allocator on the web",
+            HeapSkip::OutOfMemory => "there was no memory for the snapshot",
+        });
+    }
+}
+
+/// `3 blocks`, `1 block`.
+fn blocks_text(count: usize) -> String {
+    format("{} {}", count, if count == 1 { "block" } else { "blocks" })
+}
+
+fn signed(value: isize) -> String {
+    if value > 0 { format("+{}", value) } else { format("{}", value) }
+}
+
+/// Writes one row of a table of sites, and the calls below it.
+fn put_site(out: &mut String, bytes: String, blocks: String, type_name: &String, frames: &Vec<HeapFrame>) {
+    let kind = if type_name.len() == 0 { "bytes" } else { type_name.as_str() };
+    out.push_str(format("\n{:>12}{:>9}  {}", bytes, blocks, kind).as_str());
+    let mut width = 0;
+    for frame in frames.iter() {
+        if frame.function.len() > width && frame.function.len() <= NAME_WIDTH {
+            width = frame.function.len();
+        }
+    }
+    for frame in frames.iter() {
+        out.push_str("\n                         ");
+        out.push_str(frame.function.as_str());
+        if frame.line > 0 {
+            for _ in frame.function.len()..width {
+                out.push_str(" ");
+            }
+            out.push_str(format("  {}:{}", frame.file, frame.line).as_str());
+        }
+    }
+}
+
+impl Fmt for HeapSnapshot {
+    fn fmt(&self, out: &mut String) {
+        if let Some(why) = self.skipped {
+            out.push_str(format("no heap snapshot: {}", why).as_str());
+            return;
+        }
+        out.push_str(format(
+            "{} bytes in {} live, peak {} bytes, {} {}",
+            self.bytes,
+            blocks_text(self.blocks),
+            self.peak_bytes,
+            self.allocations,
+            if self.allocations == 1 { "allocation" } else { "allocations" },
+        ).as_str());
+        if self.sites.len() == 0 {
+            return;
+        }
+        out.push_str(HEAP_TABLE_HEAD);
+        let shown = min(self.sites.len(), HEAP_SITES_SHOWN);
+        for i in 0..shown {
+            let site = &self.sites[i];
+            put_site(out, format("{}", site.bytes), format("{}", site.blocks), &site.type_name, &site.frames);
+        }
+        let left = self.sites.len() - shown;
+        if left > 0 {
+            let (mut blocks, mut bytes) = (0, 0);
+            for i in shown..self.sites.len() {
+                blocks += self.sites[i].blocks;
+                bytes += self.sites[i].bytes;
+            }
+            let sites = if left == 1 { "site" } else { "sites" };
+            out.push_str(format("\n  and {} more {} with {} ({} bytes)", left, sites, blocks_text(blocks), bytes).as_str());
+        }
+    }
+}
+
+impl Fmt for HeapGrowth {
+    fn fmt(&self, out: &mut String) {
+        if let Some(why) = self.skipped {
+            out.push_str(format("no heap growth: {}", why).as_str());
+            return;
+        }
+        let word = if self.blocks == 1 || self.blocks == -1 { "block" } else { "blocks" };
+        out.push_str(format("{} bytes in {} {}", signed(self.bytes), signed(self.blocks), word).as_str());
+        if self.sites.len() == 0 {
+            return;
+        }
+        out.push_str(HEAP_TABLE_HEAD);
+        let shown = min(self.sites.len(), HEAP_SITES_SHOWN);
+        for i in 0..shown {
+            let site = &self.sites[i];
+            put_site(out, signed(site.bytes), signed(site.blocks), &site.type_name, &site.frames);
+        }
+        let left = self.sites.len() - shown;
+        if left > 0 {
+            let mut bytes: isize = 0;
+            for i in shown..self.sites.len() {
+                bytes += self.sites[i].bytes;
+            }
+            let sites = if left == 1 { "site" } else { "sites" };
+            out.push_str(format("\n  and {} more {} with {} bytes", left, sites, signed(bytes)).as_str());
+        }
+    }
+}
+
+/// While one of these lives, the blocks that the thread allocates are not counted.
+struct HiddenBlocks {
+    /// Whether this is the outermost one of the thread.
+    outermost: bool,
+}
+
+fn hide_allocations() -> HiddenBlocks {
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    let me = this_thread();
+    unchecked {
+        if atomic_load(&(*heap).hiding as *usize) == me {
+            return HiddenBlocks { outermost: false };
+        }
+        while atomic_cas(&(*heap).hiding as *usize, 0, me) != 0 {
+            give_way();
+        }
+    }
+    HiddenBlocks { outermost: true }
+}
+
+impl Drop for HiddenBlocks {
+    fn drop(&mut self) {
+        if self.outermost {
+            let heap = &DEBUG_HEAP as *DebugHeap;
+            unchecked {
+                atomic_store(&(*heap).hiding as *usize, 0);
+            }
+        }
+    }
+}

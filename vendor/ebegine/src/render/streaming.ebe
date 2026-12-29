@@ -10,7 +10,7 @@
 use core::Ordering;
 use core::math3d::Vec4;
 use core::sync::Arc;
-use core::thread::{Pool, Task};
+use core::thread::{Job, JobBuilder, Priority};
 use basisu;
 use basisu::Ktx2;
 use ebegine::assets::{format_of_vk, ktx2_target};
@@ -119,7 +119,7 @@ struct Stream {
     // frame they last asked
     wanted: u32,
     seen: u64,
-    loading: Option<Task<Result<Vec<u8>, String>>>,
+    loading: Option<Job<Result<Vec<u8>, String>>>,
     failed: bool,
 }
 
@@ -139,7 +139,6 @@ struct Streamer {
     // the groups of the materials that read them, as their textures are now
     groups: Map<u64, BindGroup>,
     settings: StreamSettings,
-    pool: Option<Pool>,
     grown: u32,
     shrunk: u32,
     next: u64,
@@ -147,7 +146,7 @@ struct Streamer {
 
 impl Streamer {
     fn new() -> Streamer {
-        Streamer { streams: Vec::new(), places: Map::new(), materials: Map::new(), groups: Map::new(), settings: StreamSettings::new(), pool: None, grown: 0, shrunk: 0, next: 1 }
+        Streamer { streams: Vec::new(), places: Map::new(), materials: Map::new(), groups: Map::new(), settings: StreamSettings::new(), grown: 0, shrunk: 0, next: 1 }
     }
 
     // how many bytes the levels the GPU has take
@@ -235,12 +234,12 @@ fn stream_texture_from(gpu: &Gpu, stream: &Stream, first: u32) -> Texture {
 }
 
 // whether threads make the levels of KTX2 files
-#[cfg(not(arch = "wasm32"))]
+#[cfg(threads)]
 fn streams_on_threads() -> bool {
     true
 }
 
-#[cfg(arch = "wasm32")]
+#[cfg(not(threads))]
 fn streams_on_threads() -> bool {
     false
 }
@@ -427,7 +426,9 @@ impl Renderer {
                 continue;
             }
             let Some(task) = self.streamer.streams[index].loading.take() else { continue };
-            match task.wait() {
+            // only a cancelled job has no result, and these are not cancelled
+            let Some(result) = task.wait() else { continue };
+            match result {
                 Ok(texels) => {
                     self.grow(gpu, &encoder, index, texels.as_slice());
                     changed.push(self.streamer.streams[index].id);
@@ -479,11 +480,8 @@ impl Renderer {
             if on_thread {
                 let StreamLevels::Ktx2 { bytes, target, basis } = &stream.levels else { continue };
                 let (shared, target, basis) = (bytes.clone(), *target, *basis);
-                if self.streamer.pool.is_none() {
-                    self.streamer.pool = Some(Pool::new(settings.loads as usize));
-                }
-                let Some(pool) = &self.streamer.pool else { continue };
-                let task = pool.submit(|| ktx2_level(shared.as_slice(), target, basis, level));
+                // behind the loads that something waits for
+                let task = JobBuilder::new().priority(Priority::Low).submit(|| ktx2_level(shared.as_slice(), target, basis, level));
                 self.streamer.streams[*index].loading = Some(task);
                 loading += 1;
             } else {

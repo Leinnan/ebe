@@ -76,10 +76,26 @@ larger than 1 MiB.
 
 ### How clients connect
 
-On macOS and Linux the socket is in `$XDG_RUNTIME_DIR/ebe`, or in `ebe-<uid>` under the
-temporary directory. Ebe creates that directory so that only its owner can access it. It
-refuses a directory that belongs to someone else, and the daemon refuses connections from
-other users.
+On macOS and Linux a client reaches the daemon through a Unix domain socket. The directory
+of the socket depends only on the system and the user:
+
+| System | Directory |
+|---|---|
+| macOS | `ebe-<uid>` in the per-user temporary directory that the system reports, usually under `/var/folders`. |
+| Linux | `/run/user/<uid>/ebe`, or `/tmp/ebe-<uid>` when the system has no `/run/user/<uid>`. |
+
+`TMPDIR` and `XDG_RUNTIME_DIR` do not change the directory. Terminals, editors and coding
+agents often set them differently, and they all have to find the same daemon. The directory
+also holds the locks that keep two commands from starting a daemon, cleaning a workspace or
+changing its dependencies at the same time.
+
+`EBE_RUNTIME_DIR` moves the directory to `$EBE_RUNTIME_DIR/ebe`. It takes an absolute path.
+Set it in a sandbox that cannot write to the usual directory. Two commands with different
+values still find each other's daemon, but they do not share locks.
+
+Ebe creates the directory so that only its owner can access it. It refuses a directory that
+belongs to someone else, and the daemon refuses connections from other users. A daemon that
+starts removes locks and sockets that nothing has used for a week.
 
 On Windows the daemon listens on a loopback port. It writes the port and a new random
 secret to an endpoint file in `%LOCALAPPDATA%\ebe\daemons`, which only the user can read.
@@ -88,14 +104,22 @@ anything else. Another user therefore cannot use the daemon, and a stale endpoin
 cannot point a client at another program. The workspace lock is in the same directory,
 because Windows cannot rename `.ebe` (as `ebe clean` does) while a file in it is open.
 
-A daemon keeps the environment of the terminal, editor or subshell that started it, so a
-later command may compute another socket path from its own `TMPDIR` or `XDG_RUNTIME_DIR`.
-While a daemon holds the workspace lock it records its process and the endpoint it bound in
-`.ebe/builds/<instance>/daemon.info`. A command tries the recorded endpoint when the socket
-it computed does not answer. On macOS and Linux it also stops a daemon that answers on
-neither by sending `SIGTERM`, which the daemon drains the same way as a stop request. A
-daemon that still holds the lock after 20 seconds is reported with its process id and the
-path to its log.
+#### When the daemon is not where a command looks
+
+While a daemon holds the workspace lock, it records its process and socket in
+`.ebe/builds/<instance>/daemon.info`. On macOS and Linux a command reads that record when
+its own socket does not answer. It then connects to the recorded socket, if the socket
+belongs to the user and only the user can enter its directory.
+
+A daemon can also lose its socket, for example to a program that cleans temporary files. On
+macOS and Linux the next command stops such a daemon with `SIGTERM` and starts another one.
+The daemon drains the signal the same way as a stop request. A command that is not
+permitted to connect, as in some sandboxes, stops no daemon.
+
+A command that cannot reach a daemon reports the daemon's process id, the sockets that it
+tried and the path to the daemon's log. `ebe daemon stop` stops the daemon even then. A
+daemon that still holds the lock 20 seconds after it was asked to stop is reported in the
+same way.
 
 ## Managing the daemon
 
@@ -247,7 +271,15 @@ starts a new daemon when the value changes.
 
 | Variable | Effect | More |
 |---|---|---|
+| `EBE_ALLOC` | `debug` (the default), `guard-sample`, `guard` or `system` chooses the allocator of a development build. Read by the program. | [Debugging memory](language/debugging-memory.md#which-mode-to-use) |
+| `EBE_ALLOC_SAMPLE` | With `guard-sample`, one block in this many gets guard pages. The default is 1000. Read by the program. | [Sampled guard pages](language/debugging-memory.md#sampled-guard-pages) |
+| `EBE_ALLOC_SEED` | With `guard-sample`, repeats the choice of blocks of an earlier run. Read by the program. | [Sampled guard pages](language/debugging-memory.md#sampled-guard-pages) |
+| `EBE_ALLOC_BREAK` | Stops the program at the allocation with this number. Read by the program. | [Debugging memory](language/debugging-memory.md#cost-and-settings) |
+| `EBE_LEAKS` | `warn` (the default), `fail`, `strict` or `off` (or `0`) sets what leaked memory does to a program. Read by the program when it ends. | [Leak reports](language/debugging-memory.md#failing-a-program-that-leaks) |
+| `EBE_HEAP` | `on` (or `1`) reports the live memory when the program ends. `off` (or `0`) is the default. Read by the program. | [Find memory that grows](language/debugging-memory.md#find-memory-that-grows) |
+| `EBE_HEAP_EVERY` | The seconds between two reports of the live memory while the program runs. Read by the program. | [A program that does not end](language/debugging-memory.md#a-program-that-does-not-end) |
 | `EBE_DAEMON_IDLE_SECS` | Seconds of inactivity after which a daemon exits. The default is 900 (15 minutes). | [Lifecycle](#lifecycle) |
+| `EBE_RUNTIME_DIR` | The directory that holds the sockets and locks of daemons, on macOS and Linux. | [How clients connect](#how-clients-connect) |
 | `EBE_PROGRESS` | `plain` prints a line per stage, and `never` shows no progress. Read by the command. | [What a build shows](#what-a-build-shows-while-it-runs) |
 | `EBE_TIMING_DETAILS` | `1` breaks down the stages in `--timings`. Read by the command. | [Where a build spends its time](#where-a-build-spends-its-time) |
 | `EBE_HOME` | Ebe's home directory, `~/.ebe` by default. It holds Git dependencies and, by default, the machine-wide cache. | [Git dependencies](packages-and-native/dependencies.md#git-dependencies) |
@@ -260,7 +292,7 @@ starts a new daemon when the value changes.
 | `EBE_SHARED_NATIVE` | `0` links C packages as archives in development builds, instead of as shared libraries. | [Linking](daemon-and-architecture/internals.md#linking) |
 | `EBE_LD` | When set, Ebe does not choose `lld-link` on Windows, or `mold`, `wild` or `ld.lld` on Linux, by itself. | [Linking](daemon-and-architecture/internals.md#linking) |
 | `EBE_VERIFY_IR` | When set, the code generators check their own input in every build. | [What keeps a build short](daemon-and-architecture/internals.md#what-keeps-a-build-short) |
-| `EBE_DEBUG_INFO` | `0` leaves debug information out of programs. | [Benchmarks](benchmarks.md#debug-information) |
+| `EBE_DEBUG_INFO` | `0` leaves debug information and the line table out of programs. | [Benchmarks](benchmarks.md#debug-information) |
 | `EBE_NO_CROSS_INLINE` | `1` turns off inlining across files in LLVM release builds. | [Benchmarks](benchmarks.md#running-speed) |
 | `EBE_VENDOR` | A directory of vendor packages to use instead of the ones that come with the compiler. | [Vendor packages](packages-and-native/dependencies.md#vendor-packages) |
 | `EBE_CARGO_TARGET_DIR` | A Cargo target directory that several projects share. | [Rust libraries](packages-and-native/native.md#rust-libraries-through-cargo) |

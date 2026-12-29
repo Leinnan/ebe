@@ -1,9 +1,11 @@
 // The table of a kind's shaders: which defines each variant is composed with, and how the
 // shaders that only materials with features need come to be compiled.
 
-use core::math3d::Mat4;
+use core::math3d::{Mat4, Vec3, Vec4};
+use core::time::{Duration, sleep};
 use ebegine::gpu::{Format, Tier};
-use ebegine::render::{DrawList, KindDesc, MaterialDesc, Queue, Variant};
+use ebegine::render::{DrawList, KindDesc, MaterialDesc, MeshBuilder, Pbr, Queue, Target, Variant};
+use gfx_core::Color;
 
 #[test]
 fn a_variants_defines_come_in_one_order() {
@@ -37,8 +39,27 @@ fn strings(names: [str]) -> Vec<String> {
 /// composed with: the same defines give the same WGSL, so these lists are what keeps the
 /// portable renderer's shaders what they were.
 #[test]
+fn warming_materials_makes_their_pipelines_before_they_are_drawn() {
+    let mut stage = stage(Format::Rgba8);
+    let material = stage.renderer.pbr_material(&stage.gpu, &Pbr::new(Color::rgb(200, 100, 50)));
+    let target = Target::new(Format::Rgba8, Some(Format::Depth24));
+    // solid and in a shadow map, each with and without bones
+    assert_eq(stage.renderer.warm(&stage.gpu, [material.clone()].as_slice(), [target].as_slice()), 4);
+    assert_eq(stage.renderer.warm(&stage.gpu, [material].as_slice(), [target].as_slice()), 0);
+    assert(stage.renderer.has_variant(stage.renderer.pbr(), Variant::of(Variant::DEPTH)));
+    assert_eq(stage.renderer.take_errors().len(), 0);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
 fn the_shaders_of_a_kind_are_composed_with_the_defines_they_always_were() {
-    let stage = stage(Format::Rgba8);
+    let mut stage = stage(Format::Rgba8);
+    // a kind is made with its solid shader, and the others when first needed
+    let bare = stage.renderer.pbr();
+    assert(stage.renderer.has_variant(bare, Variant::new()));
+    assert(!stage.renderer.has_variant(bare, Variant::of(Variant::MASKED)));
+    assert(stage.renderer.compile_variants(&stage.gpu).unwrap() > 0);
+    assert_eq(stage.renderer.compile_variants(&stage.gpu).unwrap(), 0);
     let renderer = &stage.renderer;
     let pbr = renderer.pbr();
     assert_eq(renderer.defines(pbr, Variant::new()), strings(["LIT"].as_slice()));
@@ -54,7 +75,7 @@ fn the_shaders_of_a_kind_are_composed_with_the_defines_they_always_were() {
     assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED | Variant::DEPTH)), strings(["LIT", "SKINNED", "DEPTH"].as_slice()));
     assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED | Variant::DEPTH | Variant::MASKED)), strings(["LIT", "SKINNED", "DEPTH", "MASKED"].as_slice()));
     assert_eq(renderer.defines(renderer.unlit(), Variant::of(Variant::SKINNED | Variant::DEPTH)), strings(["SKINNED", "DEPTH"].as_slice()));
-    // all twelve are compiled with the kind, and nothing else
+    // all twelve are compiled, and nothing else
     for bones in [0u32, Variant::SKINNED] {
         for bits in [0u32, Variant::MASKED, Variant::BLENDED, Variant::BLENDED | Variant::ADDITIVE, Variant::DEPTH, Variant::DEPTH | Variant::MASKED] {
             assert(renderer.has_variant(pbr, Variant::of(bits | bones)));
@@ -225,4 +246,70 @@ fn a_feature_that_does_not_compile_says_why_and_is_drawn_without() {
     assert_eq(stage.renderer.pending(), 0);
     assert_eq(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap_or(99), 0);
     assert(clean(&mut stage));
+}
+
+#[test]
+fn a_frame_that_skips_unready_pipelines_shows_the_mesh_once_they_are_made() {
+    let mut waits = stage(Format::Rgba8);
+    let mut skips = stage(Format::Rgba8);
+    skips.renderer.set_skip_unready_pipelines(true);
+    let mut pictures: Vec<Vec<u8>> = Vec::new();
+    for stage in [&mut waits, &mut skips] {
+        let material = stage.renderer.pbr_material(&stage.gpu, &Pbr::new(Color::rgb(200, 100, 50)));
+        let mut builder = MeshBuilder::new();
+        builder.sphere(Vec3::ZERO, 0.7, 12, 16);
+        let mesh = builder.build(&stage.gpu, "ball");
+        let mut list = DrawList::new();
+        list.draw(&mesh, &material, Mat4::IDENTITY);
+        let mut picture = show(stage, &front(), &list);
+        let mut frames = 0;
+        while lit_texels(picture.as_slice()) == 0 && frames < 10000 {
+            sleep(Duration::from_millis(1));
+            picture = show(stage, &front(), &list);
+            frames += 1;
+        }
+        pictures.push(picture);
+    }
+    assert(lit_texels(pictures[0].as_slice()) > 300);
+    assert_eq(differing(pictures[0].as_slice(), pictures[1].as_slice()), 0);
+    assert(clean(&mut skips));
+}
+
+#[test]
+fn a_deferred_kind_is_compiled_a_shader_at_a_time() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("plain", "
+fn surface(in: SurfaceIn) -> Surface {
+    return surface_of(in);
+}
+");
+    stage.renderer.set_deferred_shaders(true);
+    let one = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("plain")).unwrap();
+    let two = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("plain")).unwrap();
+    assert(!stage.renderer.has_variant(one, Variant::new()));
+    assert_eq(stage.renderer.pending(), 2);
+    // a budget of zero still compiles one
+    assert_eq(stage.renderer.prepare_within(&stage.gpu, Duration::from_secs(0)).unwrap(), 1);
+    assert_eq(stage.renderer.pending(), 1);
+    assert_eq(stage.renderer.prepare_within(&stage.gpu, Duration::from_secs(5)).unwrap(), 1);
+    assert(stage.renderer.has_variant(one, Variant::new()) && stage.renderer.has_variant(two, Variant::new()));
+    assert_eq(stage.renderer.pending(), 0);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_draw_requests_a_deferred_shader_and_leaves_the_mesh_out() {
+    let mut stage = stage(Format::Rgba8);
+    let red = plain(&stage, Vec4::new(1.0, 0.0, 0.0, 1.0)).with_queue(Queue::Transparent);
+    let red = stage.renderer.material(&stage.gpu, &red);
+    let plate = plate(&stage, 0.5);
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    stage.renderer.set_deferred_shaders(true);
+    assert_eq(at(show(&mut stage, &front(), &list).as_slice(), 32, 32), (0, 0, 0));
+    assert_eq(stage.renderer.pending(), 1);
+    assert_eq(stage.renderer.prepare_within(&stage.gpu, Duration::from_secs(0)).unwrap(), 1);
+    assert_eq(at(show(&mut stage, &front(), &list).as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(stage.renderer.pending(), 0);
+    assert_eq(stage.gpu.error_count(), 0);
 }

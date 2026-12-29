@@ -1,7 +1,7 @@
 # Tests, documentation and warnings
 
 This chapter covers the built-in test framework and `ebe test`, doc comments and `ebe doc`
-(including examples that run as tests), and the warnings the compiler gives.
+(including examples that run as tests), and the compiler's warnings and how to configure them.
 
 ## Tests
 
@@ -121,30 +121,55 @@ fn draws_text() { .. }
 When a test passes in a development build, the
 [debug allocator](debugging-memory.md#leak-reports) looks for blocks that were allocated
 since the test began and that nothing refers to any more. If there are any, the test fails,
-and its output shows where the blocks were allocated:
+and its output shows [which blocks leaked](debugging-memory.md#leak-reports), their types and
+where they were allocated:
 
 ```text
 test leaks ... FAILED
 
 ---- leaks ----
 ebe: 2 blocks (20 bytes) allocated since the checkpoint are not referred to from anywhere
-  2 blocks, 20 bytes, the first allocation #12, allocated at:
-    grow_for
-    push
-    fmt
-    lose
-    leaks
-    main
+  1 block, 10 bytes: 10 x u8
+    the first allocation #11, allocated at:
+      lose   src/lib.ebe:2
+      leaks  src/lib.ebe:7
+  1 block, 10 bytes: 10 x u8
+    the first allocation #13, allocated at:
+      lose   src/lib.ebe:2
+      leaks  src/lib.ebe:8
 note: test leaked 2 blocks (20 bytes)
 ```
 
 * Memory that a static still owns, such as a cache, is referred to and does not count.
 * A test that fails for another reason, or is skipped, is not checked.
-* A test whose threads are still running when it ends is not checked either, because the
-  stacks of those threads are not searched.
+* A test can end while threads that it started still run. The check searches their stacks,
+  so what they hold does not count.
+* A test can leave a thread that cannot be stopped, which happens on Linux to a thread that
+  blocks every signal. The test then passes unchecked, and the runner reports
+  `ok (leaks not checked: 1 thread could not be stopped)`. The last line counts such tests.
+  See [programs with threads](debugging-memory.md#programs-with-threads).
+* A test that ends with `process::exit(0)` is checked like a test that returns.
 * `--leaks warn` lets a leaking test pass with a warning and the report, and `--leaks off`
   turns the check off.
-* Leaks are checked on macOS and Linux, and not in release builds.
+* `--leaks strict` also reports the [possibly leaked
+  blocks](debugging-memory.md#lost-and-possibly-leaked-blocks) of each test. The test line
+  ends with `possibly leaked 3 blocks (120 bytes)`, and the last line counts such tests.
+  They do not fail a test, because a running thread's memory is among them.
+* Leaks are checked on macOS, Linux and Windows on x86-64, and not in release builds.
+
+### Reads of freed memory fail a test
+
+`ebe test` runs tests and examples with [sampled guard
+pages](debugging-memory.md#sampled-guard-pages): some of the blocks get separate memory pages,
+which are closed when the block is freed. A test that reads a sampled block after that stops at
+the read and fails. The report shows where the block was allocated and freed.
+
+Only some blocks are sampled, so a test with such an error can pass in one run and fail in
+the next. The last line of the report gives the settings that repeat the choice.
+
+`EBE_ALLOC` changes the mode: `EBE_ALLOC=debug ebe test` runs without guard pages, and
+`EBE_ALLOC=guard ebe test` guards every block. Release builds have no guard pages. Neither do
+tests on Windows on ARM, in the iOS simulator or on an Android device.
 
 ### Running tests
 
@@ -172,7 +197,7 @@ contains `x`.
 | `--timeout SECS` | Sets the time limit per test, in seconds. `0` means no limit. The default is 60. |
 | `--show-output` | Shows what passing tests printed too. |
 | `--update` | Lets `golden` write the files it compares with. |
-| `--leaks fail\|warn\|off` | Sets what happens to a passing test that leaks memory. The default is `fail`. |
+| `--leaks fail\|strict\|warn\|off` | Sets what happens to a passing test that leaks memory. The default is `fail`. |
 | `--format json` | Reports results as JSON lines, for tools (see below). |
 | `--release`, `--backend llvm` | Build the tests as `ebe build` builds programs with the same flags. |
 | `--core` | Runs the tests of the core library (the `*_test.ebe` files of `core`) instead of the project's, for work on the compiler. |
@@ -183,8 +208,10 @@ With `--format json`, the runner writes one JSON object per line:
 * A `suite` event with `test_count` comes first.
 * For each test, a `subtest` event for each of its subtests comes before a `test` event.
   The `test` event has the result (`ok`, `failed`, `ignored` or `skipped`), `name` and
-  `exec_time`. It also has `output`, `reason` and `leaked` (with `blocks` and `bytes`) when
-  they apply.
+  `exec_time`. It also has `output`, `reason`, `leaked` (with `blocks` and `bytes`) and
+  `leaks_unchecked` (why the test was not checked for leaks) when they apply. With
+  `--leaks strict`, `possibly_leaked` has the `blocks` and `bytes` that only a stack slot or
+  a register refers to. The last `suite` event counts such tests in `possibly_leaked`.
 * A `suite` event with the totals comes last.
 
 Fields may be added later. None will be removed or change meaning.
@@ -390,19 +417,119 @@ become a test. The file it shows is tested instead.
 
 ## Warnings
 
-The compiler warns about:
+A warning reports code that compiles and is probably not what you meant. Each warning has a
+code, which the compiler prints after the word `warning`:
 
-* a variable or import that is never used
-* a `mut` that is not needed
-* code after a statement that never finishes
-* a `match` arm that can never match
-* a `Result` that is ignored
-* a struct that another order of its fields would make at least a tenth smaller, and an enum
-  with one variant much larger than the others (see
-  [*Memory layout*](memory-layout.md#padding-the-compiler-warns-about))
+```text
+warning[unused-variable]: unused variable `total`; name it `_total` if that is intended
+```
 
-A variable whose name starts with `_` is never reported as unused. Warnings are given only
-for the project's own files, not for its dependencies.
+| Code | The warning reports |
+|---|---|
+| `unused-variable` | A variable that is never used. A name that starts with `_` is not reported. |
+| `unused-import` | A `use` that nothing in the file refers to. |
+| `unneeded-mut` | A `mut` variable that is never changed. |
+| `unused-result` | A `Result`, or another [`#[must_use]`](errors.md#values-that-must-be-used-must_use) value, that a statement drops. |
+| `unreachable` | Code after a statement that never finishes, or a `match` arm that can never match. |
+| `dead-code` | A function, method, type, trait, constant or static that [nothing uses](#code-that-is-not-used). |
+| `unused-field` | A field of a struct whose value nothing reads. |
+| `unused-variant` | A variant of an enum that nothing constructs. |
+| `unused-assignment` | A value that a variable gets and that nothing reads. |
+| `dangling-reference` | A use of a reference after its value was [moved or dropped](ownership.md#dangling-references-that-the-compiler-reports). |
+| `stale-reference` | A use of a reference into a collection after a call that [may move or free its memory](ownership.md#references-across-a-change). |
+| `deprecated` | A use of a [`#[deprecated]`](structs-enums-closures.md#deprecated) item. |
+| `avoidable-padding` | A struct that [another field order](memory-layout.md#padding-the-compiler-warns-about) would make at least a tenth smaller. |
+| `large-enum-variant` | An enum with [one variant much larger](memory-layout.md#large-enum-variants) than the others. |
+| `broken-doc-link` | A link in a doc comment that names nothing documented. `ebe doc` reports it. |
+| `missing-doc-example` | A file or region that a doc comment shows and that does not exist. `ebe doc` reports it. |
+
+Warnings are reported only for the code under your project's `src/` directory. Dependencies,
+the core library and examples are not reported.
+
+### Code that is not used
+
+An item is used when something that runs can reach it. The search starts at these items:
+
+* `main` of the program, of each `[bin]` and of each example.
+* Every `#[test]` function. An item that only tests use is not reported.
+* `#[export]` functions, `#[reflect]` and `schema` types, `#[thread_local]` statics, `api`
+  contracts and `extern` blocks.
+* Items under `#[allow(dead-code)]`, and names that examples in doc comments use.
+* The `pub` items and `pub` methods of a library. A library is a project whose `src/` has no
+  `fn main`. In a program, `pub` items are not a starting point, since no other project can
+  import them.
+
+A method of a trait impl is used when the trait and the type are. So destructors, operators
+and methods that the syntax calls, such as `next` in a `for` loop, need no attention. Two
+functions that only call each other are both unused. The members of an unused type are not
+reported again.
+
+The compiler compares names, not resolved paths. An unused item that shares its name with a
+used one is therefore not reported. Code that another target compiles, behind `#[cfg]`, counts
+as a use.
+
+A field is reported when nothing reads it by name, and nothing reads the struct as a whole.
+Formatting, comparing, hashing and cloning read every field. So do passing the value to C,
+using it through a `dyn` type and converting its address to a raw pointer. A field is also not
+reported when dropping it does more than free memory, such as a lock guard.
+
+A variant is reported when nothing constructs it. `?` constructs a variant that wraps the
+error. `from_number` can construct any variant.
+
+A value is reported as unused when another value replaces it, or the function ends, before
+anything reads it. Values with a destructor and values behind a kept reference are not
+reported.
+
+A name that starts with `_` is never reported. The compiler offers to rename an unused item,
+field or variant to `_name` when nothing else writes the name. While the project has an
+error, unused items, fields, variants and values are not reported.
+
+### Allowing a warning: `#[allow]`
+
+`#[allow]` turns off warnings for the code it is written on. It accepts one or more codes
+and an optional `reason` string:
+
+```ebe
+#[allow(unused-variable, reason = "the callback has a fixed signature")]
+fn on_resize(width: i32, height: i32) {}
+
+fn main() {
+    #[allow(unused-variable)]
+    let later = 1;
+}
+```
+
+You can write it on a function, struct, enum, trait, impl, constant, static, type alias or
+import, and on a field, variant or method. Inside a function you can write it on a statement,
+the last expression of a block or a `match` arm. It never changes what the code means. It covers everything inside what it is written on.
+
+An unknown code is an error. The `ebe doc` warnings cannot be allowed this way, so set them
+in `[lints]`.
+
+### Lint levels: `[lints]`
+
+The `[lints]` table of `ebe.toml` sets a level for a warning in the whole project:
+
+```toml
+[lints]
+unused-variable = "allow"
+unused-result = "deny"
+```
+
+| Level | Effect |
+|---|---|
+| `allow` | The warning is not reported. |
+| `warn` | The warning is reported. This is the default. |
+| `deny` | The warning is reported as an error, and `check`, `build`, `run` and `test` fail. |
+
+An `#[allow]` takes precedence over `[lints]`, including `deny`. A dependency's `[lints]`
+table has no effect on your project.
+
+### Failing on warnings: `--deny-warnings`
+
+`ebe check --deny-warnings` exits with status 1 when a warning remains after `#[allow]` and
+`[lints]`. Use it in continuous integration (CI). The messages are still warnings.
+`ebe build` and `ebe test` accept the same flag, and they still build and run the programs.
 
 When the compiler cannot find a name, the error suggests the closest name it knows. An error
 about using a moved value points at the place where the value was moved.

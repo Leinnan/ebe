@@ -1,0 +1,124 @@
+//! A check that two processes can play: this one hosts a match and starts itself again, and
+//! the second finds the match on the network and joins it. Neither opens a window.
+
+use core::env;
+use core::net::SocketAddr;
+use core::process::{Command, Stdio};
+use core::time::{Duration, Instant, sleep};
+use game::{Intent, Mode};
+use netcode::{Browser, LobbyInfo};
+
+/// Ticks the client plays before it leaves.
+const PLAYED: u32 = 240;
+/// Seconds each side waits for the other.
+const PATIENCE: u64 = 15;
+
+fn tick_over(since: Instant) {
+    let tick = Duration::from_millis(16);
+    if since.elapsed() < tick {
+        sleep(tick - since.elapsed());
+    }
+}
+
+/// Hosts a match and has a second process join it. Gives the status to leave with: 0 when
+/// both sides saw the match go as it should.
+pub fn lan_check() -> i32 {
+    let mut host = match Host::open(Mode::TeamDeathmatch, 0, 7, true) {
+        Ok(host) => host,
+        Err(why) => {
+            eprintln("outpost: {}", why);
+            return 1;
+        }
+    };
+    let Ok(program) = env::current_exe() else {
+        eprintln("outpost: cannot find this program");
+        return 1;
+    };
+    let session = format("{:x}", host.session());
+    let command = Command::new(format("{}", program).as_str()).arg("--lan-join").arg(session.as_str());
+    let mut child = match command.stdout(Stdio::Inherit).stderr(Stdio::Inherit).spawn() {
+        Ok(child) => child,
+        Err(why) => {
+            eprintln("outpost: cannot start the client: {}", why);
+            return 1;
+        }
+    };
+    let started = Instant::now();
+    let mut heard = 0u32;
+    let mut most: usize = 1;
+    let mut status: Option<i32> = None;
+    while status.is_none() && started.elapsed() < Duration::from_secs(PATIENCE * 2) {
+        let since = Instant::now();
+        host.update(None);
+        heard = heard.max(host.heard());
+        most = most.max(host.players());
+        if let Ok(Some(done)) = child.try_wait() {
+            status = Some(done.code().unwrap_or(1));
+        }
+        tick_over(since);
+    }
+    host.shutdown();
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    println("host: {} players at most, {} inputs heard", most, heard);
+    let ok = status == Some(0) && most == 2 && heard > 0;
+    println("lan check: {}", if ok { "passed" } else { "failed" });
+    if ok { 0 } else { 1 }
+}
+
+// where the game of `session` takes its players
+fn find(session: u64) -> Option<SocketAddr> {
+    let mut browser = Browser::new(DISCOVERY_PORT, QUERY).ok()?;
+    let started = Instant::now();
+    let mut asked: Option<Instant> = None;
+    while started.elapsed() < Duration::from_secs(PATIENCE) {
+        if asked.map_or(true, |at| at.elapsed() > Duration::from_millis(300)) {
+            let _ = browser.ping();
+            asked = Some(Instant::now());
+        }
+        for found in browser.poll().into_iter() {
+            let Ok(info) = LobbyInfo::from_json(found.reply.as_slice()) else { continue };
+            if info.session_id() == session {
+                return Some(SocketAddr::new(found.from.ip(), info.port));
+            }
+        }
+        sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// The second process of [lan_check].
+pub fn lan_join(session: str) -> i32 {
+    let Some(address) = find(session.parse_uint_radix(16).unwrap_or(0)) else {
+        eprintln("outpost: the game did not answer");
+        return 1;
+    };
+    let mut client = match Joined::open(address) {
+        Ok(client) => client,
+        Err(why) => {
+            eprintln("outpost: {}", why);
+            return 1;
+        }
+    };
+    client.set_autopilot(3);
+    let started = Instant::now();
+    let mut played = 0;
+    let mut first: Option<u64> = None;
+    while played < PLAYED && client.lost().is_none() && started.elapsed() < Duration::from_secs(PATIENCE) {
+        let since = Instant::now();
+        client.update(Intent::idle());
+        if client.is_in() {
+            played += 1;
+            if first.is_none() {
+                first = Some(client.sim.tick);
+            }
+        }
+        tick_over(since);
+    }
+    let ran = client.sim.tick - first.unwrap_or(client.sim.tick);
+    println("client: joined {}, played {} ticks, saw the server run {}, {} soldiers in view, {} corrections", address, played, ran, client.sim.soldiers().len(), client.rollbacks());
+    let ok = played == PLAYED && ran > (PLAYED / 2) as u64 && client.sim.soldiers().len() >= 4;
+    client.leave();
+    if ok { 0 } else { 1 }
+}

@@ -108,8 +108,10 @@ impl Marker<'_> {
     pub fn tick(self) -> Option<u64> {
         match self {
             Self::Stream { .. } => None,
-            Self::FrameBegin { tick, .. } | Self::FrameEnd { tick, .. }
-            | Self::RegionBegin { tick, .. } | Self::RegionEnd { tick, .. } => Some(tick),
+            Self::FrameBegin { tick, .. }
+            | Self::FrameEnd { tick, .. }
+            | Self::RegionBegin { tick, .. }
+            | Self::RegionEnd { tick, .. } => Some(tick),
         }
     }
 }
@@ -117,10 +119,22 @@ impl Marker<'_> {
 #[derive(Debug)]
 pub enum Item<'a> {
     Segment(SegmentHeader),
-    Thread { tid: u64, name: &'a [u8] },
+    Thread {
+        tid: u64,
+        name: &'a [u8],
+    },
     /// `offset` is where the payload starts in the file.
-    Events { tid: u64, first_tick: u64, count: u32, payload: &'a [u8], offset: u64 },
-    Gap { tid: u64, dropped: u64 },
+    Events {
+        tid: u64,
+        first_tick: u64,
+        count: u32,
+        payload: &'a [u8],
+        offset: u64,
+    },
+    Gap {
+        tid: u64,
+        dropped: u64,
+    },
     Marker(Marker<'a>),
     End(EndInfo),
 }
@@ -180,7 +194,8 @@ impl<R: Read> Reader<R> {
         if first[0] == MAGIC[0] {
             let mut header = [0u8; HEADER_LEN];
             header[0] = first[0];
-            let complete = self.fill(&mut header[1..]).map_err(|e| format!("cannot read the trace: {e}"))?;
+            let complete =
+                self.fill(&mut header[1..]).map_err(|e| format!("cannot read the trace: {e}"))?;
             if !self.started && (!complete || &header[..8] != MAGIC) {
                 return Err(NOT_A_TRACE.into());
             }
@@ -193,7 +208,9 @@ impl<R: Read> Reader<R> {
             }
             let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
             if version != VERSION {
-                return Err(format!("trace format version {version} is not supported; this ebe reads version {VERSION}"));
+                return Err(format!(
+                    "trace format version {version} is not supported; this ebe reads version {VERSION}"
+                ));
             }
             self.offset += HEADER_LEN as u64;
             self.started = true;
@@ -234,9 +251,12 @@ impl<R: Read> Reader<R> {
             return self.next_item();
         }
         let p = &self.buf[..];
-        let malformed = || format!("malformed trace block of kind {kind} at byte {}", payload_at - 5);
+        let malformed =
+            || format!("malformed trace block of kind {kind} at byte {}", payload_at - 5);
         let u64_at = |at: usize| -> Result<u64, String> {
-            p.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or_else(malformed)
+            p.get(at..at + 8)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                .ok_or_else(malformed)
         };
         Ok(Some(match kind {
             KIND_THREAD => Item::Thread { tid: u64_at(0)?, name: &p[8.min(p.len())..] },
@@ -273,25 +293,41 @@ impl<R: Read> Reader<R> {
             }
             KIND_STREAM => Item::Marker(Marker::Stream { id: u64_at(0)?, name: &p[8..] }),
             KIND_FRAME_BEGIN => Item::Marker(Marker::FrameBegin {
-                stream: u64_at(0)?, number: u64_at(8)?, tick: u64_at(16)?, region: u64_at(24)?,
+                stream: u64_at(0)?,
+                number: u64_at(8)?,
+                tick: u64_at(16)?,
+                region: u64_at(24)?,
             }),
             KIND_FRAME_END => {
                 let status = match p.get(56).ok_or_else(malformed)? {
                     0 => FrameEnd::Incomplete,
                     1 => FrameEnd::Complete(None),
                     2 => FrameEnd::Complete(Some(TraceFrameMemory {
-                        live_bytes: u64_at(24)?, peak_bytes: u64_at(32)?, allocated_bytes: u64_at(40)?, allocations: u64_at(48)?,
+                        live_bytes: u64_at(24)?,
+                        peak_bytes: u64_at(32)?,
+                        allocated_bytes: u64_at(40)?,
+                        allocations: u64_at(48)?,
                     })),
                     3 => FrameEnd::Discard,
                     _ => return Err(malformed()),
                 };
-                Item::Marker(Marker::FrameEnd { stream: u64_at(0)?, number: u64_at(8)?, tick: u64_at(16)?, status })
+                Item::Marker(Marker::FrameEnd {
+                    stream: u64_at(0)?,
+                    number: u64_at(8)?,
+                    tick: u64_at(16)?,
+                    status,
+                })
             }
             KIND_REGION_BEGIN => Item::Marker(Marker::RegionBegin {
-                id: u64_at(0)?, parent: u64_at(8)?, tick: u64_at(16)?, name: &p[24..],
+                id: u64_at(0)?,
+                parent: u64_at(8)?,
+                tick: u64_at(16)?,
+                name: &p[24..],
             }),
             KIND_REGION_END => Item::Marker(Marker::RegionEnd {
-                id: u64_at(0)?, tick: u64_at(8)?, complete: *p.get(16).ok_or_else(malformed)? != 0,
+                id: u64_at(0)?,
+                tick: u64_at(8)?,
+                complete: *p.get(16).ok_or_else(malformed)? != 0,
             }),
             _ => unreachable!(),
         }))
@@ -344,7 +380,10 @@ impl<'a> Events<'a> {
                 let r = self.byte()?;
                 let id = if r == DEFINE {
                     let slot = self.byte()? as usize;
-                    let bytes = self.data.get(self.pos..self.pos + 8).ok_or("an events block ends inside an event")?;
+                    let bytes = self
+                        .data
+                        .get(self.pos..self.pos + 8)
+                        .ok_or("an events block ends inside an event")?;
                     self.pos += 8;
                     let id = u64::from_le_bytes(bytes.try_into().unwrap());
                     *self.slots.get_mut(slot).ok_or("an event refers to a slot out of range")? = id;
@@ -468,7 +507,8 @@ pub struct Recording {
 
 pub fn scan(path: &std::path::Path) -> Result<Recording, String> {
     use std::io::{BufReader, Seek, SeekFrom};
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot read trace `{}`: {e}", path.display()))?;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read trace `{}`: {e}", path.display()))?;
     let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut input = BufReader::new(file);
     let mut out = Recording { bytes, ..Recording::default() };
@@ -521,7 +561,8 @@ pub fn scan(path: &std::path::Path) -> Result<Recording, String> {
             reader.next_item()?;
             if let Some(Item::End(end)) = reader.next_item()? {
                 if let (Some(h), Some(start)) = (header, first_start) {
-                    out.duration_ns = out.duration_ns.max(h.ticks_to_ns(end.end_tick).saturating_sub(start));
+                    out.duration_ns =
+                        out.duration_ns.max(h.ticks_to_ns(end.end_tick).saturating_sub(start));
                 }
                 out.ends.push(end);
             }
@@ -619,7 +660,14 @@ mod tests {
         let mut w = Writer::new(Vec::new());
         w.segment(&SegmentHeader { pid: 1, tick_num: 1, tick_den: 1, start_tick: 0 }).unwrap();
         w.events(1, &[(5, Event::Enter(3)), (2_000_000_000, Event::Exit)]).unwrap();
-        w.end(&EndInfo { seen: 2, kept: 2, capped: true, end_tick: 2_000_000_000, ..EndInfo::default() }).unwrap();
+        w.end(&EndInfo {
+            seen: 2,
+            kept: 2,
+            capped: true,
+            end_tick: 2_000_000_000,
+            ..EndInfo::default()
+        })
+        .unwrap();
         std::fs::write(&path, w.into_inner()).unwrap();
         let rec = scan(&path).unwrap();
         assert_eq!(rec.ends.len(), 1);

@@ -31,20 +31,26 @@ fn main() {
 fn dwarf_section<'a>(file: &object::File<'a>, id: gimli::SectionId) -> std::borrow::Cow<'a, [u8]> {
     // Mach-O names the sections `__debug_info`, ELF `.debug_info`
     let name = id.name();
-    let Some(section) = file.section_by_name(name).or_else(|| file.section_by_name(&format!("__{}", &name[1..]))) else {
+    let Some(section) =
+        file.section_by_name(name).or_else(|| file.section_by_name(&format!("__{}", &name[1..])))
+    else {
         return Default::default();
     };
     let mut data = section.uncompressed_data().unwrap_or_default();
-    if file.format() != object::BinaryFormat::Elf || file.kind() != object::ObjectKind::Relocatable {
+    if file.format() != object::BinaryFormat::Elf || file.kind() != object::ObjectKind::Relocatable
+    {
         return data;
     }
     let bytes = data.to_mut();
     for (offset, relocation) in section.relocations() {
-        if relocation.kind() != object::RelocationKind::Absolute || relocation.has_implicit_addend() {
+        if relocation.kind() != object::RelocationKind::Absolute || relocation.has_implicit_addend()
+        {
             continue;
         }
         let base = match relocation.target() {
-            object::RelocationTarget::Symbol(index) => file.symbol_by_index(index).map_or(0, |s| s.address()),
+            object::RelocationTarget::Symbol(index) => {
+                file.symbol_by_index(index).map_or(0, |s| s.address())
+            }
             _ => 0,
         };
         let value = base.wrapping_add(relocation.addend() as u64);
@@ -62,9 +68,12 @@ fn dwarf_section<'a>(file: &object::File<'a>, id: gimli::SectionId) -> std::borr
 /// those lines are in).
 fn units(bytes: &[u8]) -> Vec<(String, BTreeSet<u64>, BTreeSet<String>)> {
     let file = object::File::parse(bytes).unwrap();
-    let load = |id: gimli::SectionId| -> Result<std::borrow::Cow<'_, [u8]>, gimli::Error> { Ok(dwarf_section(&file, id)) };
+    let load = |id: gimli::SectionId| -> Result<std::borrow::Cow<'_, [u8]>, gimli::Error> {
+        Ok(dwarf_section(&file, id))
+    };
     let sections = gimli::DwarfSections::load(load).unwrap();
-    let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, gimli::RunTimeEndian::Little));
+    let dwarf =
+        sections.borrow(|section| gimli::EndianSlice::new(section, gimli::RunTimeEndian::Little));
     let mut out = Vec::new();
     let mut headers = dwarf.units();
     while let Some(header) = headers.next().unwrap() {
@@ -90,16 +99,21 @@ fn units(bytes: &[u8]) -> Vec<(String, BTreeSet<u64>, BTreeSet<String>)> {
 }
 
 /// The variables and parameters of each function the object describes: (function, variable,
-/// the name of its type).
-fn variables(bytes: &[u8]) -> Vec<(String, String, String)> {
+/// the name of its type). Each must say where it is, except in the units `optimised` picks
+/// by name: LLVM leaves out the location of a variable it optimised away.
+fn variables(bytes: &[u8], optimised: fn(&str) -> bool) -> Vec<(String, String, String)> {
     let file = object::File::parse(bytes).unwrap();
-    let load = |id: gimli::SectionId| -> Result<std::borrow::Cow<'_, [u8]>, gimli::Error> { Ok(dwarf_section(&file, id)) };
+    let load = |id: gimli::SectionId| -> Result<std::borrow::Cow<'_, [u8]>, gimli::Error> {
+        Ok(dwarf_section(&file, id))
+    };
     let sections = gimli::DwarfSections::load(load).unwrap();
-    let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, gimli::RunTimeEndian::Little));
+    let dwarf =
+        sections.borrow(|section| gimli::EndianSlice::new(section, gimli::RunTimeEndian::Little));
     let mut out = Vec::new();
     let mut headers = dwarf.units();
     while let Some(header) = headers.next().unwrap() {
         let unit = dwarf.unit(header).unwrap();
+        let may_lack = optimised(&unit.name.map(|n| n.to_string_lossy()).unwrap_or_default());
         let name_of = |entry: &gimli::DebuggingInformationEntry<_>| -> String {
             entry
                 .attr_value(gimli::DW_AT_name)
@@ -113,9 +127,11 @@ fn variables(bytes: &[u8]) -> Vec<(String, String, String)> {
             match entry.tag() {
                 gimli::DW_TAG_subprogram => function = name_of(entry),
                 gimli::DW_TAG_variable | gimli::DW_TAG_formal_parameter => {
-                    assert!(entry.attr(gimli::DW_AT_location).is_some());
+                    assert!(may_lack || entry.attr(gimli::DW_AT_location).is_some());
                     let ty = match entry.attr_value(gimli::DW_AT_type) {
-                        Some(gimli::AttributeValue::UnitRef(offset)) => name_of(&unit.entry(offset).unwrap()),
+                        Some(gimli::AttributeValue::UnitRef(offset)) => {
+                            name_of(&unit.entry(offset).unwrap())
+                        }
                         _ => String::new(),
                     };
                     out.push((function.clone(), name_of(entry), ty));
@@ -152,8 +168,10 @@ fn objects_say_which_line_each_instruction_comes_from() {
             let main = ws.path("src/main.ebe");
             assert!(files.iter().any(|f| Path::new(f) == main), "{files:?}");
             // the named locals, each with its type
-            let vars = variables(&object);
-            for (function, name, ty) in [("square", "x", "i32"), ("square", "y", "i32"), ("main", "total", "i32")] {
+            let vars = variables(&object, |_| false);
+            for (function, name, ty) in
+                [("square", "x", "i32"), ("square", "y", "i32"), ("main", "total", "i32")]
+            {
                 assert!(
                     vars.iter().any(|v| v.0 == function && v.1 == name && v.2 == ty),
                     "no {name}: {ty} in {function}: {vars:?}"
@@ -173,10 +191,15 @@ fn llvm_objects_describe_lines_and_locals() {
     }
     let ws = Workspace::single(MAIN);
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        let options = ebe_engine::BuildOptions { backend: ebe_engine::Backend::Llvm, profile, ..ebe_engine::BuildOptions::default() };
+        let options = ebe_engine::BuildOptions {
+            backend: ebe_engine::Backend::Llvm,
+            profile,
+            ..ebe_engine::BuildOptions::default()
+        };
         let built = ws.engine().build_with(options);
         assert!(built.output.is_some(), "{}", common::render(&ws.root, &built));
-        let dir = ws.own().join("obj").join("build-variants").join(options.profile_name()).join("llvm");
+        let dir =
+            ws.own().join("obj").join("build-variants").join(options.profile_name()).join("llvm");
         let mut found = false;
         for object in objects(&dir) {
             for (name, lines, _) in units(&object) {
@@ -190,9 +213,13 @@ fn llvm_objects_describe_lines_and_locals() {
                 }
             }
             if profile == ebe_engine::BuildProfile::Dev {
-                let vars = variables(&object);
+                // core is optimised in a development build too
+                let vars = variables(&object, |unit| unit != "src/main.ebe");
                 if vars.iter().any(|v| v.0 == "square") {
-                    assert!(vars.iter().any(|v| v.0 == "square" && v.1 == "x" && v.2 == "i32"), "{vars:?}");
+                    assert!(
+                        vars.iter().any(|v| v.0 == "square" && v.1 == "x" && v.2 == "i32"),
+                        "{vars:?}"
+                    );
                 }
             }
         }
@@ -213,7 +240,26 @@ fn lldb_finds_the_lines() {
     let ws = Workspace::single(MAIN);
     let exe = ws.engine().build().output.unwrap();
     let out = Command::new(lldb)
-        .args(["--batch", "-o", "breakpoint set --file main.ebe --line 2", "-o", "breakpoint set --name square"])
+        .args([
+            "--batch",
+            "-o",
+            "breakpoint set --file main.ebe --line 2",
+            "-o",
+            "breakpoint set --name square",
+        ])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("main.ebe:2"), "{text}");
+
+    // a string that the first function uses must not come before the code in its object
+    let ws = Workspace::single(
+        "fn greet() {\n    println(\"hello\");\n}\n\nfn main() {\n    greet();\n}\n",
+    );
+    let exe = ws.engine().build().output.unwrap();
+    let out = Command::new(lldb)
+        .args(["--batch", "-o", "breakpoint set --name greet"])
         .arg(&exe)
         .output()
         .unwrap();
@@ -253,12 +299,12 @@ fn a_panic_shows_where_it_happened() {
     assert!(plain.contains("index out of bounds") && !plain.contains("backtrace"), "{plain}");
     let traced = Command::new(&exe).env_remove("EBE_BACKTRACE").output().unwrap();
     let traced = String::from_utf8_lossy(&traced.stderr);
-    if cfg!(windows) {
+    if cfg!(all(windows, not(target_arch = "x86_64"))) {
         assert!(traced.contains("no backtrace on Windows"), "{traced}");
         return;
     }
     let lines: Vec<&str> = traced.lines().collect();
-    let at = |name: &str| lines.iter().position(|l| l.trim_start().ends_with(&format!(": {name}")));
+    let at = |name: &str| lines.iter().position(|l| l.split_whitespace().nth(1) == Some(name));
     let (inner, middle, main) = (at("inner"), at("middle"), at("main"));
     assert!(inner.is_some() && inner < middle && middle < main, "{traced}");
     assert!(lines[inner.unwrap()].trim_start().starts_with("0:"), "{traced}");
@@ -267,7 +313,7 @@ fn a_panic_shows_where_it_happened() {
 /// The functions a panic lists are the ones on the stack, whichever back end made the
 /// program. The call that panics is the last instruction of `inner` when LLVM lays it out,
 /// so the address it would return to is the start of another function.
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[test]
 fn a_panic_lists_the_same_functions_on_every_back_end() {
     use ebe_engine::{BuildOptions, BuildProfile};
@@ -282,24 +328,52 @@ fn a_panic_lists_the_same_functions_on_every_back_end() {
         let exe = engine.build_with(options).output.unwrap();
         let out = Command::new(&exe).env("EBE_BACKTRACE", "1").output().unwrap();
         let text = String::from_utf8_lossy(&out.stderr).to_string();
-        assert!(text.contains("index out of bounds") && text.contains("stack backtrace:"), "{text}");
+        assert!(
+            text.contains("index out of bounds") && text.contains("stack backtrace:"),
+            "{text}"
+        );
         text.lines()
             .skip_while(|line| *line != "stack backtrace:")
             .skip(1)
-            .filter_map(|line| line.split_once(": ").map(|(_, name)| name.to_string()))
+            .filter_map(|line| {
+                line.split_once(": ")
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .map(str::to_string)
+            })
             .collect()
     };
     let expected = ["inner", "middle", "main"];
     assert_eq!(frames(BuildOptions::default()), expected);
-    assert_eq!(frames(BuildOptions { profile: BuildProfile::Release, ..BuildOptions::default() }), expected);
+    // a release build inlines: it lists fewer functions, and none that is not a caller
+    let inlined = |options: BuildOptions| {
+        let listed = frames(BuildOptions { profile: BuildProfile::Release, ..options });
+        assert!(listed.iter().all(|name| expected.contains(&name.as_str())), "{listed:?}");
+        assert_eq!(listed.last().map(String::as_str), Some("main"), "{listed:?}");
+    };
+    inlined(BuildOptions::default());
     #[cfg(feature = "llvm")]
     {
         let llvm = BuildOptions { backend: ebe_engine::Backend::Llvm, ..BuildOptions::default() };
         assert_eq!(frames(llvm), expected);
-        // a release build inlines: it lists fewer functions, and none that is not a caller
-        let listed = frames(BuildOptions { profile: BuildProfile::Release, ..llvm });
-        assert!(listed.iter().all(|name| expected.contains(&name.as_str())), "{listed:?}");
-        assert_eq!(listed.last().map(String::as_str), Some("main"), "{listed:?}");
+        inlined(llvm);
+    }
+}
+
+/// A function that asks to stay one stays in the backtrace of a build that inlines.
+#[cfg(unix)]
+#[test]
+fn an_unoptimised_function_is_not_inlined() {
+    use ebe_engine::{BuildOptions, BuildProfile};
+    for attribute in ["#[optimize(none)]", "#[inline(never)]"] {
+        let ws = Workspace::single(&format!(
+            "{attribute}\nfn inner(v: &Vec<i32>, i: usize) -> i32 {{ v[i] }}\n\
+             fn main() {{\n    let v: Vec<i32> = Vec::new();\n    println(\"{{}}\", inner(&v, 7));\n}}\n"
+        ));
+        let release = BuildOptions { profile: BuildProfile::Release, ..BuildOptions::default() };
+        let exe = ws.engine().build_with(release).output.unwrap();
+        let out = Command::new(&exe).env("EBE_BACKTRACE", "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains(" inner"), "{attribute}: {text}");
     }
 }
 
@@ -315,12 +389,31 @@ fn gdb_shows_the_values_of_locals() {
     );
     let exe = ws.engine().build().output.unwrap();
     let out = Command::new("gdb")
-        .args(["-batch", "-nx", "-ex", "break main.ebe:9", "-ex", "run", "-ex", "info args", "-ex", "info locals"])
+        .args([
+            "-batch",
+            "-nx",
+            "-ex",
+            "break main.ebe:9",
+            "-ex",
+            "run",
+            "-ex",
+            "info args",
+            "-ex",
+            "info locals",
+        ])
         .arg(&exe)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    for expected in ["p = {x = 41, y = 2.5}", "len = 5", "tag = 1", "Rect = {w = 3, h = 4}", "total = 42", "words = {1, 2, 3}", "color = Green"] {
+    for expected in [
+        "p = {x = 41, y = 2.5}",
+        "len = 5",
+        "tag = 1",
+        "Rect = {w = 3, h = 4}",
+        "total = 42",
+        "words = {1, 2, 3}",
+        "color = Green",
+    ] {
         assert!(text.contains(expected), "no `{expected}` in:\n{text}");
     }
 }

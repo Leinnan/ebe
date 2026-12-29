@@ -39,12 +39,19 @@ fn the_bindings_are_generated_from_the_api_description() {
     ];
     if std::env::var_os("UPDATE_EXPECT").is_some() {
         for (path, text) in files {
-            std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path), text).unwrap();
+            std::fs::write(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path),
+                text,
+            )
+            .unwrap();
         }
         return;
     }
     for (path, text) in files {
-        assert!(read(path) == *text, "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test raylib`");
+        assert!(
+            read(path) == *text,
+            "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test raylib`"
+        );
     }
 }
 
@@ -86,15 +93,24 @@ fn the_structs_are_laid_out_as_in_c() {
     let bindings = bindings();
     let dir = std::env::temp_dir().join(format!("ebe-raylib-layout-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut c = String::from("#include <stdio.h>\n#include <stddef.h>\n#include \"raylib.h\"\nint main(void) {\n");
-    let mut e = String::from("use core::{alloc, dealloc};\nuse raylib;\n\nfn main() {\n    unchecked {\n");
+    let mut c = String::from(
+        "#include <stdio.h>\n#include <stddef.h>\n#include \"raylib.h\"\nint main(void) {\n",
+    );
+    let mut e =
+        String::from("use core::{alloc, dealloc};\nuse raylib;\n\nfn main() {\n    unchecked {\n");
     for s in &bindings.layouts {
         let cname = if s.name == "Quaternion" { "Vector4" } else { s.name.as_str() };
-        c.push_str(&format!("    printf(\"{0} %zu %zu\\n\", sizeof({1}), _Alignof({1}));\n", s.name, cname));
+        c.push_str(&format!(
+            "    printf(\"{0} %zu %zu\\n\", sizeof({1}), _Alignof({1}));\n",
+            s.name, cname
+        ));
         e.push_str(&format!("        println(\"{0} {{}} {{}}\", size_of::<raylib::{0}>(), align_of::<raylib::{0}>());\n", s.name));
         e.push_str(&format!("        let p = alloc::<raylib::{}>(1);\n", s.name));
         for (field, member, _) in &s.fields {
-            c.push_str(&format!("    printf(\"{0}.{field} %zu\\n\", offsetof({1}, {member}));\n", s.name, cname));
+            c.push_str(&format!(
+                "    printf(\"{0}.{field} %zu\\n\", offsetof({1}, {member}));\n",
+                s.name, cname
+            ));
             e.push_str(&format!(
                 "        println(\"{0}.{field} {{}}\", (&(*p).{field}) as *u8 as usize - p as *u8 as usize);\n",
                 s.name
@@ -106,7 +122,8 @@ fn the_structs_are_laid_out_as_in_c() {
     e.push_str("    }\n}\n");
 
     std::fs::write(dir.join("layout.c"), c).unwrap();
-    let cc = std::env::var("CC").unwrap_or_else(|_| if cfg!(windows) { "clang".into() } else { "cc".into() });
+    let cc = std::env::var("CC")
+        .unwrap_or_else(|_| if cfg!(windows) { "clang".into() } else { "cc".into() });
     let exe = dir.join(if cfg!(windows) { "layout.exe" } else { "layout" });
     let status = std::process::Command::new(cc)
         .arg("-I")
@@ -134,7 +151,8 @@ fn the_structs_are_laid_out_as_in_c() {
 
     let stub = dir.join("raylib_stub");
     std::fs::create_dir_all(stub.join("src")).unwrap();
-    std::fs::write(stub.join("ebe.toml"), "[package]\nname = \"raylib\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(stub.join("ebe.toml"), "[package]\nname = \"raylib\"\nversion = \"0.1.0\"\n")
+        .unwrap();
     for file in ["structs.ebe", "enums.ebe"] {
         let src = repo(&format!("vendor/raylib/src/{file}"));
         if src.is_file() {
@@ -172,7 +190,9 @@ fn the_package_and_the_example_check_cleanly() {
     let problems: Vec<String> = diagnostics
         .iter()
         .flat_map(|(path, diags)| {
-            diags.iter().map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
+            diags
+                .iter()
+                .map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
         })
         .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -196,7 +216,11 @@ fn the_example_builds_and_links() {
         panic!("build failed:\n{}", render(&ws.root, &result));
     };
     assert!(exe.is_file());
-    assert!(result.notes.iter().any(|n| n.contains("compiled native library `raylib`")), "{:?}", result.notes);
+    assert!(
+        result.notes.iter().any(|n| n.contains("compiled native library `raylib`")),
+        "{:?}",
+        result.notes
+    );
 }
 
 /// The package's vector, quaternion and matrix math, and `core::math3d`'s through the

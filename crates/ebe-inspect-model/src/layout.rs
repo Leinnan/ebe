@@ -207,7 +207,11 @@ impl TypeLayout {
         }
         let mut out = format!("size {}, align {}", bytes(self.size), self.align);
         if self.padding.total > 0 {
-            out.push_str(&format!(", padding {} ({}%)", self.padding.total, self.padding_percent()));
+            out.push_str(&format!(
+                ", padding {} ({}%)",
+                self.padding.total,
+                self.padding_percent()
+            ));
         }
         out
     }
@@ -321,7 +325,9 @@ pub fn sort_layouts(layouts: &mut [TypeLayout], sort: LayoutSort) {
             LayoutSort::Avoidable => t.padding.avoidable,
             LayoutSort::Name => 0,
         };
-        key(b).cmp(&key(a)).then_with(|| a.path.as_deref().unwrap_or(&a.name).cmp(b.path.as_deref().unwrap_or(&b.name)))
+        key(b).cmp(&key(a)).then_with(|| {
+            a.path.as_deref().unwrap_or(&a.name).cmp(b.path.as_deref().unwrap_or(&b.name))
+        })
     });
 }
 
@@ -331,13 +337,18 @@ mod tests {
 
     #[test]
     fn summaries_read_as_one_line() {
-        let mut layout = TypeLayout { name: "Particle".into(), size: 48, align: 8, ..Default::default() };
+        let mut layout =
+            TypeLayout { name: "Particle".into(), size: 48, align: 8, ..Default::default() };
         assert_eq!(layout.summary(), "size 48, align 8");
         layout.padding.total = 10;
         assert_eq!(layout.summary(), "size 48, align 8, padding 10 (21%)");
-        layout.best_order = Some(BestOrder { fields: vec!["pos".into(), "alive".into()], size: 40 });
+        layout.best_order =
+            Some(BestOrder { fields: vec!["pos".into(), "alive".into()], size: 40 });
         assert_eq!(layout.reorder_hint().as_deref(), Some("reorder to 40 bytes: pos, alive"));
-        assert_eq!(layout.notes(), ["size 48, align 8, padding 10 (21%)", "reorder to 40 bytes: pos, alive"]);
+        assert_eq!(
+            layout.notes(),
+            ["size 48, align 8, padding 10 (21%)", "reorder to 40 bytes: pos, alive"]
+        );
         layout.order_fixed = Some(OrderFixed::Reflect);
         assert_eq!(layout.reorder_hint(), None);
         assert_eq!(
@@ -352,14 +363,27 @@ mod tests {
     fn a_reply_of_layouts_survives_the_daemon_protocol() {
         // the reply is a tagged enum, which cannot hold a list on its own
         let reply = crate::InspectResponse::Layout {
-            layouts: vec![TypeLayout { name: "Particle".into(), size: 48, align: 8, ..Default::default() }],
+            layouts: vec![TypeLayout {
+                name: "Particle".into(),
+                size: 48,
+                align: 8,
+                ..Default::default()
+            }],
         };
         let text = serde_json::to_string(&reply).unwrap();
-        let crate::InspectResponse::Layout { layouts } = serde_json::from_str(&text).unwrap() else { panic!("{text}") };
+        let crate::InspectResponse::Layout { layouts } = serde_json::from_str(&text).unwrap()
+        else {
+            panic!("{text}")
+        };
         assert_eq!((layouts[0].name.as_str(), layouts[0].size), ("Particle", 48));
-        let request = crate::InspectRequest::Layout { query: LayoutQuery { ty: Some("Particle".into()), ..Default::default() } };
+        let request = crate::InspectRequest::Layout {
+            query: LayoutQuery { ty: Some("Particle".into()), ..Default::default() },
+        };
         let text = serde_json::to_string(&request).unwrap();
-        assert_eq!(text, r#"{"op":"layout","query":{"ty":"Particle","scope":"project","sort":"size"}}"#);
+        assert_eq!(
+            text,
+            r#"{"op":"layout","query":{"ty":"Particle","scope":"project","sort":"size"}}"#
+        );
     }
 
     #[test]

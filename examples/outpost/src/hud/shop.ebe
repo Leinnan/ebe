@@ -1,0 +1,86 @@
+//! The menu things are bought from: a card for each.
+
+use chrome::{Align, Chrome, entered};
+use chrome::{AMBER, DIM, FOE, GOOD, INK, MUTED, TEXT};
+use core::math3d::Vec2;
+use ebegine::ui::{ButtonStyle, Look, Nav};
+use game::{BLAST_RADIUS, GRENADES, Item, Sim, Weapon};
+use gfx_core::{Color, Rect};
+use world::Entity;
+
+const CARD_WIDTH: f32 = 214.0;
+const CARD_HEIGHT: f32 = 190.0;
+
+// a bar that says how one gun measures up
+fn measure(chrome: &mut Chrome, name: str, value: f32, x: f32, y: f32) {
+    chrome.label(name, Vec2::new(x, y - 3.0), 13.0, MUTED, Align::Left);
+    chrome.bar(Rect::new(x + 58.0, y + 2.0, CARD_WIDTH - 86.0, 7.0), value, 10, TEXT);
+}
+
+impl Hud {
+    /// The cards, over the match. It returns what was chosen.
+    pub fn shop(&mut self, chrome: &mut Chrome, sim: &Sim, player: Entity, nav: &Nav, dt: f32) -> Option<Item> {
+        let screen = chrome.screen();
+        let money = sim.purse(player).money;
+        let carried = sim.purse(player).grenades;
+        let held = sim.gun(player).map_or(Weapon::Pistol, |g| g.weapon);
+        let wide = CARD_WIDTH * 3.0 + 16.0 * 2.0 + 40.0;
+        let panel = Rect::new(screen.x + screen.width * 0.5 - wide * 0.5, screen.y + 108.0, wide, CARD_HEIGHT * 2.0 + 16.0 + 92.0);
+        chrome.alpha = entered(self.buy_age, 0);
+        chrome.rect(screen, INK.with_alpha(0.45));
+        chrome.panel(panel, 22.0);
+        chrome.title("Armory", Vec2::new(panel.x + 26.0, panel.y + 18.0), 30.0, TEXT, Align::Left, 4.0);
+        chrome.title(format("${}", money).as_str(), Vec2::new(panel.x + panel.width - 26.0, panel.y + 18.0), 30.0, AMBER, Align::Right, 1.0);
+        self.buy_focus.update_grid(nav, 3, SHOP.len() as i32, dt);
+        let mut chosen: Option<Item> = None;
+        for i in 0..SHOP.len() {
+            let item = SHOP[i];
+            chrome.alpha = entered(self.buy_age, i as i32);
+            let card = Rect::new(panel.x + 20.0 + (i % 3) as f32 * (CARD_WIDTH + 16.0), panel.y + 68.0 + (i / 3) as f32 * (CARD_HEIGHT + 16.0), CARD_WIDTH, CARD_HEIGHT);
+            let clear = Color::rgba(0, 0, 0, 0);
+            let style = ButtonStyle { appear: false, ..ButtonStyle::new(Look::flat(clear), clear, 8.0) };
+            if chrome.ui.menu_button(format("buy{}", i).as_str(), card, "", style, &mut self.buy_focus, i as i32) {
+                chosen = Some(item);
+            }
+            let on = if self.buy_focus.is(i as i32) { 1.0 } else { 0.0 };
+            chrome.key(card, on, AMBER);
+            let affordable = item.price() <= money;
+            let full = match item {
+                Item::Gun(weapon) => weapon as i32 == held as i32,
+                Item::Armor => sim.armor(player) >= 100,
+                Item::Grenade => carried >= GRENADES,
+            };
+            chrome.title(format("{}", i + 1).as_str(), Vec2::new(card.x + 14.0, card.y + 10.0), 15.0, DIM, Align::Left, 0.0);
+            chrome.title(item_name(item), Vec2::new(card.x + card.width - 14.0, card.y + 10.0), 17.0, if affordable { TEXT } else { MUTED }, Align::Right, 1.5);
+            chrome.icon(item_icon(item), Rect::new(card.x + 37.0, card.y + 34.0, 140.0, 56.0), if affordable { TEXT } else { DIM });
+            match item {
+                Item::Gun(weapon) => {
+                    let arm = weapon.arm();
+                    measure(chrome, "Power", (arm.damage * arm.pellets) as f32 / 90.0, card.x + 14.0, card.y + 100.0);
+                    measure(chrome, "Rate", 1.0 / arm.every / 14.0, card.x + 14.0, card.y + 117.0);
+                    measure(chrome, "Range", arm.range / 30.0, card.x + 14.0, card.y + 134.0);
+                }
+                Item::Armor => {
+                    let _ = chrome.paragraph("Takes half of every hit while it lasts.", Vec2::new(card.x + 14.0, card.y + 100.0), CARD_WIDTH - 28.0, 15.0, MUTED);
+                }
+                Item::Grenade => {
+                    let about = format("Blows up everything within {} m. You carry {} of {}.", BLAST_RADIUS, carried, GRENADES);
+                    let _ = chrome.paragraph(about.as_str(), Vec2::new(card.x + 14.0, card.y + 100.0), CARD_WIDTH - 28.0, 15.0, MUTED);
+                }
+            }
+            let price = if item.price() == 0 { String::from("Free") } else { format("${}", item.price()) };
+            let color = if affordable { AMBER } else { FOE.with_alpha(0.8) };
+            chrome.title(price.as_str(), Vec2::new(card.x + card.width - 16.0, card.y + card.height - 30.0), 20.0, color, Align::Right, 0.5);
+            if full {
+                let word = match item {
+                    Item::Gun(_) => "Equipped",
+                    Item::Armor => "Worn",
+                    Item::Grenade => "Full",
+                };
+                chrome.title(word, Vec2::new(card.x + 16.0, card.y + card.height - 28.0), 14.0, GOOD, Align::Left, 2.0);
+            }
+        }
+        chrome.alpha = 1.0;
+        chosen
+    }
+}

@@ -3,14 +3,17 @@
 
 mod common;
 
-use common::{Workspace, run_workspace};
+use common::{Workspace, render, run_workspace};
 use ebe_engine::{Engine, View};
 use ebe_inspect_model::InspectScope;
-use ebe_inspect_model::layout::{LayoutKind, LayoutQuery, LayoutSort, LayoutState, OrderFixed, TypeLayout};
+use ebe_inspect_model::layout::{
+    LayoutKind, LayoutQuery, LayoutSort, LayoutState, OrderFixed, TypeLayout,
+};
 
 fn layout_of(engine: &Engine, ty: &str) -> TypeLayout {
     let query = LayoutQuery { ty: Some(ty.to_string()), ..LayoutQuery::default() };
-    let mut found = engine.inspect_layout(View::Disk, &query).unwrap_or_else(|e| panic!("{ty}: {e}"));
+    let mut found =
+        engine.inspect_layout(View::Disk, &query).unwrap_or_else(|e| panic!("{ty}: {e}"));
     assert_eq!(found.len(), 1, "{ty}: {found:#?}");
     found.remove(0)
 }
@@ -47,11 +50,37 @@ enum Never {}
 
 /// The types the program below prints the size and alignment of, in the same order.
 const ASKED: &[&str] = &[
-    "u8", "i64", "f32", "bool", "char", "usize", "str", "String", "&Particle", "*u8", "[u8]",
-    "[u16; 7]", "[Particle; 4]", "Vec<Particle>", "Map<String, i32>", "Option<u8>", "Option<Box<Node>>",
-    "Box<dyn Shape>", "&dyn Shape", "Pair<u8, u64>", "Pair<u64, u8>", "Pair<u8, Pair<u16, u8>>",
-    "Node", "Particle", "Event", "Level", "Never", "F32x4", "Result<u8, String>",
-    "fn(i32) -> i32", "()",
+    "u8",
+    "i64",
+    "f32",
+    "bool",
+    "char",
+    "usize",
+    "str",
+    "String",
+    "&Particle",
+    "*u8",
+    "[u8]",
+    "[u16; 7]",
+    "[Particle; 4]",
+    "Vec<Particle>",
+    "Map<String, i32>",
+    "Option<u8>",
+    "Option<Box<Node>>",
+    "Box<dyn Shape>",
+    "&dyn Shape",
+    "Pair<u8, u64>",
+    "Pair<u64, u8>",
+    "Pair<u8, Pair<u16, u8>>",
+    "Node",
+    "Particle",
+    "Event",
+    "Level",
+    "Never",
+    "F32x4",
+    "Result<u8, String>",
+    "fn(i32) -> i32",
+    "()",
 ];
 
 #[test]
@@ -59,7 +88,9 @@ fn the_layout_shown_is_the_layout_a_program_has() {
     let mut main = String::from(TYPES);
     main.push_str("\nfn main() {\n");
     for ty in ASKED {
-        main.push_str(&format!("    println(\"{{}} {{}}\", size_of::<{ty}>(), align_of::<{ty}>());\n"));
+        main.push_str(&format!(
+            "    println(\"{{}} {{}}\", size_of::<{ty}>(), align_of::<{ty}>());\n"
+        ));
     }
     main.push_str(
         r#"    for f in type_info::<Particle>().fields {
@@ -91,7 +122,10 @@ fn the_layout_shown_is_the_layout_a_program_has() {
     let event = layout_of(&engine, "Event");
     for variant in &event.variants {
         for field in &variant.fields {
-            assert_eq!(lines.next().unwrap(), format!("Event::{}.{} {}", variant.name, field.name, field.offset));
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("Event::{}.{} {}", variant.name, field.name, field.offset)
+            );
         }
     }
     assert_eq!(lines.next(), None);
@@ -103,7 +137,10 @@ fn a_struct_is_described_with_its_holes_and_its_best_order() {
     // the same struct without `#[reflect]`, which would fix the order of its fields
     ws.write(
         "src/main.ebe",
-        &format!("{}\nfn main() {{}}\n", TYPES.replace("#[reflect]\nstruct Particle", "struct Particle")),
+        &format!(
+            "{}\nfn main() {{}}\n",
+            TYPES.replace("#[reflect]\nstruct Particle", "struct Particle")
+        ),
     );
     let engine = ws.engine();
     let layout = layout_of(&engine, "Particle");
@@ -111,8 +148,11 @@ fn a_struct_is_described_with_its_holes_and_its_best_order() {
     assert_eq!(layout.path.as_deref(), Some("root::Particle"));
     assert_eq!(layout.file.as_deref(), Some("src/main.ebe"));
     assert_eq!(layout.line, Some(9));
-    let fields: Vec<(&str, &str, u64, u64, u64)> =
-        layout.fields.iter().map(|f| (f.name.as_str(), f.ty.as_str(), f.offset, f.size, f.padding_after)).collect();
+    let fields: Vec<(&str, &str, u64, u64, u64)> = layout
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.ty.as_str(), f.offset, f.size, f.padding_after))
+        .collect();
     assert_eq!(
         fields,
         [
@@ -131,11 +171,17 @@ fn a_struct_is_described_with_its_holes_and_its_best_order() {
     assert_eq!((best.size, best.fields.join(" ")), (40, "pos mass id alive kind".to_string()));
     assert_eq!(layout.order_fixed, None);
     assert_eq!(layout.summary(), "size 48, align 8, padding 10 (21%)");
-    assert_eq!(layout.reorder_hint().as_deref(), Some("reorder to 40 bytes: pos, mass, id, alive, kind"));
+    assert_eq!(
+        layout.reorder_hint().as_deref(),
+        Some("reorder to 40 bytes: pos, mass, id, alive, kind")
+    );
     assert!(!layout.is_copy && !layout.needs_drop);
     // nothing to gain where the order is already the best
     let pair = layout_of(&engine, "Pair<u64, u8>");
-    assert_eq!((pair.size, pair.padding.total, pair.padding.avoidable, pair.best_order.is_some()), (16, 7, 0, false));
+    assert_eq!(
+        (pair.size, pair.padding.total, pair.padding.avoidable, pair.best_order.is_some()),
+        (16, 7, 0, false)
+    );
     assert_eq!(pair.name, "Pair<u64, u8>");
 }
 
@@ -152,11 +198,20 @@ fn an_enum_is_described_variant_by_variant() {
         .variants
         .iter()
         .map(|v| {
-            let fields: Vec<String> = v.fields.iter().map(|f| format!("{}@{}+{}", f.name, f.offset, f.size)).collect();
+            let fields: Vec<String> =
+                v.fields.iter().map(|f| format!("{}@{}+{}", f.name, f.offset, f.size)).collect();
             format!("{} {} [{}]", v.name, v.size, fields.join(" "))
         })
         .collect();
-    assert_eq!(variants, ["Quit 4 []", "Key 5 [0@4+1]", "Move 24 [dx@8+8 dy@16+8]", "Tagged 18 [0@4+1 1@8+8 2@16+2]"]);
+    assert_eq!(
+        variants,
+        [
+            "Quit 4 []",
+            "Key 5 [0@4+1]",
+            "Move 24 [dx@8+8 dy@16+8]",
+            "Tagged 18 [0@4+1 1@8+8 2@16+2]"
+        ]
+    );
     assert_eq!(layout.largest_variant().unwrap().name, "Move");
     // the padding is that of the largest variant: the gap after the tag
     assert_eq!(layout.padding.total, 4);
@@ -173,8 +228,14 @@ fn a_generic_type_is_laid_out_where_its_size_does_not_follow_from_its_parameters
     let engine = ws.engine();
     // a `Vec` holds a pointer to its elements whatever they are
     let vec = layout_of(&engine, "Vec");
-    assert_eq!((vec.status.clone(), vec.size, vec.name.as_str()), (LayoutState::Known, 24, "Vec<T>"));
-    assert_eq!(vec.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["ptr", "len", "cap"]);
+    assert_eq!(
+        (vec.status.clone(), vec.size, vec.name.as_str()),
+        (LayoutState::Known, 24, "Vec<T>")
+    );
+    assert_eq!(
+        vec.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["ptr", "len", "cap"]
+    );
     let pair = layout_of(&engine, "Pair");
     assert_eq!(pair.status, LayoutState::DependsOn { params: vec!["A".into(), "B".into()] });
     assert_eq!((pair.size, pair.fields.len(), pair.fields[0].ty.as_str()), (0, 2, "A"));
@@ -192,7 +253,10 @@ fn sizes_are_also_given_for_the_other_pointer_width() {
     let engine = ws.engine();
     let node = layout_of(&engine, "Node");
     let other = node.other_pointer.unwrap();
-    assert_eq!((node.pointer_bytes, node.size, other.pointer_bytes, other.size, other.align), (8, 24, 4, 12, 4));
+    assert_eq!(
+        (node.pointer_bytes, node.size, other.pointer_bytes, other.size, other.align),
+        (8, 24, 4, 12, 4)
+    );
     assert_eq!(layout_of(&engine, "Vec<u8>").other_pointer.map(|o| o.size), Some(12));
     // nothing to say where no pointer is involved
     assert_eq!(layout_of(&engine, "Level").other_pointer, None);
@@ -221,18 +285,32 @@ fn main() {}
             "{ty}"
         );
         // the fields are named, as the declaration is still shown, but have no place
-        assert!(layout.size == 0 && layout.fields.iter().all(|f| f.size == 0 && f.offset == 0), "{ty}");
+        assert!(
+            layout.size == 0 && layout.fields.iter().all(|f| f.size == 0 && f.offset == 0),
+            "{ty}"
+        );
     }
     let broken = layout_of(&engine, "Broken");
-    assert_eq!(broken.status, LayoutState::Unknown { reason: "part of the type is not known".into() });
+    assert_eq!(
+        broken.status,
+        LayoutState::Unknown { reason: "part of the type is not known".into() }
+    );
     assert_eq!(broken.summary(), "no layout: part of the type is not known");
     // the whole list still comes out
     let all = engine.inspect_layout(View::Disk, &LayoutQuery::default()).unwrap();
     assert_eq!(all.len(), 5);
     let error = |ty: &str| {
-        engine.inspect_layout(View::Disk, &LayoutQuery { ty: Some(ty.into()), ..LayoutQuery::default() }).unwrap_err()
+        engine
+            .inspect_layout(
+                View::Disk,
+                &LayoutQuery { ty: Some(ty.into()), ..LayoutQuery::default() },
+            )
+            .unwrap_err()
     };
-    assert_eq!(error("Nowhere"), "`Nowhere`: cannot find type `Nowhere` (read as `src/main.ebe` reads it)");
+    assert_eq!(
+        error("Nowhere"),
+        "`Nowhere`: cannot find type `Nowhere` (read as `src/main.ebe` reads it)"
+    );
     assert_eq!(error("Vec<"), "`Vec<` is not a type");
 }
 
@@ -269,26 +347,44 @@ fn main() {}
     // the saving is still stated; only the advice is held back
     assert_eq!((shown.padding.avoidable, shown.reorder_hint()), (8, None));
     let free = layout_of(&engine, "Free");
-    assert_eq!((free.order_fixed, free.reorder_hint().as_deref()), (None, Some("reorder to 16 bytes: b, a, c")));
+    assert_eq!(
+        (free.order_fixed, free.reorder_hint().as_deref()),
+        (None, Some("reorder to 16 bytes: b, a, c"))
+    );
     assert_eq!(layout_of(&engine, "F32x4").order_fixed, Some(OrderFixed::Simd));
 }
 
 #[test]
 fn every_type_of_the_project_is_listed_and_sorted() {
     let ws = Workspace::new(&[
-        ("src/main.ebe", "use shapes;\nstruct Big { a: [u64; 8] }\nstruct Wasteful { a: u8, b: u64, c: u8 }\nfn main() {}\n"),
-        ("src/shapes/shapes.ebe", "pub struct Point { pub x: f64, pub y: f64 }\npub enum Kind { Dot, Line }\n"),
+        (
+            "src/main.ebe",
+            "use shapes;\nstruct Big { a: [u64; 8] }\nstruct Wasteful { a: u8, b: u64, c: u8 }\nfn main() {}\n",
+        ),
+        (
+            "src/shapes/shapes.ebe",
+            "pub struct Point { pub x: f64, pub y: f64 }\npub enum Kind { Dot, Line }\n",
+        ),
         ("src/shapes/shapes_test.ebe", "struct OnlyInTests { a: u8 }\n"),
     ]);
     let engine = ws.engine();
     let list = |sort, limit| {
         let query = LayoutQuery { sort, limit, ..LayoutQuery::default() };
         let found = engine.inspect_layout(View::Disk, &query).unwrap();
-        found.iter().map(|t| format!("{} {}", t.path.as_deref().unwrap(), t.size)).collect::<Vec<_>>()
+        found
+            .iter()
+            .map(|t| format!("{} {}", t.path.as_deref().unwrap(), t.size))
+            .collect::<Vec<_>>()
     };
-    assert_eq!(list(LayoutSort::Size, None), ["root::Big 64", "root::Wasteful 24", "shapes::Point 16", "shapes::Kind 4"]);
+    assert_eq!(
+        list(LayoutSort::Size, None),
+        ["root::Big 64", "root::Wasteful 24", "shapes::Point 16", "shapes::Kind 4"]
+    );
     assert_eq!(list(LayoutSort::Avoidable, Some(1)), ["root::Wasteful 24"]);
-    assert_eq!(list(LayoutSort::Name, None), ["root::Big 64", "root::Wasteful 24", "shapes::Kind 4", "shapes::Point 16"]);
+    assert_eq!(
+        list(LayoutSort::Name, None),
+        ["root::Big 64", "root::Wasteful 24", "shapes::Kind 4", "shapes::Point 16"]
+    );
     // a name is enough, a path picks one, and dependencies are found too
     assert_eq!(layout_of(&engine, "Point").path.as_deref(), Some("shapes::Point"));
     assert_eq!(layout_of(&engine, "shapes::Kind").size, 4);
@@ -315,24 +411,41 @@ fn main() {}
     let engine = ws.engine();
     let at = |needle: &str, nth: usize| {
         let offset = main.match_indices(needle).nth(nth).unwrap().0 as u32;
-        let query = LayoutQuery { file: Some("src/main.ebe".into()), offset: Some(offset), ..LayoutQuery::default() };
+        let query = LayoutQuery {
+            file: Some("src/main.ebe".into()),
+            offset: Some(offset),
+            ..LayoutQuery::default()
+        };
         let mut found = engine.inspect_layout(View::Disk, &query).unwrap();
         let layout = found.remove(0);
         (layout.name.clone(), layout.size, layout.status.clone())
     };
     let known = LayoutState::Known;
-    assert_eq!(at("Pair", 0), ("Pair<A, B>".into(), 0, LayoutState::DependsOn { params: vec!["A".into(), "B".into()] }));
+    assert_eq!(
+        at("Pair", 0),
+        ("Pair<A, B>".into(), 0, LayoutState::DependsOn { params: vec!["A".into(), "B".into()] })
+    );
     assert_eq!(at("Wide", 0), ("Pair<u64, u64>".into(), 16, known.clone()));
     assert_eq!(at("LIMIT", 0), ("u16".into(), 2, known.clone()));
     assert_eq!(at("found", 0), ("Pair<u8, usize>".into(), 16, known.clone()));
     assert_eq!(at("second", 2), ("usize".into(), 8, known.clone()));
     assert_eq!(at("grid", 0), ("[usize; 1024]".into(), 8192, known.clone()));
     assert_eq!(at("items", 0), ("&Vec<T>".into(), 8, known.clone()));
-    assert_eq!(at("first", 0), ("A".into(), 0, LayoutState::DependsOn { params: vec!["A".into()] }));
-    let nothing = LayoutQuery { file: Some("src/main.ebe".into()), offset: Some(main.find("fn main").unwrap() as u32), ..LayoutQuery::default() };
+    assert_eq!(
+        at("first", 0),
+        ("A".into(), 0, LayoutState::DependsOn { params: vec!["A".into()] })
+    );
+    let nothing = LayoutQuery {
+        file: Some("src/main.ebe".into()),
+        offset: Some(main.find("fn main").unwrap() as u32),
+        ..LayoutQuery::default()
+    };
     assert_eq!(
         engine.inspect_layout(View::Disk, &nothing).unwrap_err(),
-        format!("nothing with a type at byte offset {} in `src/main.ebe`", main.find("fn main").unwrap())
+        format!(
+            "nothing with a type at byte offset {} in `src/main.ebe`",
+            main.find("fn main").unwrap()
+        )
     );
 }
 
@@ -376,7 +489,9 @@ fn a_hover_shows_where_the_bytes_of_a_type_are() {
     let engine = ws.engine();
     let main = ws.path("src/main.ebe");
     let hover = |needle: &str, nth: usize| {
-        let offset = HOVERED.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("no `{needle}`")).0 as u32;
+        let offset =
+            HOVERED.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("no `{needle}`")).0
+                as u32;
         engine.hover(&main, offset).unwrap_or_else(|| panic!("no hover on `{needle}`")).contents
     };
     assert_eq!(
@@ -433,22 +548,45 @@ What can happen."#
     assert_eq!(hover("dy", 0), "```ebe\ndy: f64  // offset 16, size 8, align 8\n```");
     assert_eq!(hover("second", 0), "```ebe\nsecond: B\n```");
     assert_eq!(hover("mass", 1), "```ebe\nmass: f64  // offset 40, size 8, align 8\n```");
-    assert_eq!(hover("second: one", 0), "```ebe\nsecond: [f64; 3]  // offset 8, size 24, align 8\n```");
-    assert_eq!(hover("second[0]", 0), "```ebe\nsecond: [f64; 3]  // offset 8, size 24, align 8\n```");
+    assert_eq!(
+        hover("second: one", 0),
+        "```ebe\nsecond: [f64; 3]  // offset 8, size 24, align 8\n```"
+    );
+    assert_eq!(
+        hover("second[0]", 0),
+        "```ebe\nsecond: [f64; 3]  // offset 8, size 24, align 8\n```"
+    );
     assert_eq!(hover("second;", 0), "```ebe\nsecond: u8  // size 1, align 1\n```");
-    assert_eq!(hover("Move {", 1), "```ebe\nEvent::Move { dx: f64, dy: f64 }  // fields at 8, 16; uses 24 of 24 bytes\n```");
+    assert_eq!(
+        hover("Move {", 1),
+        "```ebe\nEvent::Move { dx: f64, dy: f64 }  // fields at 8, 16; uses 24 of 24 bytes\n```"
+    );
     assert_eq!(hover("Quit", 0), "```ebe\nEvent::Quit  // uses 4 of 24 bytes\n```");
     // values: what they take where they are
-    assert_eq!(hover("grid", 0), "```ebe\nlet grid: [f64; 1024]  // size 8192 (8 KiB), align 8\n```");
+    assert_eq!(
+        hover("grid", 0),
+        "```ebe\nlet grid: [f64; 1024]  // size 8192 (8 KiB), align 8\n```"
+    );
     assert_eq!(hover("made", 0), "```ebe\nlet made: Pair<u8, [f64; 3]>  // size 32, align 8\n```");
     assert_eq!(hover("pairs", 0), "```ebe\npairs: &Vec<Pair<T, u8>>  // size 8, align 8\n```");
     assert_eq!(hover("first = ", 0), "```ebe\nlet first: &Pair<T, u8>  // size 8, align 8\n```");
     assert_eq!(hover("event", 0), "```ebe\nlet event: Event  // size 24, align 8\n```");
 }
 
+/// A program whose types nothing uses, which is not what these tests are about.
+fn unused(main: &str) -> Workspace {
+    let manifest = "[package]\nname = \"app\"\n\n[lints]\ndead-code = \"allow\"\n";
+    Workspace::with_manifest(manifest, &[("src/main.ebe", main)])
+}
+
+fn layout_diagnostics(main: &str) -> String {
+    let ws = unused(main);
+    render(&ws.root, &ws.engine().build())
+}
+
 #[test]
 fn a_struct_with_avoidable_padding_is_warned_about() {
-    let out = common::diagnostics(
+    let out = layout_diagnostics(
         r#"struct Particle {
     alive: bool,
     pos: [f64; 3],
@@ -479,7 +617,7 @@ fn main() {}
 
 #[test]
 fn a_struct_whose_order_is_not_free_is_not_warned_about() {
-    let out = common::diagnostics(
+    let out = layout_diagnostics(
         r#"#[keep_order]
 struct Header { version: u8, length: u64, kind: u8, checksum: u64 }
 
@@ -516,7 +654,7 @@ fn main() {}
 
 #[test]
 fn an_enum_with_one_large_variant_is_warned_about() {
-    let out = common::diagnostics(
+    let out = layout_diagnostics(
         r#"enum Message {
     Quit,
     Text(String),
@@ -545,7 +683,9 @@ fn main() {}
 
 #[test]
 fn layout_warnings_carry_a_code_and_what_a_fix_needs() {
-    let ws = Workspace::single("struct Sample { flag: bool, next: *u8, small: u8 }\n\nenum Wide { None, Some([u64; 64]) }\n\nfn main() {}\n");
+    let ws = unused(
+        "struct Sample { flag: bool, next: *u8, small: u8 }\n\nenum Wide { None, Some([u64; 64]) }\n\nfn main() {}\n",
+    );
     let engine = ws.engine();
     let result = engine.build();
     let found: Vec<(&str, Option<String>, Vec<String>)> = result
@@ -560,7 +700,11 @@ fn layout_warnings_carry_a_code_and_what_a_fix_needs() {
     assert_eq!(
         found,
         [
-            ("avoidable-padding", Some("Sample".to_string()), vec!["next".to_string(), "flag".to_string(), "small".to_string()]),
+            (
+                "avoidable-padding",
+                Some("Sample".to_string()),
+                vec!["next".to_string(), "flag".to_string(), "small".to_string()]
+            ),
             ("large-enum-variant", Some("Some".to_string()), vec![]),
         ]
     );

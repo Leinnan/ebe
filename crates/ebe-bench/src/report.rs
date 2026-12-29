@@ -54,7 +54,11 @@ impl StageCounts {
         let counts = stderr.lines().find_map(|line| line.strip_prefix("stage counts: "))?;
         let mut fields = counts.split_whitespace();
         let mut count = |prefix| fields.next()?.strip_prefix(prefix)?.parse().ok();
-        Some(Self { checked: count("checked=")?, objects: count("objects=")?, instances: count("instances=")? })
+        Some(Self {
+            checked: count("checked=")?,
+            objects: count("objects=")?,
+            instances: count("instances=")?,
+        })
     }
 }
 
@@ -125,7 +129,8 @@ fn thousands(n: u64) -> String {
 
 fn table(out: &mut String, header: &[String], rows: &[Vec<String>]) {
     let _ = writeln!(out, "| {} |", header.join(" | "));
-    let rule: Vec<&str> = header.iter().enumerate().map(|(i, _)| if i == 0 { "---" } else { "---:" }).collect();
+    let rule: Vec<&str> =
+        header.iter().enumerate().map(|(i, _)| if i == 0 { "---" } else { "---:" }).collect();
     let _ = writeln!(out, "| {} |", rule.join(" | "));
     for row in rows {
         let _ = writeln!(out, "| {} |", row.join(" | "));
@@ -198,7 +203,8 @@ impl Report {
         out.push('\n');
 
         let _ = writeln!(out, "## Projects\n");
-        let header = ["Project", "Ebe lines", "Ebe files", "Rust lines", "Rust files"].map(String::from);
+        let header =
+            ["Project", "Ebe lines", "Ebe files", "Rust lines", "Rust files"].map(String::from);
         let rows: Vec<Vec<String>> = self
             .projects
             .iter()
@@ -213,7 +219,10 @@ impl Report {
             })
             .collect();
         table(&mut out, &header, &rows);
-        let _ = writeln!(out, "Lines are counted without blank lines. Projects named `gen-…` are generated.\n");
+        let _ = writeln!(
+            out,
+            "Lines are counted without blank lines. Projects named `gen-…` are generated.\n"
+        );
 
         for scenario in &SCENARIOS {
             let variants: Vec<_> =
@@ -230,28 +239,47 @@ impl Report {
                 .map(|p| {
                     let mut row = vec![format!("`{}`", p.name)];
                     for v in &variants {
-                        row.push(self.median(&p.name, v.id, scenario.id).map_or("–".to_string(), duration));
+                        row.push(
+                            self.median(&p.name, v.id, scenario.id)
+                                .map_or("–".to_string(), duration),
+                        );
                     }
                     row
                 })
                 .collect();
             table(&mut out, &header, &rows);
 
-            let counts: Vec<_> = self.cells.iter()
+            let counts: Vec<_> = self
+                .cells
+                .iter()
                 .filter(|cell| cell.scenario == scenario.id && !cell.stage_counts.is_empty())
                 .map(|cell| {
                     let median_count = |field: fn(&StageCounts) -> u32| {
-                        median(&cell.stage_counts.iter().map(|counts| f64::from(field(counts))).collect::<Vec<_>>())
-                            .unwrap_or_default().to_string()
+                        median(
+                            &cell
+                                .stage_counts
+                                .iter()
+                                .map(|counts| f64::from(field(counts)))
+                                .collect::<Vec<_>>(),
+                        )
+                        .unwrap_or_default()
+                        .to_string()
                     };
                     vec![
-                        format!("`{}`", cell.project), format!("`{}`", cell.variant),
-                        median_count(|c| c.checked), median_count(|c| c.objects + c.instances),
+                        format!("`{}`", cell.project),
+                        format!("`{}`", cell.variant),
+                        median_count(|c| c.checked),
+                        median_count(|c| c.objects + c.instances),
                     ]
-                }).collect();
+                })
+                .collect();
             if !counts.is_empty() {
-                let _ = writeln!(out, "Median Ebe compiler work per measured build. Objects include generated shards.\n");
-                let header = ["Project", "Variant", "Files checked", "Objects regenerated"].map(str::to_string);
+                let _ = writeln!(
+                    out,
+                    "Median Ebe compiler work per measured build. Objects include generated shards.\n"
+                );
+                let header = ["Project", "Variant", "Files checked", "Objects regenerated"]
+                    .map(str::to_string);
                 table(&mut out, &header, &counts);
             }
 
@@ -271,19 +299,27 @@ impl Report {
                 .enumerate()
                 .map(|(i, p)| {
                     let mut row = vec![format!("`{}`", p.name)];
-                    row.extend(speedups.iter().map(|s| s.per_project[i].map_or("–".to_string(), ratio)));
+                    row.extend(
+                        speedups.iter().map(|s| s.per_project[i].map_or("–".to_string(), ratio)),
+                    );
                     row
                 })
                 .collect();
             let mut mean = vec!["**geometric mean**".to_string()];
-            mean.extend(speedups.iter().map(|s| s.mean.map_or("–".to_string(), |g| format!("**{}**", ratio(g)))));
+            mean.extend(
+                speedups
+                    .iter()
+                    .map(|s| s.mean.map_or("–".to_string(), |g| format!("**{}**", ratio(g)))),
+            );
             rows.push(mean);
             table(&mut out, &header, &rows);
         }
 
         // Lines per second only mean something for a build that compiles every line.
-        let builds: Vec<_> =
-            VARIANTS.iter().filter(|v| self.cells.iter().any(|c| c.variant == v.id && c.scenario == "cold")).collect();
+        let builds: Vec<_> = VARIANTS
+            .iter()
+            .filter(|v| self.cells.iter().any(|c| c.variant == v.id && c.scenario == "cold"))
+            .collect();
         if !builds.is_empty() {
             let _ = writeln!(out, "## Cold throughput\n");
             let _ = writeln!(
@@ -303,7 +339,9 @@ impl Report {
                         let cell = self
                             .median(&p.name, v.id, "cold")
                             .filter(|s| *s > 0.0)
-                            .map_or("–".to_string(), |s| thousands((lines as f64 / s).round() as u64));
+                            .map_or("–".to_string(), |s| {
+                                thousands((lines as f64 / s).round() as u64)
+                            });
                         row.push(cell);
                     }
                     row
@@ -314,7 +352,10 @@ impl Report {
 
         let sized: Vec<_> = VARIANTS
             .iter()
-            .filter(|v| v.action == Action::Build && self.projects.iter().any(|p| p.program_bytes.contains_key(v.id)))
+            .filter(|v| {
+                v.action == Action::Build
+                    && self.projects.iter().any(|p| p.program_bytes.contains_key(v.id))
+            })
             .collect();
         if !sized.is_empty() {
             let _ = writeln!(out, "## Size of the program\n");
@@ -326,11 +367,9 @@ impl Report {
                 .map(|p| {
                     let mut row = vec![format!("`{}`", p.name)];
                     for v in &sized {
-                        row.push(
-                            p.program_bytes
-                                .get(v.id)
-                                .map_or("–".to_string(), |b| format!("{} KiB", thousands(b.div_ceil(1024)))),
-                        );
+                        row.push(p.program_bytes.get(v.id).map_or("–".to_string(), |b| {
+                            format!("{} KiB", thousands(b.div_ceil(1024)))
+                        }));
                     }
                     row
                 })
@@ -388,7 +427,10 @@ mod tests {
                 rust_lines: 110,
                 rust_files: 1,
                 program_bytes: BTreeMap::from([("ebe-cranelift".to_string(), 40_000)]),
-                failures: BTreeMap::from([("cargo-release".to_string(), "it broke\nlong story".to_string())]),
+                failures: BTreeMap::from([(
+                    "cargo-release".to_string(),
+                    "it broke\nlong story".to_string(),
+                )]),
             }],
             cells: vec![
                 cell("ebe-cranelift", "cold", &[0.5, 0.4, 0.6]),

@@ -1,0 +1,302 @@
+//! A `dyn` value of a trait converts to a `dyn` value of a supertrait.
+
+use core::sync::{Arc, Mutex, Weak};
+
+/// The names of the crates that were dropped since [taken] was called.
+static DROPPED: Mutex<String> = Mutex::new(String::new());
+
+fn taken() -> String {
+    let mut dropped = DROPPED.lock();
+    let all = String::from(dropped.as_str());
+    dropped.clear();
+    all
+}
+
+trait Named {
+    fn name(&self) -> str;
+    fn greet(&self) -> String { format("hello {}", self.name()) }
+}
+
+trait Sized2: Named {
+    fn size(&self) -> i32;
+    fn grow(&mut self);
+}
+
+trait Tagged: Named {
+    fn tag(&self) -> str { "plain" }
+}
+
+// two supertraits, which share one: a diamond
+trait Item: Sized2 + Tagged {
+    fn price(&self) -> i32;
+}
+
+trait Stock: Item {}
+
+struct Crate { label: String, size: i32 }
+
+impl Named for Crate {
+    fn name(&self) -> str { self.label.as_str() }
+}
+impl Sized2 for Crate {
+    fn size(&self) -> i32 { self.size }
+    fn grow(&mut self) {
+        self.size += 1;
+    }
+}
+impl Tagged for Crate {
+    fn tag(&self) -> str { "wood" }
+}
+impl Item for Crate {
+    fn price(&self) -> i32 { self.size * 10 }
+}
+impl Stock for Crate {}
+
+impl Drop for Crate {
+    fn drop(&mut self) {
+        let mut dropped = DROPPED.lock();
+        dropped.push_str(self.label.as_str());
+        dropped.push_str(";");
+    }
+}
+
+// a second type, with another size and alignment and nothing to drop
+#[copy]
+struct Dot { wide: u64, narrow: u8 }
+
+impl Named for Dot {
+    fn name(&self) -> str { "dot" }
+    fn greet(&self) -> String { String::from("a dot") }
+}
+impl Sized2 for Dot {
+    fn size(&self) -> i32 { self.wide as i32 + self.narrow as i32 }
+    fn grow(&mut self) {
+        self.narrow += 1;
+    }
+}
+impl Tagged for Dot {}
+impl Item for Dot {
+    fn price(&self) -> i32 { 1 }
+}
+impl Stock for Dot {}
+
+fn crate_of(label: str, size: i32) -> Box<dyn Stock> {
+    Box::new(Crate { label: String::from(label), size })
+}
+
+fn named(n: &dyn Named) -> String { n.greet() }
+fn sized(n: &dyn Sized2) -> i32 { n.size() }
+fn tagged(n: &dyn Tagged) -> str { n.tag() }
+fn grow(n: &mut dyn Sized2) {
+    n.grow();
+}
+
+#[test]
+fn a_reference_converts_to_any_supertrait() {
+    let mut c = Crate { label: String::from("tea"), size: 2 };
+    {
+        let stock: &dyn Stock = &c;
+        assert_eq(named(stock), "hello tea");
+        assert_eq(sized(stock), 2);
+        assert_eq(tagged(stock), "wood");
+        let item: &dyn Item = stock;
+        assert_eq(item.price(), 20);
+        // and on from there, one step at a time
+        let tag: &dyn Tagged = item;
+        let name: &dyn Named = tag;
+        assert_eq(name.name(), "tea");
+        assert_eq(format("{}", name), format("{}", c));
+    }
+    {
+        let stock: &mut dyn Stock = &mut c;
+        grow(stock);
+        let size: &mut dyn Sized2 = stock;
+        size.grow();
+        // a `&mut` where a shared reference is expected
+        assert_eq(named(size), "hello tea");
+    }
+    assert_eq(c.size, 4);
+    let d = Dot { wide: 3, narrow: 4 };
+    let dot: &dyn Stock = &d;
+    assert_eq(named(dot), "a dot");
+    assert_eq(sized(dot), 7);
+    assert_eq(tagged(dot), "plain");
+}
+
+struct Shelf { first: &dyn Named, rest: Vec<&dyn Named> }
+
+fn first_of(items: &Vec<&dyn Stock>) -> &dyn Named { items[0] }
+
+fn either(round: bool, a: &dyn Stock, b: &dyn Item) -> &dyn Named {
+    if round { a } else { b }
+}
+
+#[test]
+fn a_conversion_happens_wherever_a_sized_value_converts() {
+    let c = Crate { label: String::from("tea"), size: 2 };
+    let d = Dot { wide: 1, narrow: 1 };
+    let a: &dyn Stock = &c;
+    let b: &dyn Item = &d;
+    let mut vec: Vec<&dyn Stock> = Vec::new();
+    vec.push(a);
+    assert_eq(either(true, a, b).name(), "tea");
+    assert_eq(either(false, a, b).name(), "dot");
+    assert_eq(first_of(&vec).name(), "tea");
+    let pair: (&dyn Named, &dyn Tagged) = (a, b);
+    assert_eq(pair.0.name(), "tea");
+    assert_eq(pair.1.tag(), "plain");
+    let both: [&dyn Named; 2] = [a, b];
+    assert_eq(both[1].name(), "dot");
+    let mut shelf = Shelf { first: a, rest: Vec::new() };
+    shelf.rest.push(b);
+    assert_eq(shelf.first.name(), "tea");
+    assert_eq(shelf.rest[0].name(), "dot");
+    shelf.first = b;
+    assert_eq(shelf.first.name(), "dot");
+    let some: Option<&dyn Named> = Some(a);
+    assert_eq(some.map(|n| n.name()).unwrap(), "tea");
+    let closure = |n: &dyn Named| n.name();
+    assert_eq(closure(a), "tea");
+}
+
+#[test]
+fn a_box_converts_and_drops_what_it_holds() {
+    taken();
+    {
+        let stock = crate_of("oil", 3);
+        let item: Box<dyn Item> = stock;
+        let size: Box<dyn Sized2> = item;
+        let name: Box<dyn Named> = size;
+        assert_eq(name.greet(), "hello oil");
+        assert_eq(taken(), "");
+    }
+    assert_eq(taken(), "oil;");
+    {
+        let mut shelf: Vec<Box<dyn Named>> = Vec::new();
+        shelf.push(crate_of("rye", 1));
+        shelf.push(Box::new(Dot { wide: 1, narrow: 2 }));
+        let dot: Box<dyn Stock> = Box::new(Dot { wide: 5, narrow: 2 });
+        shelf.push(dot);
+        assert_eq(shelf[0].name(), "rye");
+        assert_eq(shelf[1].name(), "dot");
+        assert_eq(shelf[2].name(), "dot");
+    }
+    assert_eq(taken(), "rye;");
+}
+
+#[test]
+fn a_shared_pointer_converts() {
+    taken();
+    let weak: Weak<dyn Named>;
+    {
+        let stock: Arc<dyn Stock> = Arc::new(Crate { label: String::from("salt"), size: 1 });
+        let held: Weak<dyn Stock> = Arc::downgrade(&stock);
+        weak = held;
+        let item: Arc<dyn Item> = stock.clone();
+        let name: Arc<dyn Named> = item;
+        assert_eq(name.name(), "salt");
+        assert_eq(stock.strong_count(), 2);
+        assert_eq(weak.upgrade().map(|n| n.greet()).unwrap(), "hello salt");
+    }
+    assert_eq(taken(), "salt;");
+    assert(weak.upgrade().is_none());
+    // a `Weak` that refers to nothing converts too
+    let empty: Weak<dyn Stock> = Weak::<Crate>::new();
+    let still: Weak<dyn Named> = empty;
+    assert(still.upgrade().is_none());
+}
+
+#[test]
+fn a_raw_pointer_converts() {
+    let c = Crate { label: String::from("tin"), size: 1 };
+    let stock = &c as *Crate;
+    let wide: *dyn Stock = stock;
+    let named: *dyn Named = wide;
+    unchecked {
+        assert_eq((&*named).name(), "tin");
+    }
+}
+
+// generic supertraits: one trait twice, with different arguments
+trait Holds<T> {
+    fn held(&self) -> T;
+}
+
+trait Both: Holds<i32> + Holds<str> {}
+
+trait Pair<A, B>: Holds<A> {
+    fn other(&self) -> B;
+}
+
+struct Two { n: i32, s: str }
+
+impl Holds<i32> for Two {
+    fn held(&self) -> i32 { self.n }
+}
+impl Holds<str> for Two {
+    fn held(&self) -> str { self.s }
+}
+impl Both for Two {}
+impl Pair<i32, str> for Two {
+    fn other(&self) -> str { self.s }
+}
+impl Pair<str, str> for Two {
+    fn other(&self) -> str { "again" }
+}
+
+fn number(h: &dyn Holds<i32>) -> i32 { h.held() }
+fn text(h: &dyn Holds<str>) -> str { h.held() }
+
+fn narrow<A, B>(pair: &dyn Pair<A, B>) -> &dyn Holds<A> { pair }
+fn narrow_box<A, B>(pair: Box<dyn Pair<A, B>>) -> Box<dyn Holds<A>> { pair }
+
+#[test]
+fn generic_supertraits() {
+    let two = Two { n: 5, s: "five" };
+    let both: &dyn Both = &two;
+    assert_eq(number(both), 5);
+    assert_eq(text(both), "five");
+    let pair: &dyn Pair<i32, str> = &two;
+    assert_eq(narrow(pair).held(), 5);
+    let texts: &dyn Pair<str, str> = &two;
+    assert_eq(narrow(texts).held(), "five");
+    let boxed: Box<dyn Pair<i32, str>> = Box::new(Two { n: 7, s: "seven" });
+    assert_eq(narrow_box(boxed).held(), 7);
+}
+
+// a type parameter that stands for a `dyn` type converts as that type does
+fn as_named<T: ?Sized + Named>(value: &T) -> &dyn Named { value }
+fn box_named<T: ?Sized + Named>(value: Box<T>) -> Box<dyn Named> { value }
+fn as_item<T: ?Sized + Item>(value: &T) -> &dyn Item { value }
+
+#[test]
+fn a_type_parameter_that_is_a_dyn_type() {
+    taken();
+    {
+        let c = Crate { label: String::from("fig"), size: 1 };
+        let stock: &dyn Stock = &c;
+        let name: &dyn Named = &c;
+        assert_eq(as_named(&c).name(), "fig");
+        assert_eq(as_named(stock).name(), "fig");
+        assert_eq(as_named(name).name(), "fig");
+        assert_eq(as_item(stock).price(), 10);
+        assert_eq(box_named(crate_of("yam", 1)).name(), "yam");
+        assert_eq(box_named(Box::new(Dot { wide: 0, narrow: 0 })).name(), "dot");
+        assert_eq(taken(), "yam;");
+    }
+    assert_eq(taken(), "fig;");
+}
+
+// a marker trait among the supertraits is left behind, with the right to cross threads
+trait Job: Named + Send + Sync {}
+
+impl Job for Dot {}
+
+#[test]
+fn a_marker_supertrait() {
+    let job: Arc<dyn Job> = Arc::new(Dot { wide: 0, narrow: 0 });
+    let name: Arc<dyn Named> = job.clone();
+    let send: &dyn Send = &*job;
+    assert_eq(name.name(), "dot");
+    assert_eq(format("{}", send), format("{}", job));
+}

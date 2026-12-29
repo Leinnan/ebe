@@ -32,7 +32,8 @@ impl StateDir {
     fn new(root: &Path) -> Result<StateDir, String> {
         let dir = root.join(".ebe").join("watch").join(std::process::id().to_string());
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         Ok(StateDir(dir))
     }
 
@@ -60,6 +61,8 @@ pub struct Options {
     pub build: BuildOptions,
     pub bins: Bins,
     pub args: Vec<String>,
+    /// Variables the program is started with, besides this process's.
+    pub env: Vec<(String, String)>,
     pub clear: bool,
     pub timings: bool,
     pub json: bool,
@@ -97,7 +100,10 @@ impl Program {
     /// Start the program; a hot build with a connection for its patches (`EBE_HOT_FD`).
     fn start(output: &Path, options: &Options, state: &StateDir) -> Result<Program, String> {
         let mut command = Command::new(output);
-        command.args(&options.args).env("EBE_HOT_STATE", &state.0);
+        command
+            .args(&options.args)
+            .envs(options.env.iter().cloned())
+            .env("EBE_HOT_STATE", &state.0);
         let failed = |e: std::io::Error| format!("cannot run {}: {e}", output.display());
         #[cfg(unix)]
         {
@@ -235,7 +241,11 @@ pub fn watch(options: Options) -> Result<ExitCode, String> {
         }
         // A hot build's change goes into the running program, when it can.
         let mut patched_at = None;
-        if options.build.hot && changed && !first && program.as_ref().is_some_and(Program::patchable) {
+        if options.build.hot
+            && changed
+            && !first
+            && program.as_ref().is_some_and(Program::patchable)
+        {
             let started = Instant::now();
             let request = Request::HotPatch { options: options.build, bins: options.bins.clone() };
             let response = match client::request(root, &request) {
@@ -257,7 +267,11 @@ pub fn watch(options: Options) -> Result<ExitCode, String> {
                 let running = program.as_mut().expect("a running program");
                 match running.load(&patch.library) {
                     Ok(_) => {
-                        let what = if patch.changed.is_empty() { String::new() } else { format!(": {}", patch.changed.join(", ")) };
+                        let what = if patch.changed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", patch.changed.join(", "))
+                        };
                         say(&format!("patched {name}{what} ({took})"));
                         patched_at = Some(revision);
                     }
@@ -273,64 +287,72 @@ pub fn watch(options: Options) -> Result<ExitCode, String> {
         let revision = match patched_at {
             Some(revision) => revision,
             None => {
-        let started = Instant::now();
-        let request = Request::Build { options: options.build, bins: options.bins.clone(), trace_exclude: Vec::new() };
-        // a program that runs writes to the same terminal: the build's line stays out of it
-        let built = if program.as_ref().is_some_and(Program::running) {
-            client::request(root, &request)
-        } else {
-            crate::request_shown(root, &request)
-        };
-        let response = match built {
-            Ok(response) => response,
-            Err(error) => {
-                if let Some(mut running) = program.take() {
-                    running.stop();
-                }
-                return Err(error);
-            }
-        };
-        let errors = report(root, &response, &options, started);
-        let revision = response.revision.unwrap_or_default();
-        if errors == 0 {
-            let output = crate::built_executable(&build_dir, response.output, "executable")?;
-            name = output.file_stem().map_or(name, |n| n.to_string_lossy().into_owned());
-            let built = stamp(&output);
-            let took = format!("built in {} ms", started.elapsed().as_millis());
-            // a program that ended is started again by a change, or by a new executable when
-            // the build was only made again for a new daemon
-            let unchanged = program.as_ref().is_some_and(|p| p.stamp == built);
-            let ended = program.as_ref().is_some_and(|p| !p.running());
-            match &mut program {
-                Some(running) if running.running() && unchanged => {
-                    say(&format!("{name} did not change and keeps running ({took})"));
-                }
-                Some(_) if ended && unchanged && !changed => {
-                    say("waiting for a change to start the program again");
-                }
-                _ => {
-                    let restarting = program.as_ref().is_some_and(Program::running);
-                    if let Some(mut old) = program.take() {
-                        old.stop();
+                let started = Instant::now();
+                let request = Request::Build {
+                    options: options.build,
+                    bins: options.bins.clone(),
+                    trace_exclude: Vec::new(),
+                };
+                // a program that runs writes to the same terminal: the build's line stays out of it
+                let built = if program.as_ref().is_some_and(Program::running) {
+                    client::request(root, &request)
+                } else {
+                    crate::request_shown(root, &request)
+                };
+                let response = match built {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if let Some(mut running) = program.take() {
+                            running.stop();
+                        }
+                        return Err(error);
                     }
-                    // The new program can consume the saved values as soon as it starts.
-                    let kept = state.kept();
-                    let started_program = Program::start(&output, &options, &state)?;
-                    let verb = if restarting { "restarted" } else { "started" };
-                    if kept.is_empty() {
-                        say(&format!("{verb} {name} ({took})"));
-                    } else {
-                        say(&format!("{verb} {name} ({took}), keeping {}", kept.join(", ")));
+                };
+                let errors = report(root, &response, &options, started);
+                let revision = response.revision.unwrap_or_default();
+                if errors == 0 {
+                    let output =
+                        crate::built_executable(&build_dir, response.output, "executable")?;
+                    name = output.file_stem().map_or(name, |n| n.to_string_lossy().into_owned());
+                    let built = stamp(&output);
+                    let took = format!("built in {} ms", started.elapsed().as_millis());
+                    // a program that ended is started again by a change, or by a new executable when
+                    // the build was only made again for a new daemon
+                    let unchanged = program.as_ref().is_some_and(|p| p.stamp == built);
+                    let ended = program.as_ref().is_some_and(|p| !p.running());
+                    match &mut program {
+                        Some(running) if running.running() && unchanged => {
+                            say(&format!("{name} did not change and keeps running ({took})"));
+                        }
+                        Some(_) if ended && unchanged && !changed => {
+                            say("waiting for a change to start the program again");
+                        }
+                        _ => {
+                            let restarting = program.as_ref().is_some_and(Program::running);
+                            if let Some(mut old) = program.take() {
+                                old.stop();
+                            }
+                            // The new program can consume the saved values as soon as it starts.
+                            let kept = state.kept();
+                            let started_program = Program::start(&output, &options, &state)?;
+                            let verb = if restarting { "restarted" } else { "started" };
+                            if kept.is_empty() {
+                                say(&format!("{verb} {name} ({took})"));
+                            } else {
+                                say(&format!(
+                                    "{verb} {name} ({took}), keeping {}",
+                                    kept.join(", ")
+                                ));
+                            }
+                            program = Some(started_program);
+                        }
                     }
-                    program = Some(started_program);
+                } else if program.as_ref().is_some_and(Program::running) {
+                    say(&format!("the build failed; {name} keeps running the last build"));
+                } else {
+                    say("the build failed; waiting for a change");
                 }
-            }
-        } else if program.as_ref().is_some_and(Program::running) {
-            say(&format!("the build failed; {name} keeps running the last build"));
-        } else {
-            say("the build failed; waiting for a change");
-        }
-        revision
+                revision
             }
         };
         first = false;
@@ -361,7 +383,9 @@ pub fn watch(options: Options) -> Result<ExitCode, String> {
                     break;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err("lost the watch of the files".to_string()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("lost the watch of the files".to_string());
+                }
             }
             if let Some(running) = &mut program
                 && let Some(status) = running.just_ended()

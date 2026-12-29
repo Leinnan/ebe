@@ -25,7 +25,10 @@ fn read(path: &str) -> String {
 fn manifest(name: &str, packages: &[&str]) -> String {
     let mut text = format!("[package]\nname = \"{name}\"\n\n[dependencies]\n");
     for package in packages {
-        text.push_str(&format!("{package} = {{ path = '{}' }}\n", repo(&format!("vendor/{package}")).display()));
+        text.push_str(&format!(
+            "{package} = {{ path = '{}' }}\n",
+            repo(&format!("vendor/{package}")).display()
+        ));
     }
     text
 }
@@ -37,7 +40,9 @@ fn problems(ws: &Workspace) -> Vec<String> {
     diagnostics
         .iter()
         .flat_map(|(path, diags)| {
-            diags.iter().map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
+            diags
+                .iter()
+                .map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
         })
         .collect()
 }
@@ -47,15 +52,25 @@ fn problems(ws: &Workspace) -> Vec<String> {
 #[test]
 fn the_bindings_are_generated_from_dear_bindings() {
     let bindings = imgui_bindings::generate(&read("vendor/imgui/native/dcimgui/dcimgui.json"));
-    let files = [("vendor/imgui/src/sys/ffi.ebe", &bindings.ffi), ("vendor/imgui/src/enums.ebe", &bindings.enums)];
+    let files = [
+        ("vendor/imgui/src/sys/ffi.ebe", &bindings.ffi),
+        ("vendor/imgui/src/enums.ebe", &bindings.enums),
+    ];
     if std::env::var_os("UPDATE_EXPECT").is_some() {
         for (path, text) in files {
-            std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path), text).unwrap();
+            std::fs::write(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path),
+                text,
+            )
+            .unwrap();
         }
         return;
     }
     for (path, text) in files {
-        assert!(read(path) == *text, "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test imgui`");
+        assert!(
+            read(path) == *text,
+            "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test imgui`"
+        );
     }
 }
 
@@ -115,16 +130,25 @@ fn files_in(dir: &str, exts: &[&str]) -> BTreeSet<String> {
 fn the_manifests_build_every_vendored_source() {
     let core = manifest_sources(&read("vendor/imgui/ebe.toml"));
     for file in files_in("vendor/imgui/native/imgui", &[".cpp"]) {
-        assert!(core.contains(&format!("native/imgui/{file}")), "vendor/imgui does not build {file}");
+        assert!(
+            core.contains(&format!("native/imgui/{file}")),
+            "vendor/imgui does not build {file}"
+        );
     }
     let glfw = manifest_sources(&read("vendor/imgui_glfw/ebe.toml"));
     for file in files_in("vendor/imgui_glfw/native/glfw/src", &[".c", ".m"]) {
-        assert!(glfw.contains(&format!("native/glfw/src/{file}")), "vendor/imgui_glfw does not build {file}");
+        assert!(
+            glfw.contains(&format!("native/glfw/src/{file}")),
+            "vendor/imgui_glfw does not build {file}"
+        );
     }
     let raylib = manifest_sources(&read("vendor/imgui_raylib/ebe.toml"));
     for (package, sources) in [("imgui", &core), ("imgui_glfw", &glfw), ("imgui_raylib", &raylib)] {
         for source in sources {
-            assert!(repo(&format!("vendor/{package}")).join(source).is_file(), "vendor/{package} lists {source}");
+            assert!(
+                repo(&format!("vendor/{package}")).join(source).is_file(),
+                "vendor/{package} lists {source}"
+            );
         }
     }
 }
@@ -132,7 +156,9 @@ fn the_manifests_build_every_vendored_source() {
 /// A C program that prints the size and alignment of every struct the bindings lay out, and
 /// the offset of every field.
 fn layout_in_c(bindings: &imgui_bindings::Bindings) -> String {
-    let mut c = String::from("#include <stdio.h>\n#include <stddef.h>\n#include \"dcimgui.h\"\nint main(void) {\n");
+    let mut c = String::from(
+        "#include <stdio.h>\n#include <stddef.h>\n#include \"dcimgui.h\"\nint main(void) {\n",
+    );
     for s in &bindings.structs {
         c.push_str(&format!(
             "    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n",
@@ -140,7 +166,10 @@ fn layout_in_c(bindings: &imgui_bindings::Bindings) -> String {
         ));
         for (field, _, member, _) in &s.fields {
             if let Some(member) = member {
-                c.push_str(&format!("    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n", s.name));
+                c.push_str(&format!(
+                    "    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n",
+                    s.name
+                ));
             }
         }
     }
@@ -150,7 +179,9 @@ fn layout_in_c(bindings: &imgui_bindings::Bindings) -> String {
 
 /// The same, as Ebe sees the declarations in `sys/ffi.ebe`.
 fn layout_in_ebe(bindings: &imgui_bindings::Bindings) -> String {
-    let mut e = String::from("use core::{alloc, dealloc};\nuse imgui::sys;\n\nfn main() {\n    unchecked {\n");
+    let mut e = String::from(
+        "use core::{alloc, dealloc};\nuse imgui::sys;\n\nfn main() {\n    unchecked {\n",
+    );
     for s in &bindings.structs {
         e.push_str(&format!(
             "        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n",
@@ -162,7 +193,11 @@ fn layout_in_ebe(bindings: &imgui_bindings::Bindings) -> String {
         }
         e.push_str(&format!("        let p = alloc::<sys::{}>(1);\n", s.name));
         for (field, ty, _, _) in typed {
-            let ty = if ty.starts_with('*') || ty.starts_with('[') || ty.starts_with("fn") || ty.contains("::") {
+            let ty = if ty.starts_with('*')
+                || ty.starts_with('[')
+                || ty.starts_with("fn")
+                || ty.contains("::")
+            {
                 ty.clone()
             } else if ty.chars().next().unwrap().is_uppercase() {
                 format!("sys::{ty}")
@@ -234,7 +269,10 @@ fn the_structs_are_laid_out_as_in_c() {
     let _ = std::fs::remove_dir_all(&dir);
     let c = String::from_utf8_lossy(&c.stdout).replace("\r\n", "\n");
 
-    let ws = Workspace::with_manifest(&manifest("layout", &["imgui"]), &[("src/main.ebe", &layout_in_ebe(&bindings))]);
+    let ws = Workspace::with_manifest(
+        &manifest("layout", &["imgui"]),
+        &[("src/main.ebe", &layout_in_ebe(&bindings))],
+    );
     let ebe = common::run_workspace(&ws);
     assert_eq!(ebe.code, 0, "{}", ebe.stderr);
     let mismatches: Vec<String> = c
@@ -368,7 +406,8 @@ fn main() {
 #[test]
 #[ignore = "builds Dear ImGui from source (C++)"]
 fn a_program_drives_imgui_without_a_backend() {
-    let ws = Workspace::with_manifest(&manifest("headless", &["imgui"]), &[("src/main.ebe", HEADLESS)]);
+    let ws =
+        Workspace::with_manifest(&manifest("headless", &["imgui"]), &[("src/main.ebe", HEADLESS)]);
     let out = common::run_workspace(&ws);
     assert_eq!(
         out.stdout,
@@ -382,7 +421,8 @@ fn a_program_drives_imgui_without_a_backend() {
 /// The package type-checks without a C compiler.
 #[test]
 fn the_package_checks_cleanly() {
-    let ws = Workspace::with_manifest(&manifest("check", &["imgui"]), &[("src/main.ebe", HEADLESS)]);
+    let ws =
+        Workspace::with_manifest(&manifest("check", &["imgui"]), &[("src/main.ebe", HEADLESS)]);
     let found = problems(&ws);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
@@ -483,7 +523,10 @@ fn main() {
 #[test]
 #[ignore = "opens a window; builds GLFW and Dear ImGui from source"]
 fn the_glfw_backend_opens_a_window() {
-    let ws = Workspace::with_manifest(&manifest("glwindow", &["imgui", "imgui_glfw"]), &[("src/main.ebe", GLFW_WINDOW)]);
+    let ws = Workspace::with_manifest(
+        &manifest("glwindow", &["imgui", "imgui_glfw"]),
+        &[("src/main.ebe", GLFW_WINDOW)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.stdout, "frames 30 drawn true\n", "stderr: {}", out.stderr);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
@@ -507,7 +550,10 @@ fn the_backends_build_and_link() {
         assert!(exe.is_file());
         for package in packages {
             assert!(
-                result.notes.iter().any(|n| n.contains(&format!("compiled native library `{package}`"))),
+                result
+                    .notes
+                    .iter()
+                    .any(|n| n.contains(&format!("compiled native library `{package}`"))),
                 "{:?}",
                 result.notes
             );
@@ -599,7 +645,8 @@ fn main() {
 #[test]
 #[ignore = "builds Dear ImGui from source (C++)"]
 fn the_inspector_edits_a_reflected_value() {
-    let ws = Workspace::with_manifest(&manifest("inspect", &["imgui"]), &[("src/main.ebe", INSPECT)]);
+    let ws =
+        Workspace::with_manifest(&manifest("inspect", &["imgui"]), &[("src/main.ebe", INSPECT)]);
     let out = common::run_workspace(&ws);
     assert_eq!(out.stdout, "false true true 3 1099511627776 4 -2 true\n", "stderr: {}", out.stderr);
 }

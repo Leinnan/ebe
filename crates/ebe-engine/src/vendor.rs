@@ -55,12 +55,19 @@ pub fn root() -> Result<VendorRoot, String> {
 
 /// [`root`] with what it looks at given: the value of `EBE_VENDOR`, the compiler's own path
 /// and the checkout it was built from. In that order, the first that is there wins.
-pub fn locate(env: Option<&OsStr>, exe: Option<&Path>, baked: Option<&str>) -> Result<VendorRoot, String> {
+pub fn locate(
+    env: Option<&OsStr>,
+    exe: Option<&Path>,
+    baked: Option<&str>,
+) -> Result<VendorRoot, String> {
     if let Some(value) = env.filter(|v| !v.is_empty()) {
         let dir = PathBuf::from(value);
         // the daemon and the command that started it may run in different directories
         if !dir.is_absolute() {
-            return Err(format!("{ENV} has to be an absolute path, and `{}` is not", dir.display()));
+            return Err(format!(
+                "{ENV} has to be an absolute path, and `{}` is not",
+                dir.display()
+            ));
         }
         if !dir.is_dir() {
             return Err(format!("{ENV} names `{}`, which is not a directory", dir.display()));

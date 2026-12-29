@@ -54,6 +54,10 @@ first; a single value too large for a datagram goes reliably.
 
 `Replicate::to(Target::Room(r))` with `join_room`/`leave_room` limits who gets an entity.
 
+`set_visible(client, entity, false)` hides one entity from one client until it is shown
+again. The client's copy is despawned, and nothing about it is sent. A game with fog of war
+hides what a player cannot see, so that a changed client cannot show it either.
+
 ## A client
 
 ```rust
@@ -70,6 +74,11 @@ net.flush(now);                                     // acknowledgements go here
 Each entity of the server's gets one in the client's world, with `Replicated` on it
 (the server's entity and the role). An `Entity` inside a component or a message is
 changed to the receiver's entity for it.
+
+A corrected prediction would jump on the screen. `visual::<Pos>(&world, entity, now)`
+returns the component to draw, which eases from the old value to the corrected one over
+`set_correction(seconds, snap)`. It does so for components registered for both `predict` and
+`interpolate`.
 
 ## The host client
 

@@ -4,7 +4,7 @@ mod common;
 
 use common::Workspace;
 use ebe_engine::{Engine, View};
-use ebe_ide::{Fix, IdeEngine};
+use ebe_ide::{Fix, IdeEngine, IdeSession};
 
 /// The fixes for the diagnostic whose message contains `about`.
 fn fixes_for(engine: &Engine, path: &std::path::Path, about: &str) -> Vec<Fix> {
@@ -18,7 +18,8 @@ fn fixes_for(engine: &Engine, path: &std::path::Path, about: &str) -> Vec<Fix> {
 
 /// `text` with the edits of `fix` for `path` made.
 fn apply(text: &str, fix: &Fix, path: &std::path::Path) -> String {
-    let mut edits: Vec<_> = fix.edits.iter().filter(|(p, _)| p == path).flat_map(|(_, e)| e.clone()).collect();
+    let mut edits: Vec<_> =
+        fix.edits.iter().filter(|(p, _)| p == path).flat_map(|(_, e)| e.clone()).collect();
     edits.sort_by_key(|(span, _)| std::cmp::Reverse(*span));
     let mut out = text.to_string();
     for ((start, end), new) in edits {
@@ -32,7 +33,10 @@ fn fixed(ws: &Workspace, file: &str, about: &str, title: &str) -> String {
     let engine = ws.engine();
     let path = ws.path(file);
     let fixes = fixes_for(&engine, &path, about);
-    let fix = fixes.iter().find(|f| f.title == title).unwrap_or_else(|| panic!("no fix `{title}` in {fixes:#?}"));
+    let fix = fixes
+        .iter()
+        .find(|f| f.title == title)
+        .unwrap_or_else(|| panic!("no fix `{title}` in {fixes:#?}"));
     let text = std::fs::read_to_string(&path).unwrap();
     let after = apply(&text, fix, &path);
     ws.write(file, &after);
@@ -47,7 +51,9 @@ fn gone(ws: &Workspace, about: &str) -> bool {
 
 #[test]
 fn variables_mut_and_underscores() {
-    let ws = Workspace::single("fn main() {\n    let x = 1;\n    x = 2;\n    let mut y = 3;\n    println(\"{} {}\", x, y);\n}\n");
+    let ws = Workspace::single(
+        "fn main() {\n    let x = 1;\n    x = 2;\n    let mut y = 3;\n    println(\"{} {}\", x, y);\n}\n",
+    );
     let after = fixed(&ws, "src/main.ebe", "not declared `mut`", "Make `x` mutable");
     assert!(after.contains("let mut x = 1;"), "{after}");
     let after = fixed(&ws, "src/main.ebe", "does not need to be `mut`", "Remove `mut`");
@@ -66,7 +72,9 @@ fn variables_mut_and_underscores() {
 
 #[test]
 fn unused_imports_go() {
-    let ws = Workspace::single("use core::Cell;\nuse core::{replace, swap};\n\nfn main() {\n    let mut a = 1;\n    let mut b = 2;\n    swap(&mut a, &mut b);\n    println(\"{} {}\", a, b);\n}\n");
+    let ws = Workspace::single(
+        "use core::Cell;\nuse core::{replace, swap};\n\nfn main() {\n    let mut a = 1;\n    let mut b = 2;\n    swap(&mut a, &mut b);\n    println(\"{} {}\", a, b);\n}\n",
+    );
     let after = fixed(&ws, "src/main.ebe", "unused import `Cell`", "Remove the unused import");
     assert!(after.starts_with("use core::{replace, swap};\n"), "{after}");
     let after = fixed(&ws, "src/main.ebe", "unused import `replace`", "Remove the unused import");
@@ -90,15 +98,29 @@ fn missing_arms_are_added() {
 #[test]
 fn names_and_methods_are_imported() {
     let ws = Workspace::new(&[
-        ("src/main.ebe", "//! A program.\n\nfn main() {\n    let c = Cell::new(1);\n    println(\"{} {}\", c.get(), (2.0).doubled());\n}\n"),
-        ("src/shapes/shapes.ebe", "pub trait Doubled {\n    fn doubled(&self) -> f64;\n}\n\nimpl Doubled for f64 {\n    fn doubled(&self) -> f64 { *self * 2.0 }\n}\n"),
+        (
+            "src/main.ebe",
+            "//! A program.\n\nfn main() {\n    let c = Cell::new(1);\n    println(\"{} {}\", c.get(), (2.0).doubled());\n}\n",
+        ),
+        (
+            "src/shapes/shapes.ebe",
+            "pub trait Doubled {\n    fn doubled(&self) -> f64;\n}\n\nimpl Doubled for f64 {\n    fn doubled(&self) -> f64 { *self * 2.0 }\n}\n",
+        ),
     ]);
     let after = fixed(&ws, "src/main.ebe", "`Cell`", "Import `core::Cell`");
     assert!(after.starts_with("//! A program.\n\nuse core::Cell;\n\nfn main"), "{after}");
-    let after = fixed(&ws, "src/main.ebe", "no method `doubled`", "Import the trait `shapes::Doubled`");
-    assert!(after.starts_with("//! A program.\n\nuse core::Cell;\nuse shapes::Doubled;\n"), "{after}");
+    let after =
+        fixed(&ws, "src/main.ebe", "no method `doubled`", "Import the trait `shapes::Doubled`");
+    assert!(
+        after.starts_with("//! A program.\n\nuse core::Cell;\nuse shapes::Doubled;\n"),
+        "{after}"
+    );
     let engine = ws.engine();
-    assert!(engine.diagnostics(View::Disk).values().all(|d| d.is_empty()), "{:#?}", engine.diagnostics(View::Disk));
+    assert!(
+        engine.diagnostics(View::Disk).values().all(|d| d.is_empty()),
+        "{:#?}",
+        engine.diagnostics(View::Disk)
+    );
 }
 
 #[test]
@@ -117,12 +139,15 @@ fn an_unfetched_dependency_offers_to_fetch() {
 #[test]
 fn only_what_can_be_imported_is_offered() {
     let ws = Workspace::new(&[
-        ("src/main.ebe", "struct Local { x: i32 }
+        (
+            "src/main.ebe",
+            "struct Local { x: i32 }
 
 fn main() {
     println(\"{}\", shapes::make());
 }
-"),
+",
+        ),
         ("src/shapes/shapes.ebe", "pub fn make() -> i32 {\n    let l: Local = todo();\n    1\n}\n"),
     ]);
     let engine = ws.engine();
@@ -131,7 +156,6 @@ fn main() {
     // `Local` is in the program's root package, which no `use` can name
     assert!(fixes.iter().all(|f| !f.title.contains("Local")), "{fixes:#?}");
 }
-
 
 #[test]
 fn the_fields_of_a_struct_are_reordered() {
@@ -153,12 +177,21 @@ fn main() {
     let ws = Workspace::single(source);
     {
         let engine = ws.engine();
-        let fixes = fixes_for(&engine, &ws.path("src/main.ebe"), "struct `Particle` takes 48 bytes");
+        let fixes =
+            fixes_for(&engine, &ws.path("src/main.ebe"), "struct `Particle` takes 48 bytes");
         assert_eq!(fixes.len(), 1, "{fixes:#?}");
         // a struct prints and compares its fields in their order: never taken without asking
-        assert!(!fixes[0].preferred && !fixes[0].refactor && fixes[0].diagnostic.is_some(), "{fixes:#?}");
+        assert!(
+            !fixes[0].preferred && !fixes[0].refactor && fixes[0].diagnostic.is_some(),
+            "{fixes:#?}"
+        );
     }
-    let after = fixed(&ws, "src/main.ebe", "struct `Particle` takes 48 bytes", "Reorder fields to save 8 bytes (48 → 40)");
+    let after = fixed(
+        &ws,
+        "src/main.ebe",
+        "struct `Particle` takes 48 bytes",
+        "Reorder fields to save 8 bytes (48 → 40)",
+    );
     assert_eq!(
         after,
         "/// One of many.
@@ -177,7 +210,7 @@ fn main() {
 }
 "
     );
-    assert!(gone(&ws, "Particle"));
+    assert!(gone(&ws, "takes 48 bytes"));
     let out = common::run_workspace(&ws);
     assert_eq!((out.stdout.as_str(), out.code), ("1.5 true\n", 0), "{}", out.stderr);
     // nothing more to save: nothing is offered
@@ -205,7 +238,11 @@ enum Event { Key(u8, u64, u8), Quit }
 
 fn main() {}
 ";
-    let ws = Workspace::single(source);
+    // none of these types is used, which is not what is asked about
+    let ws = Workspace::with_manifest(
+        "[package]\nname = \"app\"\n\n[lints]\ndead-code = \"allow\"\n",
+        &[("src/main.ebe", source)],
+    );
     let engine = ws.engine();
     let path = ws.path("src/main.ebe");
     assert!(engine.diagnostics(View::Editor).get(&path).is_none_or(|d| d.is_empty()));
@@ -225,5 +262,42 @@ fn main() {}
     assert_eq!(at("a: u32"), []);
     for fixed in ["Header", "Options", "Pair", "Packed", "Event", "Key"] {
         assert_eq!(at(fixed), [], "{fixed}");
+    }
+}
+
+/// A warning that `[lints]` denies is still a warning to the tools that act on code: its
+/// fix is offered, imports are organized, and a rename goes through.
+#[test]
+fn a_denied_lint_is_not_broken_code() {
+    let main = "use core::time;\nuse core::io;\n\nfn main() {\n    let unused = 1;\n}\n";
+    let ws = Workspace::with_manifest(
+        "[package]\nname = \"app\"\n\n[lints]\nunused-variable = \"deny\"\nunused-import = \"deny\"\n",
+        &[("src/main.ebe", main)],
+    );
+    let engine = ws.engine();
+    let path = ws.path("src/main.ebe");
+    let edits = engine.session(View::Editor).organize_imports(&path).expect("imports to organize");
+    assert!(!edits.is_empty());
+    let at = main.find("unused =").unwrap() as u32;
+    engine.rename(&path, at, "other").expect("a rename");
+    drop(engine);
+    let after = fixed(&ws, "src/main.ebe", "unused variable `unused`", "Name it `_unused`");
+    assert!(after.contains("let _unused = 1;"), "{after}");
+}
+
+#[test]
+fn an_unused_item_is_renamed_only_where_nothing_names_it() {
+    let ws = Workspace::single(
+        "struct S { kept: i32, unread: i32 }\n\nfn a() { b(); }\nfn b() { a(); }\nfn alone() {}\n\nfn main() {\n    let s = S { kept: 1, unread: 2 };\n    println(\"{}\", s.kept);\n}\n",
+    );
+    let after = fixed(&ws, "src/main.ebe", "function `alone`", "Name it `_alone`");
+    assert!(after.contains("fn _alone() {}"), "{after}");
+    assert!(gone(&ws, "`alone`"));
+    // a rename would break what writes the name
+    let engine = ws.engine();
+    let path = ws.path("src/main.ebe");
+    for about in ["function `a`", "field `unread`"] {
+        let found = fixes_for(&engine, &path, about);
+        assert!(found.iter().all(|f| !f.title.starts_with("Name it")), "{found:#?}");
     }
 }

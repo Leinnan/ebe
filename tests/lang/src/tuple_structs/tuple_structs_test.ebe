@@ -1,0 +1,147 @@
+//! `struct Id(u32);`: fields named by position, and a name that constructs the value.
+
+use core::json;
+use core::msgpack;
+use core::ron;
+use core::schema;
+use core::toml;
+
+#[copy]
+#[reflect]
+struct Id(u32);
+
+#[reflect]
+struct Pair<T>(T, T);
+
+struct Named(String, Vec<i32>);
+
+struct Empty();
+
+#[reflect]
+struct Holder {
+    id: Id,
+    pair: Pair<i32>,
+}
+
+impl Id {
+    fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+trait Label {
+    fn label(&self) -> str;
+}
+
+impl Label for Id {
+    fn label(&self) -> str {
+        "id"
+    }
+}
+
+const FIRST: Id = Id(1);
+
+fn label_of<T: Label>(value: &T) -> str {
+    value.label()
+}
+
+#[test]
+fn fields_are_read_and_written_by_position() {
+    let a = Id(5);
+    let mut b = a.next();
+    b.0 += 10;
+    assert_eq((a.0, b.0, FIRST.0), (5, 16, 1));
+    assert_eq(label_of(&a), "id");
+    let named = Named(String::from("hi"), Vec::new());
+    assert_eq((named.0.len(), named.1.len()), (2, 0));
+    let boxed = Box::new(Id(7));
+    let tuple = Box::new((1, 2));
+    assert_eq((boxed.0, tuple.1), (7, 2));
+    let Empty() = Empty();
+}
+
+#[test]
+fn a_pattern_takes_the_fields_apart() {
+    let Pair(x, y) = Pair("a", "b");
+    assert_eq((x, y), ("a", "b"));
+    let found = match Id(3) {
+        Id(0) => 100,
+        Id(n) => n,
+    };
+    assert_eq(found, 3);
+    let sum = match &Pair(2, 3) {
+        Pair(a, b) => *a + *b,
+    };
+    assert_eq(sum, 5);
+}
+
+#[test]
+fn the_name_is_a_function() {
+    let ids: Vec<Id> = [1u32, 2, 3].iter().map(|n| *n).map(Id).collect();
+    assert_eq(format("{:?}", ids), "[Id(1), Id(2), Id(3)]");
+    let make: fn(i32, i32) -> Pair<i32> = Pair;
+    assert_eq(format("{:?}", make(1, 2)), "Pair(1, 2)");
+}
+
+#[test]
+fn traits_the_compiler_derives_see_the_fields() {
+    assert(Id(2) == Id(2) && Id(2) != Id(3));
+    assert(Id(2) < Id(3));
+    assert_eq(Id(4).clone().0, 4);
+}
+
+fn holder() -> Holder {
+    Holder { id: Id(9), pair: Pair(3, 4) }
+}
+
+fn is_the_holder(back: Holder) {
+    assert_eq((back.id.0, back.pair.0, back.pair.1), (9, 3, 4));
+}
+
+#[test]
+fn one_field_is_written_as_its_value_and_more_as_a_tuple() {
+    let text = json::to_string(&holder()).unwrap();
+    assert_eq(text.as_str(), "{\"id\":9,\"pair\":[3,4]}");
+    is_the_holder(json::from_str(text.as_str()).unwrap());
+
+    // as `ron` writes a newtype, and the value alone is read too
+    let text = ron::to_string(&holder()).unwrap();
+    assert_eq(text.as_str(), "(id:(9),pair:(3,4))");
+    is_the_holder(ron::from_str(text.as_str()).unwrap());
+    is_the_holder(ron::from_str("(id: 9, pair: (3, 4))").unwrap());
+
+    let text = toml::to_string(&holder()).unwrap();
+    assert_eq(text.trim(), "id = 9\npair = [3, 4]");
+    is_the_holder(toml::from_str(text.as_str()).unwrap());
+
+    let bytes = msgpack::to_vec(&holder()).unwrap();
+    assert_eq(format("{:?}", bytes), "[146, 9, 146, 3, 4]");
+    is_the_holder(msgpack::from_slice(bytes.as_slice()).unwrap());
+}
+
+#[test]
+fn a_newtype_can_be_the_key_of_a_map() {
+    let mut names: SortedMap<Id, i32> = SortedMap::new();
+    names.insert(Id(2), 20);
+    names.insert(Id(1), 10);
+    let text = json::to_string(&names).unwrap();
+    assert_eq(text.as_str(), "{\"1\":10,\"2\":20}");
+    let back: SortedMap<Id, i32> = json::from_str(text.as_str()).unwrap();
+    assert_eq(back.get(&Id(2)).map(|n| *n), Some(20));
+    let text = toml::to_string(&names).unwrap();
+    assert_eq(text.trim(), "1 = 10\n2 = 20");
+}
+
+schema struct Row {
+    id: Id,
+}
+
+#[test]
+fn a_schema_describes_a_newtype_as_its_value() {
+    let row: Row = json::from_str("{\"id\": 7}").unwrap();
+    assert_eq(row.id.0, 7);
+    assert_eq(
+        schema::to_json_schema::<Row>().as_str(),
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"id\"]}",
+    );
+}

@@ -37,6 +37,8 @@ pub struct ProfileTable {
     pub debug_assertions: Option<bool>,
     #[serde(default)]
     pub bounds_checks: Option<bool>,
+    #[serde(default)]
+    pub overflow_checks: Option<bool>,
     /// Target CPU tuning for LLVM codegen: `generic` or `native`.
     #[serde(default)]
     pub cpu: Option<TargetCpu>,
@@ -51,7 +53,12 @@ pub struct ProfileTable {
 impl ProfileTable {
     /// What the profile says about the project's own code.
     fn settings(&self) -> Settings {
-        Settings { opt: self.opt, debug_assertions: self.debug_assertions, bounds_checks: self.bounds_checks }
+        Settings {
+            opt: self.opt,
+            debug_assertions: self.debug_assertions,
+            bounds_checks: self.bounds_checks,
+            overflow_checks: self.overflow_checks,
+        }
     }
 }
 
@@ -67,6 +74,9 @@ pub struct Settings {
     /// Whether indexing and slicing check their bounds.
     #[serde(default)]
     pub bounds_checks: Option<bool>,
+    /// Whether integer arithmetic panics on overflow.
+    #[serde(default)]
+    pub overflow_checks: Option<bool>,
 }
 
 impl Settings {
@@ -76,6 +86,7 @@ impl Settings {
             opt: self.opt.or(under.opt),
             debug_assertions: self.debug_assertions.or(under.debug_assertions),
             bounds_checks: self.bounds_checks.or(under.bounds_checks),
+            overflow_checks: self.overflow_checks.or(under.overflow_checks),
         }
     }
 
@@ -88,6 +99,9 @@ impl Settings {
         }
         if let Some(on) = self.bounds_checks {
             config.bounds_checks = on;
+        }
+        if let Some(on) = self.overflow_checks {
+            config.overflow_checks = on;
         }
     }
 }
@@ -114,6 +128,14 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Whether any package's arithmetic is checked, and the program needs the panic.
+    pub fn checks_overflow(&self) -> bool {
+        [self.own, self.every]
+            .iter()
+            .chain(self.packages.values())
+            .any(|settings| settings.overflow_checks == Some(true))
+    }
+
     /// How a function of the package `owner` is built: `""` for the project's own code,
     /// `core`, or a dependency's name.
     pub fn config_for(&self, owner: &str) -> FnConfig {
@@ -169,8 +191,10 @@ pub fn resolve(manifest: &Manifest, name: &str) -> Result<Profile, String> {
             _ => {}
         }
         let Some(table) = table else {
-            let known: Vec<&str> =
-                ["dev", "release"].into_iter().chain(manifest.profile.keys().map(String::as_str)).collect();
+            let known: Vec<&str> = ["dev", "release"]
+                .into_iter()
+                .chain(manifest.profile.keys().map(String::as_str))
+                .collect();
             return Err(if at == name {
                 format!(
                     "there is no profile `{name}`: ebe.toml declares no `[profile.{name}]`{}",
@@ -219,7 +243,10 @@ pub fn resolve(manifest: &Manifest, name: &str) -> Result<Profile, String> {
 }
 
 /// What is wrong with the project's `[profile]` tables, given the names of its dependencies.
-pub fn problems<'a>(manifest: &Manifest, dependencies: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+pub fn problems<'a>(
+    manifest: &Manifest,
+    dependencies: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<String> {
     let mut problems = Vec::new();
     for (name, table) in &manifest.profile {
         if let Err(e) = ProfileName::new(name) {
@@ -227,7 +254,9 @@ pub fn problems<'a>(manifest: &Manifest, dependencies: impl Iterator<Item = &'a 
         }
         if matches!(name.as_str(), "dev" | "release") {
             if table.inherits.is_some() {
-                problems.push(format!("`[profile.{name}]` is built in and inherits from nothing: leave out `inherits`"));
+                problems.push(format!(
+                    "`[profile.{name}]` is built in and inherits from nothing: leave out `inherits`"
+                ));
             }
         } else if let Err(e) = resolve(manifest, name) {
             problems.push(e);
@@ -257,7 +286,11 @@ pub fn problems<'a>(manifest: &Manifest, dependencies: impl Iterator<Item = &'a 
 
 /// The profile a command asks for, by `--profile` or `--release`, as [ebe_codegen::BuildOptions]
 /// carries it: `dev` or `release`, and the project's own profile, if it is one.
-pub fn select(root: &Path, name: Option<&str>, release: bool) -> Result<(BuildProfile, Option<ProfileName>), String> {
+pub fn select(
+    root: &Path,
+    name: Option<&str>,
+    release: bool,
+) -> Result<(BuildProfile, Option<ProfileName>), String> {
     let name = match name {
         None if release => return Ok((BuildProfile::Release, None)),
         None | Some("dev") => return Ok((BuildProfile::Dev, None)),
@@ -338,9 +371,15 @@ mod tests {
     /// What the command line gives wins over the profile, a `--target-cpu generic` too.
     #[test]
     fn a_cpu_given_on_the_command_line_wins_over_the_profile() {
-        let m = manifest("[profile.release]\ncpu = \"native\"\n[profile.small]\ninherits = \"release\"\ncpu = \"generic\"\n");
+        let m = manifest(
+            "[profile.release]\ncpu = \"native\"\n[profile.small]\ninherits = \"release\"\ncpu = \"generic\"\n",
+        );
         let release = resolve(&m, "release").unwrap();
-        let llvm = BuildOptions { backend: ebe_codegen::Backend::Llvm, profile: BuildProfile::Release, ..BuildOptions::default() };
+        let llvm = BuildOptions {
+            backend: ebe_codegen::Backend::Llvm,
+            profile: BuildProfile::Release,
+            ..BuildOptions::default()
+        };
         // none given: the profile's
         assert_eq!(release.tune(llvm).variant_name(), "release+native");
         // `--target-cpu generic`: a portable build, in the directory of one
@@ -361,14 +400,26 @@ mod tests {
              [profile.dev.package.game]\nopt = \"speed\"\n[profile.Bad]\ninherits = \"dev\"\n",
         );
         let problems = problems(&m, ["engine"].into_iter()).join("\n");
-        assert!(problems.contains("inherits from itself: loop-a -> loop-b -> loop-a"), "{problems}");
-        assert!(problems.contains("`[profile.orphan]` must say what it inherits from"), "{problems}");
+        assert!(
+            problems.contains("inherits from itself: loop-a -> loop-b -> loop-a"),
+            "{problems}"
+        );
+        assert!(
+            problems.contains("`[profile.orphan]` must say what it inherits from"),
+            "{problems}"
+        );
         assert!(problems.contains("`[profile.dev]` is built in"), "{problems}");
         assert!(problems.contains("`engin` is not a dependency: the packages"), "{problems}");
         assert!(problems.contains("and `\"*\"`; did you mean `engine`?"), "{problems}");
-        assert!(problems.contains("the project's own code is built as `[profile.dev]` itself says"), "{problems}");
+        assert!(
+            problems.contains("the project's own code is built as `[profile.dev]` itself says"),
+            "{problems}"
+        );
         assert!(problems.contains("`Bad` cannot name a profile"), "{problems}");
         assert!(resolve(&m, "nope").unwrap_err().contains("there is no profile `nope`"));
-        assert!(toml::from_str::<Manifest>("[package]\nname = \"g\"\n[profile.dev]\nopt = \"fast\"\n").is_err());
+        assert!(
+            toml::from_str::<Manifest>("[package]\nname = \"g\"\n[profile.dev]\nopt = \"fast\"\n")
+                .is_err()
+        );
     }
 }

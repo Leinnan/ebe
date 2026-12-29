@@ -1,0 +1,70 @@
+//! What a match tells about itself to whoever shows it: who fell, how the soldiers stand, and
+//! what they are called.
+
+use core::reflect;
+
+/// How a soldier fell.
+#[reflect]
+#[copy]
+pub enum How {
+    Gun(Weapon),
+    Grenade,
+}
+
+/// A soldier that fell, and who brought it down. Soldiers are named by their slot, the order
+/// they came in, which everybody in a match on the network agrees on.
+#[reflect]
+#[copy]
+pub struct Fall {
+    pub victim: u8,
+    pub victim_team: u8,
+    pub by: u8,
+    pub by_team: u8,
+    pub how: How,
+}
+
+/// How one soldier stands.
+#[copy]
+pub struct Rank {
+    pub slot: u8,
+    pub team: u8,
+    pub kills: i32,
+    pub deaths: i32,
+}
+
+/// Call signs, by slot.
+const CALL_SIGNS: [str; 8] = ["Rook", "Vex", "Mako", "Juno", "Talon", "Nyx", "Bram", "Sable"];
+
+/// What the soldier in `slot` is called.
+pub fn call_sign(slot: u8) -> str {
+    CALL_SIGNS[(slot % 8) as usize]
+}
+
+/// The soldiers that fell on the last tick of `sim`.
+pub fn falls(sim: &Sim) -> Vec<Fall> {
+    let mut fallen: Vec<Fall> = Vec::new();
+    let soldiers = sim.soldiers();
+    let blast = sim.events.iter().any(|e| match *e {
+        Event::Exploded { .. } => true,
+        _ => false,
+    });
+    for event in sim.events.iter() {
+        let Event::Died { victim, by } = *event else { continue };
+        let Some(v) = soldiers.iter().position(|s| *s == victim) else { continue };
+        let Some(b) = soldiers.iter().position(|s| *s == by) else { continue };
+        let how = if blast { How::Grenade } else { How::Gun(sim.gun(by).map_or(Weapon::Pistol, |g| g.weapon)) };
+        fallen.push(Fall { victim: v as u8, victim_team: sim.team(victim), by: b as u8, by_team: sim.team(by), how });
+    }
+    fallen
+}
+
+/// How every soldier of `sim` stands, by slot.
+pub fn ranks(sim: &Sim) -> Vec<Rank> {
+    let mut all: Vec<Rank> = Vec::new();
+    let soldiers = sim.soldiers();
+    for i in 0..soldiers.len() {
+        let tally = sim.tally(soldiers[i]);
+        all.push(Rank { slot: i as u8, team: sim.team(soldiers[i]), kills: tally.kills, deaths: tally.deaths });
+    }
+    all
+}

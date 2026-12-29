@@ -1,13 +1,16 @@
 //! Which impl answers for a type, and whether one does.
 
 use crate::infer::{InferTable, VarKind};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use crate::item_tree::SelfKind;
+use crate::layout::{LayoutStatus, Layouts, layout_status};
+use crate::scope::AdtKind;
 use crate::scope::{
     Bound, Env, FnSig, ImplDef, ImplId, LangTrait, Marker, TraitDef, head_key, match_ty,
 };
-use crate::item_tree::SelfKind;
-use crate::ty::{ClosureKind, DefId, DynTy, Proj, TraitRef, Ty};
+use crate::ty::{ClosureKind, DefId, DynTy, IntTy, Proj, TraitRef, Ty};
 
 /// What generic code may take for granted about its type parameters: the bounds it
 /// declares, and the supertraits those bring with them.
@@ -16,7 +19,10 @@ pub fn elaborate(env: &Env, bounds: &[Bound]) -> Vec<Bound> {
 }
 
 /// `elaborate`, for code that knows traits the environment does not have yet.
-pub fn elaborate_with<'t>(lookup: impl Fn(DefId) -> Option<&'t TraitDef>, bounds: &[Bound]) -> Vec<Bound> {
+pub fn elaborate_with<'t>(
+    lookup: impl Fn(DefId) -> Option<&'t TraitDef>,
+    bounds: &[Bound],
+) -> Vec<Bound> {
     let mut out: Vec<Bound> = Vec::new();
     let mut todo: Vec<Bound> = bounds.iter().rev().cloned().collect();
     while let Some(bound) = todo.pop() {
@@ -37,6 +43,25 @@ pub fn elaborate_with<'t>(lookup: impl Fn(DefId) -> Option<&'t TraitDef>, bounds
         out.push(bound);
     }
     out
+}
+
+/// What is known of a type no impl can be chosen for: the bounds in scope, and for an
+/// `impl Trait` type, those it was written with.
+pub fn bounds_on<'a>(env: &Env, assumed: &'a [Bound], ty: &Ty) -> Cow<'a, [Bound]> {
+    match ty {
+        Ty::Opaque(o) => Cow::Owned(env.opaque_bounds(o)),
+        _ if assumed.iter().all(|b| b.ty == *ty) => Cow::Borrowed(assumed),
+        _ => Cow::Owned(assumed.iter().filter(|b| b.ty == *ty).cloned().collect()),
+    }
+}
+
+/// Whether a bound in scope, or what an `impl Trait` type was written with, says that `ty`
+/// implements the trait.
+fn assumed_to(env: &Env, assumed: &[Bound], ty: &Ty, tr: &TraitRef) -> bool {
+    match ty {
+        Ty::Opaque(o) => env.opaque_bounds(o).iter().any(|b| b.is(ty, tr)),
+        _ => assumed.iter().any(|b| b.is(ty, tr)),
+    }
 }
 
 /// The impl of a trait that is for `self_ty`, with the type arguments it is used at.
@@ -92,7 +117,13 @@ pub fn gave_up_message(ty: &str, tr: &str) -> String {
 /// about or one that the impl for the type asks in turn. `None` when the type implements
 /// the trait: a bound in `assumed` says so, or an impl is for the type and what that impl
 /// asks of its own type parameters holds as well.
-pub fn unmet(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty, tr: &TraitRef) -> Option<Bound> {
+pub fn unmet(
+    env: &Env,
+    assumed: &[Bound],
+    viewer: Option<&str>,
+    ty: &Ty,
+    tr: &TraitRef,
+) -> Option<Bound> {
     TOO_DEEP.with(|deep| deep.set(false));
     fn go(
         env: &Env,
@@ -105,7 +136,7 @@ pub fn unmet(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty, tr: &T
         if ty.has_error() || tr.args.iter().any(Ty::has_error) {
             return None; // reported where the type went wrong
         }
-        if assumed.iter().any(|b| b.is(ty, tr)) {
+        if assumed_to(env, assumed, ty, tr) {
             return None;
         }
         // a `dyn Shape` is a `Shape`, and whatever a `Shape` has to be as well
@@ -141,7 +172,12 @@ pub fn unmet(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty, tr: &T
                 ty: normalize(env, assumed, viewer, &b.ty),
                 trait_ref: TraitRef {
                     trait_id: b.trait_ref.trait_id,
-                    args: b.trait_ref.args.iter().map(|a| normalize(env, assumed, viewer, a)).collect(),
+                    args: b
+                        .trait_ref
+                        .args
+                        .iter()
+                        .map(|a| normalize(env, assumed, viewer, a))
+                        .collect(),
                 },
                 assoc_eq: b.assoc_eq,
             };
@@ -187,6 +223,18 @@ pub enum BlockedBy {
     PlainClosure,
     /// What the `unchecked impl` of the type asks of a type parameter does not hold.
     Unmet(Bound),
+    /// For `Plain`: `usize` or `isize`, whose size differs between machines.
+    PointerSized,
+    /// For `Plain`: a type that not every pattern of bytes is a value of.
+    SomeBytes,
+    /// For `Plain`: a reference, a view, a pointer, a closure or a `dyn` value.
+    Address,
+    /// For `Plain`: a struct with a private field, which may have to keep a rule.
+    PrivateField(String),
+    /// For `Plain`: a struct with this many bytes of padding.
+    Padding(u64),
+    /// For `Plain`: a generic struct whose padding depends on its type arguments.
+    PaddingUnknown,
 }
 
 /// The part of `ty` that keeps it from being `Send` or `Sync`, or `None` when nothing does.
@@ -203,11 +251,18 @@ pub enum BlockedBy {
 /// This decides how long the temporaries of a `let` live: a value that cannot point into one
 /// lets them go at the end of the `let`, as nothing can be left pointing at them.
 pub fn may_borrow(env: &Env, ty: &Ty) -> bool {
+    let ty = &*env.reveal(ty);
     fn go(env: &Env, ty: &Ty, owned: bool, seen: &mut BTreeSet<Ty>) -> bool {
         match ty {
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::FnPtr(..) => false,
+            Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Unit
+            | Ty::Never
+            | Ty::FnPtr(..) => false,
             Ty::Ref(..) | Ty::Slice(..) | Ty::Str | Ty::Dyn(_) => true,
-            Ty::Param(_) | Ty::Proj(_) | Ty::Infer(_) | Ty::Error => true,
+            Ty::Param(_) | Ty::Proj(_) | Ty::Opaque(_) | Ty::Infer(_) | Ty::Error => true,
             // the memory of a type that frees it in its `drop` is its own
             Ty::Ptr(inner) => !owned || go(env, inner, false, seen),
             Ty::Array(inner, _) => go(env, inner, owned, seen),
@@ -219,16 +274,72 @@ pub fn may_borrow(env: &Env, ty: &Ty) -> bool {
                 let Some(def) = env.adt(*id) else { return true };
                 let owns = def.drop_fn.is_some();
                 let fields: Vec<Ty> = match &def.kind {
-                    crate::scope::AdtKind::Struct(fields) => fields.iter().map(|f| f.ty.subst(args)).collect(),
-                    crate::scope::AdtKind::Enum(variants) => {
-                        variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.subst(args))).collect()
+                    crate::scope::AdtKind::Struct(fields) => {
+                        fields.iter().map(|f| f.ty.subst(args)).collect()
                     }
+                    crate::scope::AdtKind::Enum(variants) => variants
+                        .iter()
+                        .flat_map(|v| v.fields.iter().map(|f| f.ty.subst(args)))
+                        .collect(),
                 };
                 fields.iter().any(|field| go(env, field, owns, seen))
             }
         }
     }
     go(env, ty, false, &mut BTreeSet::new())
+}
+
+/// Whether what a value of type `ty` holds may be replaced through a `&` to the value, as
+/// `Cell::set` does. Only `unchecked` code can write through a `&`, so a struct or an enum may
+/// change when the file that declares it has such code, or when one of its parts may. What
+/// is behind a reference is not a part: it was borrowed where the reference was made.
+pub fn may_change_when_shared(env: &Env, ty: &Ty) -> bool {
+    let ty = &*env.reveal(ty);
+    fn go(env: &Env, ty: &Ty, seen: &mut BTreeSet<Ty>) -> bool {
+        match ty {
+            Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Unit
+            | Ty::Never
+            | Ty::FnPtr(..) => false,
+            Ty::Ref(..) | Ty::Slice(..) | Ty::Str | Ty::Ptr(_) => false,
+            Ty::Dyn(_) | Ty::Param(_) | Ty::Proj(_) | Ty::Opaque(_) | Ty::Infer(_) | Ty::Error => {
+                true
+            }
+            Ty::Array(inner, _) => go(env, inner, seen),
+            // what it captured is not in its type
+            Ty::Adt(..) if env.closure_kind(ty).is_some() => true,
+            Ty::Adt(id, args) => {
+                if !seen.insert(ty.clone()) {
+                    return false;
+                }
+                // a `Box` hands out only what its value hands out
+                if env.core_type("Box") == Some(*id) {
+                    return args.iter().any(|arg| go(env, arg, seen));
+                }
+                let Some(def) = env.adt(*id) else { return true };
+                // the `unchecked` code beside the enums and tuples of `core` writes to neither
+                let plain = env.tuple_elems(ty).is_some()
+                    || (def.in_core() && matches!(def.kind, crate::scope::AdtKind::Enum(_)));
+                // (a `String` keeps only what is its own, which is not a reference to replace)
+                if def.beside_unchecked && !plain && may_borrow(env, ty) {
+                    return true;
+                }
+                match &def.kind {
+                    crate::scope::AdtKind::Struct(fields) => {
+                        fields.iter().any(|f| go(env, &f.ty.subst(args), seen))
+                    }
+                    crate::scope::AdtKind::Enum(variants) => variants
+                        .iter()
+                        .flat_map(|v| &v.fields)
+                        .any(|f| go(env, &f.ty.subst(args), seen)),
+                }
+            }
+        }
+    }
+    go(env, ty, &mut BTreeSet::new())
 }
 
 pub fn blocked(env: &Env, assumed: &[Bound], marker: Marker, ty: &Ty) -> Option<Blocked> {
@@ -253,23 +364,47 @@ pub fn blocked(env: &Env, assumed: &[Bound], marker: Marker, ty: &Ty) -> Option<
         fn go(&mut self, marker: Marker, ty: &Ty, depth: u32) -> Option<Blocked> {
             let env = self.env;
             let tr = env.marker_ref(marker)?;
-            if self.assumed.iter().any(|b| b.is(ty, &tr)) {
+            if assumed_to(env, self.assumed, ty, &tr) {
                 return None;
             }
+            if marker == Marker::Plain {
+                return self.plain(ty, depth);
+            }
             match ty {
-                Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit | Ty::Never => None,
+                // made of what the type behind it is made of; one that is not known yet
+                // is judged with the function that hides it
+                Ty::Opaque(_) => match &*env.reveal(ty) {
+                    Ty::Opaque(_) => None,
+                    hidden => self.go(marker, hidden, depth),
+                },
+                Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Bool
+                | Ty::Char
+                | Ty::Str
+                | Ty::Unit
+                | Ty::Never => None,
                 Ty::FnPtr(..) | Ty::Infer(_) | Ty::Error => None,
                 Ty::Ptr(_) => self.fail(marker, ty, BlockedBy::RawPointer),
-                Ty::Ref(_, true) | Ty::Slice(_, true) => self.fail(marker, ty, BlockedBy::MutableReference),
+                Ty::Ref(_, true) | Ty::Slice(_, true) => {
+                    self.fail(marker, ty, BlockedBy::MutableReference)
+                }
                 // a shared view is used by whoever holds a copy of it, at once
-                Ty::Ref(inner, false) | Ty::Slice(inner, false) => self.go(Marker::Sync, inner, depth),
+                Ty::Ref(inner, false) | Ty::Slice(inner, false) => {
+                    self.go(Marker::Sync, inner, depth)
+                }
                 Ty::Array(inner, _) => self.go(marker, inner, depth),
                 Ty::Param(_) | Ty::Proj(_) => self.fail(marker, ty, BlockedBy::Unknown),
                 Ty::Dyn(d) => match dyn_traits(env, d).contains(&tr) {
                     true => None,
                     false => self.fail(marker, ty, BlockedBy::Dyn),
                 },
-                Ty::Adt(..) if env.closure_kind(ty) == Some(ClosureKind::Plain) => {
+                Ty::Adt(..)
+                    if matches!(
+                        env.closure_kind(ty),
+                        Some(ClosureKind::Plain | ClosureKind::Once)
+                    ) =>
+                {
                     self.fail(marker, ty, BlockedBy::PlainClosure)
                 }
                 Ty::Adt(id, args) => {
@@ -277,20 +412,7 @@ pub fn blocked(env: &Env, assumed: &[Bound], marker: Marker, ty: &Ty) -> Option<
                         if imp.negative {
                             return self.fail(marker, ty, BlockedBy::Declared);
                         }
-                        // what the promise is made under
-                        return imp.bounds.iter().find_map(|b| {
-                            let b = b.subst(&impl_args);
-                            match env.marker(b.trait_ref.trait_id) {
-                                Some(inner) => {
-                                    let outer = self.inside.replace((self.path.len(), b.ty.clone()));
-                                    let found = self.go(inner, &b.ty, depth + 1);
-                                    self.inside = outer;
-                                    found
-                                }
-                                None => unmet(env, self.assumed, None, &b.ty, &b.trait_ref)
-                                    .and_then(|failed| self.fail(marker, ty, BlockedBy::Unmet(failed))),
-                            }
-                        });
+                        return self.promised(marker, ty, &imp.bounds, &impl_args, depth);
                     }
                     // a type that grows as it is looked into has no end; one that comes
                     // back to itself is as good as the rest of it
@@ -307,6 +429,105 @@ pub fn blocked(env: &Env, assumed: &[Bound], marker: Marker, ty: &Ty) -> Option<
                         }
                     }
                     None
+                }
+            }
+        }
+    }
+    impl Walk<'_> {
+        /// What an `unchecked impl` asks for the promise it makes.
+        fn promised(
+            &mut self,
+            marker: Marker,
+            ty: &Ty,
+            bounds: &[Bound],
+            impl_args: &[Ty],
+            depth: u32,
+        ) -> Option<Blocked> {
+            let env = self.env;
+            bounds.iter().find_map(|b| {
+                let b = b.subst(impl_args);
+                match env.marker(b.trait_ref.trait_id) {
+                    Some(inner) => {
+                        let outer = self.inside.replace((self.path.len(), b.ty.clone()));
+                        let found = self.go(inner, &b.ty, depth + 1);
+                        self.inside = outer;
+                        found
+                    }
+                    None => unmet(env, self.assumed, None, &b.ty, &b.trait_ref)
+                        .and_then(|failed| self.fail(marker, ty, BlockedBy::Unmet(failed))),
+                }
+            })
+        }
+
+        /// `Plain`: every pattern of bytes is a value, and no byte is padding.
+        fn plain(&mut self, ty: &Ty, depth: u32) -> Option<Blocked> {
+            let marker = Marker::Plain;
+            let env = self.env;
+            match ty {
+                Ty::Opaque(_) => match &*env.reveal(ty) {
+                    Ty::Opaque(_) => self.fail(marker, ty, BlockedBy::Unknown),
+                    hidden => self.go(marker, hidden, depth),
+                },
+                Ty::Int(IntTy::Isize | IntTy::Usize) => {
+                    self.fail(marker, ty, BlockedBy::PointerSized)
+                }
+                Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Infer(_) | Ty::Error => None,
+                Ty::Bool | Ty::Char | Ty::Never => self.fail(marker, ty, BlockedBy::SomeBytes),
+                Ty::Str | Ty::Ref(..) | Ty::Slice(..) | Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Dyn(_) => {
+                    self.fail(marker, ty, BlockedBy::Address)
+                }
+                Ty::Array(inner, _) => self.go(marker, inner, depth),
+                Ty::Param(_) | Ty::Proj(_) => self.fail(marker, ty, BlockedBy::Unknown),
+                Ty::Adt(..) if env.closure_kind(ty).is_some() => {
+                    self.fail(marker, ty, BlockedBy::Address)
+                }
+                Ty::Adt(id, args) => {
+                    let tr = env.marker_ref(marker)?;
+                    if let Some((imp, impl_args)) = select_impl(env, None, &tr, ty) {
+                        if imp.negative {
+                            return self.fail(marker, ty, BlockedBy::Declared);
+                        }
+                        return self.promised(marker, ty, &imp.bounds, &impl_args, depth);
+                    }
+                    if depth > 64 || !self.seen.insert((marker, ty.clone())) {
+                        return None;
+                    }
+                    let adt = env.adt(*id)?;
+                    let AdtKind::Struct(fields) = &adt.kind else {
+                        return self.fail(marker, ty, BlockedBy::SomeBytes);
+                    };
+                    let tuple = env.tuple_elems(ty).is_some();
+                    let mut types = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        if !tuple && !field.is_pub {
+                            let why = BlockedBy::PrivateField(field.name.clone());
+                            return self.fail(marker, ty, why);
+                        }
+                        let field_ty = field.ty.subst(args);
+                        self.path.push(field.name.clone());
+                        let found = self.go(marker, &field_ty, depth + 1);
+                        self.path.pop();
+                        if found.is_some() {
+                            return found;
+                        }
+                        types.push(field_ty);
+                    }
+                    // fields of one type leave no gaps, whatever that type is
+                    if types.windows(2).all(|pair| pair[0] == pair[1]) {
+                        return None;
+                    }
+                    if layout_status(env, ty, &[]) != LayoutStatus::Known
+                        || types.iter().any(Ty::has_param)
+                    {
+                        return self.fail(marker, ty, BlockedBy::PaddingUnknown);
+                    }
+                    let mut layouts = Layouts::new(env);
+                    let size = layouts.of(ty).size;
+                    let held: u64 = types.iter().map(|t| layouts.of(t).size).sum();
+                    match size - held.min(size) {
+                        0 => None,
+                        padding => self.fail(marker, ty, BlockedBy::Padding(padding)),
+                    }
                 }
             }
         }
@@ -367,7 +588,9 @@ pub fn explain_blocked(
         BlockedBy::Unknown => format!("add the bound `{part}: {inner}`"),
         BlockedBy::Dyn => {
             let name = match &found.ty {
-                Ty::Dyn(d) => env.trait_def(d.trait_ref.trait_id).map_or("Trait", |t| t.name.as_str()),
+                Ty::Dyn(d) => {
+                    env.trait_def(d.trait_ref.trait_id).map_or("Trait", |t| t.name.as_str())
+                }
                 _ => "Trait",
             };
             format!("the trait does not ask for it; write `trait {name}: {inner}`")
@@ -380,6 +603,28 @@ pub fn explain_blocked(
                  written for a `{kind} {part}`"
             )
         }
+        BlockedBy::PointerSized => format!(
+            "`{part}` is as wide as a pointer, which differs between machines; use a sized type \
+             such as `u32`"
+        ),
+        BlockedBy::SomeBytes => format!(
+            "not every pattern of bytes is a `{part}`; keep a number in its place and convert it"
+        ),
+        BlockedBy::Address => {
+            "it holds an address, which means nothing outside the running program".to_string()
+        }
+        BlockedBy::PrivateField(field) => format!(
+            "its field `{field}` is private, so a value may have to keep a rule that arbitrary \
+             bytes would break; make the field `pub`, or promise that any bytes do with \
+             `unchecked impl Plain for ..`"
+        ),
+        BlockedBy::Padding(bytes) => format!(
+            "it has {bytes} bytes of padding, which hold no value; order the fields to leave no \
+             gaps, or fill them with fields"
+        ),
+        BlockedBy::PaddingUnknown => "whether it has padding depends on its type arguments; \
+             promise that it has none with `unchecked impl Plain for ..`"
+            .to_string(),
         BlockedBy::Unmet(bound) => format!(
             "`{}` does not implement `{}`",
             show(&bound.ty),
@@ -392,6 +637,7 @@ pub fn explain_blocked(
 /// Whether the compiler derives an operation for a type that has no impl of its trait.
 /// A type parameter is given the benefit of the doubt: it is judged once it is known.
 fn derives(env: &Env, lang: LangTrait, ty: &Ty) -> bool {
+    let ty = &*env.reveal(ty);
     match lang {
         // a `dyn` value prints as what it is, through the table of its type
         LangTrait::Fmt => true,
@@ -422,7 +668,8 @@ pub fn assoc_mismatch(
         }));
         let found = normalize(env, assumed, viewer, &proj);
         let wanted = normalize(env, assumed, viewer, wanted);
-        let open = found.has_error() || wanted.has_error() || found.has_infer() || wanted.has_infer();
+        let open =
+            found.has_error() || wanted.has_error() || found.has_infer() || wanted.has_infer();
         (found != wanted && !open).then_some((*index, found, wanted))
     })
 }
@@ -444,7 +691,8 @@ pub fn normalize(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty) ->
         {
             return said.clone();
         }
-        let said = assumed
+        let of_self = bounds_on(env, assumed, &p.self_ty);
+        let said = of_self
             .iter()
             .filter(|b| b.is(&p.self_ty, &p.trait_ref))
             .find_map(|b| b.assoc_eq.iter().find(|(i, _)| *i == p.assoc));
@@ -464,7 +712,13 @@ pub fn normalize(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty) ->
     go(env, assumed, viewer, ty, 0)
 }
 
-pub fn implements(env: &Env, assumed: &[Bound], viewer: Option<&str>, ty: &Ty, tr: &TraitRef) -> bool {
+pub fn implements(
+    env: &Env,
+    assumed: &[Bound],
+    viewer: Option<&str>,
+    ty: &Ty,
+    tr: &TraitRef,
+) -> bool {
     unmet(env, assumed, viewer, ty, tr).is_none()
 }
 
@@ -516,7 +770,7 @@ pub fn select_method(
             None => Method::Missing,
         };
     }
-    if assumed.iter().any(|b| b.is(self_ty, &tr)) {
+    if assumed_to(env, assumed, self_ty, &tr) {
         return Method::Later;
     }
     match env.lang_trait(trait_id) {
@@ -542,7 +796,9 @@ fn unify_overlap(table: &mut InferTable, a: &Ty, b: &Ty) -> bool {
     match (&a, &b) {
         (Ty::Proj(_), _) | (_, Ty::Proj(_)) => true,
         (Ty::Adt(i, xs), Ty::Adt(j, ys)) => {
-            i == j && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| unify_overlap(table, x, y))
+            i == j
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| unify_overlap(table, x, y))
         }
         (Ty::Ref(x, m), Ty::Ref(y, n)) => m == n && unify_overlap(table, x, y),
         (Ty::Ptr(x), Ty::Ptr(y)) => unify_overlap(table, x, y),
@@ -557,7 +813,11 @@ fn unify_overlap(table: &mut InferTable, a: &Ty, b: &Ty) -> bool {
             x.trait_ref.trait_id == y.trait_ref.trait_id
                 && x.trait_ref.args.len() == y.trait_ref.args.len()
                 && x.assoc.len() == y.assoc.len()
-                && x.trait_ref.args.iter().zip(&y.trait_ref.args).all(|(x, y)| unify_overlap(table, x, y))
+                && x.trait_ref
+                    .args
+                    .iter()
+                    .zip(&y.trait_ref.args)
+                    .all(|(x, y)| unify_overlap(table, x, y))
                 && x.assoc.iter().zip(&y.assoc).all(|(x, y)| unify_overlap(table, x, y))
         }
         _ => table.unify(&a, &b),
@@ -594,7 +854,11 @@ pub fn overlapping_impls(env: &Env) -> Vec<Overlap> {
         group.sort_by_key(|imp| (imp.owner.is_empty(), imp.package.clone(), imp.id));
         for (j, later) in group.iter().enumerate() {
             if let Some(earlier) = group[..j].iter().find(|earlier| overlap(earlier, later)) {
-                out.push(Overlap { at: later.id, other: earlier.id, trait_id: later.trait_ref.trait_id });
+                out.push(Overlap {
+                    at: later.id,
+                    other: earlier.id,
+                    trait_id: later.trait_ref.trait_id,
+                });
             }
         }
     }
@@ -607,6 +871,18 @@ pub fn dyn_traits(env: &Env, d: &DynTy) -> Vec<TraitRef> {
     let this = Ty::Dyn(Box::new(d.clone()));
     let bound = Bound { ty: this, trait_ref: d.trait_ref.clone(), assoc_eq: Vec::new() };
     elaborate(env, &[bound]).into_iter().map(|b| b.trait_ref).collect()
+}
+
+/// The supertraits of a `dyn` type that a value of it converts to, as `dyn` types. The
+/// table of the value holds the table of each, in this order.
+pub fn upcast_targets(env: &Env, d: &DynTy) -> Vec<DynTy> {
+    let methods = object_methods(env, d);
+    // the first is the trait of `d` itself
+    let supertraits = dyn_traits(env, d).into_iter().skip(1);
+    let targets = supertraits.map(|trait_ref| DynTy { trait_ref, assoc: Vec::new() });
+    // a supertrait that names `Self` as an argument can have a method that the table of `d`
+    // does not have, and then no table can be made for it
+    targets.filter(|sup| object_methods(env, sup).iter().all(|m| methods.contains(m))).collect()
 }
 
 /// Why a method cannot be called on a `dyn` value, or `None` when it can: the call goes
@@ -630,7 +906,9 @@ pub fn not_dispatchable(decl: &FnSig) -> Option<&'static str> {
     }
     match decl.self_kind {
         None => return Some("it takes no `self`"),
-        Some(SelfKind::Value) => return Some("it takes `self` by value, and the value has no known size"),
+        Some(SelfKind::Value) => {
+            return Some("it takes `self` by value, and the value has no known size");
+        }
         Some(SelfKind::Ref | SelfKind::RefMut) => {}
     }
     if decl.generics.len() > decl.impl_arity as usize {
@@ -678,7 +956,10 @@ pub fn dyn_violation(env: &Env, d: &DynTy) -> Option<String> {
                 continue; // not in the table when it cannot be: it is then not callable
             }
             if let Some(why) = not_dispatchable(sig) {
-                return Some(format!("method `{}` of `{}` cannot be called on it: {why}", sig.name, def.name));
+                return Some(format!(
+                    "method `{}` of `{}` cannot be called on it: {why}",
+                    sig.name, def.name
+                ));
             }
         }
     }

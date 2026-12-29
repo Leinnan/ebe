@@ -45,7 +45,10 @@ fn panics_report_the_line_of_the_call() {
         let out = run_with(PROGRAM, &[which], "");
         out.stderr.lines().next().unwrap_or_default().to_string()
     };
-    assert_eq!(at("unwrap"), "panic at src/main.ebe:26: called `Option::unwrap()` on a `None` value");
+    assert_eq!(
+        at("unwrap"),
+        "panic at src/main.ebe:26: called `Option::unwrap()` on a `None` value"
+    );
     assert_eq!(at("expect"), "panic at src/main.ebe:27: needed a number: no luck");
     assert_eq!(at("remove"), "panic at src/main.ebe:28: removal index 0 out of bounds (length 0)");
     assert_eq!(at("helper"), "panic at src/main.ebe:29: -1 is not positive");
@@ -81,11 +84,29 @@ fn main() {
 }
 "#,
     );
-    assert!(out.contains(":3: Error: `#[track_caller]` is only allowed on functions outside traits"), "{out}");
-    assert!(out.contains(":12: Error: a test is not called from code, so it cannot be `#[track_caller]`"), "{out}");
+    assert!(
+        out.contains(":3: Error: `#[track_caller]` is only allowed on functions outside traits"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            ":12: Error: a test is not called from code, so it cannot be `#[track_caller]`"
+        ),
+        "{out}"
+    );
     assert!(out.contains(":15: Error: `#[track_caller]` is only allowed on"), "{out}");
-    assert!(out.contains(":20: Error: a `#[track_caller]` function cannot be used as a function pointer"), "{out}");
+    assert!(
+        out.contains(
+            ":20: Error: a `#[track_caller]` function cannot be used as a function pointer"
+        ),
+        "{out}"
+    );
 
     let out = errors("#[track_caller]\nfn main() {}\n");
-    assert!(out.contains(":2: Error: `main` is not called from code, so it cannot be `#[track_caller]`"), "{out}");
+    assert!(
+        out.contains(
+            ":2: Error: `main` is not called from code, so it cannot be `#[track_caller]`"
+        ),
+        "{out}"
+    );
 }

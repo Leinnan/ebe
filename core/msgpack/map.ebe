@@ -62,6 +62,7 @@ fn put(value: Ref, named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), E
             }
             put_fields(value, info.attrs, named, out, next)?;
         }
+        Kind::Tuple if info.is_newtype() => return put(value.field_at(0), named, out, next),
         Kind::Tuple => {
             let count = value.fields().len();
             write_array_len(out, count);
@@ -259,8 +260,8 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
             let inner = take(r, info.args[0], path, next)?;
             return built(reflect::Value::some(info, inner), path);
         }
-        Kind::Struct => {
-            if pack_flag(info.attrs, "transparent") && info.fields.len() == 1 {
+        Kind::Struct | Kind::Tuple => {
+            if info.is_newtype() || info.kind == Kind::Struct && pack_flag(info.attrs, "transparent") && info.fields.len() == 1 {
                 let mut builder = built(Builder::new(info), path)?;
                 let inner = take(r, info.fields[0].ty, path, next)?;
                 built(builder.set(0, inner), path)?;
@@ -300,7 +301,7 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
         }
         Kind::Uint => match head {
             Head::Uint(n) => {
-                if info.size < 8 && n >>(info.size * 8) as u64 != 0 {
+                if info.size < 8 && n >> (info.size * 8) as u64 != 0 {
                     return at_path(path, format("{} does not fit in a `{}`", n, info.name));
                 }
                 built(reflect::Value::from_u64(info, n), path)

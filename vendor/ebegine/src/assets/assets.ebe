@@ -53,11 +53,14 @@
 //! and ASTC).
 
 use core::app;
+use core::fs;
 use core::json;
 use core::ron;
+use core::sync::Arc;
 use core::toml;
 use core::zip;
 use ebegine::files;
+use ebegine::kit::load_count_read;
 use ebegine::gpu::{Caps, Format, Gpu, Texture, TextureDesc, TextureKind};
 use ebegine::gpu;
 use ebegine::shader;
@@ -92,7 +95,9 @@ impl Error {
 pub struct TextureOptions {
     /// The maximum length of the texture's longer side in pixels, or 0 for no limit. A larger
     /// image is scaled down before upload and keeps its aspect ratio ([fit_size],
-    /// [Image::resized]). KTX2 files keep the mip levels they have.
+    /// [Image::resized]). A KTX2 file is not scaled: the mip levels larger than the limit are
+    /// left out. A file with one level keeps its size, and a compressed file keeps a level
+    /// whose next one does not divide into whole blocks.
     pub max_size: u32,
     /// Image bytes hold sRGB color values (true for images and sprites, false for data/normals).
     pub srgb: bool,
@@ -133,14 +138,23 @@ enum Place {
     /// A zip archive, and whether it is trusted. The entries of a trusted archive are read without
     /// checking their CRC-32 ([zip::Archive::read_unverified]).
     Pak(zip::Archive, bool),
-    /// Files given as bytes, by name.
-    Memory(Vec<(String, Vec<u8>)>),
+    /// One file given as bytes, with its name.
+    Memory(String, Vec<u8>),
 }
 
 /// A list of places to read a game's files from: directories, zip archives (paks) and memory. The
 /// place added last is searched first.
+///
+/// A clone shares the places with the original and costs little, so a background thread can
+/// read files through its own clone. A place added later is not seen by the clones made before.
 pub struct Source {
-    places: Vec<Place>,
+    places: Vec<Arc<Place>>,
+}
+
+impl Clone for Source {
+    fn clone(&self) -> Source {
+        Source { places: self.places.clone() }
+    }
 }
 
 /// Returns whether a name is valid: a relative path that does not leave its place through `..`.
@@ -228,11 +242,12 @@ impl Source {
 
     /// Adds a directory, which is searched before the places added earlier.
     pub fn add_dir(&mut self, path: str) {
-        self.places.push(Place::Dir(String::from(path)));
+        self.places.push(Arc::new(Place::Dir(String::from(path))));
     }
 
-    /// Adds the files of a zip archive on disk. The whole archive is read now, and each file is
-    /// decompressed when it is requested.
+    /// Adds the files of a zip archive on disk. Only the archive's list of files is read now. Each
+    /// file is read and decompressed when it is requested, so the archive must not change while
+    /// the source uses it.
     pub fn add_pak(&mut self, path: str) -> Result<(), Error> {
         self.add_pak_file(path, false)
     }
@@ -247,16 +262,33 @@ impl Source {
     }
 
     fn add_pak_file(&mut self, path: str, trusted: bool) -> Result<(), Error> {
-        let bytes = match files::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) => return Err(Error::Read(format("{}: {}", path, error))),
-        };
-        match zip::Archive::new(bytes) {
+        // in an Android app the pak is an asset of the APK, which only SDL can open
+        if let Some(Ok(archive)) = files::packed_archive(path, 0) {
+            self.add_archive(archive, trusted);
+            return Ok(());
+        }
+        if !fs::is_file(path) {
+            return match files::read(path) {
+                Ok(bytes) => self.add_pak_owned(bytes, trusted, path),
+                Err(error) => Err(Error::Read(format("{}: {}", path, error))),
+            };
+        }
+        match zip::Archive::open_ranged(path) {
             Ok(archive) => {
-                self.places.push(Place::Pak(archive, trusted));
+                self.add_archive(archive, trusted);
                 Ok(())
             }
             Err(error) => Err(Error::Decode(format("{}: {}", path, error))),
+        }
+    }
+
+    fn add_pak_owned(&mut self, bytes: Vec<u8>, trusted: bool, what: str) -> Result<(), Error> {
+        match zip::Archive::new(bytes) {
+            Ok(archive) => {
+                self.add_archive(archive, trusted);
+                Ok(())
+            }
+            Err(error) => Err(Error::Decode(format("{}: {}", what, error))),
         }
     }
 
@@ -264,67 +296,51 @@ impl Source {
     /// [zip::Archive::from_ranges]. When `trusted` is true, files are read without checking their
     /// CRC-32, as with [Source::add_pak_trusted].
     pub fn add_archive(&mut self, archive: zip::Archive, trusted: bool) {
-        self.places.push(Place::Pak(archive, trusted));
+        self.places.push(Arc::new(Place::Pak(archive, trusted)));
     }
 
     /// Adds the files of a zip archive on disk whose bytes were all XORed with `key`
     /// ([core::zip::xor]). Games use this to keep ordinary tools from opening their paks.
     ///
-    /// On Android, a seekable APK asset is indexed and its entries are read when they are
-    /// requested. Paks written by Bevy's `bevy_archive_reader` with `obfuscate` enabled use the
-    /// key `0x55`.
+    /// Like [Source::add_pak], it reads only the list of files now. Paks written by Bevy's
+    /// `bevy_archive_reader` with `obfuscate` enabled use the key `0x55`.
     pub fn add_pak_xor(&mut self, path: str, key: u8) -> Result<(), Error> {
         match files::packed_archive(path, key) {
             Some(Ok(archive)) => {
                 println("pak: indexed {} from APK ({} entries)", path, archive.len());
-                self.places.push(Place::Pak(archive, false));
+                self.add_archive(archive, false);
                 return Ok(());
             }
             Some(Err(error)) => eprintln("pak: couldn't index {} from APK: {}; reading it into memory", path, error),
             None => {}
+        }
+        if fs::is_file(path) {
+            return match files::xor_archive(path, key) {
+                Ok(archive) => {
+                    self.add_archive(archive, false);
+                    Ok(())
+                }
+                Err(error) => Err(Error::Decode(format("{}: {}", path, error))),
+            };
         }
         let mut bytes = match files::read(path) {
             Ok(bytes) => bytes,
             Err(error) => return Err(Error::Read(format("{}: {}", path, error))),
         };
         zip::xor(bytes.as_mut_slice(), key);
-        match zip::Archive::new(bytes) {
-            Ok(archive) => {
-                self.places.push(Place::Pak(archive, false));
-                Ok(())
-            }
-            Err(error) => Err(Error::Decode(format("{}: {}", path, error))),
-        }
+        self.add_pak_owned(bytes, false, path)
     }
 
     /// Adds the files of a zip archive held in memory, such as one the program includes
     /// with `include_bytes`.
     pub fn add_pak_bytes(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        match zip::Archive::new(bytes) {
-            Ok(archive) => {
-                self.places.push(Place::Pak(archive, false));
-                Ok(())
-            }
-            Err(error) => Err(Error::Decode(format("a pak in memory: {}", error))),
-        }
+        self.add_pak_owned(bytes, false, "a pak in memory")
     }
 
     /// Adds one file from memory under the name `name`. It replaces a file with the same name in
     /// the places added earlier.
     pub fn add_memory(&mut self, name: str, bytes: Vec<u8>) {
-        let last = self.places.len();
-        if last > 0 {
-            match &mut self.places[last - 1] {
-                Place::Memory(files) => {
-                    files.push((String::from(name), bytes));
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        files.push((String::from(name), bytes));
-        self.places.push(Place::Memory(files));
+        self.places.push(Arc::new(Place::Memory(String::from(name), bytes)));
     }
 
     /// Returns whether any place has the file.
@@ -333,10 +349,10 @@ impl Source {
             return false;
         }
         for place in self.places.iter() {
-            let here = match place {
+            let here = match &**place {
                 Place::Dir(dir) => files::is_file(within(dir.as_str(), name).as_str()),
                 Place::Pak(archive, _) => archive.find(name).is_some(),
-                Place::Memory(files) => files.iter().any(|file| file.0.as_str() == name),
+                Place::Memory(held, _) => held.as_str() == name,
             };
             if here {
                 return true;
@@ -355,7 +371,7 @@ impl Source {
         let mut i = self.places.len();
         while i > 0 {
             i -= 1;
-            match &self.places[i] {
+            match &*self.places[i] {
                 Place::Dir(dir) => {
                     let path = within(dir.as_str(), name);
                     if files::is_file(path.as_str()) {
@@ -367,8 +383,8 @@ impl Source {
                         return None;
                     }
                 }
-                Place::Memory(files) => {
-                    if files.iter().any(|file| file.0.as_str() == name) {
+                Place::Memory(held, _) => {
+                    if held.as_str() == name {
                         return None;
                     }
                 }
@@ -379,13 +395,19 @@ impl Source {
 
     /// The file's bytes.
     pub fn bytes(&self, name: str) -> Result<Vec<u8>, Error> {
+        let bytes = self.read_bytes(name)?;
+        load_count_read(name, bytes.len());
+        Ok(bytes)
+    }
+
+    fn read_bytes(&self, name: str) -> Result<Vec<u8>, Error> {
         if !sound(name) {
             return Err(Error::Missing(format("`{}` is not the name of a file: names are relative, with `/` between the parts", name)));
         }
         let mut i = self.places.len();
         while i > 0 {
             i -= 1;
-            match &self.places[i] {
+            match &*self.places[i] {
                 Place::Dir(dir) => {
                     let path = within(dir.as_str(), name);
                     if files::is_file(path.as_str()) {
@@ -405,14 +427,9 @@ impl Source {
                     }
                     None => {}
                 },
-                Place::Memory(files) => {
-                    // the one added last under a name is the one that counts
-                    let mut j = files.len();
-                    while j > 0 {
-                        j -= 1;
-                        if files[j].0.as_str() == name {
-                            return Ok(files[j].1.clone());
-                        }
+                Place::Memory(held, bytes) => {
+                    if held.as_str() == name {
+                        return Ok(bytes.clone());
                     }
                 }
             }
@@ -469,7 +486,7 @@ impl Source {
         }
         let prefix = if dir.is_empty() { String::new() } else { format("{}/", dir) };
         for place in self.places.iter() {
-            match place {
+            match &**place {
                 Place::Dir(root) => {
                     list_dir_recursive(root.as_str(), dir, &mut names);
                 }
@@ -480,11 +497,9 @@ impl Source {
                         }
                     }
                 }
-                Place::Memory(files) => {
-                    for file in files.iter() {
-                        if prefix.is_empty() || file.0.as_str().starts_with(prefix.as_str()) {
-                            names.push(file.0.clone());
-                        }
+                Place::Memory(held, _) => {
+                    if prefix.is_empty() || held.as_str().starts_with(prefix.as_str()) {
+                        names.push(held.clone());
                     }
                 }
             }
@@ -507,7 +522,7 @@ impl Source {
             return names;
         }
         for place in self.places.iter() {
-            match place {
+            match &**place {
                 Place::Dir(root) => {
                     let path = if dir.is_empty() { root.clone() } else { within(root.as_str(), dir) };
                     match files::list_dir(path.as_str()) {
@@ -529,11 +544,9 @@ impl Source {
                         }
                     }
                 }
-                Place::Memory(files) => {
-                    for file in files.iter() {
-                        if child(dir, file.0.as_str()).is_some() {
-                            names.push(file.0.clone());
-                        }
+                Place::Memory(held, _) => {
+                    if child(dir, held.as_str()).is_some() {
+                        names.push(held.clone());
                     }
                 }
             }
@@ -568,7 +581,7 @@ impl Source {
     pub fn texture_with(&self, gpu: &Gpu, name: str, options: &TextureOptions) -> Result<Texture, Error> {
         let bytes = self.bytes(name)?;
         if is_ktx2(bytes.as_slice()) {
-            return match texture_from_ktx2(gpu, name, bytes.as_slice(), options.srgb) {
+            return match texture_from_ktx2_capped(gpu, name, bytes.as_slice(), options.srgb, options.max_size) {
                 Ok(texture) => Ok(texture),
                 Err(why) => Err(Error::Decode(format("{}: {}", name, why))),
             };

@@ -110,6 +110,7 @@ The three `feature_*` tables may also be written in a target section.
 
 | Field | Purpose |
 |---|---|
+| `threads` | In the program's `[native.emscripten]`: [threads in the browser](shipping.md#threads-in-the-browser). |
 | `js_libraries` | JavaScript libraries of a browser build (`emcc --js-library`). Other builds ignore them. |
 | `pre_js` | JavaScript that runs before the program's own JavaScript in a browser build (`emcc --pre-js`). Other builds ignore it. |
 

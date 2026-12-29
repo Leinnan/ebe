@@ -11,11 +11,15 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use ebe_sema::hir::{AtomicOp, BinOp};
+use ebe_sema::hir::{AtomicOp, BinOp, IntOp, UnOp};
+use ebe_sema::scope::Env;
 use ebe_sema::ty::{DefId, Ty};
 
 use crate::glue::GlueLang;
-use crate::mir::{Block, BlockIdx, Body, Callee, Const, LocalDecl, LocalIdx, Operand, Place, Rvalue, Stmt, Term};
+use crate::mir::{
+    Block, BlockIdx, Body, Callee, Const, LocalDecl, LocalIdx, Operand, Place, Rvalue, Stmt, Term,
+    operand_ty,
+};
 
 /// How much the code generator optimises a function.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -79,6 +83,8 @@ pub struct FnConfig {
     pub debug_assertions: bool,
     /// Whether indexing and slicing check their bounds.
     pub bounds_checks: bool,
+    /// Whether `+`, `-`, `*` and negation of integers panic when the result does not fit.
+    pub overflow_checks: bool,
     pub instrument: Instrument,
     /// What `development_build()` says: the same in every function of a program, so that
     /// turning a package's debug assertions off does not turn the debug allocator off.
@@ -91,6 +97,7 @@ impl FnConfig {
         opt: OptLevel::None,
         debug_assertions: true,
         bounds_checks: true,
+        overflow_checks: false,
         instrument: Instrument::None,
         development: true,
     };
@@ -100,18 +107,26 @@ impl FnConfig {
         opt: OptLevel::Speed,
         debug_assertions: false,
         bounds_checks: true,
+        overflow_checks: false,
         instrument: Instrument::None,
         development: false,
     };
 
     /// The configuration as bytes, for what an object is cached by.
-    pub fn key(&self) -> [u8; 5] {
+    pub fn key(&self) -> [u8; 6] {
         let instrument = match self.instrument {
             Instrument::None => 0,
             Instrument::Coverage => 1,
             Instrument::Trace => 2,
         };
-        [self.opt as u8, self.debug_assertions as u8, self.bounds_checks as u8, instrument, self.development as u8]
+        [
+            self.opt as u8,
+            self.debug_assertions as u8,
+            self.bounds_checks as u8,
+            self.overflow_checks as u8,
+            instrument,
+            self.development as u8,
+        ]
     }
 }
 
@@ -123,8 +138,15 @@ impl Default for FnConfig {
 
 /// The MIR the code generator gets for `body`, the function `symbol`, built as `config`
 /// says: without the checks of indexing and slicing when `bounds_checks` is off, counting
-/// its blocks when it is instrumented for coverage.
-pub fn prepare<'a>(body: &'a Body, symbol: &str, config: &FnConfig, lang: &GlueLang) -> Cow<'a, Body> {
+/// its blocks when it is instrumented for coverage, and with its arithmetic checked when
+/// `overflow_checks` is on. A function that is inlined keeps the checks it was prepared with.
+pub fn prepare<'a>(
+    body: &'a Body,
+    symbol: &str,
+    config: &FnConfig,
+    lang: &GlueLang,
+    env: &Env,
+) -> Cow<'a, Body> {
     let mut body = Cow::Borrowed(body);
     if has_foldable_const_branch(&body, Some(config.debug_assertions), Some(config.development)) {
         fold_const_branches(body.to_mut(), Some(config.debug_assertions), Some(config.development));
@@ -141,7 +163,106 @@ pub fn prepare<'a>(body: &'a Body, symbol: &str, config: &FnConfig, lang: &GlueL
     {
         trace_calls(body.to_mut(), symbol, enter, exit);
     }
+    // last: coverage has one counter for each block as monomorphisation left the body
+    if let (true, Some(panic)) = (config.overflow_checks, lang.panic_overflow) {
+        check_overflow(&mut body, panic, env);
+    }
     body
+}
+
+/// The test that says whether `rvalue` overflows, when it is checked arithmetic on integers.
+fn overflow_test(locals: &[LocalDecl], rvalue: &Rvalue, env: &Env) -> Option<Rvalue> {
+    let copy = |op: &Operand| match op {
+        Operand::Move(place) => Operand::Copy(place.clone()),
+        op => op.clone(),
+    };
+    match rvalue {
+        Rvalue::BinOp(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b) => {
+            let ty = operand_ty(locals, a, env);
+            let op = match op {
+                BinOp::Add => IntOp::AddOverflows,
+                BinOp::Sub => IntOp::SubOverflows,
+                _ => IntOp::MulOverflows,
+            };
+            matches!(ty, Ty::Int(_)).then(|| Rvalue::Int { op, ty, args: vec![copy(a), copy(b)] })
+        }
+        Rvalue::UnOp(UnOp::Neg, a) => {
+            let ty = operand_ty(locals, a, env);
+            matches!(ty, Ty::Int(_)).then(|| {
+                let zero = Operand::Const(Const::Int(0, ty.clone()));
+                Rvalue::Int { op: IntOp::SubOverflows, ty, args: vec![zero, copy(a)] }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Put a test before each operation of checked arithmetic, and go to a panic when it says
+/// the result does not fit. The block is split there: the operation and what follows it move
+/// to a new block.
+fn check_overflow(body: &mut Cow<Body>, panic: DefId, env: &Env) {
+    let checked = |stmt: &Stmt, locals: &[LocalDecl]| match stmt {
+        Stmt::Assign(_, rvalue) => overflow_test(locals, rvalue, env),
+        _ => None,
+    };
+    let any =
+        body.blocks.iter().any(|b| b.stmts.iter().any(|s| checked(s, &body.locals).is_some()));
+    if !any {
+        return;
+    }
+    let body = body.to_mut();
+    for start in 0..body.blocks.len() {
+        let stmts = std::mem::take(&mut body.blocks[start].stmts);
+        let spans = std::mem::take(&mut body.blocks[start].spans);
+        let term_span = body.blocks[start].term_span;
+        let term = std::mem::replace(&mut body.blocks[start].term, Term::Unreachable);
+        // the block that statements are added to
+        let mut at = start;
+        for (stmt, span) in stmts.into_iter().zip(spans) {
+            if let Some(test) = checked(&stmt, &body.locals) {
+                let flag = body.locals.len() as LocalIdx;
+                let never = flag + 1;
+                for ty in [Ty::Bool, Ty::Never] {
+                    body.locals.push(LocalDecl { ty, name: None, span });
+                }
+                let fail = body.blocks.len() as BlockIdx;
+                let next = fail + 1;
+                let line = body.lines.line_of(span.0);
+                let location = format!("{}:{line}", body.lines.file);
+                body.blocks.push(Block {
+                    stmts: Vec::new(),
+                    spans: Vec::new(),
+                    term: Term::Call {
+                        callee: Callee::Fn(panic, Vec::new()),
+                        args: vec![Operand::Const(Const::Str(location))],
+                        dest: Place::local(never),
+                        target: None,
+                    },
+                    term_span: span,
+                });
+                body.blocks.push(Block {
+                    stmts: Vec::new(),
+                    spans: Vec::new(),
+                    term: Term::Unreachable,
+                    term_span,
+                });
+                let block = &mut body.blocks[at];
+                block.stmts.push(Stmt::Assign(Place::local(flag), test));
+                block.spans.push(span);
+                block.term = Term::Switch {
+                    value: Operand::Copy(Place::local(flag)),
+                    cases: vec![(0, next)],
+                    default: fail,
+                };
+                block.term_span = span;
+                at = next as usize;
+            }
+            body.blocks[at].stmts.push(stmt);
+            body.blocks[at].spans.push(span);
+        }
+        body.blocks[at].term = term;
+        body.blocks[at].term_span = term_span;
+    }
 }
 
 /// Deterministic 63-bit FNV-1a ID for a linker symbol used by runtime call tracing. The top
@@ -191,9 +312,8 @@ fn trace_calls(body: &mut Body, symbol: &str, enter: DefId, exit: DefId) {
         });
     }
 
-    let returns: Vec<usize> = (1..body.blocks.len())
-        .filter(|&i| matches!(body.blocks[i].term, Term::Return))
-        .collect();
+    let returns: Vec<usize> =
+        (1..body.blocks.len()).filter(|&i| matches!(body.blocks[i].term, Term::Return)).collect();
     for i in returns {
         let term_span = body.blocks[i].term_span;
         let ret_block = body.blocks.len() as BlockIdx;
@@ -272,7 +392,12 @@ fn count_blocks(body: &mut Body, symbol: &str, register: DefId) {
         stmts: vec![
             Stmt::Assign(
                 Place::local(old),
-                Rvalue::Atomic { op: AtomicOp::Load, ty: Ty::U64, ptr: counters.clone(), args: Vec::new() },
+                Rvalue::Atomic {
+                    op: AtomicOp::Load,
+                    ty: Ty::U64,
+                    ptr: counters.clone(),
+                    args: Vec::new(),
+                },
             ),
             Stmt::Assign(
                 Place::local(unregistered),
@@ -302,7 +427,11 @@ fn count_blocks(body: &mut Body, symbol: &str, register: DefId) {
         spans: Vec::new(),
         term: Term::Call {
             callee: Callee::Fn(register, Vec::new()),
-            args: vec![counters, Operand::Const(Const::Str(symbol.to_string())), int(blocks as u64, Ty::USIZE)],
+            args: vec![
+                counters,
+                Operand::Const(Const::Str(symbol.to_string())),
+                int(blocks as u64, Ty::USIZE),
+            ],
             dest: Place::local(nothing),
             target: Some(moved),
         },
@@ -336,7 +465,9 @@ fn remove_bounds_checks(body: &mut Cow<Body>, panics: &[ebe_sema::ty::DefId]) {
     };
     let checks: Vec<usize> = (0..body.blocks.len())
         .filter(|&i| match &body.blocks[i].term {
-            Term::Switch { cases, .. } => cases.len() == 1 && cases[0].0 == 0 && fails(body, cases[0].1 as usize),
+            Term::Switch { cases, .. } => {
+                cases.len() == 1 && cases[0].0 == 0 && fails(body, cases[0].1 as usize)
+            }
             _ => false,
         })
         .collect();
@@ -351,8 +482,10 @@ fn remove_bounds_checks(body: &mut Cow<Body>, panics: &[ebe_sema::ty::DefId]) {
         // the comparison, when it is what the block does last and is made for the switch only
         if let Operand::Copy(Place { local, proj }) = value
             && proj.is_empty()
-            && let Some(Stmt::Assign(Place { local: assigned, proj: assigned_proj }, Rvalue::BinOp(..))) =
-                block.stmts.last()
+            && let Some(Stmt::Assign(
+                Place { local: assigned, proj: assigned_proj },
+                Rvalue::BinOp(..),
+            )) = block.stmts.last()
             && assigned == local
             && assigned_proj.is_empty()
         {
@@ -363,7 +496,11 @@ fn remove_bounds_checks(body: &mut Cow<Body>, panics: &[ebe_sema::ty::DefId]) {
     }
 }
 
-fn const_switch_value(c: &Const, debug_assertions: Option<bool>, development: Option<bool>) -> Option<i128> {
+fn const_switch_value(
+    c: &Const,
+    debug_assertions: Option<bool>,
+    development: Option<bool>,
+) -> Option<i128> {
     match c {
         Const::Bool(b) => Some(*b as i128),
         Const::Int(n, _) => Some(*n),
@@ -374,11 +511,17 @@ fn const_switch_value(c: &Const, debug_assertions: Option<bool>, development: Op
     }
 }
 
-fn block_switch_const(block: &Block, debug_assertions: Option<bool>, development: Option<bool>) -> Option<i128> {
+fn block_switch_const(
+    block: &Block,
+    debug_assertions: Option<bool>,
+    development: Option<bool>,
+) -> Option<i128> {
     let Term::Switch { value, .. } = &block.term else { return None };
     match value {
         Operand::Const(c) => const_switch_value(c, debug_assertions, development),
-        Operand::Copy(Place { local, proj }) | Operand::Move(Place { local, proj }) if proj.is_empty() => {
+        Operand::Copy(Place { local, proj }) | Operand::Move(Place { local, proj })
+            if proj.is_empty() =>
+        {
             // Walk statements backwards to find the last assignment to `local` in this block.
             for stmt in block.stmts.iter().rev() {
                 if let Stmt::Assign(Place { local: dst, proj: dproj }, rv) = stmt
@@ -397,14 +540,22 @@ fn block_switch_const(block: &Block, debug_assertions: Option<bool>, development
     }
 }
 
-fn has_foldable_const_branch(body: &Body, debug_assertions: Option<bool>, development: Option<bool>) -> bool {
+fn has_foldable_const_branch(
+    body: &Body,
+    debug_assertions: Option<bool>,
+    development: Option<bool>,
+) -> bool {
     body.blocks.iter().any(|b| block_switch_const(b, debug_assertions, development).is_some())
 }
 
 /// Fold `Term::Switch` on compile-time constant booleans/integers (such as `is_copy::<T>()`,
 /// `needs_drop::<T>()`, `debug_assertions()`, `development_build()`) into `Term::Goto`, and
 /// clear any blocks that become unreachable so dead branches are not monomorphized or emitted.
-pub fn fold_const_branches(body: &mut Body, debug_assertions: Option<bool>, development: Option<bool>) {
+pub fn fold_const_branches(
+    body: &mut Body,
+    debug_assertions: Option<bool>,
+    development: Option<bool>,
+) {
     let mut changed = false;
     for block in &mut body.blocks {
         let Some(val) = block_switch_const(block, debug_assertions, development) else {

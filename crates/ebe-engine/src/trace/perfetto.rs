@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::path::Path;
 
+use super::TraceMap;
 use super::format::{Event, Events, Item, Marker, Reader, SegmentHeader};
 use super::structure::{PendingSpans, Span};
-use super::TraceMap;
 
 // Field numbers of perfetto/protos/perfetto/trace/*.proto.
 const TRACE_PACKET: u32 = 1;
@@ -138,7 +138,11 @@ impl ExportStructure {
 
     fn lane_name(&self, lane: Lane) -> String {
         match lane {
-            Lane::Frame(stream) => self.streams.get(&stream).cloned().unwrap_or_else(|| format!("Frame stream {stream}")),
+            Lane::Frame(stream) => self
+                .streams
+                .get(&stream)
+                .cloned()
+                .unwrap_or_else(|| format!("Frame stream {stream}")),
             Lane::Region(0) => "Regions".into(),
             Lane::Region(depth) => format!("Regions (depth {})", depth + 1),
         }
@@ -154,10 +158,20 @@ impl From<Span> for ExportSpan {
                     args.push(("region_id", region));
                 }
                 if let Some(m) = memory {
-                    args.extend([("live_bytes", m.live_bytes), ("peak_bytes", m.peak_bytes),
-                        ("allocated_bytes", m.allocated_bytes), ("allocations", m.allocations)]);
+                    args.extend([
+                        ("live_bytes", m.live_bytes),
+                        ("peak_bytes", m.peak_bytes),
+                        ("allocated_bytes", m.allocated_bytes),
+                        ("allocations", m.allocations),
+                    ]);
                 }
-                Self { lane: Lane::Frame(stream), name: format!("Frame {number}"), start, end, args }
+                Self {
+                    lane: Lane::Frame(stream),
+                    name: format!("Frame {number}"),
+                    start,
+                    end,
+                    args,
+                }
             }
             Span::Region { id, parent, name, depth, start, end, complete } => {
                 let mut args = vec![("complete", u64::from(complete)), ("region_id", id)];
@@ -181,7 +195,15 @@ impl Names {
             by_id: map
                 .functions
                 .iter()
-                .map(|f| (f.id, (f.name.clone(), if f.package.is_empty() { "root".into() } else { f.package.clone() })))
+                .map(|f| {
+                    (
+                        f.id,
+                        (
+                            f.name.clone(),
+                            if f.package.is_empty() { "root".into() } else { f.package.clone() },
+                        ),
+                    )
+                })
                 .collect(),
         }
     }
@@ -193,7 +215,8 @@ impl Names {
 
 /// Write the recording at `trace` as a Perfetto protobuf trace. Returns the events written.
 pub fn write_perfetto(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Result<u64, String> {
-    let file = std::fs::File::open(trace).map_err(|e| format!("cannot read trace `{}`: {e}", trace.display()))?;
+    let file = std::fs::File::open(trace)
+        .map_err(|e| format!("cannot read trace `{}`: {e}", trace.display()))?;
     let mut reader = Reader::new(BufReader::with_capacity(1 << 20, file));
     let names = Names::new(map);
     let mut iids: HashMap<u64, u64> = HashMap::new();
@@ -219,7 +242,13 @@ pub fn write_perfetto(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Res
     uint(&mut packet, PACKET_SEQUENCE_ID, SEQUENCE);
     uint(&mut packet, PACKET_SEQUENCE_FLAGS, SEQ_INCREMENTAL_STATE_CLEARED);
     w(&mut buf, &mut packet, out)?;
-    let process_track = |pid: u64, processes: &mut HashMap<u64, ()>, buf: &mut Vec<u8>, packet: &mut Vec<u8>, inner: &mut Vec<u8>, out: &mut dyn Write| -> Result<(), String> {
+    let process_track = |pid: u64,
+                         processes: &mut HashMap<u64, ()>,
+                         buf: &mut Vec<u8>,
+                         packet: &mut Vec<u8>,
+                         inner: &mut Vec<u8>,
+                         out: &mut dyn Write|
+     -> Result<(), String> {
         if processes.insert(pid, ()).is_none() {
             inner.clear();
             uint(inner, TRACK_UUID, track_uuid(pid, None));
@@ -232,7 +261,15 @@ pub fn write_perfetto(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Res
         }
         Ok(())
     };
-    let mut thread_track = |pid: u64, tid: u64, name: &str, processes: &mut HashMap<u64, ()>, buf: &mut Vec<u8>, packet: &mut Vec<u8>, inner: &mut Vec<u8>, out: &mut dyn Write| -> Result<u64, String> {
+    let mut thread_track = |pid: u64,
+                            tid: u64,
+                            name: &str,
+                            processes: &mut HashMap<u64, ()>,
+                            buf: &mut Vec<u8>,
+                            packet: &mut Vec<u8>,
+                            inner: &mut Vec<u8>,
+                            out: &mut dyn Write|
+     -> Result<u64, String> {
         if let Some(&uuid) = threads.get(&(pid, tid))
             && name.is_empty()
         {
@@ -258,8 +295,15 @@ pub fn write_perfetto(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Res
         threads.insert((pid, tid), uuid);
         Ok(uuid)
     };
-    let mut span_track = |structure: &ExportStructure, header: SegmentHeader, span: Span, processes: &mut HashMap<u64, ()>,
-        buf: &mut Vec<u8>, packet: &mut Vec<u8>, inner: &mut Vec<u8>, out: &mut dyn Write| -> Result<u64, String> {
+    let mut span_track = |structure: &ExportStructure,
+                          header: SegmentHeader,
+                          span: Span,
+                          processes: &mut HashMap<u64, ()>,
+                          buf: &mut Vec<u8>,
+                          packet: &mut Vec<u8>,
+                          inner: &mut Vec<u8>,
+                          out: &mut dyn Write|
+     -> Result<u64, String> {
         let span = ExportSpan::from(span);
         let uuid = span.lane.uuid(header.pid, structure.segment);
         if structure_tracks.insert(uuid, ()).is_none() {
@@ -297,24 +341,60 @@ pub fn write_perfetto(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Res
         match item {
             Item::Segment(h) => {
                 for span in structure.pending.finish() {
-                    written += span_track(&structure, header, span, &mut processes, &mut buf, &mut packet, &mut inner, out)?;
+                    written += span_track(
+                        &structure,
+                        header,
+                        span,
+                        &mut processes,
+                        &mut buf,
+                        &mut packet,
+                        &mut inner,
+                        out,
+                    )?;
                 }
                 structure.next_segment();
                 header = h;
             }
             Item::Thread { tid, name } => {
                 let name = String::from_utf8_lossy(name).into_owned();
-                thread_track(header.pid, tid, &name, &mut processes, &mut buf, &mut packet, &mut inner, out)?;
+                thread_track(
+                    header.pid,
+                    tid,
+                    &name,
+                    &mut processes,
+                    &mut buf,
+                    &mut packet,
+                    &mut inner,
+                    out,
+                )?;
             }
             Item::Gap { .. } => {}
             Item::End(end) => structure.pending.through(end.end_tick),
             Item::Marker(marker) => {
                 if let Some(span) = structure.marker(marker) {
-                    written += span_track(&structure, header, span, &mut processes, &mut buf, &mut packet, &mut inner, out)?;
+                    written += span_track(
+                        &structure,
+                        header,
+                        span,
+                        &mut processes,
+                        &mut buf,
+                        &mut packet,
+                        &mut inner,
+                        out,
+                    )?;
                 }
             }
             Item::Events { tid, first_tick, payload, .. } => {
-                let uuid = thread_track(header.pid, tid, "", &mut processes, &mut buf, &mut packet, &mut inner, out)?;
+                let uuid = thread_track(
+                    header.pid,
+                    tid,
+                    "",
+                    &mut processes,
+                    &mut buf,
+                    &mut packet,
+                    &mut inner,
+                    out,
+                )?;
                 let mut events = Events::new(payload, first_tick);
                 let mut last = first_tick;
                 while let Some((tick, event)) = events.next_event()? {
@@ -352,7 +432,16 @@ pub fn write_perfetto(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Res
         }
     }
     for span in structure.pending.finish() {
-        written += span_track(&structure, header, span, &mut processes, &mut buf, &mut packet, &mut inner, out)?;
+        written += span_track(
+            &structure,
+            header,
+            span,
+            &mut processes,
+            &mut buf,
+            &mut packet,
+            &mut inner,
+            out,
+        )?;
     }
     out.write_all(&buf).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
@@ -360,8 +449,13 @@ pub fn write_perfetto(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Res
 }
 
 /// Write the recording at `trace` as Chrome Trace Event JSON. Returns the events written.
-pub fn write_chrome_json(trace: &Path, map: &TraceMap, out: &mut impl Write) -> Result<u64, String> {
-    let file = std::fs::File::open(trace).map_err(|e| format!("cannot read trace `{}`: {e}", trace.display()))?;
+pub fn write_chrome_json(
+    trace: &Path,
+    map: &TraceMap,
+    out: &mut impl Write,
+) -> Result<u64, String> {
+    let file = std::fs::File::open(trace)
+        .map_err(|e| format!("cannot read trace `{}`: {e}", trace.display()))?;
     let mut reader = Reader::new(BufReader::with_capacity(1 << 20, file));
     let names = Names::new(map);
     let mut quoted: HashMap<u64, String> = HashMap::new();
@@ -372,8 +466,13 @@ pub fn write_chrome_json(trace: &Path, map: &TraceMap, out: &mut impl Write) -> 
     let mut structure = ExportStructure::default();
     let mut tracks = HashMap::new();
     let io = |e: std::io::Error| e.to_string();
-    let mut span_event = |structure: &ExportStructure, header: SegmentHeader, base: u64, span: Span,
-        written: &mut u64, out: &mut dyn Write| -> Result<(), String> {
+    let mut span_event = |structure: &ExportStructure,
+                          header: SegmentHeader,
+                          base: u64,
+                          span: Span,
+                          written: &mut u64,
+                          out: &mut dyn Write|
+     -> Result<(), String> {
         let span = ExportSpan::from(span);
         let key = (structure.segment, span.lane);
         let next = -(tracks.len() as i64) - 1;
@@ -382,7 +481,8 @@ pub fn write_chrome_json(trace: &Path, map: &TraceMap, out: &mut impl Write) -> 
             out.write_all(b",").map_err(io)?;
         }
         if tid == next {
-            let name = serde_json::to_string(&structure.lane_name(span.lane)).map_err(|e| e.to_string())?;
+            let name = serde_json::to_string(&structure.lane_name(span.lane))
+                .map_err(|e| e.to_string())?;
             write!(out, "{{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":{},\"tid\":{tid},\"args\":{{\"name\":{name}}}}},", header.pid).map_err(io)?;
             *written += 1;
         }
@@ -390,8 +490,10 @@ pub fn write_chrome_json(trace: &Path, map: &TraceMap, out: &mut impl Write) -> 
         let ts = (start as i128 - base as i128) as f64 / 1000.0;
         let dur = header.ticks_to_ns(span.end).saturating_sub(start) as f64 / 1000.0;
         let name = serde_json::to_string(&span.name).map_err(|e| e.to_string())?;
-        let args = serde_json::to_string(&span.args.into_iter().collect::<std::collections::BTreeMap<_, _>>())
-            .map_err(|e| e.to_string())?;
+        let args = serde_json::to_string(
+            &span.args.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .map_err(|e| e.to_string())?;
         write!(out, "{{\"ph\":\"X\",\"name\":{name},\"cat\":\"{}\",\"ts\":{ts},\"dur\":{dur},\"pid\":{},\"tid\":{tid},\"args\":{args}}}",
             span.lane.category(), header.pid).map_err(io)?;
         *written += 1;
@@ -409,7 +511,8 @@ pub fn write_chrome_json(trace: &Path, map: &TraceMap, out: &mut impl Write) -> 
                 trace_start.get_or_insert(header.ticks_to_ns(header.start_tick));
             }
             Item::Thread { tid, name } => {
-                let name = serde_json::to_string(&String::from_utf8_lossy(name)).unwrap_or_default();
+                let name =
+                    serde_json::to_string(&String::from_utf8_lossy(name)).unwrap_or_default();
                 if written > 0 {
                     out.write_all(b",").map_err(io)?;
                 }
@@ -442,12 +545,21 @@ pub fn write_chrome_json(trace: &Path, map: &TraceMap, out: &mut impl Write) -> 
                         Event::Enter(id) => {
                             let name = quoted.entry(id).or_insert_with(|| {
                                 let (name, category) = names.get(id);
-                                format!("{},\"cat\":{}", serde_json::to_string(&name).unwrap_or_default(), serde_json::to_string(&category).unwrap_or_default())
+                                format!(
+                                    "{},\"cat\":{}",
+                                    serde_json::to_string(&name).unwrap_or_default(),
+                                    serde_json::to_string(&category).unwrap_or_default()
+                                )
                             });
                             write!(out, "{{\"ph\":\"B\",\"name\":{name},\"ts\":{ts},\"pid\":{},\"tid\":{tid}}}", header.pid).map_err(io)?;
                         }
                         Event::Exit => {
-                            write!(out, "{{\"ph\":\"E\",\"ts\":{ts},\"pid\":{},\"tid\":{tid}}}", header.pid).map_err(io)?;
+                            write!(
+                                out,
+                                "{{\"ph\":\"E\",\"ts\":{ts},\"pid\":{},\"tid\":{tid}}}",
+                                header.pid
+                            )
+                            .map_err(io)?;
                         }
                     }
                     written += 1;
@@ -466,8 +578,8 @@ pub fn write_chrome_json(trace: &Path, map: &TraceMap, out: &mut impl Write) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::super::format::{EndInfo, Writer};
     use super::super::TracedFn;
+    use super::super::format::{EndInfo, Writer};
     use super::*;
 
     fn sample(dir: &Path) -> (std::path::PathBuf, TraceMap) {
@@ -475,13 +587,36 @@ mod tests {
         let mut w = Writer::new(Vec::new());
         w.segment(&SegmentHeader { pid: 9, tick_num: 1, tick_den: 1, start_tick: 0 }).unwrap();
         w.thread(5, "worker").unwrap();
-        w.events(5, &[(100, Event::Enter(1)), (150, Event::Enter(2)), (170, Event::Exit), (200, Event::Exit)]).unwrap();
+        w.events(
+            5,
+            &[
+                (100, Event::Enter(1)),
+                (150, Event::Enter(2)),
+                (170, Event::Exit),
+                (200, Event::Exit),
+            ],
+        )
+        .unwrap();
         w.end(&EndInfo::default()).unwrap();
         std::fs::write(&path, w.into_inner()).unwrap();
         let map = TraceMap {
             functions: vec![
-                TracedFn { id: 1, symbol: "main".into(), name: "main".into(), package: "".into(), file: "src/main.ebe".into(), line: 1 },
-                TracedFn { id: 2, symbol: "work::leaf".into(), name: "leaf".into(), package: "work".into(), file: "src/work/work.ebe".into(), line: 3 },
+                TracedFn {
+                    id: 1,
+                    symbol: "main".into(),
+                    name: "main".into(),
+                    package: "".into(),
+                    file: "src/main.ebe".into(),
+                    line: 1,
+                },
+                TracedFn {
+                    id: 2,
+                    symbol: "work::leaf".into(),
+                    name: "leaf".into(),
+                    package: "work".into(),
+                    file: "src/work/work.ebe".into(),
+                    line: 3,
+                },
             ],
             excluded: Vec::new(),
         };
@@ -527,10 +662,13 @@ mod tests {
         let (path, map) = sample(&dir);
         let mut out = Vec::new();
         assert_eq!(write_perfetto(&path, &map, &mut out).unwrap(), 4);
-        let packets: Vec<Vec<u8>> = fields(&out).into_iter().map(|(f, v)| {
-            assert_eq!(f, TRACE_PACKET);
-            v.unwrap_err()
-        }).collect();
+        let packets: Vec<Vec<u8>> = fields(&out)
+            .into_iter()
+            .map(|(f, v)| {
+                assert_eq!(f, TRACE_PACKET);
+                v.unwrap_err()
+            })
+            .collect();
         let mut begins = 0;
         let mut ends = 0;
         let mut names = Vec::new();
@@ -559,7 +697,10 @@ mod tests {
                         }
                     }
                     (PACKET_TRACK_DESCRIPTOR, Err(desc)) => {
-                        thread_named |= fields(&desc).iter().any(|(f, v)| *f == TRACK_NAME && v.as_ref().err().map(|b| b.as_slice()) == Some(&b"worker"[..]));
+                        thread_named |= fields(&desc).iter().any(|(f, v)| {
+                            *f == TRACK_NAME
+                                && v.as_ref().err().map(|b| b.as_slice()) == Some(&b"worker"[..])
+                        });
                     }
                     _ => {}
                 }

@@ -67,22 +67,15 @@ impl TemplateArgs {
         if let Some(path) = &self.template_path {
             copy_project(path, root, name, create, None)?;
         } else if let Some(url) = &self.template_git {
-            let reference = GitRef::select(
-                self.branch.as_deref(),
-                self.tag.as_deref(),
-                self.rev.as_deref(),
-            )?;
+            let reference =
+                GitRef::select(self.branch.as_deref(), self.tag.as_deref(), self.rev.as_deref())?;
             let dir = self.dir.as_deref().unwrap_or_else(|| Path::new(""));
             ebe_engine::deps::validate_git_dir(dir)?;
             let mut git = GitCache::new(offline, prompt);
             let checkout = git.checkout("git template", url, &reference, None)?;
             let (source, lock) = git.template_dir(&checkout, dir)?;
             copy_project(&source, root, name, create, lock.as_deref())?;
-            println!(
-                "Used git template {url} ({}, commit {})",
-                reference.key(),
-                checkout.commit
-            );
+            println!("Used git template {url} ({}, commit {})", reference.key(), checkout.commit);
         } else {
             return Ok(false);
         }
@@ -92,10 +85,7 @@ impl TemplateArgs {
 
 enum Content {
     Directory,
-    File {
-        source: PathBuf,
-        permissions: Permissions,
-    },
+    File { source: PathBuf, permissions: Permissions },
 }
 
 struct Entry {
@@ -111,10 +101,7 @@ fn copy_project(
     git_lock: Option<&[u8]>,
 ) -> Result<(), String> {
     if !metadata(source)?.is_some_and(|meta| is_directory(&meta)) {
-        return Err(format!(
-            "template directory {} must be a real directory",
-            source.display()
-        ));
+        return Err(format!("template directory {} must be a real directory", source.display()));
     }
     let path = source.join(MANIFEST);
     if !metadata(&path)?.is_some_and(|meta| meta.is_file() && !is_link(&meta)) {
@@ -139,13 +126,7 @@ fn copy_project(
 
     let mut entries = Vec::new();
     let mut rendered_paths = BTreeSet::new();
-    collect(
-        source,
-        Path::new(""),
-        name,
-        &mut entries,
-        &mut rendered_paths,
-    )?;
+    collect(source, Path::new(""), name, &mut entries, &mut rendered_paths)?;
 
     if create && metadata(root)?.is_some() {
         return Err(format!("{} already exists", root.display()));
@@ -175,10 +156,7 @@ fn copy_project(
         for (path, content) in to_create {
             match content {
                 Content::Directory => create_directory(&path, &mut created)?,
-                Content::File {
-                    source,
-                    permissions,
-                } => {
+                Content::File { source, permissions } => {
                     let mut file = OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -206,11 +184,7 @@ fn copy_project(
     })();
     if result.is_err() {
         for (path, is_dir) in created.into_iter().rev() {
-            let _ = if is_dir {
-                fs::remove_dir(path)
-            } else {
-                fs::remove_file(path)
-            };
+            let _ = if is_dir { fs::remove_dir(path) } else { fs::remove_file(path) };
         }
     }
     result
@@ -248,18 +222,12 @@ fn collect(
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         if is_directory(&meta) {
-            entries.push(Entry {
-                path: target.clone(),
-                content: Content::Directory,
-            });
+            entries.push(Entry { path: target.clone(), content: Content::Directory });
             collect(&path, &target, name, entries, paths)?;
         } else if meta.is_file() && !is_link(&meta) {
             entries.push(Entry {
                 path: target,
-                content: Content::File {
-                    source: path,
-                    permissions: meta.permissions(),
-                },
+                content: Content::File { source: path, permissions: meta.permissions() },
             });
         } else {
             return Err(format!(
@@ -273,9 +241,7 @@ fn collect(
 
 fn copy_file(source: &Path, file: &mut fs::File, name: &str) -> Result<(), String> {
     let bytes = fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-    let result = if source
-        .file_name()
-        .is_none_or(|filename| filename != LOCKFILE)
+    let result = if source.file_name().is_none_or(|filename| filename != LOCKFILE)
         && !bytes.contains(&0)
         && let Ok(text) = std::str::from_utf8(&bytes)
         && text.contains(PROJECT_NAME)

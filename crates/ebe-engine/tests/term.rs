@@ -9,8 +9,7 @@ use common::run;
 
 #[test]
 fn a_program_on_a_pseudo_terminal() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::env;
 use core::io;
 use core::io::{Event, Interest, Poller, Read, Write};
@@ -61,6 +60,8 @@ fn read_until(pty: &mut Pty, seen: &mut String, marker: str) -> Result<(), io::E
     Ok(())
 }
 
+fn close(_file: core::fs::File) {}
+
 fn main(args: Vec<String>) -> Result<(), io::Error> {
     if args.len() > 1 {
         return child();
@@ -84,6 +85,9 @@ fn main(args: Vec<String>) -> Result<(), io::Error> {
     let mut pty = Pty::open()?;
     pty.set_size(Size { cols: 100, rows: 30 })?;
     let tty = pty.open_terminal()?;
+    // macOS can drop output that is not yet read when the last copy of the terminal closes,
+    // so one is held until everything has been read
+    let held = tty.try_clone()?;
     let exe = env::current_exe()?;
     let mut child = Command::new(exe.as_str())
         .arg("child")
@@ -101,6 +105,7 @@ fn main(args: Vec<String>) -> Result<(), io::Error> {
     read_until(&mut pty, &mut seen, "pw: ")?;
     pty.write_str("hunter2\r")?;
     read_until(&mut pty, &mut seen, "got hunter2")?;
+    close(held);
     let status = child.wait()?;
     let shown = seen.replace("\r", "");
     for line in shown.as_str().lines() {
@@ -111,8 +116,7 @@ fn main(args: Vec<String>) -> Result<(), io::Error> {
     println("{}", status);
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, EXPECTED);
 }
@@ -150,8 +154,7 @@ exit status 0
 /// person at it would otherwise get a shell that shows nothing they type.
 #[test]
 fn a_program_that_ends_in_raw_mode_puts_the_terminal_back() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::env;
 use core::io;
 use core::io::{Read, Write};
@@ -220,13 +223,93 @@ fn main(args: Vec<String>) -> Result<(), io::Error> {
     ends("exit", "p")?;
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(
         out.stdout,
         "panic q: raw while it ran true, put back true, true\n\
          panic p: raw while it ran true, put back true, false\n\
          exit p: raw while it ran true, put back true, true\n"
+    );
+}
+
+/// On a terminal, styles show unless a variable says otherwise.
+#[test]
+fn a_program_on_a_terminal_has_colors() {
+    let out = run(r#"
+use core::env;
+use core::io;
+use core::io::{Event, Interest, Poller, Read};
+use core::process::{Command, Stdio};
+use core::term;
+use core::term::{Color, Pty, Stream};
+use core::time::Duration;
+
+fn child() {
+    println(
+        "{} {} {} {} end",
+        term::stdin_is_terminal(),
+        term::colors_enabled(Stream::Stdout),
+        term::colors_enabled(Stream::Stderr),
+        Color::Red.paint("red"),
+    );
+}
+
+/// What the child shows with the variable `name` set to `value`, its other color variables
+/// taken away.
+fn shown(name: str, value: str) -> Result<String, io::Error> {
+    let mut pty = Pty::open()?;
+    let tty = pty.open_terminal()?;
+    // held until the output is read: see above
+    let _held = tty.try_clone()?;
+    let exe = env::current_exe()?;
+    let mut child = Command::new(exe.as_str())
+        .arg("child")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm")
+        .env(name, value)
+        .stdin(Stdio::File(tty.try_clone()?))
+        .stdout(Stdio::File(tty.try_clone()?))
+        .stderr(Stdio::File(tty))
+        .spawn()?;
+    let poller = Poller::new()?;
+    poller.add(&pty, 0, Interest::readable())?;
+    let mut events: Vec<Event> = Vec::new();
+    let mut seen = String::new();
+    let mut chunk: [u8; 256] = [0; 256];
+    while !seen.contains("end\r\n") {
+        if poller.wait(&mut events, Some(Duration::from_secs(60)))? == 0 {
+            panic("the child shows nothing more after {:?}", seen);
+        }
+        let count = pty.read(chunk.as_mut_slice())?;
+        if count == 0 {
+            panic("the terminal closed after {:?}", seen);
+        }
+        seen.push_str(String::from_utf8_lossy(chunk.as_slice()[0..count]).as_str());
+    }
+    let _ = child.wait()?;
+    Ok(seen)
+}
+
+fn main(args: Vec<String>) -> Result<(), io::Error> {
+    if args.len() > 1 {
+        child();
+        return Ok(());
+    }
+    for (name, value) in [("UNUSED", ""), ("TERM", "dumb"), ("NO_COLOR", "1"), ("NO_COLOR", "")] {
+        println("{}={}: {:?}", name, value, shown(name, value)?);
+    }
+    Ok(())
+}
+"#);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let colored = r#""true true true \u{1b}[31mred\u{1b}[0m end\r\n""#;
+    let plain = r#""true false false red end\r\n""#;
+    assert_eq!(
+        out.stdout,
+        format!(
+            "UNUSED=: {colored}\nTERM=dumb: {plain}\nNO_COLOR=1: {plain}\nNO_COLOR=: {colored}\n"
+        )
     );
 }

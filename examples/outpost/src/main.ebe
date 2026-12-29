@@ -1,0 +1,170 @@
+//! Outpost: a top-down shooter on ebegine, played against bots.
+//!
+//!   outpost                      a window with the menu; in a match WASD walks, the mouse
+//!                                aims and fires, R reloads, G throws, B buys and Escape pauses
+//!   outpost --mode tdm           straight into a match: `tdm`, `dm`, `elim`, `training` or
+//!                                `station`; `menu` for the menu
+//!   outpost --frames 240         run 240 frames and quit
+//!   outpost --headless           no window: draw to a texture, and let a bot play
+//!   outpost --screenshot a.png   save the last frame of `--frames`
+//!   outpost --seed 7             another match
+//!   outpost --host               a match that others on the local network can join, of
+//!                                `--mode dm` or `tdm`
+//!   outpost --join 192.168.1.20  join the match at an address
+//!   outpost --lan-check          no window: host a match, join it from a second process, and
+//!                                leave with status 0 if both saw it go well
+//!   outpost --touch              the touch controls, to try them without a touch screen
+
+use core::process;
+use ebegine::app::{AppDesc, Frame};
+use ebegine::game::{Game, GameConfig, GameCtx, GameTime, ScreenStack, run_game};
+use game::{Level, Mode};
+use netcode::join_address;
+use netplay::{GAME_PORT, lan_check, lan_join};
+use screens::{Match, Setup, Shared, Title};
+
+#[copy]
+struct Options {
+    frames: Option<u64>,
+    seed: u64,
+    /// The match to go straight into, without the menu.
+    setup: Option<Setup>,
+    headless: bool,
+    touch: bool,
+}
+
+struct Outpost {
+    options: Options,
+    screenshot: Option<String>,
+    screens: Option<ScreenStack<Shared>>,
+    drawn: u64,
+}
+
+impl Game for Outpost {
+    fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String> {
+        let mut shared = Shared::new(ctx, self.options.seed, self.options.headless)?;
+        shared.force_touch = self.options.touch;
+        let mut screens = ScreenStack::new(shared);
+        match self.options.setup {
+            Some(setup) => screens.push(Box::new(Match::new(setup)), ctx),
+            None => screens.push(Box::new(Title::new()), ctx),
+        }
+        self.screens = Some(screens);
+        Ok(())
+    }
+
+    fn update(&mut self, ctx: &mut GameCtx, time: GameTime) {
+        let Some(screens) = &mut self.screens else { return };
+        screens.update(ctx, time);
+        if screens.is_empty() {
+            ctx.quit();
+        }
+    }
+
+    fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        let Some(screens) = &mut self.screens else { return };
+        screens.draw(ctx, frame, time);
+        screens.shared.present(ctx, frame);
+
+        self.drawn += 1;
+        // says that the game is drawing, where there is nobody to look: a browser test
+        if self.drawn == 60 {
+            println("running");
+        }
+        if let Some(last) = self.options.frames {
+            // a picture asked for is of the frame before the last, which is then on its way
+            if self.drawn + 1 == last {
+                if let Some(path) = &self.screenshot {
+                    ctx.app.screenshot(path.as_str());
+                }
+            }
+            if self.drawn >= last {
+                let wrong = screens.shared.errors + ctx.app.gpu().error_count() as usize;
+                println("{} frames, {} rounds, {} errors", self.drawn, screens.shared.rounds, wrong);
+                ctx.app.quit();
+            }
+        }
+    }
+}
+
+/// The match that a `--mode` names.
+fn setup_of(mode: str) -> Option<Setup> {
+    match mode {
+        "dm" => Some(Setup::contest(Mode::Deathmatch)),
+        "tdm" => Some(Setup::contest(Mode::TeamDeathmatch)),
+        "elim" => Some(Setup::contest(Mode::Elimination)),
+        "training" => Some(Setup::mission(Level::Training)),
+        "station" => Some(Setup::mission(Level::Station)),
+        "menu" => None,
+        other => {
+            eprintln("outpost: `{}` is not a mode: use `menu`, `dm`, `tdm`, `elim`, `training` or `station`", other);
+            process::exit(2);
+        }
+    }
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, seed: 1, setup: None, headless: false, touch: false };
+    let mut mode: Option<String> = None;
+    let mut screenshot: Option<String> = None;
+    let mut host = false;
+    let mut join: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--lan-check" {
+            process::exit(lan_check());
+        } else if arg == "--lan-join" && i + 1 < args.len() {
+            process::exit(lan_join(args[i + 1].as_str()));
+        } else if arg == "--host" {
+            host = true;
+        } else if arg == "--join" && i + 1 < args.len() {
+            i += 1;
+            join = Some(args[i].clone());
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--touch" {
+            options.touch = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--seed" && i + 1 < args.len() {
+            i += 1;
+            options.seed = args[i].as_str().parse_uint().unwrap_or(1);
+        } else if arg == "--mode" && i + 1 < args.len() {
+            i += 1;
+            mode = Some(args[i].clone());
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    options.setup = match &mode {
+        Some(name) => setup_of(name.as_str()),
+        // with nobody to use a menu, there is a match to watch
+        None => if options.headless { setup_of("tdm") } else { None },
+    };
+    if let Some(text) = &join {
+        let Some(address) = join_address(text.as_str(), GAME_PORT) else {
+            eprintln("outpost: `{}` is not an address", text);
+            process::exit(2);
+        };
+        options.setup = Some(Setup::joining(address));
+    } else if host {
+        let mode = match options.setup {
+            Some(Setup { mode: Mode::Deathmatch, .. }) => Mode::Deathmatch,
+            _ => Mode::TeamDeathmatch,
+        };
+        options.setup = Some(Setup::hosting(mode));
+    }
+    let desc = if options.headless { AppDesc::headless(1280, 720) } else { AppDesc::new("Outpost", 1280, 720) };
+    // a counted run is one tick a frame, so that it is the same on any machine
+    let mut config = if options.frames.is_some() { GameConfig::variable() } else { GameConfig::fixed_60() };
+    config.audio = !options.headless;
+    let mut outpost = Outpost { options, screenshot, screens: None, drawn: 0 };
+    if let Err(why) = run_game(&desc, &config, &mut outpost) {
+        eprintln("outpost: {}", why);
+        process::exit(1);
+    }
+}

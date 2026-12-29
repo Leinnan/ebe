@@ -1,0 +1,80 @@
+//! Who plays a match: the soldiers each kind of match puts on the floor, and a bot for each
+//! that nobody else plays.
+
+use game::{ARMOR, Gun, Armor, Health, Mode, Sim, Weapon};
+use world::Entity;
+
+/// How many are in a deathmatch or a match of teams.
+pub const SOLDIERS: usize = 8;
+/// What a guard of a mission can take, and how long it takes to notice.
+const GUARD_HEALTH: i32 = 60;
+const GUARD_REACTION: f32 = 0.8;
+
+pub struct Cast {
+    /// The soldier left to whoever plays.
+    pub player: Entity,
+    pub brains: Vec<Brain>,
+}
+
+/// Puts the soldiers of `sim`'s kind of match into it; `squad` is how many the first team of
+/// a mission has. With `autopilot` the player has a bot too.
+pub fn muster(sim: &mut Sim, squad: usize, seed: u64, autopilot: bool) -> Cast {
+    match sim.mode {
+        Mode::Mission => mission(sim, squad, seed, autopilot),
+        Mode::Elimination | Mode::Deathmatch | Mode::TeamDeathmatch => contest(sim, seed, autopilot),
+    }
+}
+
+fn contest(sim: &mut Sim, seed: u64, autopilot: bool) -> Cast {
+    let mut soldiers: Vec<Entity> = Vec::new();
+    for i in 0..SOLDIERS {
+        // in a deathmatch everyone is a team of its own
+        let (team, at) = match sim.mode {
+            Mode::Deathmatch => (i as u8, sim.map.spawns[i * sim.map.spawns.len() / SOLDIERS]),
+            Mode::Elimination | Mode::TeamDeathmatch | Mode::Mission => ((i % 2) as u8, sim.map.starts[i % 2][i / 2]),
+        };
+        soldiers.push(sim.spawn(team, at));
+    }
+    let player = soldiers[0];
+    let mut brains: Vec<Brain> = Vec::new();
+    for i in 0..soldiers.len() {
+        if soldiers[i] != player || autopilot {
+            brains.push(Brain::new(soldiers[i], seed + 1 + i as u64));
+        }
+    }
+    Cast { player, brains }
+}
+
+fn mission(sim: &mut Sim, squad: usize, seed: u64, autopilot: bool) -> Cast {
+    let mut brains: Vec<Brain> = Vec::new();
+    let mut own: Vec<Entity> = Vec::new();
+    for i in 0..squad {
+        let at = sim.map.starts[0][i];
+        let soldier = sim.spawn(0, at);
+        // the squad comes prepared
+        arm(sim, soldier, Weapon::Smg);
+        sim.world.insert(soldier, Armor { points: ARMOR });
+        own.push(soldier);
+    }
+    let player = own[0];
+    if autopilot {
+        brains.push(Brain::new(player, seed + 1).with_orders(Orders::Advance));
+    }
+    for i in 1..own.len() {
+        brains.push(Brain::new(own[i], seed + 1 + i as u64).with_orders(Orders::Follow(player)));
+    }
+    for i in 0..sim.map.posts.len() {
+        let post = sim.map.posts[i];
+        let guard = sim.spawn(1, post);
+        sim.world.insert(guard, Health { hp: GUARD_HEALTH });
+        if i % 3 == 2 {
+            arm(sim, guard, Weapon::Smg);
+        }
+        brains.push(Brain::new(guard, seed + 100 + i as u64).with_orders(Orders::Guard(post)).with_reaction(GUARD_REACTION));
+    }
+    Cast { player, brains }
+}
+
+fn arm(sim: &mut Sim, who: Entity, weapon: Weapon) {
+    sim.world.insert(who, Gun { weapon, ammo: weapon.arm().magazine, cooldown: 0.0, reload: 0.0 });
+}

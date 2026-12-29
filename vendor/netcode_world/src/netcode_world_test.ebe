@@ -560,3 +560,105 @@ fn a_small_snapshot_update_supersedes_an_oversized_value_with_a_large_ecs_stamp(
     assert_eq(journal.lines.len(), 1);
     assert_eq(journal.lines[0].as_str(), "short");
 }
+
+#[test]
+fn a_hidden_entity_leaves_a_client_and_comes_back_whole() {
+    let mut p = Pair::new(Conditions::poor());
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Health { hp: 5 });
+    p.sw.insert(wolf, DoorId { id: 3 });
+    p.sw.insert(wolf, Replicate::all());
+    p.run(60);
+    let first = p.mirrored(wolf);
+
+    p.server.set_visible(1, wolf, false);
+    assert(!p.server.is_visible(1, wolf));
+    p.run(60);
+    assert(p.client.local(wolf).is_none());
+    assert(!p.cw.is_alive(first));
+    // what changes while it is hidden is not told
+    p.sw.insert(wolf, Health { hp: 2 });
+    p.run(30);
+    assert(p.client.local(wolf).is_none());
+
+    p.server.set_visible(1, wolf, true);
+    p.run(60);
+    let again = p.mirrored(wolf);
+    assert(p.cw.component::<Health>(again).unwrap().hp == 2);
+    // a once-component comes with the new copy
+    assert(p.cw.component::<DoorId>(again).unwrap().id == 3);
+}
+
+#[test]
+fn an_entity_flickering_in_and_out_of_sight_ends_up_whole() {
+    let mut p = Pair::new(Conditions::poor());
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Health { hp: 5 });
+    p.sw.insert(wolf, DoorId { id: 3 });
+    p.sw.insert(wolf, Replicate::all());
+    p.run(60);
+    // hidden and shown again faster than the network can answer
+    for i in 0..200u32 {
+        p.server.set_visible(1, wolf, (i / 4) % 2 == 0);
+        p.step();
+    }
+    p.server.set_visible(1, wolf, true);
+    p.run(120);
+    let there = p.mirrored(wolf);
+    assert(p.cw.component::<Health>(there).unwrap().hp == 5);
+    assert(p.cw.component::<DoorId>(there).unwrap().id == 3);
+}
+
+#[test]
+fn a_blink_over_a_link_that_reorders_loses_nothing() {
+    // datagrams overtake each other by many snapshots, so that the word of a despawn can
+    // arrive after the entity has come back
+    let mut p = Pair::new(Conditions { latency: 0.01, jitter: 0.5, loss: 0.0, duplicate: 0.3 });
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Health { hp: 5 });
+    p.sw.insert(wolf, DoorId { id: 3 });
+    p.sw.insert(wolf, Replicate::all());
+    p.run(90);
+    for blink in 0..150u32 {
+        p.server.set_visible(1, wolf, false);
+        p.run(3);
+        p.server.set_visible(1, wolf, true);
+        // long enough for everything on the way to arrive
+        p.run(90);
+        let Some(there) = p.client.local(wolf) else { panic("blink {}: the entity is gone", blink) };
+        assert(p.cw.component::<Health>(there).is_some(), "blink {}: no health", blink);
+        assert(p.cw.component::<DoorId>(there).is_some(), "blink {}: no door", blink);
+    }
+}
+
+#[test]
+fn a_corrected_prediction_eases_into_place() {
+    let mut p = Pair::new(Conditions::PERFECT);
+    let player = p.sw.spawn();
+    p.sw.insert(player, Pos { x: 0.0 });
+    p.sw.insert(player, Replicate::predicted_by(1));
+    p.run(30);
+    let mine = p.mirrored(player);
+    // the client runs ahead and walks on its own, which the server does not follow
+    p.cw.insert(mine, Pos { x: 4.0 });
+    for tick in p.tick + 1..p.tick + 13 {
+        p.client.record(&p.cw, tick);
+    }
+    for _ in 0..12 {
+        p.step();
+        if p.client.take_rollback().is_some() {
+            break;
+        }
+    }
+    assert(p.client.rollbacks() > 0, "the server never disagreed");
+    let corrected = p.cw.component::<Pos>(mine).unwrap().x;
+    assert(corrected == 0.0, "not put back: {}", corrected);
+    let at_once = p.client.visual::<Pos>(&p.cw, mine, p.now).unwrap().x;
+    assert(at_once == 4.0, "jumped to {}", at_once);
+    let halfway = p.client.visual::<Pos>(&p.cw, mine, p.now + 0.05).unwrap().x;
+    assert(halfway > 1.5 && halfway < 2.5, "halfway is {}", halfway);
+    assert(p.client.visual::<Pos>(&p.cw, mine, p.now + 0.2).unwrap().x == 0.0);
+    // a difference over the limit is not eased
+    p.client.set_correction(0.1, 1.0);
+    assert(p.client.visual::<Pos>(&p.cw, mine, p.now).unwrap().x == 0.0);
+}

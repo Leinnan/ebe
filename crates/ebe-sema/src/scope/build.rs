@@ -1,6 +1,9 @@
-use super::*;
 use super::consts::{AggCx, AliasCx, ConstCx};
-use super::extern_abi::{expanding_fields, extern_ty_problem, number_variants, reflect_blocker, stores_inline};
+use super::extern_abi::{
+    expanding_fields, extern_ty_problem, number_variants, reflect_blocker, stores_inline,
+};
+use super::resolve::OpaqueSlots;
+use super::*;
 
 /// Longest prefix of `path` that names an existing package.
 fn package_prefix_len(path: &[String], packages: &BTreeSet<String>) -> usize {
@@ -10,26 +13,43 @@ fn package_prefix_len(path: &[String], packages: &BTreeSet<String>) -> usize {
 /// The path of a `use` in the project's own sources without the project's name in front
 /// (`use imgui::sys;` inside imgui is `sys`): `None` when it does not start with that name.
 /// What is left is empty for the root package itself.
-pub fn without_self_name<'a>(path: &'a [String], self_name: Option<&str>, packages: &BTreeSet<String>) -> Option<&'a [String]> {
+pub fn without_self_name<'a>(
+    path: &'a [String],
+    self_name: Option<&str>,
+    packages: &BTreeSet<String>,
+) -> Option<&'a [String]> {
     let name = self_name?;
-    (path.first().is_some_and(|first| first == name) && !packages.contains(name)).then(|| &path[1..])
+    (path.first().is_some_and(|first| first == name) && !packages.contains(name))
+        .then(|| &path[1..])
 }
 
 /// The package a path of an example's own names, from the example's root package
 /// (`use store::Item;` in `examples/inventory` is `examples/inventory/store`), and how many
 /// of the path's segments that takes.
-fn from_example_root(pkg: &str, path: &[String], has: impl Fn(&str) -> bool) -> Option<(String, usize)> {
+fn from_example_root(
+    pkg: &str,
+    path: &[String],
+    has: impl Fn(&str) -> bool,
+) -> Option<(String, usize)> {
     let root = example_root(pkg)?;
     let mut full: Vec<String> = root.split('/').map(str::to_string).collect();
     let skip = full.len();
     full.extend(path.iter().cloned());
-    (skip + 1..=full.len()).rev().find(|k| has(&full[..*k].join("/"))).map(|k| (full[..k].join("/"), k - skip))
+    (skip + 1..=full.len())
+        .rev()
+        .find(|k| has(&full[..*k].join("/")))
+        .map(|k| (full[..k].join("/"), k - skip))
 }
 
 /// The package a `use` path names and how many of its segments that takes, `self_name`
 /// put before the project's own paths (see [without_self_name]), and an example's own
 /// packages found from its root.
-fn package_of_use(pkg: &str, path: &[String], self_name: Option<&str>, packages: &BTreeSet<String>) -> Option<(String, usize)> {
+fn package_of_use(
+    pkg: &str,
+    path: &[String],
+    self_name: Option<&str>,
+    packages: &BTreeSet<String>,
+) -> Option<(String, usize)> {
     if let Some(found) = from_example_root(pkg, path, |p| packages.contains(p)) {
         return Some(found);
     }
@@ -96,9 +116,96 @@ pub struct PackageInput<'a> {
     /// Virtual package paths synthesized for `openapi <alias> from "<path>";` declarations,
     /// keyed by `(file, alias)`.
     pub openapi_imports: BTreeMap<(FileId, String), String>,
+    /// What running code made of constants of this package, for those that need it.
+    pub known: BTreeMap<DefId, KnownConst>,
+}
+
+/// The value of a constant that the compile-time interpreter worked out, or why it has none
+/// (`None` where that says nothing that other messages do not).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KnownConst {
+    Value(Lit),
+    Unusable(Option<ConstFailure>),
+}
+
+/// Why a constant cannot be evaluated, and where the operation that fails is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConstFailure {
+    pub message: String,
+    pub at: Option<(FileId, Span)>,
+    /// The function the operation is in, when it is not the constant's own value.
+    pub within: String,
+}
+
+/// The `use`s that brought nothing in. No warning says that what they name is unused, and
+/// those of Rust's library are said what Ebe has instead, once for each `use` item.
+fn failed_imports(
+    input: &PackageInput,
+    imports: &BTreeMap<FileId, BTreeMap<String, Import>>,
+    diags: &mut Vec<(FileId, Diagnostic)>,
+) -> Vec<(FileId, String, Span)> {
+    let mut failed = Vec::new();
+    for (file, tree) in &input.files {
+        let table = imports.get(file);
+        // the advice for each `use` item, and the path it is for
+        let mut advised: BTreeMap<Span, Vec<(Span, crate::std_paths::Advice, Option<String>)>> =
+            BTreeMap::new();
+        for u in &tree.uses {
+            if table.is_some_and(|t| t.contains_key(u.local_name())) {
+                continue;
+            }
+            failed.push((*file, u.local_name().to_string(), u.span));
+            diags.retain(|(f, d)| {
+                !(f == file && d.span == u.span && d.code == Some(crate::ty::Code::UnusedImport))
+            });
+            if let Some(advice) = crate::std_paths::advice(&u.path, true) {
+                advised.entry(u.item).or_default().push((u.span, advice, u.alias.clone()));
+            }
+        }
+        for (item, uses) in advised {
+            let spans: Vec<Span> = uses.iter().map(|(span, ..)| *span).collect();
+            diags.retain(|(f, d)| !(f == file && spans.contains(&d.span)));
+            let mut messages: Vec<&str> = uses.iter().map(|(_, a, _)| a.message.as_str()).collect();
+            messages.dedup();
+            // each after the first without the words they share
+            let mut message = messages[0].to_string();
+            for more in &messages[1..] {
+                message.push_str("; ");
+                message.push_str(more.split_once("; ").map_or(more, |(_, rest)| rest));
+            }
+            // the item is rewritten only when all of it can be
+            let all = tree.uses.iter().filter(|u| u.item == item).count() == uses.len();
+            let imports: Option<Vec<String>> = uses
+                .iter()
+                .map(|(_, a, alias)| match (&a.import, alias) {
+                    (Some(import), None) => Some(import.clone()),
+                    _ => None,
+                })
+                .collect();
+            let edits = match imports {
+                Some(imports) if all => {
+                    let lines: Vec<String> =
+                        imports.into_iter().filter(|i| !i.is_empty()).collect();
+                    vec![(item, lines.join("\n"))]
+                }
+                _ => Vec::new(),
+            };
+            let data = crate::ty::DiagData { edits, ..Default::default() };
+            let span = if spans.len() == 1 { spans[0] } else { item };
+            diags.push((
+                *file,
+                Diagnostic::error(span, message)
+                    .with_code(crate::ty::Code::Foreign)
+                    .with_data(data),
+            ));
+        }
+    }
+    failed
 }
 
 pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
+    // nothing left over from what this thread did before
+    super::resolve::take_wanted();
     let mut diags: Vec<(FileId, Diagnostic)> = Vec::new();
     let mut types = BTreeMap::new();
     let mut values = BTreeMap::new();
@@ -171,11 +278,16 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             let mut import = Import { span: u.span, ..Import::default() };
             // the project's own sources may name themselves as code that uses them does
             let own = if input.owner.is_empty() || input.names_project {
-                env.self_name().filter(|n| u.path.first().is_some_and(|f| f == n) && !env.has_package(n))
+                env.self_name()
+                    .filter(|n| u.path.first().is_some_and(|f| f == n) && !env.has_package(n))
             } else {
                 None
             };
-            let rooted = if own.is_none() { from_example_root(&input.path, &u.path, |p| env.has_package(p)) } else { None };
+            let rooted = if own.is_none() {
+                from_example_root(&input.path, &u.path, |p| env.has_package(p))
+            } else {
+                None
+            };
             let (pkg, k) = if let Some(found) = rooted.clone() {
                 found
             } else if own.is_some() {
@@ -214,10 +326,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 continue;
             }
             let dev_ok = input.test_files.contains(file) || example_root(&input.path).is_some();
-            if own.is_none()
-                && rooted.is_none()
-                && input.dev_roots.contains(&u.path[0])
-                && !dev_ok
+            if own.is_none() && rooted.is_none() && input.dev_roots.contains(&u.path[0]) && !dev_ok
             {
                 diags.push((
                     *file,
@@ -324,18 +433,30 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     if import.ty.is_none() && import.value.is_none() {
                         diags.push((
                             *file,
-                            Diagnostic::error(u.span, format!("cannot find `{name}` in package `{}`", u.path[0])),
+                            Diagnostic::error(
+                                u.span,
+                                format!("cannot find `{name}` in package `{}`", u.path[0]),
+                            ),
                         ));
                         continue;
                     }
                 } else {
-                    diags.push((*file, Diagnostic::error(u.span, format!("cannot resolve `{}`", u.path.join("::")))));
+                    diags.push((
+                        *file,
+                        Diagnostic::error(
+                            u.span,
+                            format!("cannot resolve `{}`", u.path.join("::")),
+                        ),
+                    ));
                     continue;
                 }
                 match table.entry(u.local_name().to_string()) {
                     std::collections::btree_map::Entry::Occupied(e) => diags.push((
                         *file,
-                        Diagnostic::error(u.span, format!("`{}` is imported more than once", e.key())),
+                        Diagnostic::error(
+                            u.span,
+                            format!("`{}` is imported more than once", e.key()),
+                        ),
                     )),
                     std::collections::btree_map::Entry::Vacant(e) => {
                         e.insert(import);
@@ -343,7 +464,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 }
                 continue;
             }
-            let Some(scope) = env.scopes.get(&pkg) else {
+            // every question about the other package goes through `env`, which notes it: the
+            // cached scope of this package must be rebuilt when an answer changes
+            if !env.has_scope(&pkg) {
                 // the import that closes a cycle: the package has no scope yet, and what is
                 // reached through it fails without a word (see `CUT_BY_CYCLE`)
                 if k == u.path.len() {
@@ -352,26 +475,21 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 } else if !env.in_cycle(&pkg) {
                     diags.push((
                         *file,
-                        Diagnostic::error(u.span, format!("package `{}` is not available here", pkg.replace('/', "::"))),
+                        Diagnostic::error(
+                            u.span,
+                            format!("package `{}` is not available here", pkg.replace('/', "::")),
+                        ),
                     ));
                 }
                 continue;
-            };
+            }
             if k == u.path.len() {
                 import.package = Some(pkg);
             } else if k + 1 == u.path.len() {
                 let name = &u.path[k];
-                let ty = scope.types.get(name).copied();
-                let value = scope.values.get(name).copied();
-                let visible = |id: DefId| {
-                    scope.adts.get(&id).map(|a| a.is_pub).unwrap_or(false)
-                        || scope.fns.get(&id).map(|f| f.is_pub).unwrap_or(false)
-                        || scope.consts.get(&id).map(|c| c.is_pub).unwrap_or(false)
-                        || scope.statics.get(&id).map(|s| s.is_pub).unwrap_or(false)
-                        || scope.traits.get(&id).map(|t| t.is_pub).unwrap_or(false)
-                        || scope.aliases.get(&id).is_some_and(|a| a.is_pub)
-                        || scope.apis.get(&id).is_some_and(|a| a.is_pub)
-                };
+                let ty = env.named(&pkg, name, true);
+                let value = env.named(&pkg, name, false);
+                let visible = |id: DefId| env.is_pub(id);
                 if ty.is_none() && value.is_none() {
                     diags.push((
                         *file,
@@ -397,21 +515,17 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             } else {
                 diags.push((
                     *file,
-                    Diagnostic::error(
-                        u.span,
-                        format!("cannot resolve `{}`", u.path.join("::")),
-                    ),
+                    Diagnostic::error(u.span, format!("cannot resolve `{}`", u.path.join("::"))),
                 ));
                 continue;
             }
             // An imported trait is used by every method called through it, which the
             // item tree cannot see: it only looked for the name.
-            if import.ty.is_some_and(|id| scope.traits.contains_key(&id)) {
+            if import.ty.is_some_and(|id| env.trait_def(id).is_some()) {
                 diags.retain(|(f, d)| {
                     !(f == file
                         && d.span == u.span
-                        && d.severity == crate::ty::Severity::Warning
-                        && d.message.starts_with("unused import"))
+                        && d.code == Some(crate::ty::Code::UnusedImport))
                 });
             }
             let local = u.local_name().to_string();
@@ -427,10 +541,12 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         }
     }
 
+    let failed_imports = failed_imports(input, &imports, &mut diags);
+
     // Type aliases, as far as they can be without the constants an array length in one may
     // name: the types of constants may be aliases. They are worked out again, fully, once
     // the constants are known.
-    let no_assoc_consts = BTreeMap::new();
+    let no_assoc_consts = AssocConsts::default();
     let early_aliases = {
         let mut cx = AliasCx {
             input,
@@ -453,7 +569,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
 
     // The constants of impls, by the type each impl is for: `Vec3::ZERO`. Found before the
     // constants are worked out, since one may name another this way.
-    let mut assoc_consts: BTreeMap<DefId, BTreeMap<String, DefId>> = BTreeMap::new();
+    let mut assoc_consts = AssocConsts::default();
     for (file, tree) in &input.files {
         let resolver = Resolver {
             env,
@@ -472,6 +588,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         };
         for (index, def) in tree.defs.iter().enumerate() {
             let (DefKind::Const(_), Some(imp)) = (&def.kind, def.parent_impl) else { continue };
+            if tree.impls[imp as usize].trait_ref.is_some() {
+                continue;
+            }
             let TypeRef::Path { segments, .. } = &tree.impls[imp as usize].target else { continue };
             // a type of another package, or none, is reported with the impl itself
             let Ok(adt) = resolver.resolve_type_path(segments) else { continue };
@@ -480,17 +599,38 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 continue;
             }
             let id = DefId { file: *file, index: tree.def_index(index) };
-            let table = assoc_consts.entry(adt).or_default();
-            if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(def.name.clone()) {
+            let table = assoc_consts.inherent.entry(adt).or_default();
+            if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(def.name.clone())
+            {
                 slot.insert(id);
             } else {
                 diags.push((
                     *file,
-                    Diagnostic::error(def.name_span, format!("constant `{}` is defined more than once", def.name)),
+                    Diagnostic::error(
+                        def.name_span,
+                        format!("constant `{}` is defined more than once", def.name),
+                    ),
                 ));
             }
         }
     }
+
+    let (trait_consts, named_by_traits) = trait_consts::collect(input, &|file| Resolver {
+        env,
+        pkg: &input.path,
+        file: None,
+        types: &types,
+        values: &values,
+        imports: imports.get(&file),
+        own_arity: Some(&own_arity),
+        own_consts: None,
+        own_traits: Some(&own_traits),
+        own_trait_defs: None,
+        own_unsized: Some(&own_unsized),
+        own_assoc_consts: None,
+        own_aliases: Some(&early_aliases),
+    });
+    assoc_consts.traits = named_by_traits;
 
     // 3. type definitions
     // Constants come before types: an array length may be one.
@@ -506,6 +646,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             assoc_consts: &assoc_consts,
             aliases: early_aliases.clone(),
             own_unsized: &own_unsized,
+            trait_consts: &trait_consts,
             done: BTreeMap::new(),
             visiting: Vec::new(),
             diags: Vec::new(),
@@ -517,6 +658,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     cx.define(DefId { file: *file, index: tree.def_index(index) });
                 }
             }
+        }
+        for id in trait_consts.defaults.keys() {
+            cx.define(*id);
         }
         diags.append(&mut cx.diags);
         (cx.done, cx.pending)
@@ -566,8 +710,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             let mut local = Vec::new();
             let cx = TyCx::new(&def.generics, None);
             let resolve_fields = |fields: &[crate::item_tree::FieldDecl],
-                                      rename_all: Option<&str>,
-                                      local: &mut Vec<Diagnostic>| {
+                                  rename_all: Option<&str>,
+                                  local: &mut Vec<Diagnostic>| {
                 let mut seen = BTreeSet::new();
                 fields
                     .iter()
@@ -578,13 +722,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                                 format!("field `{}` is declared more than once", f.name),
                             ));
                         }
-                        let wire_name = f
-                            .rename
-                            .clone()
-                            .unwrap_or_else(|| match rename_all {
-                                Some(case) => crate::schema_check::recase(&f.name, case),
-                                None => f.name.clone(),
-                            });
+                        let wire_name = f.rename.clone().unwrap_or_else(|| match rename_all {
+                            Some(case) => crate::schema_check::recase(&f.name, case),
+                            None => f.name.clone(),
+                        });
                         FieldDef {
                             name: f.name.clone(),
                             ty: resolver.resolve_type(&f.ty, &cx, local),
@@ -649,10 +790,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                                     format!("variant `{}` is declared more than once", v.name),
                                 ));
                             }
-                            let wire_name = v
-                                .rename
-                                .clone()
-                                .unwrap_or_else(|| match e.rename_all.as_deref() {
+                            let wire_name =
+                                v.rename.clone().unwrap_or_else(|| match e.rename_all.as_deref() {
                                     Some(case) => crate::schema_check::recase(&v.name, case),
                                     None => v.name.clone(),
                                 });
@@ -765,7 +904,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     doc: def.doc.clone(),
                     attrs: type_attrs,
                     simd,
+                    beside_unchecked: tree.unchecked,
                     keep_order: matches!(&def.kind, DefKind::Struct(s) if s.keep_order),
+                    tuple: matches!(&def.kind, DefKind::Struct(s) if s.tuple),
                     must_use: match &def.kind {
                         DefKind::Struct(s) => s.must_use.clone(),
                         DefKind::Enum(e) => e.must_use.clone(),
@@ -788,7 +929,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 continue; // duplicate definition, already reported
             }
             let mut later = |span: Span, what: &str| {
-                diags.push((*file, Diagnostic::error(span, format!("{what} are not supported yet"))));
+                diags.push((
+                    *file,
+                    Diagnostic::error(span, format!("{what} are not supported yet")),
+                ));
             };
             if let Some(pred) = def.bounds.first() {
                 later(pred.span, "bounds on the type parameters of a trait");
@@ -827,10 +971,43 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             let mut assoc_types: Vec<String> = Vec::new();
             for (name, span) in &decl.assoc_types {
                 if assoc_types.contains(name) || generics.contains(name) {
-                    local.push(Diagnostic::error(*span, format!("`{name}` is declared more than once")));
+                    local.push(Diagnostic::error(
+                        *span,
+                        format!("`{name}` is declared more than once"),
+                    ));
                 } else {
                     assoc_types.push(name.clone());
                 }
+            }
+            let mut consts: Vec<TraitConst> = Vec::new();
+            let assoc: Vec<(String, Ty)> = assoc_types
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let trait_ref = TraitRef {
+                        trait_id: id,
+                        args: (1..generics.len() as u32).map(Ty::Param).collect(),
+                    };
+                    let proj = Proj { self_ty: Ty::Param(0), trait_ref, assoc: i as u32 };
+                    (name.clone(), Ty::Proj(Box::new(proj)))
+                })
+                .collect();
+            for (at, member) in tree.defs.iter().enumerate() {
+                if member.parent_trait != Some(index as u32) {
+                    continue;
+                }
+                let DefKind::Const(decl) = &member.kind else { continue };
+                if consts.iter().any(|c| c.name == member.name) {
+                    continue; // reported with the item tree
+                }
+                let cx = TyCx { assoc: &assoc, ..TyCx::new(&generics, Some(&Ty::Param(0))) };
+                consts.push(TraitConst {
+                    id: DefId { file: *file, index: tree.def_index(at) },
+                    name: member.name.clone(),
+                    ty: resolver.resolve_type(&decl.ty, &cx, &mut local),
+                    has_default: decl.has_value,
+                    default: decl.value.clone(),
+                });
             }
             diags.extend(local.into_iter().map(|d| (*file, d)));
             traits.insert(
@@ -851,6 +1028,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     assoc_types,
                     methods: BTreeMap::new(),
                     method_order: Vec::new(),
+                    consts,
                     doc: def.doc.clone(),
                 },
             );
@@ -881,7 +1059,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     for id in ring {
         let span = def_info.get(&id).map_or((0, 0), |d| d.name_span);
         let name = traits[&id].name.clone();
-        diags.push((id.file, Diagnostic::error(span, format!("trait `{name}` is its own supertrait"))));
+        diags.push((
+            id.file,
+            Diagnostic::error(span, format!("trait `{name}` is its own supertrait")),
+        ));
         if let Some(tr) = traits.get_mut(&id) {
             tr.supertraits.clear();
         }
@@ -900,9 +1081,12 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             assoc_consts: &assoc_consts,
             aliases: &aliases,
             adts: &adts,
+            trait_consts: &trait_consts,
             consts: &mut consts,
             visiting: Vec::new(),
             diags: Vec::new(),
+            self_of: None,
+            needs_mir: false,
         };
         for id in &pending_consts {
             agg.define(*id);
@@ -912,40 +1096,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     for sig in consts.values_mut() {
         if sig.eval_in_mir {
             sig.init = Some(Box::new(FnSig {
-                id: sig.id,
-                name: sig.name.clone(),
-                generics: Vec::new(),
-                params: Vec::new(),
-                param_mut: Vec::new(),
-                ret: sig.ty.clone(),
-                self_kind: None,
-                unchecked: false,
                 is_const: true,
-                is_extern: false,
-                variadic: false,
-                link_lib: None,
-                link_name: None,
-                builtin: None,
-                export: None,
-                has_body: true,
-                is_pub: sig.is_pub,
-                parent: None,
-                prim_self: None,
-                test: None,
-                track_caller: false,
-                must_use: None,
-                inline: None,
-                cold: false,
-                optimize: None,
-                package: input.path.clone(),
-                impl_arity: 0,
-                self_ty: None,
-                trait_decl: None,
-                trait_impl: None,
-                has_proj: false,
-                maybe_unsized: Vec::new(),
-                bounds: Vec::new(),
-                own_bounds: 0,
+                ..value_fn(sig.id, &sig.name, sig.ty.clone(), &input.path, sig.is_pub)
             }));
         }
     }
@@ -1044,15 +1196,19 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                             ),
                         ));
                     } else if let Some(problem) = marker_impl_problem(
-                        Marker::ALL.into_iter().find(|m| resolver.core_type(m.name()) == Some(trait_ref.trait_id)),
+                        Marker::ALL
+                            .into_iter()
+                            .find(|m| resolver.core_type(m.name()) == Some(trait_ref.trait_id)),
                         imp,
                         whole_type(&ty, &adts, imp.generics.len()),
                     ) {
                         local.push(Diagnostic::error(imp.header_span, problem));
-                    } else if let Some(lang) = lang_trait(&resolver, trait_ref.trait_id).filter(|lang| {
-                        !whole_type(&ty, &adts, imp.generics.len())
-                            || (*lang == LangTrait::Drop && !impl_bounds.is_empty())
-                    }) {
+                    } else if let Some(lang) =
+                        lang_trait(&resolver, trait_ref.trait_id).filter(|lang| {
+                            !whole_type(&ty, &adts, imp.generics.len())
+                                || (*lang == LangTrait::Drop && !impl_bounds.is_empty())
+                        })
+                    {
                         let name = lang.name();
                         let msg = if lang == LangTrait::Drop && !impl_bounds.is_empty() {
                             "`Drop` is implemented where the type is declared, for the type as a \
@@ -1070,28 +1226,37 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     } else {
                         let id = ImplId { file: *file, index: impl_index as u32 };
                         impl_spans.insert(id, imp.header_span);
-                        if let (Some(lang), Ty::Adt(adt, _)) = (lang_trait(&resolver, trait_ref.trait_id), &ty) {
+                        if let (Some(lang), Ty::Adt(adt, _)) =
+                            (lang_trait(&resolver, trait_ref.trait_id), &ty)
+                        {
                             lang_impls.push((id, *adt, lang));
                         }
                         // the associated types the trait declares, each given once
                         let (trait_name, names, may_be_unsized) = resolver
                             .trait_info(trait_ref.trait_id)
-                            .map(|t| (t.name.clone(), t.assoc_types.clone(), t.assoc_unsized.clone()))
+                            .map(|t| {
+                                (t.name.clone(), t.assoc_types.clone(), t.assoc_unsized.clone())
+                            })
                             .unwrap_or_default();
                         let unsized_params = maybe_unsized(&imp.bounds, &imp.generics);
                         let mut given: Vec<(String, Ty)> = Vec::new();
                         for (name, value, span) in &imp.assoc_types {
                             if !names.contains(name) {
-                                let hint = crate::ty::did_you_mean(name, names.iter().map(String::as_str));
+                                let hint =
+                                    crate::ty::did_you_mean(name, names.iter().map(String::as_str));
                                 local.push(Diagnostic::error(
                                     *span,
                                     format!("`{name}` is not an associated type of trait `{trait_name}`{hint}"),
                                 ));
                             } else if given.iter().any(|(n, _)| n == name) {
-                                local.push(Diagnostic::error(*span, format!("`{name}` is given more than once")));
+                                local.push(Diagnostic::error(
+                                    *span,
+                                    format!("`{name}` is given more than once"),
+                                ));
                             } else {
                                 // a value of the type is held unless the trait says it may not be
-                                let index = names.iter().position(|n| n == name).unwrap_or(0) as u32;
+                                let index =
+                                    names.iter().position(|n| n == name).unwrap_or(0) as u32;
                                 let value = match value {
                                     TypeRef::Dyn(bound) if may_be_unsized.contains(&index) => {
                                         resolver.resolve_dyn(bound, &cx, &mut local)
@@ -1120,13 +1285,19 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         if !missing.is_empty() {
                             local.push(Diagnostic::error(
                                 imp.header_span,
-                                format!("the impl of `{trait_name}` is missing {}", missing.join(", ")),
+                                format!(
+                                    "the impl of `{trait_name}` is missing {}",
+                                    missing.join(", ")
+                                ),
                             ));
                         }
                         let assoc: Vec<(String, Ty)> = names
                             .iter()
                             .map(|n| {
-                                let ty = given.iter().find(|(g, _)| g == n).map_or(Ty::Error, |(_, t)| t.clone());
+                                let ty = given
+                                    .iter()
+                                    .find(|(g, _)| g == n)
+                                    .map_or(Ty::Error, |(_, t)| t.clone());
                                 (n.clone(), ty)
                             })
                             .collect();
@@ -1142,6 +1313,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                                 self_ty: ty.clone(),
                                 assoc_types: assoc.iter().map(|(_, t)| t.clone()).collect(),
                                 methods: BTreeMap::new(),
+                                consts: BTreeMap::new(),
                                 negative: imp.negative,
                             },
                         );
@@ -1157,8 +1329,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             }
             let target = match &ty {
                 Ty::Adt(id, args) if adts.contains_key(id) => {
-                    let in_order =
-                        args.iter().enumerate().all(|(i, a)| *a == Ty::Param(i as u32));
+                    let in_order = args.iter().enumerate().all(|(i, a)| *a == Ty::Param(i as u32));
                     if !in_order || args.len() != imp.generics.len() {
                         local.push(Diagnostic::error(
                             imp.span,
@@ -1176,7 +1347,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     Some(ImplTarget::Inherent(None, ty.clone()))
                 }
                 // and views their methods, for every element type: `impl<T> [T]`
-                Ty::Slice(elem, _) if input.path == CORE && imp.generics.len() == 1 && **elem == Ty::Param(0) => {
+                Ty::Slice(elem, _)
+                    if input.path == CORE && imp.generics.len() == 1 && **elem == Ty::Param(0) =>
+                {
                     Some(ImplTarget::Inherent(None, ty.clone()))
                 }
                 Ty::Error => None,
@@ -1202,7 +1375,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 if def.parent_impl.is_some() && target.is_none() {
                     continue; // broken impl, already reported
                 }
-                let trait_decl = def.parent_trait.map(|i| DefId { file: *file, index: tree.def_index(i as usize) });
+                let trait_decl = def
+                    .parent_trait
+                    .map(|i| DefId { file: *file, index: tree.def_index(i as usize) });
                 if trait_decl.is_some_and(|t| !traits.contains_key(&t)) {
                     continue; // a second trait of the same name, already reported
                 }
@@ -1223,7 +1398,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     generics.push(g.clone());
                 }
                 let self_ty = match (&target, trait_decl) {
-                    (Some(ImplTarget::Inherent(_, ty) | ImplTarget::Trait(_, ty)), _) => Some(ty.clone()),
+                    (Some(ImplTarget::Inherent(_, ty) | ImplTarget::Trait(_, ty)), _) => {
+                        Some(ty.clone())
+                    }
                     (None, Some(_)) => Some(Ty::Param(0)),
                     (None, None) => None,
                 };
@@ -1238,7 +1415,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         .map(|(i, name)| {
                             let proj = Proj {
                                 self_ty: Ty::Param(0),
-                                trait_ref: TraitRef { trait_id: t, args: (1..impl_arity).map(Ty::Param).collect() },
+                                trait_ref: TraitRef {
+                                    trait_id: t,
+                                    args: (1..impl_arity).map(Ty::Param).collect(),
+                                },
                                 assoc: i as u32,
                             };
                             (name.clone(), Ty::Proj(Box::new(proj)))
@@ -1246,8 +1426,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         .collect(),
                     (None, None) => Vec::new(),
                 };
-                let mut bounds: Vec<Bound> =
-                    def.parent_impl.map(|i| all_impl_bounds[i as usize].clone()).unwrap_or_default();
+                let mut bounds: Vec<Bound> = def
+                    .parent_impl
+                    .map(|i| all_impl_bounds[i as usize].clone())
+                    .unwrap_or_default();
                 let own_bounds = bounds.len() as u32;
                 // in a trait, `Self` implements the trait: that is what gives `Self::Item`
                 // of a supertrait its meaning
@@ -1257,7 +1439,14 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     let trait_ref = TraitRef { trait_id: t, args };
                     in_scope.insert(0, Bound { ty: Ty::Param(0), trait_ref, assoc_eq: Vec::new() });
                 }
-                let plain = TyCx { generics: &generics, self_ty: self_ty.as_ref(), bounds: &[], assoc: &assoc, holes: false };
+                let plain = TyCx {
+                    generics: &generics,
+                    self_ty: self_ty.as_ref(),
+                    bounds: &[],
+                    assoc: &assoc,
+                    holes: false,
+                    opaques: None,
+                };
                 for bound in resolver.resolve_bounds(&def.bounds, &plain, &in_scope, &mut local) {
                     if !bounds.contains(&bound) {
                         in_scope.push(bound.clone());
@@ -1281,7 +1470,46 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     params.push((p.name.clone(), resolver.resolve_type(&p.ty, &cx, &mut local)));
                     param_mut.push(p.mutable);
                 }
-                let ret = resolver.resolve_type(&f.ret, &cx, &mut local);
+                let slots = OpaqueSlots {
+                    def: id,
+                    args: (0..generics.len() as u32).map(Ty::Param).collect(),
+                    found: Default::default(),
+                };
+                let hiding = TyCx { opaques: Some(&slots), ..cx };
+                let mut ret = resolver.resolve_type(&f.ret, &hiding, &mut local);
+                let mut opaques: Vec<Opaque> = Vec::new();
+                // the bounds of one may hold further `impl`s, which join the end
+                loop {
+                    let next = slots.found.borrow().get(opaques.len()).cloned();
+                    let Some((written, span)) = next else { break };
+                    let index = opaques.len() as u32;
+                    let subject =
+                        Ty::Opaque(Box::new(OpaqueTy { def: id, index, args: slots.args.clone() }));
+                    let bounds = written
+                        .iter()
+                        .filter_map(|b| resolver.resolve_bound(&subject, b, &hiding, &mut local))
+                        .collect();
+                    if index == 0
+                        && (trait_decl.is_some() || matches!(&target, Some(ImplTarget::Trait(..))))
+                    {
+                        local.push(Diagnostic::error(
+                            span,
+                            "`impl Trait` cannot be the result of a method of a trait: declare an \
+                             associated type (`type Output;`) and return that, or return a `Box<dyn Trait>`",
+                        ));
+                        ret = Ty::Error;
+                    } else if index == 0 && !f.has_body {
+                        local.push(Diagnostic::error(
+                            span,
+                            "`impl Trait` needs a body to take the type from: name the type",
+                        ));
+                        ret = Ty::Error;
+                    }
+                    opaques.push(Opaque { bounds, hidden: Hidden::Unknown });
+                }
+                if ret.is_error() {
+                    opaques.clear();
+                }
                 let is_extern = f.extern_abi.is_some();
                 if is_extern {
                     if !generics.is_empty() {
@@ -1332,14 +1560,18 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     let result = env.core_type("Result").or_else(|| types.get("Result").copied());
                     let ret_ok = match &ret {
                         Ty::Unit => true,
-                        Ty::Adt(adt, args) => Some(*adt) == result && args.first() == Some(&Ty::Unit),
+                        Ty::Adt(adt, args) => {
+                            Some(*adt) == result && args.first() == Some(&Ty::Unit)
+                        }
                         _ => false,
                     };
                     // nothing, or the test's own `&mut Test`
                     let test = env.core_package_type(TESTING, "Test");
                     let params_ok = match params.as_slice() {
                         [] => true,
-                        [(_, Ty::Ref(inner, true))] => matches!(&**inner, Ty::Adt(id, _) if Some(*id) == test),
+                        [(_, Ty::Ref(inner, true))] => {
+                            matches!(&**inner, Ty::Adt(id, _) if Some(*id) == test)
+                        }
                         _ => false,
                     };
                     if !params_ok || !generics.is_empty() || !ret_ok {
@@ -1359,16 +1591,28 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 if let Some(export) = &f.export {
                     let param_tys: Vec<Ty> = params.iter().map(|p| p.1.clone()).collect();
                     if !generics.is_empty() {
-                        local.push(Diagnostic::error(def.name_span, "an `#[export]` function cannot be generic"));
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            "an `#[export]` function cannot be generic",
+                        ));
                     } else if !super::extern_abi::exportable(&param_tys, &ret, &adts, env) {
                         local.push(Diagnostic::error(
                             def.name_span,
-                            format!("`{export}` is exported for C, and {}", super::extern_abi::EXPORTED_LOWER),
+                            format!(
+                                "`{export}` is exported for C, and {}",
+                                super::extern_abi::EXPORTED_LOWER
+                            ),
                         ));
                     } else if f.track_caller {
                         local.push(Diagnostic::error(def.name_span, "an `#[export]` function is called from C, so it cannot be `#[track_caller]`"));
-                    } else if export.is_empty() || !export.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || export.as_bytes()[0].is_ascii_digit() {
-                        local.push(Diagnostic::error(def.name_span, format!("`{export}` is not a name C can have")));
+                    } else if export.is_empty()
+                        || !export.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        || export.as_bytes()[0].is_ascii_digit()
+                    {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!("`{export}` is not a name C can have"),
+                        ));
                     }
                 }
                 // `?Sized` type parameters, of the impl and of the function itself
@@ -1383,7 +1627,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 }
                 unsized_params.sort_unstable();
                 unsized_params.dedup();
-                for (name, ty) in params.iter().map(|p| (p.0.as_str(), &p.1)).chain([("the result", &ret)]) {
+                for (name, ty) in
+                    params.iter().map(|p| (p.0.as_str(), &p.1)).chain([("the result", &ret)])
+                {
                     // a method of a trait that takes or gives `Self` is simply not one a
                     // `dyn` value has
                     if let Ty::Param(i) = ty
@@ -1396,17 +1642,34 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                                 "`{}` may be a `dyn` type, which has no size of its own: {} has to \
                                  be behind a pointer, as in `&{0}`",
                                 generics[*i as usize],
-                                if name == "the result" { name.to_string() } else { format!("`{name}`") },
+                                if name == "the result" {
+                                    name.to_string()
+                                } else {
+                                    format!("`{name}`")
+                                },
                             ),
                         ));
                     }
                 }
                 let has_proj = params.iter().map(|p| &p.1).chain([&ret]).any(Ty::has_proj)
+                    || opaques.iter().flat_map(|o| &o.bounds).any(|b| !b.assoc_eq.is_empty())
                     || bounds.iter().any(|b| {
                         b.ty.has_proj()
                             || b.trait_ref.args.iter().any(Ty::has_proj)
                             || !b.assoc_eq.is_empty()
                     });
+                if f.points_into_self && (!is_core_package(&input.path) || self_ty.is_none()) {
+                    local.push(Diagnostic::error(
+                        def.name_span,
+                        "`#[points_into_self]` is for methods of the core library",
+                    ));
+                }
+                if f.memory.is_some() && !is_core_package(&input.path) {
+                    local.push(Diagnostic::error(
+                        def.name_span,
+                        "`#[frees_argument]`, `#[empties_self]` and `#[reserves_room]` are for the core library",
+                    ));
+                }
                 if f.builtin.is_some() && !is_core_package(&input.path) {
                     local.push(Diagnostic::error(
                         def.name_span,
@@ -1445,6 +1708,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     inline: f.inline,
                     cold: f.cold,
                     optimize: f.optimize,
+                    points_into_self: f.points_into_self,
+                    memory: f.memory,
                     package: input.path.clone(),
                     impl_arity,
                     self_ty,
@@ -1455,6 +1720,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     },
                     has_proj,
                     maybe_unsized: unsized_params,
+                    opaques,
                     bounds,
                     own_bounds,
                 };
@@ -1479,7 +1745,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     ));
                 }
                 if let Some(ImplTarget::Inherent(None, prim)) = &target {
-                    let table = prim_methods.entry(inherent_key(prim).unwrap_or("").to_string()).or_default();
+                    let table = prim_methods
+                        .entry(inherent_key(prim).unwrap_or("").to_string())
+                        .or_default();
                     if table.insert(def.name.clone(), id).is_some() {
                         local.push(Diagnostic::error(
                             def.name_span,
@@ -1511,14 +1779,24 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         let whole = if own == 0 { format!("for {whole}") } else { whole };
                         let plain = sig.params.len() == 1 && sig.generics.len() == own;
                         let old = match (def.name.as_str(), sig.self_kind) {
-                            ("drop", _) => Some(("a destructor", "Drop", "fn drop(&mut self) { .. }")),
+                            ("drop", _) => {
+                                Some(("a destructor", "Drop", "fn drop(&mut self) { .. }"))
+                            }
                             ("clone", Some(SelfKind::Ref))
                                 if plain && sig.self_ty.as_ref() == Some(&sig.ret) =>
                             {
-                                Some(("what `.clone()` does", "Clone", "fn clone(&self) -> Self { .. }"))
+                                Some((
+                                    "what `.clone()` does",
+                                    "Clone",
+                                    "fn clone(&self) -> Self { .. }",
+                                ))
                             }
                             ("as_str", Some(SelfKind::Ref)) if plain && sig.ret == Ty::Str => {
-                                Some(("the `str` a type can be seen as", "AsStr", "fn as_str(&self) -> str { .. }"))
+                                Some((
+                                    "the `str` a type can be seen as",
+                                    "AsStr",
+                                    "fn as_str(&self) -> str { .. }",
+                                ))
                             }
                             ("as_slice", Some(SelfKind::Ref))
                                 if plain && matches!(sig.ret, Ty::Slice(_, false)) =>
@@ -1541,10 +1819,19 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                             _ => None,
                         };
                         if let Some((what, tr, body)) = old {
-                            let head = if own == 0 { format!("impl {tr} {whole}") } else { format!("impl{}", whole.replacen(" .. for", &format!(" {tr} for"), 1)) };
+                            let head = if own == 0 {
+                                format!("impl {tr} {whole}")
+                            } else {
+                                format!(
+                                    "impl{}",
+                                    whole.replacen(" .. for", &format!(" {tr} for"), 1)
+                                )
+                            };
                             local.push(Diagnostic::error(
                                 def.name_span,
-                                format!("{what} is given by an impl of `{tr}`: `{head} {{ {body} }}`"),
+                                format!(
+                                    "{what} is given by an impl of `{tr}`: `{head} {{ {body} }}`"
+                                ),
                             ));
                         }
                     }
@@ -1561,101 +1848,50 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     .map(|t| match t {
                         ImplTarget::Inherent(Some(_), _) => {
                             let imp = &tree.impls[def.parent_impl.unwrap() as usize];
-                            resolver.resolve_type(&imp.target, &TyCx::new(&def.generics, None), &mut Vec::new())
+                            resolver.resolve_type(
+                                &imp.target,
+                                &TyCx::new(&def.generics, None),
+                                &mut Vec::new(),
+                            )
                         }
+                        ImplTarget::Trait(_, ty) => ty.clone(),
                         _ => Ty::Error,
                     });
-                let ty = resolver.resolve_type(&decl.ty, &TyCx::new(&def.generics, self_ty.as_ref()), &mut local);
+                let ty = resolver.resolve_type(
+                    &decl.ty,
+                    &TyCx::new(&def.generics, self_ty.as_ref()),
+                    &mut local,
+                );
                 let bounds: Vec<Bound> = def
                     .parent_impl
                     .and_then(|idx| all_impl_bounds.get(idx as usize))
                     .cloned()
                     .unwrap_or_default();
                 let init = FnSig {
-                    id,
-                    name: def.name.clone(),
                     generics: def.generics.clone(),
-                    params: Vec::new(),
-                    param_mut: Vec::new(),
-                    ret: ty.clone(),
-                    self_kind: None,
-                    unchecked: false,
                     is_const: true,
-                    is_extern: false,
-                    variadic: false,
-                    link_lib: None,
-                    link_name: None,
-                    builtin: None,
-                    export: None,
-                    has_body: true,
-                    is_pub: def.is_pub,
-                    parent: None,
-                    prim_self: None,
-                    test: None,
-                    track_caller: false,
-                    must_use: None,
-                    inline: None,
-                    cold: false,
-                    optimize: None,
-                    package: input.path.clone(),
                     impl_arity: def.generics.len() as u32,
                     self_ty,
-                    trait_decl: None,
-                    trait_impl: None,
-                    has_proj: false,
-                    maybe_unsized: Vec::new(),
                     bounds,
-                    own_bounds: 0,
+                    ..value_fn(id, &def.name, ty.clone(), &input.path, def.is_pub)
                 };
                 generic_const_updates.push((id, ty, init));
             }
             if let DefKind::Static(decl) = &def.kind {
                 let ty = resolver.resolve_type(&decl.ty, &TyCx::new(&[], None), &mut local);
                 // the value is what a function without parameters returns
-                let init = FnSig {
-                    id,
-                    name: def.name.clone(),
-                    generics: Vec::new(),
-                    params: Vec::new(),
-                    param_mut: Vec::new(),
-                    ret: ty.clone(),
-                    self_kind: None,
-                    unchecked: false,
-                    is_const: false,
-                    is_extern: false,
-                    variadic: false,
-                    link_lib: None,
-                    link_name: None,
-                    builtin: None,
-                    export: None,
-                    has_body: true,
-                    is_pub: def.is_pub,
-                    parent: None,
-                    prim_self: None,
-                    test: None,
-                    track_caller: false,
-                    must_use: None,
-                    inline: None,
-                    cold: false,
-                    optimize: None,
-                    package: input.path.clone(),
-                    impl_arity: 0,
-                    self_ty: None,
-                    trait_decl: None,
-                    trait_impl: None,
-                    has_proj: false,
-                    maybe_unsized: Vec::new(),
-                    bounds: Vec::new(),
-                    own_bounds: 0,
-                };
+                let init = value_fn(id, &def.name, ty.clone(), &input.path, def.is_pub);
                 fn is_pure_ro_ty(ty: &Ty) -> bool {
                     match ty {
-                        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit => true,
+                        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit => {
+                            true
+                        }
                         Ty::Array(e, _) | Ty::Slice(e, false) => is_pure_ro_ty(e),
                         _ => false,
                     }
                 }
-                let const_promoted = !decl.thread_local && decl.pure_const_init && is_pure_ro_ty(&ty);
+                let const_promoted =
+                    !decl.thread_local && decl.pure_const_init && is_pure_ro_ty(&ty);
                 statics.insert(
                     id,
                     StaticSig {
@@ -1687,7 +1923,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         if adt.copy && matches!(lang, LangTrait::Clone | LangTrait::Drop) {
             let span = impl_spans.get(&impl_id).copied().unwrap_or((0, 0));
             let message = match lang {
-                LangTrait::Drop => format!("`#[copy]` type `{}` cannot have a destructor", adt.name),
+                LangTrait::Drop => {
+                    format!("`#[copy]` type `{}` cannot have a destructor", adt.name)
+                }
                 _ => format!(
                     "`#[copy]` type `{}` is cloned by copying it and cannot implement `Clone`",
                     adt.name
@@ -1720,13 +1958,19 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             sig.init = Some(Box::new(init));
         }
     }
-    for (adt, table) in &assoc_consts {
+    let finish =
+        trait_consts::Finish { input, env, adts: &adts, traits: &traits, collected: &trait_consts };
+    trait_consts::finish(&finish, &mut consts, &mut impls, &mut diags);
+    for (adt, table) in &assoc_consts.inherent {
         let own = methods.entry(*adt).or_default();
         for (name, id) in table {
             if own.contains_key(name) {
                 diags.push((
                     id.file,
-                    Diagnostic::error(def_info[id].name_span, format!("`{name}` is defined more than once")),
+                    Diagnostic::error(
+                        def_info[id].name_span,
+                        format!("`{name}` is defined more than once"),
+                    ),
                 ));
             } else {
                 own.insert(name.clone(), *id);
@@ -1778,7 +2022,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             for f in adt.all_fields() {
                 // an array has no `Default`: what reads a document without the field would
                 // only find out then
-                if matches!(f.ty, Ty::Array(..)) && f.attrs.iter().any(|a| a.name == "default" && a.args.is_empty()) {
+                if matches!(f.ty, Ty::Array(..))
+                    && f.attrs.iter().any(|a| a.name == "default" && a.args.is_empty())
+                {
                     diags.push((
                         adt.id.file,
                         Diagnostic::error(
@@ -1795,7 +2041,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 let name = adts.get(&blocker).or(env.adt(blocker)).map_or("?", |a| a.name.as_str());
                 // a type that is marked is only named for holding a `dyn` value
                 let why = if is_reflect(blocker) == Some(true) {
-                    format!("holds a `{name}` of a `dyn` value, whose type is only known when the program runs")
+                    format!(
+                        "holds a `{name}` of a `dyn` value, whose type is only known when the program runs"
+                    )
                 } else {
                     format!("holds a `{name}`, which is not marked `#[reflect]`")
                 };
@@ -1868,8 +2116,13 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     if let Some(adt) = adts.get(&id).cloned()
                         && let Some(base_ty) = adt.schema_newtype_inner()
                     {
-                        let compiled =
-                            crate::schema_check::check_constraints(base_ty, &sn.constraints, env, &adts, &mut local);
+                        let compiled = crate::schema_check::check_constraints(
+                            base_ty,
+                            &sn.constraints,
+                            env,
+                            &adts,
+                            &mut local,
+                        );
                         let auto_copy = adt.copy || is_copy_field(base_ty, &adts);
                         if let Some(slot) = adts.get_mut(&id) {
                             slot.copy = auto_copy;
@@ -1994,7 +2247,11 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         }
     }
 
+    let own_file = |id: &DefId| input.files.iter().any(|(file, _)| *file == id.file);
+    let wanted = super::resolve::take_wanted().into_iter().filter(own_file).collect();
     let mut scope = PackageScope {
+        failed_imports,
+        wanted,
         path: input.path.clone(),
         files: input.files.iter().map(|f| f.0).collect(),
         types,
@@ -2017,7 +2274,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         def_keys: input.files.iter().map(|(file, tree)| (*file, tree.keys.clone())).collect(),
         test_files: input.test_files.clone(),
         features: input.features.clone(),
-        diagnostics: diags.into_iter().filter(|(_, d)| d.message != crate::ty::CUT_BY_CYCLE).collect(),
+        diagnostics: diags
+            .into_iter()
+            .filter(|(_, d)| d.message != crate::ty::CUT_BY_CYCLE)
+            .collect(),
         interface_hash: [0; 32],
         meta_hash: [0; 32],
         impls_hash: [0; 32],
@@ -2037,7 +2297,9 @@ fn simd_problem(
     generics: &[String],
 ) -> Option<&'static str> {
     if !is_core_package(package) {
-        return Some("`#[simd]` is for the types of the core library; use `core::simd` or `core::math3d`");
+        return Some(
+            "`#[simd]` is for the types of the core library; use `core::simd` or `core::math3d`",
+        );
     }
     if !decl.copy || !generics.is_empty() {
         return Some("a `#[simd]` struct is `#[copy]` and has no type parameters");
@@ -2045,7 +2307,13 @@ fn simd_problem(
     let lane = fields.first().map(|f| &f.ty);
     let lanes_ok = fields.len() == 4
         && fields.iter().all(|f| Some(&f.ty) == lane)
-        && matches!(lane, Some(Ty::Float(crate::ty::FloatTy::F32) | Ty::Int(crate::ty::IntTy::I32 | crate::ty::IntTy::U32)));
+        && matches!(
+            lane,
+            Some(
+                Ty::Float(crate::ty::FloatTy::F32)
+                    | Ty::Int(crate::ty::IntTy::I32 | crate::ty::IntTy::U32)
+            )
+        );
     if !lanes_ok {
         return Some("a `#[simd]` struct has four fields of one type: `f32`, `i32` or `u32`");
     }
@@ -2088,14 +2356,14 @@ fn marker_impl_problem(marker: Option<Marker>, imp: &ImplBlock, whole: bool) -> 
     let Some(marker) = marker else {
         if imp.negative {
             return Some(
-                "only `Send` and `Sync` can be said not to hold for a type, as in \
+                "only `Send`, `Sync` and `Plain` can be said not to hold for a type, as in \
                  `impl !Sync for Cell<T> {}`"
                     .to_string(),
             );
         }
         if imp.unchecked {
             return Some(
-                "`unchecked impl` is for `Send` and `Sync`, which the compiler takes on trust; \
+                "`unchecked impl` is for `Send`, `Sync` and `Plain`, which the compiler takes on trust; \
                  this impl is checked like any other, so remove `unchecked`"
                     .to_string(),
             );
@@ -2154,6 +2422,25 @@ enum ImplTarget {
 /// C receives scalars and structs of scalars. A struct has to be `#[copy]` (C keeps its own
 /// copy and never runs a destructor), concrete, and non-empty (C has no portable empty
 /// struct). Arrays are fine inside a struct but not on their own, where C would pass a
+impl PackageScope {
+    /// Records the types behind the `impl Trait`s of functions, which callers depend on as
+    /// they do on the rest of a signature.
+    pub fn set_hidden<'a>(
+        &mut self,
+        found: impl IntoIterator<Item = (&'a DefId, &'a Vec<Hidden>)>,
+    ) {
+        for (id, hidden) in found {
+            if let Some(sig) = self.fns.get_mut(id) {
+                sig.opaques
+                    .iter_mut()
+                    .zip(hidden)
+                    .for_each(|(opaque, h)| opaque.hidden = h.clone());
+            }
+        }
+        self.interface_hash = interface_hash(self);
+    }
+}
+
 fn interface_hash(scope: &PackageScope) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     let _ = postcard::to_io(
@@ -2199,4 +2486,48 @@ fn impls_hash(scope: &PackageScope) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     let _ = postcard::to_io(&(&scope.path, &scope.traits, &scope.impls), &mut hasher);
     *hasher.finalize().as_bytes()
+}
+
+/// The signature of the function without parameters that a constant or a static is worked
+/// out by.
+pub(super) fn value_fn(id: DefId, name: &str, ret: Ty, package: &str, is_pub: bool) -> FnSig {
+    FnSig {
+        id,
+        name: name.to_string(),
+        generics: Vec::new(),
+        params: Vec::new(),
+        param_mut: Vec::new(),
+        ret,
+        self_kind: None,
+        unchecked: false,
+        is_const: false,
+        is_extern: false,
+        variadic: false,
+        link_lib: None,
+        link_name: None,
+        builtin: None,
+        export: None,
+        has_body: true,
+        is_pub,
+        parent: None,
+        prim_self: None,
+        test: None,
+        track_caller: false,
+        must_use: None,
+        inline: None,
+        cold: false,
+        optimize: None,
+        points_into_self: false,
+        memory: None,
+        package: package.to_string(),
+        impl_arity: 0,
+        self_ty: None,
+        trait_decl: None,
+        trait_impl: None,
+        has_proj: false,
+        maybe_unsized: Vec::new(),
+        opaques: Vec::new(),
+        bounds: Vec::new(),
+        own_bounds: 0,
+    }
 }

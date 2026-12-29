@@ -6,9 +6,10 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ebe_engine::{Session, Severity, Span};
+use ebe_engine::{Session, Span};
+use ebe_sema::consteval::ConstExpr;
 use ebe_sema::item_tree::{DefKind, VariantKind};
-use ebe_sema::scope::{AdtKind, Bound, Env, PackageScope};
+use ebe_sema::scope::{AdtKind, Bound, ConstSig, Env, FnSig, Hidden, PackageScope};
 use ebe_sema::ty::{DefId, FileId, Ty};
 use ebe_sema::{IdeRef, Symbol};
 use ebe_syntax::{AstNode, SyntaxKind, SyntaxNode, WalkEvent, ast};
@@ -170,9 +171,37 @@ pub struct SignatureHelp {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "struct", "enum", "impl", "const", "use", "pub", "extern", "unchecked",
-    "if", "else", "match", "while", "loop", "for", "in", "return", "break", "continue", "defer",
-    "as", "true", "false", "trait", "dyn", "where", "static", "self", "Self",
+    "fn",
+    "let",
+    "mut",
+    "struct",
+    "enum",
+    "impl",
+    "const",
+    "use",
+    "pub",
+    "extern",
+    "unchecked",
+    "if",
+    "else",
+    "match",
+    "while",
+    "loop",
+    "for",
+    "in",
+    "return",
+    "break",
+    "continue",
+    "defer",
+    "as",
+    "true",
+    "false",
+    "trait",
+    "dyn",
+    "where",
+    "static",
+    "self",
+    "Self",
 ];
 
 const PRELUDE: &[(&str, CompletionKind)] = &[
@@ -206,7 +235,9 @@ fn is_identifier(name: &str) -> bool {
 }
 
 fn ref_at(refs: &[IdeRef], offset: u32) -> Option<&IdeRef> {
-    refs.iter().filter(|r| r.span.0 <= offset && offset <= r.span.1).min_by_key(|r| r.span.1 - r.span.0)
+    refs.iter()
+        .filter(|r| r.span.0 <= offset && offset <= r.span.1)
+        .min_by_key(|r| r.span.1 - r.span.0)
 }
 
 fn def_location(session: &Session<'_>, env: &Env, id: DefId) -> Option<Location> {
@@ -220,22 +251,37 @@ fn def_location(session: &Session<'_>, env: &Env, id: DefId) -> Option<Location>
 
 fn lexical_scope(root: &SyntaxNode, decl: Span) -> Option<Span> {
     let node = root.token_at_offset(decl.0.into()).right_biased()?.parent()?;
-    let owner = node.ancestors().find(|node| matches!(node.kind(),
-        SyntaxKind::LET_STMT | SyntaxKind::LET_COND | SyntaxKind::MATCH_ARM | SyntaxKind::FOR_EXPR
-        | SyntaxKind::PARAM_LIST | SyntaxKind::CLOSURE_PARAM
-    ))?;
-    let span = |node: &SyntaxNode| (node.text_range().start().into(), node.text_range().end().into());
+    let owner = node.ancestors().find(|node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::LET_STMT
+                | SyntaxKind::LET_COND
+                | SyntaxKind::MATCH_ARM
+                | SyntaxKind::FOR_EXPR
+                | SyntaxKind::PARAM_LIST
+                | SyntaxKind::CLOSURE_PARAM
+        )
+    })?;
+    let span =
+        |node: &SyntaxNode| (node.text_range().start().into(), node.text_range().end().into());
     let body = match owner.kind() {
         SyntaxKind::LET_STMT => return Some((span(&owner).1, span(&owner.parent()?).1)),
         SyntaxKind::LET_COND => {
             let parent = owner.parent()?;
-            if let Some(expr) = ast::IfExpr::cast(parent.clone()) { expr.then_branch()? }
-            else { ast::WhileExpr::cast(parent)?.body()? }.syntax().clone()
+            if let Some(expr) = ast::IfExpr::cast(parent.clone()) {
+                expr.then_branch()?
+            } else {
+                ast::WhileExpr::cast(parent)?.body()?
+            }
+            .syntax()
+            .clone()
         }
         SyntaxKind::MATCH_ARM => return Some((decl.1, span(&owner).1)),
         SyntaxKind::FOR_EXPR => ast::ForExpr::cast(owner)?.body()?.syntax().clone(),
         SyntaxKind::PARAM_LIST => ast::Fn::cast(owner.parent()?)?.body()?.syntax().clone(),
-        SyntaxKind::CLOSURE_PARAM => ast::ClosureExpr::cast(owner.parent()?)?.body()?.syntax().clone(),
+        SyntaxKind::CLOSURE_PARAM => {
+            ast::ClosureExpr::cast(owner.parent()?)?.body()?.syntax().clone()
+        }
         _ => return None,
     };
     Some(span(&body))
@@ -251,17 +297,73 @@ fn shown_doc(doc: &str) -> String {
     ebe_doc_model::examples::for_display(doc)
 }
 
+/// `const NAME: T = value`, without the value where only a build or another type knows it.
+fn describe_const(env: &Env, c: &ConstSig) -> String {
+    let declared = format!("const {}: {}", c.name, env.display(&c.ty, &c.generics));
+    let declaration = c
+        .of_trait
+        .and_then(|t| env.trait_def(t))
+        .and_then(|t| t.consts.iter().find(|d| d.id == c.id));
+    match declaration {
+        // as the trait declares it
+        Some(d) => match &d.default {
+            Some(ConstExpr::Lit(value)) => format!("{declared} = {}", value.display_text()),
+            _ if d.has_default => format!("{declared} = ..."),
+            _ => declared,
+        },
+        None => match &c.value {
+            Some(value) if !c.eval_in_mir && c.aggregate.is_none() => {
+                format!("{declared} = {}", value.display_text())
+            }
+            _ => declared,
+        },
+    }
+}
+
 fn describe_def(env: &Env, id: DefId) -> Option<String> {
     let scope = env.scope_of(id.file)?;
     let doc = scope.def_info.get(&id).and_then(|d| d.doc.clone());
     // what is said under the code about how the type lies in memory
     let mut notes: Vec<String> = Vec::new();
-    let sized = |code: String, ty: &Ty, generics: &[String]| match crate::layout::size_comment(env, ty, generics) {
+    let sized = |code: String, ty: &Ty, generics: &[String]| match crate::layout::size_comment(
+        env, ty, generics,
+    ) {
         Some(comment) => format!("{code}  // {comment}"),
         None => code,
     };
     let code = if let Some(sig) = scope.fns.get(&id) {
+        // the types behind `impl`, for whoever is curious: callers cannot rely on them
+        for opaque in &sig.opaques {
+            let Hidden::Known(ty) = &opaque.hidden else { continue };
+            if let Some(bound) = opaque.bounds.first() {
+                notes.push(format!(
+                    "`{}` is `{}`",
+                    env.display(&bound.ty, &sig.generics),
+                    env.display(ty, &sig.generics)
+                ));
+            }
+        }
         env.display_sig(sig)
+    } else if let Some(adt) = scope.adts.get(&id).filter(|a| a.tuple) {
+        // as it is declared: `struct Id(pub u32)`
+        let generics = if adt.generics.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", adt.generics.join(", "))
+        };
+        let fields: Vec<String> = adt
+            .struct_fields()
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}{}",
+                    if f.is_pub { "pub " } else { "" },
+                    env.display(&f.ty, &adt.generics)
+                )
+            })
+            .collect();
+        let ty = Ty::Adt(id, (0..adt.generics.len() as u32).map(Ty::Param).collect());
+        sized(format!("struct {}{generics}({})", adt.name, fields.join(", ")), &ty, &adt.generics)
     } else if let Some(adt) = scope.adts.get(&id) {
         let generics = if adt.generics.is_empty() {
             String::new()
@@ -278,7 +380,8 @@ fn describe_def(env: &Env, id: DefId) -> Option<String> {
                 ("enum", body)
             }
         };
-        let layout = ebe_engine::inspect_layout::Describer::new(env).definition(id).unwrap_or_default();
+        let layout =
+            ebe_engine::inspect_layout::Describer::new(env).definition(id).unwrap_or_default();
         notes = layout.notes();
         crate::layout::declaration(&format!("{keyword} {}{generics}", adt.name), &variants, &layout)
     } else if let Some(alias) = scope.aliases.get(&id) {
@@ -287,7 +390,8 @@ fn describe_def(env: &Env, id: DefId) -> Option<String> {
         } else {
             format!("<{}>", alias.generics.join(", "))
         };
-        let code = format!("type {}{generics} = {}", alias.name, env.display(&alias.ty, &alias.generics));
+        let code =
+            format!("type {}{generics} = {}", alias.name, env.display(&alias.ty, &alias.generics));
         sized(code, &alias.ty, &alias.generics)
     } else if let Some(tr) = scope.traits.get(&id) {
         let generics = if tr.generics.len() > 1 {
@@ -295,12 +399,11 @@ fn describe_def(env: &Env, id: DefId) -> Option<String> {
         } else {
             String::new()
         };
-        let body: Vec<String> = tr
-            .method_order
-            .iter()
-            .filter_map(|m| env.fn_sig(*m))
-            .map(|sig| format!("    {};", env.display_sig(sig)))
-            .collect();
+        let consts =
+            tr.consts.iter().filter_map(|c| env.const_sig(c.id)).map(|c| describe_const(env, c));
+        let methods =
+            tr.method_order.iter().filter_map(|m| env.fn_sig(*m)).map(|sig| env.display_sig(sig));
+        let body: Vec<String> = consts.chain(methods).map(|line| format!("    {line};")).collect();
         if body.is_empty() {
             format!("trait {}{generics} {{}}", tr.name)
         } else {
@@ -311,9 +414,13 @@ fn describe_def(env: &Env, id: DefId) -> Option<String> {
         sized(format!("{attr}static {}: {}", s.name, env.display(&s.ty, &[])), &s.ty, &[])
     } else {
         let c = scope.consts.get(&id)?;
-        sized(format!("const {}: {} = {}", c.name, env.display(&c.ty, &[]), c.value.display_text()), &c.ty, &[])
+        sized(describe_const(env, c), &c.ty, &[])
     };
-    let pkg = if scope.path.is_empty() { String::new() } else { format!("{}\n\n", scope.path.replace('/', "::")) };
+    let pkg = if scope.path.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", scope.path.replace('/', "::"))
+    };
     let mut out = format!("{pkg}{}", fence(&code));
     for note in notes {
         out.push_str("\n\n");
@@ -328,26 +435,56 @@ fn describe_def(env: &Env, id: DefId) -> Option<String> {
 
 fn builtin_doc(name: &str) -> &'static str {
     match name {
-        "println" | "print" | "eprintln" | "eprint" => "Print formatted text. `{}` placeholders are checked at compile time.",
+        "println" | "print" | "eprintln" | "eprint" => {
+            "Print formatted text. `{}` placeholders are checked at compile time."
+        }
         "format" => "Build a `String` from a format string.",
-        "format_into" => "`format_into(out: &mut String, \"..\", args)`: append formatted text to a string.",
+        "format_into" => {
+            "`format_into(out: &mut String, \"..\", args)`: append formatted text to a string."
+        }
         "panic" => "Print a message to stderr and abort the program.",
         "assert" => "Panic when the condition is false.",
-        "assert_eq" => "`assert_eq(left, right)` or `assert_eq(left, right, \"..\", args)`: panic, showing both values as `{:?}` does and the message, unless they are equal.",
-        "assert_ne" => "`assert_ne(left, right)` or `assert_ne(left, right, \"..\", args)`: panic, showing both values and the message, if they are equal.",
-        "debug_into" => "`debug_into(value: &T, out: &mut String)`: append the value as `{:?}` shows it.",
-        "unreachable" => "`unreachable()` or `unreachable(\"..\", args)`: panic with \"entered unreachable code\", for a place the program cannot reach.",
-        "todo" => "`todo()` or `todo(\"..\", args)`: panic with \"not yet implemented\", for code still to be written.",
-        "caller_location" => "`caller_location() -> str`: `file:line` of the call of the `#[track_caller]` function it is written in; elsewhere, of itself.",
-        "include_str" => "`include_str(\"path\") -> str`: the contents of a UTF-8 file, put in the program when it is built. The path is relative to the file the call is in.",
-        "include_bytes" => "`include_bytes(\"path\") -> [u8]`: the contents of a file, put in the program when it is built. The path is relative to the file the call is in.",
+        "assert_eq" => {
+            "`assert_eq(left, right)` or `assert_eq(left, right, \"..\", args)`: panic, showing both values as `{:?}` does and the message, unless they are equal."
+        }
+        "assert_ne" => {
+            "`assert_ne(left, right)` or `assert_ne(left, right, \"..\", args)`: panic, showing both values and the message, if they are equal."
+        }
+        "debug_into" => {
+            "`debug_into(value: &T, out: &mut String)`: append the value as `{:?}` shows it."
+        }
+        "unreachable" => {
+            "`unreachable()` or `unreachable(\"..\", args)`: panic with \"entered unreachable code\", for a place the program cannot reach."
+        }
+        "todo" => {
+            "`todo()` or `todo(\"..\", args)`: panic with \"not yet implemented\", for code still to be written."
+        }
+        "caller_location" => {
+            "`caller_location() -> str`: `file:line` of the call of the `#[track_caller]` function it is written in; elsewhere, of itself."
+        }
+        "include_str" => {
+            "`include_str(\"path\") -> str`: the contents of a UTF-8 file, put in the program when it is built. The path is relative to the file the call is in."
+        }
+        "include_bytes" => {
+            "`include_bytes(\"path\") -> [u8]`: the contents of a file, put in the program when it is built. The path is relative to the file the call is in."
+        }
         "size_of" => "`size_of::<T>() -> usize`: size of `T` in bytes.",
         "align_of" => "`align_of::<T>() -> usize`: alignment of `T` in bytes.",
-        "needs_drop" => "`needs_drop::<T>() -> bool`: whether dropping a `T` does anything; false for numbers and plain structs, so a container can skip dropping them one by one.",
-        "is_copy" => "`is_copy::<T>() -> bool`: whether a `T` is copied rather than moved, so that copying its bytes clones it.",
-        "type_id" => "`type_id::<T>() -> u64`: a number naming the type, the same in every build (the hash of its full path, equal to `TypeInfo.id` for a `#[reflect]` type). For tables keyed by type.",
-        "type_name" => "`type_name::<T>() -> str`: the type's full path, as `core::string::String`.",
-        "type_info" => "`type_info::<T>() -> &reflect::TypeInfo`: the description of a `#[reflect]` type: its name, size, fields and variants. See `core::reflect`.",
+        "needs_drop" => {
+            "`needs_drop::<T>() -> bool`: whether dropping a `T` does anything; false for numbers and plain structs, so a container can skip dropping them one by one."
+        }
+        "is_copy" => {
+            "`is_copy::<T>() -> bool`: whether a `T` is copied rather than moved, so that copying its bytes clones it."
+        }
+        "type_id" => {
+            "`type_id::<T>() -> u64`: a number naming the type, the same in every build (the hash of its full path, equal to `TypeInfo.id` for a `#[reflect]` type). For tables keyed by type."
+        }
+        "type_name" => {
+            "`type_name::<T>() -> str`: the type's full path, as `core::string::String`."
+        }
+        "type_info" => {
+            "`type_info::<T>() -> &reflect::TypeInfo`: the description of a `#[reflect]` type: its name, size, fields and variants. See `core::reflect`."
+        }
         "null" => "`null::<T>() -> *T`: the null pointer.",
         "slice_from_raw" => "`slice_from_raw(ptr: *T, len: usize) -> [T]` (unchecked).",
         "slice_from_raw_mut" => "`slice_from_raw_mut(ptr: *T, len: usize) -> [mut T]` (unchecked).",
@@ -355,26 +492,75 @@ fn builtin_doc(name: &str) -> &'static str {
         "hash_of" => "`hash_of(value: &T, state: u64) -> u64`: compiler-derived structural hash.",
         "fmt_into" => "`fmt_into(value: &T, out: &mut String)`: append the formatted value.",
         "forget" => "`forget(value)`: consume a value without running its destructor.",
-        "drop_in_place" => "`drop_in_place(p: *T)`: drop the value `p` points at, where it is (unchecked).",
-        "atomic_load" => "`atomic_load(p: *T) -> T`: read a value other threads may be changing (unchecked). `T` is an integer, a `bool` or a raw pointer. See `core::sync::Atomic`.",
-        "atomic_store" => "`atomic_store(p: *T, value: T)`: write a value other threads may be reading (unchecked).",
-        "atomic_swap" => "`atomic_swap(p: *T, value: T) -> T`: write a value and get the one that was there, as one step (unchecked).",
-        "atomic_cas" => "`atomic_cas(p: *T, expected: T, new: T) -> T`: write `new` if the memory holds `expected`, as one step; the result is what was there, so the write happened when it equals `expected` (unchecked).",
-        "atomic_add" => "`atomic_add(p: *T, value: T) -> T`: add to an integer as one step and get the value from before; wraps on overflow (unchecked).",
-        "atomic_sub" => "`atomic_sub(p: *T, value: T) -> T`: subtract from an integer as one step and get the value from before; wraps on overflow (unchecked).",
-        "atomic_and" => "`atomic_and(p: *T, value: T) -> T`: bitwise and as one step, giving the value from before (unchecked).",
-        "atomic_or" => "`atomic_or(p: *T, value: T) -> T`: bitwise or as one step, giving the value from before (unchecked).",
-        "atomic_xor" => "`atomic_xor(p: *T, value: T) -> T`: bitwise exclusive or as one step, giving the value from before (unchecked).",
-        "int_add_overflows" => "`int_add_overflows(a: T, b: T) -> bool`: whether `a + b` wraps, for an integer type `T`. The integer methods `checked_add`, `overflowing_add` and `saturating_add` are built on it.",
-        "int_sub_overflows" => "`int_sub_overflows(a: T, b: T) -> bool`: whether `a - b` wraps, for an integer type `T`.",
-        "int_mul_overflows" => "`int_mul_overflows(a: T, b: T) -> bool`: whether `a * b` wraps, for an integer type `T`.",
-        "int_mul_high" => "`int_mul_high(a: T, b: T) -> T`: the upper half of the product of two integers at twice their width; see `widening_mul`.",
-        "int_leading_zeros" => "`int_leading_zeros(x: T) -> u32`: how many zero bits come before the first one; see `leading_zeros`.",
-        "int_trailing_zeros" => "`int_trailing_zeros(x: T) -> u32`: how many zero bits come after the last one; see `trailing_zeros`.",
-        "int_count_ones" => "`int_count_ones(x: T) -> u32`: how many bits are one; see `count_ones`.",
-        "int_rotate_left" => "`int_rotate_left(x: T, n: u32) -> T`: the bits moved up `n` places, round to the bottom; see `rotate_left`.",
-        "int_rotate_right" => "`int_rotate_right(x: T, n: u32) -> T`: the bits moved down `n` places, round to the top; see `rotate_right`.",
-        "int_swap_bytes" => "`int_swap_bytes(x: T) -> T`: the bytes of an integer in the other order; see `swap_bytes`.",
+        "drop_in_place" => {
+            "`drop_in_place(p: *T)`: drop the value `p` points at, where it is (unchecked)."
+        }
+        "atomic_load" => {
+            "`atomic_load(p: *T) -> T`: read a value other threads may be changing (unchecked). `T` is an integer, a `bool` or a raw pointer. See `core::sync::Atomic`."
+        }
+        "atomic_store" => {
+            "`atomic_store(p: *T, value: T)`: write a value other threads may be reading (unchecked)."
+        }
+        "atomic_swap" => {
+            "`atomic_swap(p: *T, value: T) -> T`: write a value and get the one that was there, as one step (unchecked)."
+        }
+        "atomic_cas" => {
+            "`atomic_cas(p: *T, expected: T, new: T) -> T`: write `new` if the memory holds `expected`, as one step; the result is what was there, so the write happened when it equals `expected` (unchecked)."
+        }
+        "atomic_add" => {
+            "`atomic_add(p: *T, value: T) -> T`: add to an integer as one step and get the value from before; wraps on overflow (unchecked)."
+        }
+        "atomic_sub" => {
+            "`atomic_sub(p: *T, value: T) -> T`: subtract from an integer as one step and get the value from before; wraps on overflow (unchecked)."
+        }
+        "atomic_and" => {
+            "`atomic_and(p: *T, value: T) -> T`: bitwise and as one step, giving the value from before (unchecked)."
+        }
+        "atomic_or" => {
+            "`atomic_or(p: *T, value: T) -> T`: bitwise or as one step, giving the value from before (unchecked)."
+        }
+        "atomic_xor" => {
+            "`atomic_xor(p: *T, value: T) -> T`: bitwise exclusive or as one step, giving the value from before (unchecked)."
+        }
+        "int_wrapping_add" => {
+            "`int_wrapping_add(a: T, b: T) -> T`: `a + b` wrapping on overflow, also where `overflow_checks` is on; see `wrapping_add`."
+        }
+        "int_wrapping_sub" => {
+            "`int_wrapping_sub(a: T, b: T) -> T`: `a - b` wrapping on overflow; see `wrapping_sub`."
+        }
+        "int_wrapping_mul" => {
+            "`int_wrapping_mul(a: T, b: T) -> T`: `a * b` wrapping on overflow; see `wrapping_mul`."
+        }
+        "int_add_overflows" => {
+            "`int_add_overflows(a: T, b: T) -> bool`: whether `a + b` wraps, for an integer type `T`. The integer methods `checked_add`, `overflowing_add` and `saturating_add` are built on it."
+        }
+        "int_sub_overflows" => {
+            "`int_sub_overflows(a: T, b: T) -> bool`: whether `a - b` wraps, for an integer type `T`."
+        }
+        "int_mul_overflows" => {
+            "`int_mul_overflows(a: T, b: T) -> bool`: whether `a * b` wraps, for an integer type `T`."
+        }
+        "int_mul_high" => {
+            "`int_mul_high(a: T, b: T) -> T`: the upper half of the product of two integers at twice their width; see `widening_mul`."
+        }
+        "int_leading_zeros" => {
+            "`int_leading_zeros(x: T) -> u32`: how many zero bits come before the first one; see `leading_zeros`."
+        }
+        "int_trailing_zeros" => {
+            "`int_trailing_zeros(x: T) -> u32`: how many zero bits come after the last one; see `trailing_zeros`."
+        }
+        "int_count_ones" => {
+            "`int_count_ones(x: T) -> u32`: how many bits are one; see `count_ones`."
+        }
+        "int_rotate_left" => {
+            "`int_rotate_left(x: T, n: u32) -> T`: the bits moved up `n` places, round to the bottom; see `rotate_left`."
+        }
+        "int_rotate_right" => {
+            "`int_rotate_right(x: T, n: u32) -> T`: the bits moved down `n` places, round to the top; see `rotate_right`."
+        }
+        "int_swap_bytes" => {
+            "`int_swap_bytes(x: T) -> T`: the bytes of an integer in the other order; see `swap_bytes`."
+        }
         "clone" => "Compiler-derived deep copy of the value.",
         _ => "Built-in operation.",
     }
@@ -423,8 +609,11 @@ impl Ide<'_, '_> {
         for logical in self.paths().into_iter().filter(|p| p.starts_with("src/")) {
             let abs = self.absolute(&logical);
             let package = self.package_of(&logical).replace('/', "::");
-            let mut stack: Vec<(DocumentSymbol, String)> =
-                self.document_symbols(&abs).into_iter().map(|symbol| (symbol, package.clone())).collect();
+            let mut stack: Vec<(DocumentSymbol, String)> = self
+                .document_symbols(&abs)
+                .into_iter()
+                .map(|symbol| (symbol, package.clone()))
+                .collect();
             while let Some((symbol, container)) = stack.pop() {
                 // an impl is found by its methods, which it is the container of: what
                 // tells the `area` of one type from that of another
@@ -460,11 +649,14 @@ impl Ide<'_, '_> {
     /// For a trait, its impls; for a method a trait declares, the methods of its impls; for
     /// a type, the impls of traits for it.
     pub fn implementations(&mut self, path: &Path, offset: u32) -> Vec<Location> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let refs = self.refs(&logical);
-        let Some(Symbol::Def(id)) = ref_at(&refs, offset).map(|r| r.symbol.clone()) else { return Vec::new() };
+        let Some(Symbol::Def(id)) = ref_at(&refs, offset).map(|r| r.symbol.clone()) else {
+            return Vec::new();
+        };
         let env = self.packages().env.clone();
-        let impls: Vec<ebe_sema::scope::ImplDef> = env.impl_groups().flatten().filter(|i| !i.negative).cloned().collect();
+        let impls: Vec<ebe_sema::scope::ImplDef> =
+            env.impl_groups().flatten().filter(|i| !i.negative).cloned().collect();
         let mut out = Vec::new();
         if env.trait_def(id).is_some() {
             for imp in impls.iter().filter(|i| i.trait_ref.trait_id == id) {
@@ -477,14 +669,29 @@ impl Ide<'_, '_> {
             let name = sig.name.clone();
             for imp in impls.iter().filter(|i| i.trait_ref.trait_id == trait_id) {
                 if let Some(method) = imp.methods.get(&name)
-                    && let Some(info) = env.scope_of(method.file).and_then(|s| s.def_info.get(method))
+                    && let Some(info) =
+                        env.scope_of(method.file).and_then(|s| s.def_info.get(method))
                     && let Some(file) = self.logical_of(method.file)
                 {
                     out.push(Location { path: self.absolute(&file), span: info.name_span });
                 }
             }
+        } else if let Some(c) = env.const_sig(id)
+            && let Some(trait_id) = c.of_trait
+            && env.trait_def(trait_id).is_some_and(|t| t.consts.iter().any(|d| d.id == id))
+        {
+            let name = c.name.clone();
+            for imp in impls.iter().filter(|i| i.trait_ref.trait_id == trait_id) {
+                if let Some(value) = imp.consts.get(&name)
+                    && let Some(info) = env.scope_of(value.file).and_then(|s| s.def_info.get(value))
+                    && let Some(file) = self.logical_of(value.file)
+                {
+                    out.push(Location { path: self.absolute(&file), span: info.name_span });
+                }
+            }
         } else if env.adt(id).is_some() {
-            for imp in impls.iter().filter(|i| matches!(&i.self_ty, Ty::Adt(adt, _) if *adt == id)) {
+            for imp in impls.iter().filter(|i| matches!(&i.self_ty, Ty::Adt(adt, _) if *adt == id))
+            {
                 out.extend(self.impl_location(imp));
             }
         }
@@ -494,13 +701,19 @@ impl Ide<'_, '_> {
     /// Where the symbol at `offset` is written in this file, each with whether it is its
     /// declaration.
     pub fn highlights(&mut self, path: &Path, offset: u32) -> Vec<(Span, bool)> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let refs = self.refs(&logical);
-        let Some(symbol) = ref_at(&refs, offset).map(|r| r.symbol.clone()) else { return Vec::new() };
-        if !matches!(symbol, Symbol::Def(_) | Symbol::Variant(..) | Symbol::Field(..) | Symbol::Local { .. }) {
+        let Some(symbol) = ref_at(&refs, offset).map(|r| r.symbol.clone()) else {
+            return Vec::new();
+        };
+        if !matches!(
+            symbol,
+            Symbol::Def(_) | Symbol::Variant(..) | Symbol::Field(..) | Symbol::Local { .. }
+        ) {
             return Vec::new();
         }
-        let mut out: Vec<(Span, bool)> = refs.iter().filter(|r| r.symbol == symbol).map(|r| (r.span, r.decl)).collect();
+        let mut out: Vec<(Span, bool)> =
+            refs.iter().filter(|r| r.symbol == symbol).map(|r| (r.span, r.decl)).collect();
         out.sort();
         out.dedup_by_key(|(span, _)| *span);
         out
@@ -509,28 +722,31 @@ impl Ide<'_, '_> {
     /// The parts of a file an editor can fold: blocks and lists in braces over several lines,
     /// the `use` lines at the top, and runs of comment lines.
     pub fn folding_ranges(&mut self, path: &Path) -> Vec<(Span, FoldKind)> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let Some((text, _)) = self.text(&logical) else { return Vec::new() };
         let Some(parsed) = self.parse(&logical) else { return Vec::new() };
         let root = parsed.parse.syntax();
         let lines = |a: u32, b: u32| text[a as usize..b as usize].contains('\n');
         let mut out = Vec::new();
         for node in root.descendants() {
-            let tokens: Vec<_> = node.children_with_tokens().filter_map(|e| e.into_token()).collect();
+            let tokens: Vec<_> =
+                node.children_with_tokens().filter_map(|e| e.into_token()).collect();
             let (Some(open), Some(close)) = (
                 tokens.iter().find(|t| t.kind() == SyntaxKind::L_BRACE),
                 tokens.iter().rev().find(|t| t.kind() == SyntaxKind::R_BRACE),
             ) else {
                 continue;
             };
-            let (a, b): (u32, u32) = (open.text_range().start().into(), close.text_range().end().into());
+            let (a, b): (u32, u32) =
+                (open.text_range().start().into(), close.text_range().end().into());
             if lines(a, b) {
                 out.push(((a, b), FoldKind::Region));
             }
         }
         let uses: Vec<_> = root.children().filter(|n| n.kind() == SyntaxKind::USE).collect();
         if let (Some(first), Some(last)) = (uses.first(), uses.last()) {
-            let (a, b): (u32, u32) = (first.text_range().start().into(), last.text_range().end().into());
+            let (a, b): (u32, u32) =
+                (first.text_range().start().into(), last.text_range().end().into());
             if lines(a, b) {
                 out.push(((a, b), FoldKind::Imports));
             }
@@ -540,7 +756,8 @@ impl Ide<'_, '_> {
         for token in root.descendants_with_tokens().filter_map(|e| e.into_token()) {
             match token.kind() {
                 SyntaxKind::COMMENT => {
-                    let (a, b): (u32, u32) = (token.text_range().start().into(), token.text_range().end().into());
+                    let (a, b): (u32, u32) =
+                        (token.text_range().start().into(), token.text_range().end().into());
                     run = Some(match run {
                         Some((start, _, n)) => (start, b, n + 1),
                         None => (a, b, 1),
@@ -568,7 +785,7 @@ impl Ide<'_, '_> {
     /// For each offset, the ranges of the syntax around it, from the innermost out: what an
     /// editor's "expand selection" steps through.
     pub fn selection_ranges(&mut self, path: &Path, offsets: &[u32]) -> Vec<Vec<Span>> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let Some((text, _)) = self.text(&logical) else { return Vec::new() };
         let Some(parsed) = self.parse(&logical) else { return Vec::new() };
         let root = parsed.parse.syntax();
@@ -577,7 +794,10 @@ impl Ide<'_, '_> {
             .map(|&offset| {
                 let mut out: Vec<Span> = Vec::new();
                 let at = ebe_syntax::TextSize::from(offset.min(text.len() as u32));
-                let token = root.token_at_offset(at).right_biased().or_else(|| root.token_at_offset(at).left_biased());
+                let token = root
+                    .token_at_offset(at)
+                    .right_biased()
+                    .or_else(|| root.token_at_offset(at).left_biased());
                 let Some(token) = token else { return out };
                 let mut push = |r: ebe_syntax::TextRange| {
                     let span = (r.start().into(), r.end().into());
@@ -616,7 +836,8 @@ pub struct InlayHint {
 /// Whether an argument says by itself what it is for: it is the parameter's name, or ends
 /// with it (`self.width` for `width`).
 fn names_itself(arg: &str, param: &str) -> bool {
-    let arg = arg.trim().trim_start_matches("&mut ").trim_start_matches('&').trim_start_matches('*');
+    let arg =
+        arg.trim().trim_start_matches("&mut ").trim_start_matches('&').trim_start_matches('*');
     arg == param || arg.ends_with(&format!(".{param}")) || arg.ends_with(&format!("_{param}"))
 }
 
@@ -631,7 +852,7 @@ impl Ide<'_, '_> {
     /// The hints for the part `span` of `path`: the types of variables whose type is not
     /// written, and the names of parameters at calls where the argument does not say it.
     pub fn inlay_hints(&mut self, path: &Path, span: Span) -> Vec<InlayHint> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let Some(text) = self.source(path) else { return Vec::new() };
         let refs = self.refs(&logical);
         let env = self.packages().env.clone();
@@ -639,7 +860,9 @@ impl Ide<'_, '_> {
         let mut out = Vec::new();
         for r in refs.iter().filter(|r| r.decl && within(r.span)) {
             let Symbol::Local { param: false, .. } = r.symbol else { continue };
-            let Some((_, ty)) = r.detail.as_deref().and_then(|d| d.split_once(": ")) else { continue };
+            let Some((_, ty)) = r.detail.as_deref().and_then(|d| d.split_once(": ")) else {
+                continue;
+            };
             if ty.contains("{unknown}") || ty == "_" {
                 continue;
             }
@@ -648,7 +871,11 @@ impl Ide<'_, '_> {
             if after.starts_with(':') && !after.starts_with("::") {
                 continue;
             }
-            out.push(InlayHint { offset: r.span.1, label: format!(": {ty}"), kind: InlayKind::Type });
+            out.push(InlayHint {
+                offset: r.span.1,
+                label: format!(": {ty}"),
+                kind: InlayKind::Type,
+            });
         }
         let Some(parsed) = self.parse(&logical) else { return out };
         let mut def_by_end: HashMap<u32, DefId> = HashMap::with_capacity(refs.len());
@@ -662,14 +889,15 @@ impl Ide<'_, '_> {
             if !within((range.start().into(), range.end().into())) {
                 continue;
             }
-            let (name, args): (Option<ebe_syntax::TextRange>, Vec<ast::Expr>) = if let Some(call) = ast::CallExpr::cast(node.clone()) {
-                let callee = call.callee().map(|c| c.syntax().text_range());
-                (callee, call.args().collect())
-            } else if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
-                (call.name_ref().map(|n| n.syntax().text_range()), call.args().collect())
-            } else {
-                continue;
-            };
+            let (name, args): (Option<ebe_syntax::TextRange>, Vec<ast::Expr>) =
+                if let Some(call) = ast::CallExpr::cast(node.clone()) {
+                    let callee = call.callee().map(|c| c.syntax().text_range());
+                    (callee, call.args().collect())
+                } else if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+                    (call.name_ref().map(|n| n.syntax().text_range()), call.args().collect())
+                } else {
+                    continue;
+                };
             let (Some(name), false) = (name, args.is_empty()) else { continue };
             // the function the callee names: the reference that ends where its name does
             let end: u32 = name.end().into();
@@ -678,7 +906,9 @@ impl Ide<'_, '_> {
             };
             let Some(sig) = env.fn_sig(id) else { continue };
             // a method called as one has its `self` before the parentheses
-            let skip = usize::from(ast::MethodCallExpr::cast(node.clone()).is_some() && sig.self_kind.is_some());
+            let skip = usize::from(
+                ast::MethodCallExpr::cast(node.clone()).is_some() && sig.self_kind.is_some(),
+            );
             let params: Vec<&String> = sig.params.iter().skip(skip).map(|(n, _)| n).collect();
             for (arg, param) in args.iter().zip(params.iter()) {
                 let arg_text = arg.syntax().text().to_string();
@@ -687,11 +917,17 @@ impl Ide<'_, '_> {
                 }
                 // one argument says what it is through the function's name, or the value a
                 // method is called on, unless it is a bare value given to a function
-                if params.len() == 1 && (skip == 1 || !is_literal(&arg_text) || sig.name.ends_with(param.as_str())) {
+                if params.len() == 1
+                    && (skip == 1 || !is_literal(&arg_text) || sig.name.ends_with(param.as_str()))
+                {
                     continue;
                 }
                 let at: u32 = arg.syntax().text_range().start().into();
-                out.push(InlayHint { offset: at, label: format!("{param}:"), kind: InlayKind::Parameter });
+                out.push(InlayHint {
+                    offset: at,
+                    label: format!("{param}:"),
+                    kind: InlayKind::Parameter,
+                });
             }
         }
         out.sort_by_key(|h| h.offset);
@@ -706,7 +942,9 @@ impl Ide<'_, '_> {
         if !text.contains("file=") {
             return text;
         }
-        let Some(root) = self.logical_of(file).and_then(|l| ebe_engine::find_root(&self.absolute(&l))) else {
+        let Some(root) =
+            self.logical_of(file).and_then(|l| ebe_engine::find_root(&self.absolute(&l)))
+        else {
             return text;
         };
         let read = |path: &str| std::fs::read_to_string(root.join(path)).map_err(|e| e.to_string());
@@ -715,7 +953,7 @@ impl Ide<'_, '_> {
     }
 
     pub fn hover(&mut self, path: &Path, offset: u32) -> Option<Hover> {
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let refs = self.refs(&logical);
         let env = self.packages().env.clone();
         let r = ref_at(&refs, offset)?;
@@ -746,7 +984,13 @@ impl Ide<'_, '_> {
                 let info = self.ide_info(&logical);
                 let text = self.text(&logical).map(|(text, _)| text);
                 let types = info.as_ref().map_or(&[][..], |info| info.types.as_slice());
-                let comment = crate::layout::field_comment(&env, types, text.as_deref().unwrap_or(""), r, &[]);
+                let comment = crate::layout::field_comment(
+                    &env,
+                    types,
+                    text.as_deref().unwrap_or(""),
+                    r,
+                    &[],
+                );
                 let code = commented(r.detail.as_deref()?, comment);
                 let doc = env
                     .adt(*adt)
@@ -759,7 +1003,9 @@ impl Ide<'_, '_> {
             }
             Symbol::Local { decl, .. } => {
                 let info = self.ide_info(&logical);
-                let ty = info.as_ref().and_then(|info| info.local_types.iter().find(|(span, _)| span == decl));
+                let ty = info
+                    .as_ref()
+                    .and_then(|info| info.local_types.iter().find(|(span, _)| span == decl));
                 let comment = ty.and_then(|(_, ty)| crate::layout::size_comment(&env, ty, &[]));
                 commented(r.detail.as_deref()?, comment)
             }
@@ -776,7 +1022,7 @@ impl Ide<'_, '_> {
     }
 
     pub fn definition(&mut self, path: &Path, offset: u32) -> Option<Location> {
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let refs = self.refs(&logical);
         let env = self.packages().env.clone();
         let r = ref_at(&refs, offset)?;
@@ -799,7 +1045,7 @@ impl Ide<'_, '_> {
     }
 
     pub fn type_definition(&mut self, path: &Path, offset: u32) -> Option<Location> {
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let info = self.ide_info(&logical)?;
         let env = self.packages().env.clone();
         let reference = ref_at(&info.refs, offset);
@@ -812,14 +1058,19 @@ impl Ide<'_, '_> {
             return def_location(self, &env, id);
         }
         let precise = reference.and_then(|r| match &r.symbol {
-            Symbol::Local { decl, .. } => info.local_types.iter().find(|(span, _)| span == decl).map(|(_, ty)| ty),
-            Symbol::Def(id) => env.const_sig(*id).map(|sig| &sig.ty)
+            Symbol::Local { decl, .. } => {
+                info.local_types.iter().find(|(span, _)| span == decl).map(|(_, ty)| ty)
+            }
+            Symbol::Def(id) => env
+                .const_sig(*id)
+                .map(|sig| &sig.ty)
                 .or_else(|| env.static_sig(*id).map(|sig| &sig.ty)),
             _ => None,
         });
         let mut ty = precise.or_else(|| {
             let span = reference.map_or((offset, offset), |r| r.span);
-            info.types.iter()
+            info.types
+                .iter()
                 .filter(|(expr, _)| expr.0 <= span.0 && span.1 <= expr.1 && span.0 < expr.1)
                 .min_by_key(|(expr, _)| expr.1 - expr.0)
                 .map(|(_, ty)| ty)
@@ -828,7 +1079,13 @@ impl Ide<'_, '_> {
             match ty {
                 Ty::Adt(id, _) => return def_location(self, &env, *id),
                 Ty::Dyn(dyn_ty) => return def_location(self, &env, dyn_ty.trait_ref.trait_id),
-                Ty::Ref(inner, _) | Ty::Ptr(inner) | Ty::Array(inner, _) | Ty::Slice(inner, _) => ty = inner,
+                Ty::Opaque(opaque) => {
+                    let bound = env.opaque_bounds(opaque).into_iter().next()?;
+                    return def_location(self, &env, bound.trait_ref.trait_id);
+                }
+                Ty::Ref(inner, _) | Ty::Ptr(inner) | Ty::Array(inner, _) | Ty::Slice(inner, _) => {
+                    ty = inner
+                }
                 _ => return None,
             }
         }
@@ -836,7 +1093,7 @@ impl Ide<'_, '_> {
 
     /// Formatted source of a file, or `None` when it has syntax errors.
     pub fn format(&mut self, path: &Path) -> Option<String> {
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let parsed = self.parse(&logical)?;
         if !parsed.parse.errors.is_empty() {
             return None;
@@ -846,7 +1103,7 @@ impl Ide<'_, '_> {
 
     /// Semantic tokens for a whole file, in source order and without overlaps.
     pub fn semantic_tokens(&mut self, path: &Path) -> Vec<SemanticToken> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let refs = self.refs(&logical);
         let env = self.packages().env.clone();
         let Some(parsed) = self.parse(&logical) else { return Vec::new() };
@@ -869,13 +1126,20 @@ impl Ide<'_, '_> {
                 }
                 match &r.symbol {
                     Symbol::Def(id) => {
-                        if env.scope_of(id.file).is_some_and(|s| ebe_sema::scope::is_core_package(&s.path)) {
+                        if env
+                            .scope_of(id.file)
+                            .is_some_and(|s| ebe_sema::scope::is_core_package(&s.path))
+                        {
                             modifiers |= MOD_DEFAULT_LIBRARY;
                         }
                         if env.static_sig(*id).is_some() {
                             TokenKind::Variable
                         } else if let Some(sig) = env.fn_sig(*id) {
-                            if sig.self_kind.is_some() { TokenKind::Method } else { TokenKind::Function }
+                            if sig.self_kind.is_some() {
+                                TokenKind::Method
+                            } else {
+                                TokenKind::Function
+                            }
                         } else if let Some(adt) = env.adt(*id) {
                             if adt.is_enum() { TokenKind::Enum } else { TokenKind::Struct }
                         } else if env.trait_def(*id).is_some() {
@@ -931,18 +1195,24 @@ fn deref_target(env: &Env, assumed: &[Bound], viewer: &str, ty: &Ty) -> Option<T
     let target = match ty {
         Ty::Adt(..) => {
             let head = ebe_sema::scope::head_key(ty)?;
-            env.impls_for(deref, &head, viewer).into_iter().filter(|imp| !imp.negative).find_map(|imp| {
-                let mut args = vec![None; imp.generics.len()];
-                if !ebe_sema::scope::match_ty(&imp.self_ty, ty, &mut args) {
-                    return None;
-                }
-                let args: Vec<Ty> = args.into_iter().map(|a| a.unwrap_or(Ty::Error)).collect();
-                Some(imp.assoc_types.first()?.subst(&args))
-            })?
+            env.impls_for(deref, &head, viewer).into_iter().filter(|imp| !imp.negative).find_map(
+                |imp| {
+                    let mut args = vec![None; imp.generics.len()];
+                    if !ebe_sema::scope::match_ty(&imp.self_ty, ty, &mut args) {
+                        return None;
+                    }
+                    let args: Vec<Ty> = args.into_iter().map(|a| a.unwrap_or(Ty::Error)).collect();
+                    Some(imp.assoc_types.first()?.subst(&args))
+                },
+            )?
         }
         Ty::Param(_) | Ty::Proj(_) => {
             let bound = assumed.iter().find(|b| b.ty == *ty && b.trait_ref.trait_id == deref)?;
-            Ty::Proj(Box::new(ebe_sema::ty::Proj { self_ty: ty.clone(), trait_ref: bound.trait_ref.clone(), assoc: 0 }))
+            Ty::Proj(Box::new(ebe_sema::ty::Proj {
+                self_ty: ty.clone(),
+                trait_ref: bound.trait_ref.clone(),
+                assoc: 0,
+            }))
         }
         _ => return None,
     };
@@ -999,7 +1269,8 @@ fn trait_member_completions(
         let Some(tr) = env.trait_def(trait_id) else { return };
         for sig in tr.method_order.iter().filter_map(|m| env.fn_sig(*m)) {
             // a `dyn` value has the methods that can be called without knowing its type
-            let callable = sig.self_kind.is_some() && !(dispatched && ebe_sema::traits::not_dispatchable(sig).is_some());
+            let callable = sig.self_kind.is_some()
+                && !(dispatched && ebe_sema::traits::not_dispatchable(sig).is_some());
             if callable && !out.iter().any(|c| c.label == sig.name) {
                 out.push(Completion {
                     label: sig.name.clone(),
@@ -1017,8 +1288,10 @@ fn trait_member_completions(
             }
             return;
         }
-        Ty::Param(_) | Ty::Proj(_) => {
-            for bound in assumed.iter().filter(|b| b.ty == *ty) {
+        Ty::Param(_) | Ty::Proj(_) | Ty::Opaque(_) => {
+            for bound in
+                ebe_sema::traits::bounds_on(env, assumed, ty).iter().filter(|b| b.ty == *ty)
+            {
                 methods_of(out, bound.trait_ref.trait_id, false);
             }
             return;
@@ -1028,7 +1301,8 @@ fn trait_member_completions(
     // the methods of the traits in scope that the type implements
     let (Some(file), Some(head)) = (file, ebe_sema::scope::head_key(ty)) else { return };
     let viewer = here.owner.as_str();
-    let imported = here.imports.get(&file).into_iter().flat_map(|i| i.values()).filter_map(|i| i.ty);
+    let imported =
+        here.imports.get(&file).into_iter().flat_map(|i| i.values()).filter_map(|i| i.ty);
     // the core traits every file has in scope; a destructor cannot be called
     let prelude = ebe_sema::scope::PRELUDE_TRAITS
         .iter()
@@ -1046,7 +1320,13 @@ fn trait_member_completions(
             let args: Vec<Ty> = args.into_iter().map(|a| a.unwrap_or(Ty::Error)).collect();
             imp.bounds.iter().all(|bound| {
                 let bound = bound.subst(&args);
-                ebe_sema::traits::implements(env, assumed, Some(viewer), &bound.ty, &bound.trait_ref)
+                ebe_sema::traits::implements(
+                    env,
+                    assumed,
+                    Some(viewer),
+                    &bound.ty,
+                    &bound.trait_ref,
+                )
             })
         });
         if implemented {
@@ -1055,12 +1335,63 @@ fn trait_member_completions(
     }
 }
 
+fn const_completion(env: &Env, c: &ConstSig) -> Completion {
+    Completion {
+        label: c.name.clone(),
+        kind: CompletionKind::Constant,
+        detail: Some(env.display(&c.ty, &c.generics)),
+        rank: 0,
+    }
+}
+
+/// The constants that traits in scope give `ty`.
+fn const_completions(
+    env: &Env,
+    here: &PackageScope,
+    file: Option<FileId>,
+    ty: &Ty,
+    out: &mut Vec<Completion>,
+) {
+    let (Some(file), Some(head)) = (file, ebe_sema::scope::head_key(ty)) else { return };
+    let viewer = here.owner.as_str();
+    let imported =
+        here.imports.get(&file).into_iter().flat_map(|i| i.values()).filter_map(|i| i.ty);
+    for trait_id in here.traits.keys().copied().chain(imported) {
+        let Some(tr) = env.trait_def(trait_id) else { continue };
+        let implemented = env.impls_for(trait_id, &head, viewer).iter().any(|imp| !imp.negative);
+        if implemented {
+            out.extend(
+                tr.consts
+                    .iter()
+                    .filter_map(|c| env.const_sig(c.id))
+                    .map(|c| const_completion(env, c)),
+            );
+        }
+    }
+}
+
+/// What a trait, or a type parameter bound by it, offers after `::`.
+fn trait_path_completions(env: &Env, tr: &ebe_sema::scope::TraitDef, out: &mut Vec<Completion>) {
+    out.extend(
+        tr.consts.iter().filter_map(|c| env.const_sig(c.id)).map(|c| const_completion(env, c)),
+    );
+    for sig in tr.method_order.iter().filter_map(|m| env.fn_sig(*m)) {
+        out.push(Completion {
+            label: sig.name.clone(),
+            kind: CompletionKind::Function,
+            detail: Some(env.display_sig(sig)),
+            rank: 0,
+        });
+    }
+}
+
 /// What a type has of its own: fields, its methods and the ones the compiler provides.
 fn member_completions_of(env: &Env, here: &PackageScope, ty: &Ty, out: &mut Vec<Completion>) {
     let method = |out: &mut Vec<Completion>, id: &DefId| {
         let Some(sig) = env.fn_sig(*id) else { return };
         // only what can be called on a value, and only what this file may call
-        if sig.self_kind.is_some() && (sig.is_pub || sig.package == here.path) && sig.name != "drop" {
+        if sig.self_kind.is_some() && (sig.is_pub || sig.package == here.path) && sig.name != "drop"
+        {
             out.push(Completion {
                 label: sig.name.clone(),
                 kind: CompletionKind::Method,
@@ -1071,7 +1402,12 @@ fn member_completions_of(env: &Env, here: &PackageScope, ty: &Ty, out: &mut Vec<
     };
     let builtin = |out: &mut Vec<Completion>, names: &[&str]| {
         for name in names {
-            out.push(Completion { label: name.to_string(), kind: CompletionKind::Method, detail: None, rank: 0 });
+            out.push(Completion {
+                label: name.to_string(),
+                kind: CompletionKind::Method,
+                detail: None,
+                rank: 0,
+            });
         }
     };
     let str_methods = |out: &mut Vec<Completion>| {
@@ -1085,7 +1421,8 @@ fn member_completions_of(env: &Env, here: &PackageScope, ty: &Ty, out: &mut Vec<
         for key in keys {
             if let Some(table) = env.core().and_then(|core| core.prim_methods.get(*key)) {
                 table.values().for_each(|id| {
-                    let known = env.fn_sig(*id).is_some_and(|sig| out.iter().any(|c| c.label == sig.name));
+                    let known =
+                        env.fn_sig(*id).is_some_and(|sig| out.iter().any(|c| c.label == sig.name));
                     if !known {
                         method(out, id);
                     }
@@ -1155,7 +1492,13 @@ fn member_completions_of(env: &Env, here: &PackageScope, ty: &Ty, out: &mut Vec<
 /// The completion for the item `id` under the name `name`: a function with its signature,
 /// a constant or static with its type, a struct, an enum or a trait. `None` for what the
 /// file that asks may not see.
-fn def_completion(env: &Env, name: &str, id: DefId, visible: impl Fn(bool) -> bool, rank: u8) -> Option<Completion> {
+fn def_completion(
+    env: &Env,
+    name: &str,
+    id: DefId,
+    visible: impl Fn(bool) -> bool,
+    rank: u8,
+) -> Option<Completion> {
     let (kind, detail) = if let Some(sig) = env.fn_sig(id) {
         (visible(sig.is_pub).then_some(CompletionKind::Function)?, Some(env.display_sig(sig)))
     } else if let Some(c) = env.const_sig(id) {
@@ -1169,13 +1512,22 @@ fn def_completion(env: &Env, name: &str, id: DefId, visible: impl Fn(bool) -> bo
         (visible(tr.is_pub).then_some(CompletionKind::Trait)?, None)
     } else {
         let alias = env.alias(id)?;
-        (visible(alias.is_pub).then_some(CompletionKind::Struct)?, Some(env.display(&alias.ty, &alias.generics)))
+        (
+            visible(alias.is_pub).then_some(CompletionKind::Struct)?,
+            Some(env.display(&alias.ty, &alias.generics)),
+        )
     };
     Some(Completion { label: name.to_string(), kind, detail, rank })
 }
 
 /// Completions for what a package offers to the file that `here` describes.
-fn package_completions(env: &Env, here: &PackageScope, package: &PackageScope, rank: u8, out: &mut Vec<Completion>) {
+fn package_completions(
+    env: &Env,
+    here: &PackageScope,
+    package: &PackageScope,
+    rank: u8,
+    out: &mut Vec<Completion>,
+) {
     let visible = |is_pub: bool| is_pub || package.path == here.path;
     for (name, id) in package.values.iter().chain(&package.types) {
         out.extend(def_completion(env, name, *id, visible, rank));
@@ -1188,12 +1540,22 @@ enum Place {
     Text,
     /// The name of a field in a struct literal or a struct pattern: where the path that
     /// names the type ends, and the fields that are written already.
-    Fields { path_end: u32, written: Vec<String> },
+    Fields {
+        path_end: u32,
+        written: Vec<String>,
+    },
     /// In a `use`, after these segments of its path.
     Use(Vec<String>),
     /// The name of a method in an `impl Trait for Type`: where the trait's name ends, and
     /// the methods the impl has already.
-    ImplMethod { trait_end: u32, written: Vec<String> },
+    ImplConst {
+        trait_end: u32,
+        written: Vec<String>,
+    },
+    ImplMethod {
+        trait_end: u32,
+        written: Vec<String>,
+    },
     Other,
 }
 
@@ -1208,7 +1570,9 @@ fn path_end(path: &SyntaxNode) -> Option<u32> {
 fn names_written(node: &SyntaxNode, kind: SyntaxKind, start: u32) -> Vec<String> {
     node.children()
         .filter(|child| child.kind() == kind && u32::from(child.text_range().start()) != start)
-        .filter_map(|child| child.children().find(|n| matches!(n.kind(), SyntaxKind::NAME_REF | SyntaxKind::NAME)))
+        .filter_map(|child| {
+            child.children().find(|n| matches!(n.kind(), SyntaxKind::NAME_REF | SyntaxKind::NAME))
+        })
         .map(|name| name.text().to_string())
         .collect()
 }
@@ -1223,8 +1587,12 @@ fn use_prefix(last: &ebe_syntax::SyntaxToken) -> Option<Vec<String>> {
         match current.kind() {
             SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => {}
             SyntaxKind::USE_KW => break,
-            SyntaxKind::IDENT | SyntaxKind::COLON2 | SyntaxKind::L_BRACE | SyntaxKind::R_BRACE
-            | SyntaxKind::COMMA | SyntaxKind::SELF_KW => tokens.push(current.clone()),
+            SyntaxKind::IDENT
+            | SyntaxKind::COLON2
+            | SyntaxKind::L_BRACE
+            | SyntaxKind::R_BRACE
+            | SyntaxKind::COMMA
+            | SyntaxKind::SELF_KW => tokens.push(current.clone()),
             _ => return None,
         }
         token = current.prev_token();
@@ -1274,7 +1642,9 @@ fn place_at(root: &SyntaxNode, start: u32, offset: u32) -> Place {
             }
             _ => false,
         };
-        if matches!(token.kind(), SyntaxKind::COMMENT | SyntaxKind::STRING | SyntaxKind::CSTRING) && (inside || ends_here && open) {
+        if matches!(token.kind(), SyntaxKind::COMMENT | SyntaxKind::STRING | SyntaxKind::CSTRING)
+            && (inside || ends_here && open)
+        {
             return Place::Text;
         }
     }
@@ -1298,16 +1668,24 @@ fn place_at(root: &SyntaxNode, start: u32, offset: u32) -> Place {
     let Some(parent) = before.parent() else { return Place::Other };
     match (before.kind(), parent.kind()) {
         (SyntaxKind::L_BRACE | SyntaxKind::COMMA, SyntaxKind::STRUCT_EXPR_FIELD_LIST) => {
-            let path = parent.parent().and_then(|literal| literal.children().find(|n| n.kind() == SyntaxKind::PATH_EXPR));
+            let path = parent
+                .parent()
+                .and_then(|literal| literal.children().find(|n| n.kind() == SyntaxKind::PATH_EXPR));
             match path.as_ref().and_then(path_end) {
-                Some(path_end) => Place::Fields { path_end, written: names_written(&parent, SyntaxKind::STRUCT_EXPR_FIELD, start) },
+                Some(path_end) => Place::Fields {
+                    path_end,
+                    written: names_written(&parent, SyntaxKind::STRUCT_EXPR_FIELD, start),
+                },
                 None => Place::Other,
             }
         }
         (SyntaxKind::L_BRACE | SyntaxKind::COMMA, SyntaxKind::RECORD_PAT) => {
             let path = parent.children().find(|n| n.kind() == SyntaxKind::PATH);
             match path.as_ref().and_then(path_end) {
-                Some(path_end) => Place::Fields { path_end, written: names_written(&parent, SyntaxKind::RECORD_PAT_FIELD, start) },
+                Some(path_end) => Place::Fields {
+                    path_end,
+                    written: names_written(&parent, SyntaxKind::RECORD_PAT_FIELD, start),
+                },
                 None => Place::Other,
             }
         }
@@ -1316,7 +1694,9 @@ fn place_at(root: &SyntaxNode, start: u32, offset: u32) -> Place {
         // or a variant is in front of the brace, and the block is not that of an `if`,
         // a loop or a function.
         (SyntaxKind::L_BRACE, SyntaxKind::BLOCK_EXPR)
-            if parent.parent().is_some_and(|n| matches!(n.kind(), SyntaxKind::BLOCK_EXPR | SyntaxKind::EXPR_STMT)) =>
+            if parent.parent().is_some_and(|n| {
+                matches!(n.kind(), SyntaxKind::BLOCK_EXPR | SyntaxKind::EXPR_STMT)
+            }) =>
         {
             let mut name = before.prev_token();
             while let Some(token) = &name
@@ -1324,23 +1704,33 @@ fn place_at(root: &SyntaxNode, start: u32, offset: u32) -> Place {
             {
                 name = token.prev_token();
             }
-            let path = name
-                .filter(|token| token.kind() == SyntaxKind::IDENT)
-                .and_then(|token| token.parent_ancestors().find(|n| n.kind() == SyntaxKind::PATH_EXPR));
+            let path = name.filter(|token| token.kind() == SyntaxKind::IDENT).and_then(|token| {
+                token.parent_ancestors().find(|n| n.kind() == SyntaxKind::PATH_EXPR)
+            });
             match path.as_ref().and_then(path_end) {
                 Some(path_end) => Place::Fields { path_end, written: Vec::new() },
                 None => Place::Other,
             }
         }
-        (SyntaxKind::FN_KW, SyntaxKind::FN) => {
+        (kind @ (SyntaxKind::FN_KW | SyntaxKind::CONST_KW), SyntaxKind::FN | SyntaxKind::CONST) => {
             let block = parent.parent().filter(|n| n.kind() == SyntaxKind::IMPL);
-            let trait_end = block.as_ref()
+            let trait_end = block
+                .as_ref()
                 .and_then(|block| block.children().find(|n| n.kind() == SyntaxKind::TRAIT_REF))
                 .and_then(|named| named.descendants().find(|n| n.kind() == SyntaxKind::PATH))
                 .as_ref()
                 .and_then(path_end);
             match (block, trait_end) {
-                (Some(block), Some(trait_end)) => Place::ImplMethod { trait_end, written: names_written(&block, SyntaxKind::FN, start) },
+                (Some(block), Some(trait_end)) if kind == SyntaxKind::CONST_KW => {
+                    Place::ImplConst {
+                        trait_end,
+                        written: names_written(&block, SyntaxKind::CONST, start),
+                    }
+                }
+                (Some(block), Some(trait_end)) => Place::ImplMethod {
+                    trait_end,
+                    written: names_written(&block, SyntaxKind::FN, start),
+                },
                 _ => Place::Other,
             }
         }
@@ -1351,7 +1741,8 @@ fn place_at(root: &SyntaxNode, start: u32, offset: u32) -> Place {
 /// The compiler's operations on memory, vectors and integer bits that the core library is
 /// written with: by their prefix they would fill the list of every name being typed.
 fn is_intrinsic(name: &str) -> bool {
-    ["atomic_", "simd_", "int_"].iter().any(|prefix| name.starts_with(prefix)) || name == "frame_address"
+    ["atomic_", "simd_", "int_"].iter().any(|prefix| name.starts_with(prefix))
+        || name == "frame_address"
 }
 
 struct RenameEdit {
@@ -1373,7 +1764,8 @@ impl RenameEdit {
     ) -> Result<Self, String> {
         let (start, end) = reference.span;
         let old = text.get(start as usize..end as usize).ok_or("an invalid rename range")?;
-        let prefix = text.get(previous_end as usize..start as usize).ok_or("overlapping rename ranges")?;
+        let prefix =
+            text.get(previous_end as usize..start as usize).ok_or("overlapping rename ranges")?;
         output.push_str(prefix);
         let first = output.len() as u32;
         let renamed_len = new_name.len() as u32;
@@ -1381,11 +1773,19 @@ impl RenameEdit {
         let (replacement, renamed, other) = match (&reference.symbol, reference.shorthand) {
             (Symbol::Field(..), true) => {
                 let second = first + renamed_len + 2;
-                (format!("{new_name}: {old}"), (first, first + renamed_len), Some((second, second + old_len)))
+                (
+                    format!("{new_name}: {old}"),
+                    (first, first + renamed_len),
+                    Some((second, second + old_len)),
+                )
             }
             (Symbol::Local { .. }, true) => {
                 let second = first + old_len + 2;
-                (format!("{old}: {new_name}"), (second, second + renamed_len), Some((first, first + old_len)))
+                (
+                    format!("{old}: {new_name}"),
+                    (second, second + renamed_len),
+                    Some((first, first + old_len)),
+                )
             }
             _ => (new_name.to_string(), (first, first + renamed_len), None),
         };
@@ -1462,9 +1862,9 @@ fn validate_rename_file(
             new_refs.get(span).is_some_and(|new| refs.iter().all(|r| new.contains(r)))
         })
         && new_refs.iter().all(|(span, refs)| {
-            refs.iter().filter(|(symbol, _)| targets.contains(symbol)).all(|r| {
-                original_refs.get(span).is_some_and(|old| old.contains(r))
-            })
+            refs.iter()
+                .filter(|(symbol, _)| targets.contains(symbol))
+                .all(|r| original_refs.get(span).is_some_and(|old| old.contains(r)))
         })
 }
 
@@ -1473,22 +1873,35 @@ impl Ide<'_, '_> {
     /// methods of an `impl` are under an entry for the impl, named as its header is written
     /// (`impl Shape for Circle`), and the methods a trait declares are under the trait.
     pub fn document_symbols(&mut self, path: &Path) -> Vec<DocumentSymbol> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let Some(items) = self.items(&logical) else { return Vec::new() };
         let text = self.text(&logical).map(|(text, _)| text).unwrap_or_else(|| "".into());
-        let leaf = |name: String, kind, span| DocumentSymbol { name, kind, span, name_span: span, children: Vec::new() };
+        let leaf = |name: String, kind, span| DocumentSymbol {
+            name,
+            kind,
+            span,
+            name_span: span,
+            children: Vec::new(),
+        };
         let mut out = Vec::new();
         // the entries of the impls, and of the traits by their place in `defs`
-        let mut impls: Vec<DocumentSymbol> = items.tree.impls.iter().map(|block| {
-            let header = text.get(block.header_span.0 as usize..block.header_span.1 as usize).unwrap_or("impl");
-            DocumentSymbol {
-                name: header.split_whitespace().collect::<Vec<_>>().join(" "),
-                kind: SymbolKind::Impl,
-                span: block.span,
-                name_span: block.header_span,
-                children: Vec::new(),
-            }
-        }).collect();
+        let mut impls: Vec<DocumentSymbol> = items
+            .tree
+            .impls
+            .iter()
+            .map(|block| {
+                let header = text
+                    .get(block.header_span.0 as usize..block.header_span.1 as usize)
+                    .unwrap_or("impl");
+                DocumentSymbol {
+                    name: header.split_whitespace().collect::<Vec<_>>().join(" "),
+                    kind: SymbolKind::Impl,
+                    span: block.span,
+                    name_span: block.header_span,
+                    children: Vec::new(),
+                }
+            })
+            .collect();
         let mut traits: BTreeMap<u32, usize> = BTreeMap::new();
         for (position, def) in items.tree.defs.iter().enumerate() {
             let mut children = Vec::new();
@@ -1501,7 +1914,9 @@ impl Ide<'_, '_> {
                 DefKind::Fn(_) => SymbolKind::Function,
                 DefKind::Const(_) | DefKind::Static(_) => SymbolKind::Constant,
                 DefKind::Struct(decl) => {
-                    children.extend(decl.fields.iter().map(|f| leaf(f.name.clone(), SymbolKind::Field, f.span)));
+                    children.extend(
+                        decl.fields.iter().map(|f| leaf(f.name.clone(), SymbolKind::Field, f.span)),
+                    );
                     SymbolKind::Struct
                 }
                 DefKind::Enum(decl) => {
@@ -1518,7 +1933,11 @@ impl Ide<'_, '_> {
                 DefKind::SchemaNewtype(_) => SymbolKind::TypeAlias,
                 DefKind::Api(decl) => {
                     children.extend(decl.routes.iter().map(|r| {
-                        leaf(format!("{} {} ({})", r.method, r.path, r.op_id), SymbolKind::Method, r.op_span)
+                        leaf(
+                            format!("{} {} ({})", r.method, r.path, r.op_id),
+                            SymbolKind::Method,
+                            r.op_span,
+                        )
                     }));
                     SymbolKind::Trait
                 }
@@ -1579,7 +1998,9 @@ impl Ide<'_, '_> {
         for file in files {
             let mut seen = BTreeSet::new();
             for r in Ide(s).refs(&file) {
-                if r.symbol != symbol && (!symbols.contains(&r.symbol) || skip_core && file.starts_with("core/")) {
+                if r.symbol != symbol
+                    && (!symbols.contains(&r.symbol) || skip_core && file.starts_with("core/"))
+                {
                     continue;
                 }
                 if seen.insert(r.span) {
@@ -1594,9 +2015,16 @@ impl Ide<'_, '_> {
     /// method a trait declares that is its uses and those of every method implementing it,
     /// which a call of it may run; for a method of an impl, its own uses and those of the
     /// trait's method, which may be calls of it.
-    pub fn references(&mut self, path: &Path, offset: u32, with_declaration: bool) -> Vec<Location> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
-        let Some((_, _, found)) = Self::occurrences(self, &logical, offset, false) else { return Vec::new() };
+    pub fn references(
+        &mut self,
+        path: &Path,
+        offset: u32,
+        with_declaration: bool,
+    ) -> Vec<Location> {
+        let Some(logical) = self.queried(path) else { return Vec::new() };
+        let Some((_, _, found)) = Self::occurrences(self, &logical, offset, false) else {
+            return Vec::new();
+        };
         found
             .into_iter()
             .filter(|(_, r)| with_declaration || !r.decl)
@@ -1621,7 +2049,7 @@ impl Ide<'_, '_> {
     }
 
     pub fn prepare_rename(&mut self, path: &Path, offset: u32) -> Option<Span> {
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let span = ref_at(&self.refs(&logical), offset)?.span;
         self.rename_target(&logical, offset).ok()?;
         Some(span)
@@ -1638,9 +2066,11 @@ impl Ide<'_, '_> {
         if !is_identifier(new_name) {
             return Err(format!("`{new_name}` is not a valid name"));
         }
-        let logical = self.logical(path).ok_or("this file is not part of the workspace")?;
+        let logical = self.queried(path).ok_or("this file is not part of the workspace")?;
         let (symbol, symbols, mut found) = self.rename_target(&logical, offset)?;
-        let (decl_file, decl) = found.iter().find(|(_, r)| r.decl)
+        let (decl_file, decl) = found
+            .iter()
+            .find(|(_, r)| r.decl)
             .map(|(file, r)| (file.clone(), r.clone()))
             .ok_or("the declaration of this name could not be resolved")?;
         let text = self.text(&decl_file).map(|t| t.0).ok_or("a file disappeared")?;
@@ -1666,12 +2096,12 @@ impl Ide<'_, '_> {
             changes.insert(file.clone(), edits);
         }
 
-        let files = if matches!(symbol, Symbol::Local { .. }) { vec![logical] } else { self.paths() };
+        let files =
+            if matches!(symbol, Symbol::Local { .. }) { vec![logical] } else { self.paths() };
         // Compare bindings at their post-edit locations so a shifted declaration in
         // the same file keeps its identity, including locals introduced by a pattern.
-        let originals: Vec<_> = files.iter().map(|file| {
-            self.rename_analysis(file, &symbol, Some(&changes))
-        }).collect();
+        let originals: Vec<_> =
+            files.iter().map(|file| self.rename_analysis(file, &symbol, Some(&changes))).collect();
         let decl_edits = changes.get(&decl_file).map_or(&[][..], Vec::as_slice);
         let projected = project_symbol(&symbol, &symbol, decl_edits);
         // what the renamed names resolve to once the edits are made: the one declaration, or
@@ -1682,15 +2112,27 @@ impl Ide<'_, '_> {
         }
         let valid = self.with_speculative_sources(sources, |session| {
             files.iter().zip(originals).all(|(file, original)| {
-                validate_rename_file(original, Ide(session).rename_analysis(file, &projected, None), &targets)
+                validate_rename_file(
+                    original,
+                    Ide(session).rename_analysis(file, &projected, None),
+                    &targets,
+                )
             })
         });
         if !valid {
-            return Err(format!("renaming to `{new_name}` would change name resolution or introduce errors"));
+            return Err(format!(
+                "renaming to `{new_name}` would change name resolution or introduce errors"
+            ));
         }
-        Ok(changes.into_iter().map(|(file, edits)| {
-            (self.absolute(&file), edits.into_iter().map(|e| (e.original, e.replacement)).collect())
-        }).collect())
+        Ok(changes
+            .into_iter()
+            .map(|(file, edits)| {
+                (
+                    self.absolute(&file),
+                    edits.into_iter().map(|e| (e.original, e.replacement)).collect(),
+                )
+            })
+            .collect())
     }
 
     /// The names of a file and what they resolve to, and its errors: with `changes`, where
@@ -1708,15 +2150,22 @@ impl Ide<'_, '_> {
             let symbol = project_symbol(&r.symbol, target, edits);
             refs.entry(span).or_default().push((self.resolved(&symbol, target, changes), r.decl));
         }
-        let errors = self.file_diagnostics(file).into_iter()
-            .filter(|d| d.severity == Severity::Error)
+        let errors = self
+            .file_diagnostics(file)
+            .into_iter()
+            .filter(|d| d.is_broken())
             .map(|d| (RenameEdit::project_span(edits, d.span), d.message))
             .collect();
         (refs, errors)
     }
 
     /// What `symbol` resolves to, for comparing a file before and after a rename.
-    fn resolved(&mut self, symbol: &Symbol, target: &Symbol, changes: Option<&BTreeMap<String, Vec<RenameEdit>>>) -> Resolved {
+    fn resolved(
+        &mut self,
+        symbol: &Symbol,
+        target: &Symbol,
+        changes: Option<&BTreeMap<String, Vec<RenameEdit>>>,
+    ) -> Resolved {
         let (id, variant, field) = match symbol {
             Symbol::Def(id) => (*id, None, None),
             Symbol::Variant(id, variant) => (*id, Some(*variant), None),
@@ -1724,12 +2173,17 @@ impl Ide<'_, '_> {
             other => return Resolved::Symbol(other.clone()),
         };
         let env = self.packages().env.clone();
-        let Some(span) = env.scope_of(id.file).and_then(|s| s.def_info.get(&id)).map(|d| d.name_span) else {
+        let Some(span) =
+            env.scope_of(id.file).and_then(|s| s.def_info.get(&id)).map(|d| d.name_span)
+        else {
             return Resolved::Symbol(symbol.clone());
         };
         let span = match changes {
             Some(changes) => {
-                let edits = self.logical_of(id.file).and_then(|file| changes.get(&file)).map_or(&[][..], Vec::as_slice);
+                let edits = self
+                    .logical_of(id.file)
+                    .and_then(|file| changes.get(&file))
+                    .map_or(&[][..], Vec::as_slice);
                 let renamed = matches!(target, Symbol::Def(target) if *target == id);
                 RenameEdit::project_reference(edits, span, renamed)
             }
@@ -1740,24 +2194,51 @@ impl Ide<'_, '_> {
 
     /// What the function around `offset` says of its type parameters, with what follows
     /// from it: the bounds a value of such a type gets its methods from.
-    fn bounds_at(&mut self, logical: &str, offset: u32, env: &Env, here: &PackageScope) -> Vec<Bound> {
-        let (Some(items), Some(file)) = (self.items(logical), self.file_id(logical)) else { return Vec::new() };
-        let Some(keys) = here.def_keys.get(&file) else { return Vec::new() };
-        items.tree.defs.iter().enumerate()
-            .filter(|(_, def)| matches!(def.kind, DefKind::Fn(_)) && def.span.0 <= offset && offset <= def.span.1)
-            .min_by_key(|(_, def)| def.span.1 - def.span.0)
-            .and_then(|(i, _)| keys.get(i))
-            .and_then(|index| env.fn_sig(DefId { file, index: *index }))
+    fn bounds_at(
+        &mut self,
+        logical: &str,
+        offset: u32,
+        env: &Env,
+        here: &PackageScope,
+    ) -> Vec<Bound> {
+        self.sig_at(logical, offset, env, here)
             .map(|sig| ebe_sema::traits::elaborate(env, &sig.bounds))
             .unwrap_or_default()
     }
 
+    /// The function around `offset`.
+    fn sig_at<'e>(
+        &mut self,
+        logical: &str,
+        offset: u32,
+        env: &'e Env,
+        here: &PackageScope,
+    ) -> Option<&'e FnSig> {
+        let (Some(items), Some(file)) = (self.items(logical), self.file_id(logical)) else {
+            return None;
+        };
+        let keys = here.def_keys.get(&file)?;
+        items
+            .tree
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, def)| {
+                matches!(def.kind, DefKind::Fn(_)) && def.span.0 <= offset && offset <= def.span.1
+            })
+            .min_by_key(|(_, def)| def.span.1 - def.span.0)
+            .and_then(|(i, _)| keys.get(i))
+            .and_then(|index| env.fn_sig(DefId { file, index: *index }))
+    }
+
     /// What can be written at `offset`. The editor narrows the list down as the user types.
     pub fn completions(&mut self, path: &Path, offset: u32) -> Vec<Completion> {
-        let Some(logical) = self.logical(path) else { return Vec::new() };
+        let Some(logical) = self.queried(path) else { return Vec::new() };
         let Some((text, _)) = self.text(&logical) else { return Vec::new() };
         let env = self.packages().env.clone();
-        let Some(here) = self.file_id(&logical).and_then(|id| env.scope_of(id)) else { return Vec::new() };
+        let Some(here) = self.file_id(&logical).and_then(|id| env.scope_of(id)) else {
+            return Vec::new();
+        };
         let bytes = text.as_bytes();
         let offset = (offset as usize).min(bytes.len());
         // the start of the word being typed, and what is in front of it
@@ -1769,13 +2250,21 @@ impl Ide<'_, '_> {
         let mut out = Vec::new();
         let typed = &text[start..offset];
 
-        let place = self.parse(&logical)
-            .map_or(Place::Other, |parsed| place_at(&parsed.parse.syntax(), start as u32, offset as u32));
+        let place = self.parse(&logical).map_or(Place::Other, |parsed| {
+            place_at(&parsed.parse.syntax(), start as u32, offset as u32)
+        });
         let listed = match place {
             Place::Text => return Vec::new(),
             Place::Use(prefix) => Some(self.use_completions(&logical, &prefix)),
-            Place::Fields { path_end, written } => self.field_completions(&logical, path_end, &written),
-            Place::ImplMethod { trait_end, written } => self.impl_method_completions(&logical, trait_end, &written),
+            Place::Fields { path_end, written } => {
+                self.field_completions(&logical, path_end, &written)
+            }
+            Place::ImplMethod { trait_end, written } => {
+                self.impl_method_completions(&logical, trait_end, &written)
+            }
+            Place::ImplConst { trait_end, written } => {
+                self.impl_const_completions(&logical, trait_end, &written)
+            }
             Place::Other => None,
         };
         if let Some(mut listed) = listed {
@@ -1802,11 +2291,15 @@ impl Ide<'_, '_> {
             let path_start = prefix
                 .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
                 .map_or(0, |i| i + 1);
-            let segments: Vec<String> =
-                prefix[path_start..].split("::").filter(|s| !s.is_empty()).map(String::from).collect();
+            let segments: Vec<String> = prefix[path_start..]
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
             let file = self.file_id(&logical);
             let resolver = file.map(|f| ebe_sema::scope::Resolver::for_file(&env, here, f));
-            let (package, used) = resolver.as_ref().map_or((None, 0), |r| r.package_prefix(&segments));
+            let (package, used) =
+                resolver.as_ref().map_or((None, 0), |r| r.package_prefix(&segments));
             match (package, &segments[used..]) {
                 (Some(package), []) => {
                     if let Some(scope) = env.package_scope(&package) {
@@ -1828,8 +2321,17 @@ impl Ide<'_, '_> {
                                 rank: 0,
                             });
                         }
-                        let methods = env.scope_of(adt.id.file).and_then(|s| s.methods.get(&adt.id));
+                        let methods =
+                            env.scope_of(adt.id.file).and_then(|s| s.methods.get(&adt.id));
+                        let ty = Ty::Adt(adt.id, vec![Ty::Error; adt.generics.len()]);
+                        const_completions(&env, here, file, &ty, &mut out);
                         for id in methods.into_iter().flat_map(|t| t.values()) {
+                            if let Some(c) = env.const_sig(*id) {
+                                if c.is_pub || adt.package == here.path {
+                                    out.push(const_completion(&env, c));
+                                }
+                                continue;
+                            }
                             let Some(sig) = env.fn_sig(*id) else { continue };
                             if (sig.is_pub || sig.package == here.path) && sig.name != "drop" {
                                 out.push(Completion {
@@ -1840,7 +2342,10 @@ impl Ide<'_, '_> {
                                 });
                             }
                         }
+                    } else if let Some(tr) = ty.and_then(|id| env.trait_def(id)) {
+                        trait_path_completions(&env, tr, &mut out);
                     } else if let Some(primitive) = ebe_sema::ty::primitive_type(name) {
+                        const_completions(&env, here, file, &primitive, &mut out);
                         let methods = ebe_sema::scope::prim_key(&primitive)
                             .and_then(|key| env.core()?.prim_methods.get(key));
                         for id in methods.into_iter().flat_map(|table| table.values()) {
@@ -1868,6 +2373,29 @@ impl Ide<'_, '_> {
                 }
                 _ => {}
             }
+            // what the bounds of a type parameter give it
+            if let [name] = segments.as_slice()
+                && let Some(sig) = self.sig_at(&logical, start as u32, &env, here)
+            {
+                let param =
+                    sig.generics.iter().position(|g| g == name).map(|i| Ty::Param(i as u32));
+                let param =
+                    param.or_else(|| (name == "Self").then(|| sig.self_ty.clone()).flatten());
+                match param {
+                    Some(param @ Ty::Param(_)) => {
+                        for bound in ebe_sema::traits::elaborate(&env, &sig.bounds)
+                            .iter()
+                            .filter(|b| b.ty == param)
+                        {
+                            if let Some(tr) = env.trait_def(bound.trait_ref.trait_id) {
+                                trait_path_completions(&env, tr, &mut out);
+                            }
+                        }
+                    }
+                    Some(ty) => const_completions(&env, here, file, &ty, &mut out),
+                    None => {}
+                }
+            }
         } else {
             if let Some(parsed) = self.parse(&logical) {
                 let root = parsed.parse.syntax();
@@ -1876,7 +2404,9 @@ impl Ide<'_, '_> {
                 let item_start = root
                     .children()
                     .map(|item| item.text_range())
-                    .find(|range| usize::from(range.start()) <= start && start <= usize::from(range.end()))
+                    .find(|range| {
+                        usize::from(range.start()) <= start && start <= usize::from(range.end())
+                    })
                     .map_or(0, |range| u32::from(range.start()));
                 // Later declarations shadow earlier declarations in enclosing scopes.
                 for r in self.refs(&logical).iter().rev() {
@@ -1890,8 +2420,17 @@ impl Ide<'_, '_> {
                             && (start < hi as usize || start == text.len() && start == hi as usize)
                     });
                     if visible && name != "_" && !out.iter().any(|c: &Completion| c.label == name) {
-                        let detail = r.detail.as_deref().and_then(|d| d.split_once(": ")).map(|d| d.1.to_string());
-                        out.push(Completion { label: name.to_string(), kind: CompletionKind::Variable, detail, rank: 0 });
+                        let detail = r
+                            .detail
+                            .as_deref()
+                            .and_then(|d| d.split_once(": "))
+                            .map(|d| d.1.to_string());
+                        out.push(Completion {
+                            label: name.to_string(),
+                            kind: CompletionKind::Variable,
+                            detail,
+                            rank: 0,
+                        });
                     }
                 }
             }
@@ -1909,22 +2448,48 @@ impl Ide<'_, '_> {
                 && let Some(imports) = here.imports.get(&file)
             {
                 for (name, import) in imports {
-                    let item = [import.value, import.ty].into_iter().flatten()
+                    let item = [import.value, import.ty]
+                        .into_iter()
+                        .flatten()
                         .find_map(|id| def_completion(&env, name, id, |_| true, 1));
-                    items.push(item.unwrap_or(Completion { label: name.clone(), kind: CompletionKind::Package, detail: None, rank: 1 }));
+                    items.push(item.unwrap_or(Completion {
+                        label: name.clone(),
+                        kind: CompletionKind::Package,
+                        detail: None,
+                        rank: 1,
+                    }));
                 }
             }
             for item in items {
                 add(&mut out, item);
             }
             for (name, kind) in PRELUDE {
-                add(&mut out, Completion { label: name.to_string(), kind: *kind, detail: None, rank: 2 });
+                add(
+                    &mut out,
+                    Completion { label: name.to_string(), kind: *kind, detail: None, rank: 2 },
+                );
             }
             for name in PRIMITIVES {
-                add(&mut out, Completion { label: name.to_string(), kind: CompletionKind::Struct, detail: None, rank: 2 });
+                add(
+                    &mut out,
+                    Completion {
+                        label: name.to_string(),
+                        kind: CompletionKind::Struct,
+                        detail: None,
+                        rank: 2,
+                    },
+                );
             }
             for name in KEYWORDS {
-                add(&mut out, Completion { label: name.to_string(), kind: CompletionKind::Keyword, detail: None, rank: 3 });
+                add(
+                    &mut out,
+                    Completion {
+                        label: name.to_string(),
+                        kind: CompletionKind::Keyword,
+                        detail: None,
+                        rank: 3,
+                    },
+                );
             }
             // What only the core library may call is not offered, and the intrinsics only
             // once what is typed is the start of one: there are sixty of them.
@@ -1933,12 +2498,15 @@ impl Ide<'_, '_> {
                 if intrinsic && (typed.is_empty() || !name.starts_with(typed)) {
                     continue;
                 }
-                add(&mut out, Completion {
-                    label: name.to_string(),
-                    kind: CompletionKind::Function,
-                    detail: Some(builtin_doc(name).to_string()),
-                    rank: if intrinsic { 5 } else { 4 },
-                });
+                add(
+                    &mut out,
+                    Completion {
+                        label: name.to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some(builtin_doc(name).to_string()),
+                        rank: if intrinsic { 5 } else { 4 },
+                    },
+                );
             }
         }
         out.sort_by(|a, b| a.label.cmp(&b.label));
@@ -1967,8 +2535,15 @@ impl Ide<'_, '_> {
         for name in names {
             // the packages one step into this one: `io` of `core`, or at the start of a
             // path whatever a path can start with
-            let inner = if prefix.is_empty() { Some(name) } else { name.strip_prefix(package.as_str()).and_then(|n| n.strip_prefix('/')) };
-            let Some(step) = inner.and_then(|n| n.split('/').next()).filter(|n| !n.is_empty()) else { continue };
+            let inner = if prefix.is_empty() {
+                Some(name)
+            } else {
+                name.strip_prefix(package.as_str()).and_then(|n| n.strip_prefix('/'))
+            };
+            let Some(step) = inner.and_then(|n| n.split('/').next()).filter(|n| !n.is_empty())
+            else {
+                continue;
+            };
             if prefix.is_empty() {
                 // an example is a program, which nothing imports; neither is the package
                 // itself, nor one the project does not depend on
@@ -1980,7 +2555,12 @@ impl Ide<'_, '_> {
                 }
             }
             if !out.iter().any(|c| c.label == step) {
-                out.push(Completion { label: step.to_string(), kind: CompletionKind::Package, detail: None, rank: 0 });
+                out.push(Completion {
+                    label: step.to_string(),
+                    kind: CompletionKind::Package,
+                    detail: None,
+                    rank: 0,
+                });
             }
         }
         out
@@ -1988,64 +2568,113 @@ impl Ide<'_, '_> {
 
     /// The fields of the struct or variant whose name ends at `path_end` that are not in
     /// `written`. `None` when the name is not known to be one.
-    fn field_completions(&mut self, logical: &str, path_end: u32, written: &[String]) -> Option<Vec<Completion>> {
+    fn field_completions(
+        &mut self,
+        logical: &str,
+        path_end: u32,
+        written: &[String],
+    ) -> Option<Vec<Completion>> {
         let refs = self.refs(logical);
         let env = self.packages().env.clone();
         let here = self.file_id(logical).and_then(|id| env.scope_of(id))?;
-        let (adt, variant) = refs.iter().filter(|r| r.span.1 == path_end).find_map(|r| match r.symbol {
-            Symbol::Def(id) => Some((env.adt(id)?, None)),
-            Symbol::Variant(id, variant) => Some((env.adt(id)?, Some(variant))),
-            _ => None,
-        })?;
+        let (adt, variant) =
+            refs.iter().filter(|r| r.span.1 == path_end).find_map(|r| match r.symbol {
+                Symbol::Def(id) => Some((env.adt(id)?, None)),
+                Symbol::Variant(id, variant) => Some((env.adt(id)?, Some(variant))),
+                _ => None,
+            })?;
         if adt.is_enum() && variant.is_none() {
             return None;
         }
-        Some(adt.fields(variant).iter()
-            .filter(|field| (variant.is_some() || field.is_pub || adt.package == here.path) && !written.contains(&field.name))
-            // the fields of a tuple struct are numbers, which are not written by name
-            .filter(|field| is_identifier(&field.name))
-            .map(|field| Completion {
-                label: field.name.clone(),
-                kind: CompletionKind::Field,
-                detail: Some(env.display(&field.ty, &adt.generics)),
-                rank: 0,
-            })
-            .collect())
+        Some(
+            adt.fields(variant)
+                .iter()
+                .filter(|field| {
+                    (variant.is_some() || field.is_pub || adt.package == here.path)
+                        && !written.contains(&field.name)
+                })
+                // the fields of a tuple struct are numbers, which are not written by name
+                .filter(|field| is_identifier(&field.name))
+                .map(|field| Completion {
+                    label: field.name.clone(),
+                    kind: CompletionKind::Field,
+                    detail: Some(env.display(&field.ty, &adt.generics)),
+                    rank: 0,
+                })
+                .collect(),
+        )
     }
 
     /// The methods of the trait whose name ends at `trait_end` that an impl of it does not
     /// have yet, each with its signature. `None` when the name is not known to be a trait.
-    fn impl_method_completions(&mut self, logical: &str, trait_end: u32, written: &[String]) -> Option<Vec<Completion>> {
+    fn impl_method_completions(
+        &mut self,
+        logical: &str,
+        trait_end: u32,
+        written: &[String],
+    ) -> Option<Vec<Completion>> {
         let refs = self.refs(logical);
         let env = self.packages().env.clone();
         let tr = refs.iter().filter(|r| r.span.1 == trait_end).find_map(|r| match r.symbol {
             Symbol::Def(id) => env.trait_def(id),
             _ => None,
         })?;
-        Some(tr.method_order.iter()
-            .filter_map(|method| env.fn_sig(*method))
-            .filter(|sig| !written.contains(&sig.name))
-            .map(|sig| Completion {
-                label: sig.name.clone(),
-                kind: CompletionKind::Method,
-                detail: Some(env.display_sig(sig)),
-                rank: 0,
-            })
-            .collect())
+        Some(
+            tr.method_order
+                .iter()
+                .filter_map(|method| env.fn_sig(*method))
+                .filter(|sig| !written.contains(&sig.name))
+                .map(|sig| Completion {
+                    label: sig.name.clone(),
+                    kind: CompletionKind::Method,
+                    detail: Some(env.display_sig(sig)),
+                    rank: 0,
+                })
+                .collect(),
+        )
+    }
+
+    /// The constants of the trait whose name ends at `trait_end` that an impl of it does
+    /// not give yet, each with its type.
+    fn impl_const_completions(
+        &mut self,
+        logical: &str,
+        trait_end: u32,
+        written: &[String],
+    ) -> Option<Vec<Completion>> {
+        let refs = self.refs(logical);
+        let env = self.packages().env.clone();
+        let tr = refs.iter().filter(|r| r.span.1 == trait_end).find_map(|r| match r.symbol {
+            Symbol::Def(id) => env.trait_def(id),
+            _ => None,
+        })?;
+        Some(
+            tr.consts
+                .iter()
+                .filter(|c| !written.contains(&c.name))
+                .filter_map(|c| env.const_sig(c.id))
+                .map(|c| const_completion(&env, c))
+                .collect(),
+        )
     }
 
     /// The function whose arguments the cursor is among, and which argument it is at.
     pub fn signature_help(&mut self, path: &Path, offset: u32) -> Option<SignatureHelp> {
-        let logical = self.logical(path)?;
+        let logical = self.queried(path)?;
         let parsed = self.parse(&logical)?;
         let root = parsed.parse.syntax();
         let cursor = ebe_syntax::TextSize::from(offset).min(root.text_range().end());
-        let args = root.token_at_offset(cursor).left_biased()?.parent()?.ancestors().find(|node| {
-            node.kind() == SyntaxKind::ARG_LIST && node.text_range().start() < cursor
-                && !node.children_with_tokens().filter_map(|e| e.into_token())
-                    .any(|token| token.kind() == SyntaxKind::R_PAREN && token.text_range().end() <= cursor)
-        })?;
-        let active = args.children_with_tokens().filter_map(|e| e.into_token())
+        let args =
+            root.token_at_offset(cursor).left_biased()?.parent()?.ancestors().find(|node| {
+                node.kind() == SyntaxKind::ARG_LIST
+                    && node.text_range().start() < cursor
+                    && !node.children_with_tokens().filter_map(|e| e.into_token()).any(|token| {
+                        token.kind() == SyntaxKind::R_PAREN && token.text_range().end() <= cursor
+                    })
+            })?;
+        let active = args
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
             .filter(|token| token.kind() == SyntaxKind::COMMA && token.text_range().end() <= cursor)
             .count();
         let call = args.parent()?;
@@ -2073,7 +2702,9 @@ impl Ide<'_, '_> {
                     .iter()
                     .skip(skip)
                     .map(|(name, ty)| match name.as_str() {
-                        "self" => env.display(ty, &sig.generics).replace(&env.display(&self_type(&env, sig), &sig.generics), "self"),
+                        "self" => env
+                            .display(ty, &sig.generics)
+                            .replace(&env.display(&self_type(&env, sig), &sig.generics), "self"),
                         _ => format!("{name}: {}", env.display(ty, &sig.generics)),
                     })
                     .collect();
@@ -2123,11 +2754,16 @@ fn impl_subject(header: &str) -> &str {
 
 /// The fields of a variant as they are declared, to go after its name: `(u8, u8)`,
 /// ` { label: String }`, or nothing.
-fn variant_fields(env: &Env, adt: &ebe_sema::scope::AdtDef, variant: &ebe_sema::scope::VariantDef) -> String {
+fn variant_fields(
+    env: &Env,
+    adt: &ebe_sema::scope::AdtDef,
+    variant: &ebe_sema::scope::VariantDef,
+) -> String {
     let ty = |field: &ebe_sema::scope::FieldDef| env.display(&field.ty, &adt.generics);
     match variant.kind {
         VariantKind::Record => {
-            let fields: Vec<String> = variant.fields.iter().map(|f| format!("{}: {}", f.name, ty(f))).collect();
+            let fields: Vec<String> =
+                variant.fields.iter().map(|f| format!("{}: {}", f.name, ty(f))).collect();
             format!(" {{ {} }}", fields.join(", "))
         }
         _ if variant.fields.is_empty() => String::new(),
@@ -2151,8 +2787,33 @@ struct MethodFamily {
 /// The family of the method `id`, if a trait declares it or it implements one a trait
 /// declares: with `all`, or for the trait's method, the trait's method and the method of
 /// every impl; for a method of an impl, itself and the trait's.
+/// [method_family] for a constant of a trait and the values its impls give it.
+fn const_family(env: &Env, id: DefId, all: bool) -> Option<MethodFamily> {
+    let c = env.const_sig(id)?;
+    let trait_id = c.of_trait?;
+    let decl = env.trait_def(trait_id)?.consts.iter().find(|d| d.name == c.name)?.id;
+    let of_impl = id != decl;
+    let mut methods = vec![decl];
+    if of_impl && !all {
+        methods.push(id);
+    } else {
+        let impls = env
+            .impl_groups()
+            .flatten()
+            .filter(|imp| !imp.negative && imp.trait_ref.trait_id == trait_id);
+        methods.extend(impls.filter_map(|imp| imp.consts.get(&c.name).copied()));
+    }
+    methods.sort();
+    methods.dedup();
+    let core_trait =
+        env.scope_of(trait_id.file).is_some_and(|s| ebe_sema::scope::is_core_package(&s.path));
+    Some(MethodFamily { methods, of_impl, core_trait })
+}
+
 fn method_family(env: &Env, id: DefId, all: bool) -> Option<MethodFamily> {
-    let sig = env.fn_sig(id)?;
+    let Some(sig) = env.fn_sig(id).filter(|_| env.const_sig(id).is_none()) else {
+        return const_family(env, id, all);
+    };
     let declared = |trait_id: DefId| env.trait_def(trait_id)?.methods.get(&sig.name).copied();
     let (trait_id, of_impl) = match sig.trait_impl.and_then(|imp| env.impl_def(imp)) {
         Some(imp) if imp.methods.get(&sig.name) == Some(&id) => (imp.trait_ref.trait_id, true),
@@ -2163,12 +2824,16 @@ fn method_family(env: &Env, id: DefId, all: bool) -> Option<MethodFamily> {
     if of_impl && !all {
         methods.push(id);
     } else {
-        let impls = env.impl_groups().flatten().filter(|imp| !imp.negative && imp.trait_ref.trait_id == trait_id);
+        let impls = env
+            .impl_groups()
+            .flatten()
+            .filter(|imp| !imp.negative && imp.trait_ref.trait_id == trait_id);
         methods.extend(impls.filter_map(|imp| imp.methods.get(&sig.name).copied()));
     }
     methods.sort();
     methods.dedup();
-    let core_trait = env.scope_of(trait_id.file).is_some_and(|s| ebe_sema::scope::is_core_package(&s.path));
+    let core_trait =
+        env.scope_of(trait_id.file).is_some_and(|s| ebe_sema::scope::is_core_package(&s.path));
     Some(MethodFamily { methods, of_impl, core_trait })
 }
 

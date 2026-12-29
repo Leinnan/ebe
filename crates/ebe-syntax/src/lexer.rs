@@ -91,6 +91,17 @@ impl Lexer<'_> {
                 self.string();
                 CSTRING
             }
+            // `r"..."`, `b"..."` and their like are no part of the language: each is one token
+            // that the parser reports
+            b'r' | b'b' if self.foreign_string() => ERROR_TOKEN,
+            // `r#name`, a name that the parser reports
+            b'r' if self.peek(1) == b'#'
+                && (self.peek(2).is_ascii_alphabetic() || self.peek(2) == b'_') =>
+            {
+                self.pos += 2;
+                self.eat_while(|c| c.is_ascii_alphanumeric() || c == b'_');
+                IDENT
+            }
             b'b' if self.peek(1) == b'\'' => {
                 self.pos += 1;
                 self.char_lit();
@@ -112,13 +123,16 @@ impl Lexer<'_> {
                 STRING
             }
             // `'outer`, the label of a loop, when no `'` closes it as a character
-            b'\'' if (self.peek(1).is_ascii_alphabetic() || self.peek(1) == b'_') && {
-                let mut end = self.pos + 1;
-                while end < self.bytes.len() && (self.bytes[end].is_ascii_alphanumeric() || self.bytes[end] == b'_') {
-                    end += 1;
-                }
-                self.bytes.get(end) != Some(&b'\'')
-            } =>
+            b'\''
+                if (self.peek(1).is_ascii_alphabetic() || self.peek(1) == b'_') && {
+                    let mut end = self.pos + 1;
+                    while end < self.bytes.len()
+                        && (self.bytes[end].is_ascii_alphanumeric() || self.bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    self.bytes.get(end) != Some(&b'\'')
+                } =>
             {
                 self.pos += 1;
                 self.eat_while(|c| c.is_ascii_alphanumeric() || c == b'_');
@@ -130,6 +144,42 @@ impl Lexer<'_> {
             }
             _ => self.punct(),
         }
+    }
+
+    /// Take a raw or byte string, if one starts here.
+    fn foreign_string(&mut self) -> bool {
+        let mut n = 0;
+        let mut raw = false;
+        if self.peek(n) == b'b' {
+            n += 1;
+        }
+        if self.peek(n) == b'r' {
+            raw = true;
+            n += 1;
+        }
+        let mut hashes = 0;
+        while raw && self.peek(n) == b'#' {
+            n += 1;
+            hashes += 1;
+        }
+        if self.peek(n) != b'"' {
+            return false;
+        }
+        self.pos += n;
+        if !raw {
+            self.string();
+            return true;
+        }
+        // to the quote that as many `#` follow, with no escapes
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            self.pos += 1;
+            if self.bytes[self.pos - 1] == b'"' && (0..hashes).all(|i| self.peek(i) == b'#') {
+                self.pos += hashes;
+                break;
+            }
+        }
+        true
     }
 
     fn number(&mut self) -> SyntaxKind {

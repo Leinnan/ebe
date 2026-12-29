@@ -1,0 +1,325 @@
+//! Playing on the local network: to host a match, to join one that answers, or to join one by
+//! the address its host reads out.
+
+use chrome::{Align, Chrome, entered, slid};
+use chrome::{ALLY, AMBER, EDGE, FOE, GOOD, MUTED, PANEL_BOTTOM, PANEL_TOP, TEXT};
+use core::math3d::Vec2;
+use core::net::SocketAddr;
+use ebegine::app::Frame;
+use ebegine::game::{GameCtx, GameTime, Screen, ScreenAction};
+use ebegine::input;
+use ebegine::ui::{Focus, Nav};
+use game::Mode;
+use gfx_core::Rect;
+use netcode::{Browser, LobbyInfo, join_address};
+use netplay::{DISCOVERY_PORT, GAME_PORT, QUERY, protocol};
+
+/// Ticks between two calls for games, and ticks a game is listed without answering one.
+const ASK_EVERY: u32 = 60;
+const KEPT_FOR: u32 = 180;
+/// How many games the list has room for.
+const LISTED: usize = 4;
+
+/// A game that answered.
+struct Listed {
+    address: SocketAddr,
+    info: LobbyInfo,
+    /// Ticks since it last answered.
+    quiet: u32,
+}
+
+/// What a button of the lobby does.
+#[copy]
+enum Choice {
+    Host(Mode),
+    Join(SocketAddr),
+    Address,
+    Back,
+}
+
+// whether two buttons do the same, wherever in the list they are
+fn same(a: Choice, b: Choice) -> bool {
+    match (a, b) {
+        (Choice::Host(x), Choice::Host(y)) => x as i32 == y as i32,
+        (Choice::Join(x), Choice::Join(y)) => x == y,
+        (Choice::Address, Choice::Address) | (Choice::Back, Choice::Back) => true,
+        _ => false,
+    }
+}
+
+pub struct Lobby {
+    browser: Option<Browser>,
+    games: Vec<Listed>,
+    age: u32,
+    focus: Focus,
+    /// The button the focus is on, which stays on it as games come and go.
+    on: Option<Choice>,
+    picked: Option<Choice>,
+    /// Seconds it has been up.
+    seen: f32,
+}
+
+impl Lobby {
+    pub fn new() -> Lobby {
+        Lobby { browser: Browser::new(DISCOVERY_PORT, QUERY).ok(), games: Vec::new(), age: 0, focus: Focus::new(), on: None, picked: None, seen: 0.0 }
+    }
+
+    // asks for games now and then, and keeps the list of those that answer
+    fn look(&mut self) {
+        let Some(browser) = &mut self.browser else { return };
+        if self.age % ASK_EVERY == 0 {
+            let _ = browser.ping();
+        }
+        for game in self.games.iter_mut() {
+            game.quiet += 1;
+        }
+        for found in browser.poll().into_iter() {
+            let Ok(info) = LobbyInfo::from_json(found.reply.as_slice()) else { continue };
+            if info.protocol != protocol().config().protocol_id {
+                continue;
+            }
+            let address = SocketAddr::new(found.from.ip(), info.port);
+            // one game answers on each network of its machine: it is listed once
+            let session = info.session.clone();
+            match self.games.iter().position(|g| g.info.session.as_str() == session.as_str()) {
+                Some(i) => {
+                    self.games[i].info = info;
+                    self.games[i].quiet = 0;
+                }
+                None => self.games.push(Listed { address, info, quiet: 0 }),
+            }
+        }
+        self.games.retain(|g| g.quiet < KEPT_FOR);
+    }
+}
+
+impl Screen<Shared> for Lobby {
+    fn update(&mut self, shared: &mut Shared, ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        shared.update_scenery();
+        self.look();
+        self.age += 1;
+        let Some(choice) = self.picked.take() else { return ScreenAction::None };
+        shared.audio.click(ctx);
+        match choice {
+            Choice::Host(mode) => ScreenAction::ClearTo(Box::new(Match::new(Setup::hosting(mode)))),
+            Choice::Join(address) => ScreenAction::ClearTo(Box::new(Match::new(Setup::joining(address)))),
+            Choice::Address => ScreenAction::Push(Box::new(Address::new())),
+            Choice::Back => ScreenAction::Pop,
+        }
+    }
+
+    fn draw(&mut self, shared: &mut Shared, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        shared.shown = String::from("lobby");
+        self.seen += time.real_dt;
+        shared.menu_frame(ctx, frame, time);
+        let screen = shared.safe(ctx);
+        let mut labels: Vec<String> = Vec::new();
+        let mut details: Vec<String> = Vec::new();
+        let mut choices: Vec<Choice> = Vec::new();
+        labels.push(String::from("Host deathmatch"));
+        details.push(String::new());
+        choices.push(Choice::Host(Mode::Deathmatch));
+        labels.push(String::from("Host team deathmatch"));
+        details.push(String::new());
+        choices.push(Choice::Host(Mode::TeamDeathmatch));
+        for game in self.games.iter().take(LISTED) {
+            labels.push(format("Join {}", game.info.name));
+            details.push(format("{} of {} players", game.info.players, game.info.max_players));
+            choices.push(Choice::Join(game.address));
+        }
+        labels.push(String::from("Join by address"));
+        details.push(String::new());
+        choices.push(Choice::Address);
+        labels.push(String::from("Back"));
+        details.push(String::new());
+        choices.push(Choice::Back);
+        let nav = Nav::read(&ctx.input, ctx.pad_snapshots.as_slice());
+        if let Some(on) = self.on {
+            if let Some(i) = choices.iter().position(|c| same(*c, on)) {
+                self.focus.set(i as i32);
+            }
+        }
+        self.focus.update(&nav, labels.len() as i32, time.real_dt);
+        let x = screen.x + 64.0;
+        shared.chrome.alpha = entered(self.seen, 0);
+        shared.chrome.title("Local network", Vec2::new(x, screen.y + 48.0), 44.0, TEXT, Align::Left, 4.0);
+        shared.chrome.stripes(Rect::new(x + 2.0, screen.y + 108.0, 64.0, 7.0), AMBER);
+        let mut y = screen.y + 136.0;
+        for i in 0..labels.len() {
+            let t = entered(self.seen, i as i32 + 1);
+            shared.chrome.alpha = t;
+            // a game that was found has a second line
+            let height = if details[i].is_empty() { 50.0 } else { 58.0 };
+            let rect = slid(Rect::new(x, y, 420.0, height), t, 60.0);
+            if shared.chrome.row(format("lobby{}", i).as_str(), rect, labels[i].as_str(), details[i].as_str(), &mut self.focus, i as i32) {
+                self.picked = Some(choices[i]);
+            }
+            y += height + 8.0;
+        }
+        shared.chrome.alpha = 1.0;
+        self.scan(&mut shared.chrome, screen);
+        self.on = choices.get(self.focus.index as usize).map(|c| *c);
+        if nav.back {
+            self.picked = Some(Choice::Back);
+        }
+        shared.menu_hints(ctx, false, true);
+    }
+}
+
+impl Lobby {
+    // the card at the right: a sweep that looks for games, with a mark for each found
+    fn scan(&self, chrome: &mut Chrome, screen: Rect) {
+        if screen.width < 940.0 {
+            return;
+        }
+        chrome.alpha = entered(self.seen, 2);
+        let card = Rect::new(screen.x + screen.width - 436.0, screen.y + 136.0, 380.0, 420.0);
+        chrome.panel(card, 22.0);
+        let picture = Rect::new(card.x + 20.0, card.y + 20.0, card.width - 40.0, 300.0);
+        chrome.radar(picture, 14.0);
+        let middle = Vec2::new(picture.x + picture.width * 0.5, picture.y + picture.height * 0.5);
+        for i in 1..5 {
+            chrome.arc(middle, i as f32 * 32.0, 0.0, f32::TAU, 1.5, ALLY.with_alpha(0.4));
+        }
+        // a ring that goes out with every call
+        let out = (self.age % ASK_EVERY) as f32 / ASK_EVERY as f32;
+        chrome.arc(middle, 8.0 + out * 130.0, 0.0, f32::TAU, 3.0, AMBER.with_alpha(1.0 - out));
+        chrome.diamond(middle, 8.0, AMBER);
+        for i in 0..self.games.len().min(LISTED) {
+            let angle = 0.7 + i as f32 * 1.9;
+            let at = Vec2::new(middle.x + angle.sin() * (64.0 + i as f32 * 18.0), middle.y - angle.cos() * (64.0 + i as f32 * 18.0));
+            chrome.disc(at, 7.0, GOOD);
+            chrome.label(self.games[i].info.name.as_str(), Vec2::new(at.x, at.y + 9.0), 15.0, TEXT, Align::Center);
+        }
+        let status = if self.browser.is_none() {
+            String::from("This network cannot be searched")
+        } else if self.games.is_empty() {
+            String::from("Looking for games on this network")
+        } else if self.games.len() == 1 {
+            String::from("1 game on this network")
+        } else {
+            format("{} games on this network", self.games.len())
+        };
+        let color = if self.browser.is_none() { FOE } else { TEXT };
+        chrome.label(status.as_str(), Vec2::new(card.x + card.width * 0.5, card.y + 340.0), 19.0, color, Align::Center);
+        chrome.label("A host's pause menu shows its address", Vec2::new(card.x + card.width * 0.5, card.y + 372.0), 16.0, MUTED, Align::Center);
+        chrome.alpha = 1.0;
+    }
+}
+
+/// The keys of the keypad, three to a row. The last row acts on what was typed.
+const KEYS: [str; 15] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", ":", "Delete", "Back", "Join"];
+/// The longest address there is room for: four numbers and a port.
+const MOST: usize = 21;
+
+/// A keypad to type a host's address on, for a touch screen or a gamepad. A keyboard types on
+/// it too.
+pub struct Address {
+    typed: String,
+    focus: Focus,
+    picked: Option<usize>,
+    /// Said when what was typed is no address.
+    wrong: bool,
+    seen: f32,
+}
+
+impl Address {
+    pub fn new() -> Address {
+        let mut focus = Focus::new();
+        focus.set(14);
+        Address { typed: String::new(), focus, picked: None, wrong: false, seen: 0.0 }
+    }
+
+    fn put(&mut self, key: str) {
+        if self.typed.len() < MOST {
+            self.typed.push_str(key);
+            self.wrong = false;
+        }
+    }
+
+    fn delete(&mut self) {
+        let _ = self.typed.pop();
+        self.wrong = false;
+    }
+
+    fn typed_keys(&mut self, ctx: &GameCtx) {
+        for digit in 0..10 {
+            if ctx.input.key_pressed(input::KEY_ZERO + digit) || ctx.input.key_pressed(input::KEY_KP_0 + digit) {
+                self.put(KEYS[if digit == 0 { 10 } else { digit as usize - 1 }]);
+            }
+        }
+        if ctx.input.key_pressed(input::KEY_PERIOD) || ctx.input.key_pressed(input::KEY_KP_DECIMAL) {
+            self.put(".");
+        }
+        if ctx.input.key_pressed(input::KEY_SEMICOLON) {
+            self.put(":");
+        }
+        if ctx.input.key_pressed(input::KEY_BACKSPACE) {
+            self.delete();
+        }
+    }
+}
+
+impl Screen<Shared> for Address {
+    fn update(&mut self, shared: &mut Shared, ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        shared.update_scenery();
+        let Some(picked) = self.picked.take() else { return ScreenAction::None };
+        shared.audio.click(ctx);
+        match picked {
+            12 => self.delete(),
+            13 => return ScreenAction::Pop,
+            14 => match join_address(self.typed.as_str(), GAME_PORT) {
+                Some(address) => return ScreenAction::ClearTo(Box::new(Match::new(Setup::joining(address)))),
+                None => self.wrong = true,
+            },
+            key => self.put(KEYS[key]),
+        }
+        ScreenAction::None
+    }
+
+    fn draw(&mut self, shared: &mut Shared, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        shared.shown = String::from("address");
+        self.seen += time.real_dt;
+        self.typed_keys(ctx);
+        shared.menu_frame(ctx, frame, time);
+        let mut nav = Nav::read(&ctx.input, ctx.pad_snapshots.as_slice());
+        // Backspace takes back a figure here, and not the screen
+        if ctx.input.key_pressed(input::KEY_BACKSPACE) {
+            nav.back = false;
+        }
+        let screen = shared.safe(ctx);
+        let middle = screen.x + screen.width * 0.5;
+        let chrome = &mut shared.chrome;
+        chrome.alpha = entered(self.seen, 0);
+        chrome.panel(Rect::new(middle - 230.0, screen.y + 40.0, 460.0, 590.0), 26.0);
+        chrome.title("Join by address", Vec2::new(middle, screen.y + 62.0), 32.0, TEXT, Align::Center, 3.0);
+        let field = Rect::new(middle - 192.0, screen.y + 116.0, 384.0, 62.0);
+        chrome.plate(field, 12.0, PANEL_BOTTOM, PANEL_TOP, if self.wrong { FOE } else { EDGE });
+        let blink = if (chrome.time() * 2.0) as i32 % 2 == 0 { 1.0 } else { 0.0 };
+        let wide = chrome.title_width(self.typed.as_str(), 28.0, 2.0);
+        chrome.title(self.typed.as_str(), Vec2::new(middle, field.y + 14.0), 28.0, TEXT, Align::Center, 2.0);
+        chrome.rect(Rect::new(middle + wide * 0.5 + 4.0, field.y + 16.0, 3.0, 30.0), AMBER.with_alpha(blink));
+        let (said, color) = if self.wrong {
+            ("That is not an address", FOE)
+        } else if self.typed.is_empty() {
+            ("Type what the host reads out", MUTED)
+        } else {
+            ("Enter joins", MUTED)
+        };
+        chrome.label(said, Vec2::new(middle, screen.y + 188.0), 18.0, color, Align::Center);
+        self.focus.update_grid(&nav, 3, KEYS.len() as i32, time.real_dt);
+        for i in 0..KEYS.len() {
+            let rect = Rect::new(middle - 192.0 + (i % 3) as f32 * 132.0, screen.y + 224.0 + (i / 3) as f32 * 68.0, 120.0, 56.0);
+            chrome.alpha = entered(self.seen, (i / 3) as i32 + 1);
+            let id = format("address{}", i);
+            if chrome.button(id.as_str(), rect, KEYS[i], &mut self.focus, i as i32) {
+                self.picked = Some(i);
+            }
+        }
+        chrome.alpha = 1.0;
+        if nav.back {
+            self.picked = Some(13);
+        }
+        shared.menu_hints(ctx, false, true);
+    }
+}

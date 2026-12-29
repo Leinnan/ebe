@@ -1,0 +1,106 @@
+use core::math3d::Vec2;
+
+// an open floor of twenty metres by ten, with starting places at both ends
+fn range() -> Map {
+    let ends = "b..................r";
+    let open = "....................";
+    Map::from_rows([ends, open, open, open, open, open, open, open, open, ends].as_slice()).unwrap()
+}
+
+fn buying(item: Item) -> Intent {
+    Intent { buy: Some(item), ..Intent::idle() }
+}
+
+#[test]
+fn a_soldier_buys_what_it_can_pay_for_where_it_started() {
+    let mut sim = Sim::new(range(), 1);
+    let near = sim.spawn(0, Vec2::new(0.5, 0.5));
+    let far = sim.spawn(0, Vec2::new(10.0, 5.0));
+    assert(sim.can_buy(near) && !sim.can_buy(far));
+
+    // 800 buys armor and leaves too little for a grenade
+    sim.set_intent(near, buying(Item::Armor));
+    sim.set_intent(far, buying(Item::Armor));
+    run(&mut sim, 2);
+    assert_eq((sim.armor(near), sim.purse(near).money), (ARMOR, 150));
+    assert_eq((sim.armor(far), sim.purse(far).money), (0, START_MONEY));
+    sim.set_intent(near, buying(Item::Grenade));
+    run(&mut sim, 1);
+    assert_eq(sim.purse(near).grenades, 0);
+}
+
+#[test]
+fn armor_takes_half_of_a_hit() {
+    let mut sim = Sim::new(range(), 1);
+    let shooter = sim.spawn(0, Vec2::new(0.5, 0.5));
+    let target = sim.spawn(1, Vec2::new(19.5, 0.5));
+    sim.set_intent(target, buying(Item::Armor));
+    sim.set_intent(shooter, Intent { aim: Vec2::new(1.0, 0.0), fire: true, ..Intent::idle() });
+    run(&mut sim, 1);
+    let damage = Weapon::Pistol.arm().damage;
+    assert_eq((sim.health(target), sim.armor(target)), (HEALTH - damage / 2, ARMOR - damage / 2));
+}
+
+#[test]
+fn a_grenade_hurts_what_has_no_cover_and_spares_the_team() {
+    let open = "..........";
+    let wall = "....#.....";
+    let map = Map::from_rows([open, open, wall, wall, wall, open].as_slice()).unwrap();
+    let mut sim = Sim::new(map, 1);
+    let thrower = sim.spawn(0, Vec2::new(8.5, 3.5));
+    let friend = sim.spawn(0, Vec2::new(6.5, 3.5));
+    let hidden = sim.spawn(1, Vec2::new(2.5, 3.5));
+    let enemy = sim.spawn(1, Vec2::new(6.5, 4.5));
+    // thrown at the wall, it comes to rest on this side of it
+    sim.world.insert(thrower, Purse { money: 0, grenades: 1 });
+    sim.set_intent(thrower, Intent { aim: Vec2::new(-1.0, 0.0), throw_grenade: true, ..Intent::idle() });
+    let mut went_off = false;
+    for _ in 0..(FUSE * RATE) as i32 + 2 {
+        sim.step();
+        for event in sim.events.iter() {
+            if let Event::Exploded { at } = *event {
+                went_off = true;
+                assert(at.x > 5.0, "went through the wall to {}", at.x);
+            }
+        }
+    }
+    assert(went_off);
+    assert_eq(sim.purse(thrower).grenades, 0);
+    assert(sim.health(enemy) < HEALTH, "the enemy beside it is unhurt");
+    assert_eq(sim.health(friend), HEALTH);
+    assert_eq(sim.health(hidden), HEALTH);
+}
+
+#[test]
+fn the_fallen_come_back_and_the_kill_counts() {
+    let mut sim = Sim::new(range(), 1);
+    sim.mode = Mode::TeamDeathmatch;
+    let shooter = sim.spawn(0, Vec2::new(0.5, 0.5));
+    let target = sim.spawn(1, Vec2::new(19.5, 0.5));
+    sim.set_intent(shooter, Intent { aim: Vec2::new(1.0, 0.0), fire: true, ..Intent::idle() });
+    run(&mut sim, 120);
+    assert(!sim.is_alive(target));
+    assert_eq((sim.tally(shooter).kills, sim.tally(target).deaths, sim.team_kills[0]), (1, 1, 1));
+    assert_eq(sim.purse(shooter).money, START_MONEY + KILL_MONEY);
+    assert(!sim.is_over());
+    sim.set_intent(shooter, Intent::idle());
+    run(&mut sim, (RESPAWN * RATE) as i32);
+    assert(sim.is_alive(target), "not back");
+    assert_eq(sim.health(target), HEALTH);
+}
+
+#[test]
+fn a_match_nobody_wins_ends_in_a_draw_when_the_time_is_up() {
+    let mut sim = Sim::new(range(), 1);
+    sim.mode = Mode::Deathmatch;
+    sim.spawn(0, Vec2::new(0.5, 0.5));
+    sim.spawn(1, Vec2::new(19.5, 9.5));
+    run(&mut sim, (TIME_LIMIT * RATE) as i32 - 1);
+    assert(!sim.is_over());
+    run(&mut sim, 1);
+    let draw = match sim.outcome() {
+        Some(Outcome::Draw) => true,
+        _ => false,
+    };
+    assert(draw);
+}

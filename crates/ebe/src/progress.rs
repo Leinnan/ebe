@@ -30,7 +30,8 @@ pub enum Mode {
 /// prints lines wherever the output goes, and otherwise a terminal gets the live line.
 pub fn mode() -> Mode {
     let setting = std::env::var("EBE_PROGRESS").unwrap_or_default();
-    let terminal = std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |term| term != "dumb");
+    let terminal = std::io::stderr().is_terminal()
+        && std::env::var("TERM").map_or(true, |term| term != "dumb");
     choose(&setting, terminal)
 }
 
@@ -173,10 +174,18 @@ fn show(shared: &Shared, mode: Mode) {
         if !state.done {
             state = if mode == Mode::Live {
                 // the live line keeps its own pace, whenever the news comes
-                shared.wake.wait_timeout_while(state, FRAME, |state| !state.done).unwrap_or_else(|e| e.into_inner()).0
+                shared
+                    .wake
+                    .wait_timeout_while(state, FRAME, |state| !state.done)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
             } else {
                 // a log's line follows the news at once
-                shared.wake.wait_timeout(state, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()).0
+                shared
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
             };
         }
     }
@@ -229,7 +238,13 @@ fn clock(elapsed: Duration) -> String {
 }
 
 /// The live line for `snapshot`, no wider than `width` columns.
-fn line(snapshot: &Snapshot, elapsed: Duration, width: usize, frame: usize, style: &Style) -> String {
+fn line(
+    snapshot: &Snapshot,
+    elapsed: Duration,
+    width: usize,
+    frame: usize,
+    style: &Style,
+) -> String {
     let spinner = SPINNER[frame % SPINNER.len()].to_string();
     let time = clock(elapsed);
     let (name, text) = if snapshot.queued {
@@ -257,7 +272,12 @@ fn line(snapshot: &Snapshot, elapsed: Duration, width: usize, frame: usize, styl
         // too narrow for anything but the time
         return format!("{} {time}", style.paint("36", &spinner));
     }
-    format!("{} {}{text}{pad}  {}", style.paint("36", &spinner), style.paint("1", &name), style.paint("2", &time))
+    format!(
+        "{} {}{text}{pad}  {}",
+        style.paint("36", &spinner),
+        style.paint("1", &name),
+        style.paint("2", &time)
+    )
 }
 
 /// `text` in at most `columns` characters, the end replaced by `…` when it is longer.
@@ -292,7 +312,11 @@ fn plain(snapshot: &Snapshot) -> Option<String> {
         Stage::Native if snapshot.detail.is_empty() => return None,
         Stage::Native => format!("building native libraries: {}", snapshot.detail),
         Stage::Codegen if counted => {
-            format!("generating code ({}/{} objects)", snapshot.done.min(snapshot.total), snapshot.total)
+            format!(
+                "generating code ({}/{} objects)",
+                snapshot.done.min(snapshot.total),
+                snapshot.total
+            )
         }
         Stage::Codegen => "generating code".to_string(),
         Stage::Link if snapshot.detail.is_empty() => "linking".to_string(),
@@ -306,11 +330,17 @@ fn terminal_width() -> usize {
     {
         // SAFETY: `winsize` is plain numbers, and the call only writes into the one given
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
+        if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0
+            && size.ws_col > 0
+        {
             return size.ws_col as usize;
         }
     }
-    std::env::var("COLUMNS").ok().and_then(|columns| columns.parse().ok()).filter(|columns| *columns > 0).unwrap_or(80)
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|columns| columns.parse().ok())
+        .filter(|columns| *columns > 0)
+        .unwrap_or(80)
 }
 
 /// What a command that took a while ends with: `what` (`Built app`, `Finished`), how long
@@ -323,11 +353,17 @@ pub fn summary(mode: Mode, what: &str, elapsed: Duration, counters: Option<&Coun
     eprintln!("{}", summary_line(what, elapsed, counters, &style));
 }
 
-fn summary_line(what: &str, elapsed: Duration, counters: Option<&Counters>, style: &Style) -> String {
+fn summary_line(
+    what: &str,
+    elapsed: Duration,
+    counters: Option<&Counters>,
+    style: &Style,
+) -> String {
     let (verb, rest) = what.split_once(' ').unwrap_or((what, ""));
     let mut parts = Vec::new();
     if let Some(counters) = counters {
-        let plural = |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let plural =
+            |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         if counters.c_files > 0 {
             parts.push(plural(counters.c_files, "C file", "C files"));
         }
@@ -367,7 +403,10 @@ mod tests {
     fn the_line_says_the_stage_its_work_and_the_time() {
         let native = at(Stage::Native, 87, 250, "sdl3: SDL_blit.c");
         let shown = line(&native, Duration::from_millis(12_400), 120, 2, &PLAIN);
-        assert!(shown.starts_with("⠹ native   compiling C 87/250  sdl3: SDL_blit.c  "), "{shown:?}");
+        assert!(
+            shown.starts_with("⠹ native   compiling C 87/250  sdl3: SDL_blit.c  "),
+            "{shown:?}"
+        );
         // the time ends the line, in the same column whatever the stage says
         assert!(shown.ends_with("  12.4s"), "{shown:?}");
         assert_eq!(shown.chars().count(), 72);
@@ -377,14 +416,25 @@ mod tests {
         assert!(shown.ends_with("  1m06s"), "{shown:?}");
         assert_eq!(shown.chars().count(), 72);
         let link = at(Stage::Link, 0, 0, "game-demo");
-        assert!(line(&link, Duration::from_secs(1), 120, 0, &PLAIN).starts_with("⠋ link     game-demo "));
+        assert!(
+            line(&link, Duration::from_secs(1), 120, 0, &PLAIN)
+                .starts_with("⠋ link     game-demo ")
+        );
         let check = at(Stage::Check, 120, 377, "");
-        assert!(line(&check, Duration::from_secs(1), 120, 0, &PLAIN).starts_with("⠋ check    120/377 files "));
+        assert!(
+            line(&check, Duration::from_secs(1), 120, 0, &PLAIN)
+                .starts_with("⠋ check    120/377 files ")
+        );
     }
 
     #[test]
     fn the_line_fits_the_terminal() {
-        let native = at(Stage::Native, 87, 250, "sdl3: src/video/a/very/long/path/to/a/source/file/SDL_blit_auto.c");
+        let native = at(
+            Stage::Native,
+            87,
+            250,
+            "sdl3: src/video/a/very/long/path/to/a/source/file/SDL_blit_auto.c",
+        );
         for width in [0, 1, 5, 12, 20, 40, 60, 80, 200] {
             let text = line(&native, Duration::from_secs(5), width, 0, &PLAIN);
             assert!(text.chars().count() < width.max(8), "{width}: {text:?}");
@@ -396,18 +446,24 @@ mod tests {
     #[test]
     fn a_request_that_waits_says_what_it_waits_for() {
         let nothing_yet = Snapshot::default();
-        assert!(line(&nothing_yet, Duration::from_secs(1), 120, 0, &PLAIN).starts_with("⠋ waiting  for the compiler daemon "));
-        let queued = Snapshot { queued: true, ..at(Stage::Native, 3, 9, "sdl3: SDL_blit.c") };
         assert!(
-            line(&queued, Duration::from_secs(1), 120, 0, &PLAIN)
-                .starts_with("⠋ waiting  for the build already running · compiling C 3/9  sdl3: SDL_blit.c ")
+            line(&nothing_yet, Duration::from_secs(1), 120, 0, &PLAIN)
+                .starts_with("⠋ waiting  for the compiler daemon ")
         );
+        let queued = Snapshot { queued: true, ..at(Stage::Native, 3, 9, "sdl3: SDL_blit.c") };
+        assert!(line(&queued, Duration::from_secs(1), 120, 0, &PLAIN).starts_with(
+            "⠋ waiting  for the build already running · compiling C 3/9  sdl3: SDL_blit.c "
+        ));
         // between that build and this one's turn
         let between = Snapshot { queued: true, ..Snapshot::default() };
-        assert!(line(&between, Duration::from_secs(1), 120, 0, &PLAIN).starts_with("⠋ waiting  for the build already running  "));
+        assert!(
+            line(&between, Duration::from_secs(1), 120, 0, &PLAIN)
+                .starts_with("⠋ waiting  for the build already running  ")
+        );
         let checking = Snapshot { queued: true, ..at(Stage::Check, 0, 0, "") };
         assert!(
-            line(&checking, Duration::from_secs(1), 120, 0, &PLAIN).starts_with("⠋ waiting  for the build already running · check ")
+            line(&checking, Duration::from_secs(1), 120, 0, &PLAIN)
+                .starts_with("⠋ waiting  for the build already running · check ")
         );
         assert_eq!(plain(&queued).as_deref(), Some("waiting for the build already running"));
     }
@@ -420,19 +476,29 @@ mod tests {
         assert_eq!(plain(&at(Stage::Check, 0, 0, "")), None);
         assert_eq!(plain(&at(Stage::Native, 0, 0, "")), None);
         assert_eq!(plain(&at(Stage::Check, 0, 12, "")).as_deref(), Some("checking (12 files)"));
-        assert_eq!(plain(&at(Stage::Native, 0, 250, "")).as_deref(), Some("compiling C sources (250 files)"));
-        assert_eq!(plain(&at(Stage::Native, 87, 250, "x")).as_deref(), Some("compiling C sources (87/250 files)"));
+        assert_eq!(
+            plain(&at(Stage::Native, 0, 250, "")).as_deref(),
+            Some("compiling C sources (250 files)")
+        );
+        assert_eq!(
+            plain(&at(Stage::Native, 87, 250, "x")).as_deref(),
+            Some("compiling C sources (87/250 files)")
+        );
         assert_eq!(
             plain(&at(Stage::Native, 0, 0, "cargo (iroh): Compiling tokio v1.40.0")).as_deref(),
             Some("building native libraries: cargo (iroh): Compiling tokio v1.40.0")
         );
-        assert_eq!(plain(&at(Stage::Codegen, 213, 213, "app")).as_deref(), Some("generating code (213/213 objects)"));
+        assert_eq!(
+            plain(&at(Stage::Codegen, 213, 213, "app")).as_deref(),
+            Some("generating code (213/213 objects)")
+        );
         assert_eq!(plain(&at(Stage::Link, 0, 0, "app")).as_deref(), Some("linking app"));
     }
 
     #[test]
     fn the_summary_says_what_was_done() {
-        let counters = Counters { c_files: 250, objects: 180, instances: 33, ..Counters::default() };
+        let counters =
+            Counters { c_files: 250, objects: 180, instances: 33, ..Counters::default() };
         assert_eq!(
             summary_line("Built game-demo", Duration::from_millis(65_900), Some(&counters), &PLAIN),
             "   Built game-demo in 65.9 s (250 C files, 213 objects)"
@@ -442,6 +508,9 @@ mod tests {
             summary_line("Finished", Duration::from_millis(1_240), Some(&checked), &PLAIN),
             "   Finished in 1.2 s (1 file checked, 1 object)"
         );
-        assert_eq!(summary_line("Finished", Duration::from_secs(2), None, &PLAIN), "   Finished in 2.0 s");
+        assert_eq!(
+            summary_line("Finished", Duration::from_secs(2), None, &PLAIN),
+            "   Finished in 2.0 s"
+        );
     }
 }

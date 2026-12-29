@@ -23,9 +23,45 @@ use serde_json::Value;
 
 /// Words Ebe reserves, which a C name may not use as it is.
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "struct", "enum", "impl", "const", "static", "async", "await", "use", "pub", "extern",
-    "unchecked", "if", "else", "match", "while", "loop", "for", "in", "return", "break", "continue", "defer", "as",
-    "true", "false", "trait", "dyn", "where", "self", "Self", "str", "type", "mod", "move", "ref", "box",
+    "fn",
+    "let",
+    "mut",
+    "struct",
+    "enum",
+    "impl",
+    "const",
+    "static",
+    "async",
+    "await",
+    "use",
+    "pub",
+    "extern",
+    "unchecked",
+    "if",
+    "else",
+    "match",
+    "while",
+    "loop",
+    "for",
+    "in",
+    "return",
+    "break",
+    "continue",
+    "defer",
+    "as",
+    "true",
+    "false",
+    "trait",
+    "dyn",
+    "where",
+    "self",
+    "Self",
+    "str",
+    "type",
+    "mod",
+    "move",
+    "ref",
+    "box",
 ];
 
 /// How one library becomes a package.
@@ -157,8 +193,15 @@ fn parse(text: &str) -> CTy {
     if let Some(at) = text.find("(*)") {
         let ret = parse(&text[..at]);
         let rest = text[at + 3..].trim();
-        let inner = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or_else(|| panic!("{text}"));
-        let params = if inner.trim() == "void" { Vec::new() } else { split_params(inner).into_iter().map(parse).collect() };
+        let inner = rest
+            .strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{text}"));
+        let params = if inner.trim() == "void" {
+            Vec::new()
+        } else {
+            split_params(inner).into_iter().map(parse).collect()
+        };
         return CTy::Fn(Box::new(ret), params);
     }
     // a function type (not a pointer to one), which a typedef names: `float (int, void *)`
@@ -167,11 +210,16 @@ fn parse(text: &str) -> CTy {
     {
         let ret = parse(&text[..open]);
         let inner = &text[open + 1..text.len() - 1];
-        let params = if inner.trim() == "void" { Vec::new() } else { split_params(inner).into_iter().map(parse).collect() };
+        let params = if inner.trim() == "void" {
+            Vec::new()
+        } else {
+            split_params(inner).into_iter().map(parse).collect()
+        };
         return CTy::FnType(Box::new(ret), params);
     }
     if let Some(open) = text.strip_suffix(']').and_then(|t| t.rfind('[')) {
-        let len = text[open + 1..text.len() - 1].trim().parse().unwrap_or_else(|_| panic!("{text}"));
+        let len =
+            text[open + 1..text.len() - 1].trim().parse().unwrap_or_else(|_| panic!("{text}"));
         return CTy::Array(Box::new(parse(&text[..open])), len);
     }
     let text = text.strip_suffix("const").map(str::trim_end).unwrap_or(text);
@@ -206,7 +254,11 @@ fn builtin(name: &str) -> Option<Option<Ty>> {
         "size_t" | "uintptr_t" => prim("usize"),
         "intptr_t" => prim("isize"),
         // only behind pointers: their size is the system's or they are another library's
-        "wchar_t" | "XEvent" | "VkAllocationCallbacks" | "SDL_iconv_data_t" | "SDL_GLContextState" => Some(Some(Ty::Bytes)),
+        "wchar_t"
+        | "XEvent"
+        | "VkAllocationCallbacks"
+        | "SDL_iconv_data_t"
+        | "SDL_GLContextState" => Some(Some(Ty::Bytes)),
         // Vulkan's handles: dispatchable ones are pointers, the others 64-bit numbers
         "VkInstance" | "VkPhysicalDevice" => Some(Some(Ty::Ptr(Box::new(Ty::Bytes)))),
         "VkSurfaceKHR" => prim("u64"),
@@ -225,9 +277,19 @@ struct Decls<'a> {
 impl<'a> Decls<'a> {
     fn of(api: &'a Value) -> Decls<'a> {
         let by_name = |key: &str| -> BTreeMap<&'a str, &'a Value> {
-            api[key].as_array().unwrap().iter().filter(|v| v["name"] != "").map(|v| (v["name"].as_str().unwrap(), v)).collect()
+            api[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["name"] != "")
+                .map(|v| (v["name"].as_str().unwrap(), v))
+                .collect()
         };
-        Decls { typedefs: by_name("typedefs"), records: by_name("records"), enums: by_name("enums") }
+        Decls {
+            typedefs: by_name("typedefs"),
+            records: by_name("records"),
+            enums: by_name("enums"),
+        }
     }
 }
 
@@ -243,7 +305,11 @@ fn enum_type(e: &Value) -> &'static str {
     {
         return p;
     }
-    let big = e["constants"].as_array().unwrap().iter().any(|c| c["value"].as_str().unwrap().parse::<i64>().unwrap() > i32::MAX as i64);
+    let big = e["constants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["value"].as_str().unwrap().parse::<i64>().unwrap() > i32::MAX as i64);
     if big { "u32" } else { "i32" }
 }
 
@@ -300,7 +366,12 @@ impl<'a> Cx<'a> {
         panic!("unknown C type `{name}`")
     }
 
-    fn in_decls(&self, decls: &Decls, name: &str, package: Option<&str>) -> Result<Option<Ty>, String> {
+    fn in_decls(
+        &self,
+        decls: &Decls,
+        name: &str,
+        package: Option<&str>,
+    ) -> Result<Option<Ty>, String> {
         if let Some(t) = decls.typedefs.get(name) {
             let ty = t["type"].as_str().unwrap();
             if ty == "enum" {
@@ -313,13 +384,22 @@ impl<'a> Cx<'a> {
         }
         if let Some(r) = decls.records.get(name) {
             let package = package.map(str::to_string);
-            return Ok(Some(if r["opaque"] == true { Ty::Handle(name.to_string(), package) } else { Ty::Struct(name.to_string(), package) }));
+            return Ok(Some(if r["opaque"] == true {
+                Ty::Handle(name.to_string(), package)
+            } else {
+                Ty::Struct(name.to_string(), package)
+            }));
         }
         Ok(None)
     }
 
     fn record(&self, name: &str) -> &'a Value {
-        self.own.records.get(name).copied().or_else(|| self.foreign.as_ref().and_then(|(_, d)| d.records.get(name).copied())).unwrap()
+        self.own
+            .records
+            .get(name)
+            .copied()
+            .or_else(|| self.foreign.as_ref().and_then(|(_, d)| d.records.get(name).copied()))
+            .unwrap()
     }
 
     /// Size and alignment, with pointers of `ptr` bytes.
@@ -402,7 +482,11 @@ impl<'a> Cx<'a> {
                     "u64" | "usize" => Some(u64::MAX),
                     _ => None,
                 };
-                if max.is_some_and(|m| v == m.to_string()) { format!("{p}::MAX") } else { v.to_string() }
+                if max.is_some_and(|m| v == m.to_string()) {
+                    format!("{p}::MAX")
+                } else {
+                    v.to_string()
+                }
             }
             Ty::Ptr(inner) => {
                 assert!(given.is_none_or(|v| v == "0"), "{path} starts as a pointer to something");
@@ -415,10 +499,15 @@ impl<'a> Cx<'a> {
                 assert!(given.is_none_or(|v| v == "0"), "{path} starts as a function");
                 format!("unchecked {{ null::<u8>() as {} }}", ty.render(""))
             }
-            Ty::Array(inner, n) => format!("[{}; {n}]", self.initial(inner, path, &Value::Null, ptr)),
+            Ty::Array(inner, n) => {
+                format!("[{}; {n}]", self.initial(inner, path, &Value::Null, ptr))
+            }
             Ty::Struct(name, _) => {
-                let members: Vec<String> =
-                    self.members(self.record(name), &format!("{path}."), values, ptr).iter().map(|(f, e)| format!("{f}: {e}")).collect();
+                let members: Vec<String> = self
+                    .members(self.record(name), &format!("{path}."), values, ptr)
+                    .iter()
+                    .map(|(f, e)| format!("{f}: {e}"))
+                    .collect();
                 format!("{} {{ {} }}", ty.render(""), members.join(", "))
             }
             Ty::Void | Ty::Bytes | Ty::Handle(..) => panic!("{path}: {ty:?} has no value"),
@@ -427,7 +516,13 @@ impl<'a> Cx<'a> {
 
     /// The fields of a struct as Ebe declares it, each with its `initial` value. The C
     /// paths of its members start with `prefix`.
-    fn members(&self, r: &Value, prefix: &str, values: &Value, ptr: usize) -> Vec<(String, String)> {
+    fn members(
+        &self,
+        r: &Value,
+        prefix: &str,
+        values: &Value,
+        ptr: usize,
+    ) -> Vec<(String, String)> {
         if r["kind"] == "union" {
             let (size, align) = self.record_layout(r, ptr);
             return vec![("data".to_string(), format!("[0; {}]", size / align))];
@@ -450,7 +545,12 @@ impl<'a> Cx<'a> {
                     format!("[0; {}]", size / align)
                 }
                 None => match self.ty(&parse(f["type"].as_str().unwrap())) {
-                    Ok(ty) => self.initial(&ty, &format!("{prefix}{}", f["name"].as_str().unwrap()), values, ptr),
+                    Ok(ty) => self.initial(
+                        &ty,
+                        &format!("{prefix}{}", f["name"].as_str().unwrap()),
+                        values,
+                        ptr,
+                    ),
                     Err(_) => "null::<u8>()".to_string(),
                 },
             };
@@ -483,7 +583,12 @@ fn cfg_of(only: Option<&str>) -> &'static str {
 /// header a function is in.
 fn bare(v: &Value) -> Value {
     match v {
-        Value::Object(map) => Value::Object(map.iter().filter(|(k, _)| *k != "doc" && *k != "header").map(|(k, v)| (k.clone(), bare(v))).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| *k != "doc" && *k != "header")
+                .map(|(k, v)| (k.clone(), bare(v)))
+                .collect(),
+        ),
         Value::Array(items) => Value::Array(items.iter().map(bare).collect()),
         other => other.clone(),
     }
@@ -508,7 +613,13 @@ pub fn merge(desktop: &str, web: &str) -> (String, Vec<String>) {
         let empty = Vec::new();
         let ours = desktop[key].as_array().unwrap_or(&empty);
         let theirs = web[key].as_array().unwrap_or(&empty);
-        let name = |v: &Value| v["name"].as_str().filter(|n| !n.is_empty()).unwrap_or_else(|| panic!("a nameless one of the {key}")).to_string();
+        let name = |v: &Value| {
+            v["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| panic!("a nameless one of the {key}"))
+                .to_string()
+        };
         let by_name: BTreeMap<String, &Value> = theirs.iter().map(|v| (name(v), v)).collect();
         let mut items = Vec::new();
         let mut seen = BTreeSet::new();
@@ -520,7 +631,12 @@ pub fn merge(desktop: &str, web: &str) -> (String, Vec<String>) {
                 Some(w) if bare(d) == bare(w) => items.push(d.clone()),
                 Some(w) if key == "enums" => {
                     assert_eq!(d["underlying"], w["underlying"], "{n}");
-                    let theirs: BTreeMap<&str, &Value> = w["constants"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c)).collect();
+                    let theirs: BTreeMap<&str, &Value> = w["constants"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|c| (c["name"].as_str().unwrap(), c))
+                        .collect();
                     let mut constants = Vec::new();
                     let mut seen = BTreeSet::new();
                     for c in d["constants"].as_array().unwrap() {
@@ -536,7 +652,14 @@ pub fn merge(desktop: &str, web: &str) -> (String, Vec<String>) {
                             }
                         }
                     }
-                    constants.extend(w["constants"].as_array().unwrap().iter().filter(|c| !seen.contains(c["name"].as_str().unwrap())).map(|c| only(c, "web")));
+                    constants.extend(
+                        w["constants"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|c| !seen.contains(c["name"].as_str().unwrap()))
+                            .map(|c| only(c, "web")),
+                    );
                     let mut e = d.clone();
                     e["constants"] = Value::Array(constants);
                     items.push(e);
@@ -622,13 +745,20 @@ fn constant_name(config: &Config, name: &str) -> String {
 fn variant_name(of: &str, constant: &str) -> String {
     let name = match constant.strip_prefix(of).and_then(|n| n.strip_prefix('_')) {
         Some(name) => name,
-        None => constant.split_once('_').unwrap_or_else(|| panic!("{constant} is not named after {of}")).1,
+        None => {
+            constant
+                .split_once('_')
+                .unwrap_or_else(|| panic!("{constant} is not named after {of}"))
+                .1
+        }
     };
     let digits = name.chars().take_while(char::is_ascii_digit).count();
     if digits == 0 {
         return name.to_string();
     }
-    let rest = name[digits..].strip_prefix('D').unwrap_or_else(|| panic!("{constant} starts with a number"));
+    let rest = name[digits..]
+        .strip_prefix('D')
+        .unwrap_or_else(|| panic!("{constant} starts with a number"));
     format!("D{}{rest}", &name[..digits])
 }
 
@@ -642,8 +772,11 @@ fn screaming(name: &str) -> String {
         // a word starts at a capital after a small letter or digit, or at the last capital of
         // a run that a small letter follows (`AABBCast` is `AABB_CAST`)
         let starts = c.is_ascii_uppercase()
-            && prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit()
-                || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase())));
+            && prev.is_some_and(|p| {
+                p.is_ascii_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase()))
+            });
         if starts && !out.ends_with('_') {
             out.push('_');
         }
@@ -682,8 +815,10 @@ fn c_param(ty: &str, name: &str) -> String {
 
 pub fn generate(json: &str, config: &Config) -> Bindings {
     let api: Value = serde_json::from_str(json).unwrap();
-    let foreign_api: Option<(&str, Value)> = config.foreign.map(|(p, j)| (p, serde_json::from_str(j).unwrap()));
-    let cx = Cx { own: Decls::of(&api), foreign: foreign_api.as_ref().map(|(p, v)| (*p, Decls::of(v))) };
+    let foreign_api: Option<(&str, Value)> =
+        config.foreign.map(|(p, j)| (p, serde_json::from_str(j).unwrap()));
+    let cx =
+        Cx { own: Decls::of(&api), foreign: foreign_api.as_ref().map(|(p, v)| (*p, Decls::of(v))) };
 
     let mut ffi = header(config);
     ffi.push_str("//\n// The C API under its C names. Structs are laid out as in C; a union is its bytes, read\n// through a pointer to the member's struct; a struct C never shows is a handle, used through\n// pointers only.\n\n");
@@ -695,35 +830,62 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
     // handles
     for r in api["records"].as_array().unwrap().iter().filter(|r| r["opaque"] == true) {
         doc(&mut ffi, "", r);
-        let _ = writeln!(ffi, "{}pub struct {} {{\n    _private: u8,\n}}\n", cfg(r), r["name"].as_str().unwrap());
+        let _ = writeln!(
+            ffi,
+            "{}pub struct {} {{\n    _private: u8,\n}}\n",
+            cfg(r),
+            r["name"].as_str().unwrap()
+        );
     }
 
     // structs and unions
     for r in api["records"].as_array().unwrap().iter().filter(|r| r["opaque"] != true) {
         let name = r["name"].as_str().unwrap();
-        let mut info = StructInfo { name: name.to_string(), only: r["only"].as_str().map(str::to_string), fields: Vec::new() };
+        let mut info = StructInfo {
+            name: name.to_string(),
+            only: r["only"].as_str().map(str::to_string),
+            fields: Vec::new(),
+        };
         // what the struct is for pointers of 8 bytes and of 4, as declarations: one when
         // they are alike or when only the desktop or the browser has the struct
-        fn variants<'t, T: PartialEq>(r: &Value, wide: &'t T, narrow: &'t T) -> Vec<(&'static str, &'t T)> {
+        fn variants<'t, T: PartialEq>(
+            r: &Value,
+            wide: &'t T,
+            narrow: &'t T,
+        ) -> Vec<(&'static str, &'t T)> {
             match r["only"].as_str() {
                 Some("desktop") => vec![(cfg(r), wide)],
                 Some(_) => vec![(cfg(r), narrow)],
                 None if wide == narrow => vec![("", wide)],
-                None => vec![("#[cfg(arch = \"aarch64\")]\n", wide), ("#[cfg(arch = \"x86_64\")]\n", wide), ("#[cfg(arch = \"wasm32\")]\n", narrow)],
+                None => vec![
+                    ("#[cfg(arch = \"aarch64\")]\n", wide),
+                    ("#[cfg(arch = \"x86_64\")]\n", wide),
+                    ("#[cfg(arch = \"wasm32\")]\n", narrow),
+                ],
             }
         }
         if r["kind"] == "union" {
-            let members: Vec<String> = r["fields"].as_array().unwrap().iter().map(|f| format!("`{}`", f["name"].as_str().unwrap())).collect();
+            let members: Vec<String> = r["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| format!("`{}`", f["name"].as_str().unwrap()))
+                .collect();
             let wide = cx.record_layout(r, 8);
             let narrow = cx.record_layout(r, 4);
             // a union with pointers in it is smaller in the browser, where they have 32 bits
-            let variants: Vec<(&str, (usize, usize))> = variants(r, &wide, &narrow).into_iter().map(|(cfg, v)| (cfg, *v)).collect();
+            let variants: Vec<(&str, (usize, usize))> =
+                variants(r, &wide, &narrow).into_iter().map(|(cfg, v)| (cfg, *v)).collect();
             for (i, (cfg, (size, align))) in variants.iter().enumerate() {
                 if i == 0 {
                     doc(&mut ffi, "", r);
                 }
                 let _ = writeln!(ffi, "{cfg}#[copy]\npub struct {name} {{");
-                let _ = writeln!(ffi, "    /// The union's bytes; its members are {}.", members.join(", "));
+                let _ = writeln!(
+                    ffi,
+                    "    /// The union's bytes; its members are {}.",
+                    members.join(", ")
+                );
                 let _ = writeln!(ffi, "    pub data: [{}; {}],", unit(*align), size / align);
                 if i + 1 < variants.len() {
                     let _ = writeln!(ffi, "}}\n");
@@ -732,7 +894,8 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
         } else {
             // the body for pointers of `ptr` bytes: only the bytes of an anonymous union
             // depend on it, a pointer field is a pointer in Ebe too
-            let anonymous = r["fields"].as_array().unwrap().iter().filter(|f| f["name"].is_null()).count();
+            let anonymous =
+                r["fields"].as_array().unwrap().iter().filter(|f| f["name"].is_null()).count();
             let body = |ptr: usize, info: &mut StructInfo| {
                 let mut out = String::new();
                 let mut unnamed = 0;
@@ -741,8 +904,13 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                         Some(cname) => (cname.to_string(), ident(cname)),
                         // an anonymous union: its members are the struct's, at its offset
                         None => {
-                            let first = f["record"]["fields"][0]["name"].as_str().unwrap().to_string();
-                            let fname = if anonymous == 1 { "u".to_string() } else { format!("u{unnamed}") };
+                            let first =
+                                f["record"]["fields"][0]["name"].as_str().unwrap().to_string();
+                            let fname = if anonymous == 1 {
+                                "u".to_string()
+                            } else {
+                                format!("u{unnamed}")
+                            };
                             unnamed += 1;
                             (first, fname)
                         }
@@ -750,11 +918,22 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                     assert!(f["bitfield"] != true, "{name}.{cname} is a bitfield");
                     let (rendered, local) = match f.get("record") {
                         Some(nested) => {
-                            assert_eq!(nested["kind"], "union", "{name}.{cname}: an anonymous struct");
+                            assert_eq!(
+                                nested["kind"], "union",
+                                "{name}.{cname}: an anonymous struct"
+                            );
                             let (size, align) = cx.record_layout(nested, ptr);
-                            let members: Vec<String> =
-                                nested["fields"].as_array().unwrap().iter().map(|f| format!("`{}`", f["name"].as_str().unwrap())).collect();
-                            let _ = writeln!(out, "    /// A union's bytes; its members are {}.", members.join(", "));
+                            let members: Vec<String> = nested["fields"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|f| format!("`{}`", f["name"].as_str().unwrap()))
+                                .collect();
+                            let _ = writeln!(
+                                out,
+                                "    /// A union's bytes; its members are {}.",
+                                members.join(", ")
+                            );
                             let ty = format!("[{}; {}]", unit(align), size / align);
                             (ty.clone(), ty)
                         }
@@ -775,7 +954,8 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                 out
             };
             let wide = body(8, &mut info);
-            let narrow = body(4, &mut StructInfo { name: String::new(), only: None, fields: Vec::new() });
+            let narrow =
+                body(4, &mut StructInfo { name: String::new(), only: None, fields: Vec::new() });
             let variants = variants(r, &wide, &narrow);
             for (i, (cfg, text)) in variants.iter().enumerate() {
                 if i == 0 {
@@ -836,7 +1016,12 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
     // what both of two merged descriptions declare alike, then what only the desktop's
     // does, then what only the browser's does
     for side in [None, Some("desktop"), Some("web")] {
-        let of_side: Vec<&Value> = api["functions"].as_array().unwrap().iter().filter(|f| f["only"].as_str() == side).collect();
+        let of_side: Vec<&Value> = api["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["only"].as_str() == side)
+            .collect();
         if side.is_some() {
             if of_side.is_empty() {
                 continue;
@@ -853,7 +1038,10 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                 continue;
             }
             if f["inline"] == true && config.inline.is_none() {
-                skipped.push((name.to_string(), "an inline function of the header, not in the library".to_string()));
+                skipped.push((
+                    name.to_string(),
+                    "an inline function of the header, not in the library".to_string(),
+                ));
                 continue;
             }
             let mut params = Vec::new();
@@ -864,7 +1052,9 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                     n => ident(n),
                 };
                 match cx.ty(&parse(p["type"].as_str().unwrap())) {
-                    Ok(Ty::Array(inner, _)) => params.push(format!("{pname}: *{}", inner.render(""))),
+                    Ok(Ty::Array(inner, _)) => {
+                        params.push(format!("{pname}: *{}", inner.render("")))
+                    }
                     Ok(ty) => params.push(format!("{pname}: {}", ty.render(""))),
                     Err(w) => why = Some(format!("takes {w}")),
                 }
@@ -899,10 +1089,12 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                             (p["type"].as_str().unwrap().to_string(), pname)
                         })
                         .collect();
-                    let decls: Vec<String> = c_params.iter().map(|(ty, n)| c_param(ty, n)).collect();
+                    let decls: Vec<String> =
+                        c_params.iter().map(|(ty, n)| c_param(ty, n)).collect();
                     let args: Vec<&str> = c_params.iter().map(|(_, n)| n.as_str()).collect();
                     let ret = f["return"].as_str().unwrap();
-                    let decls = if decls.is_empty() { "void".to_string() } else { decls.join(", ") };
+                    let decls =
+                        if decls.is_empty() { "void".to_string() } else { decls.join(", ") };
                     let body = if ret == "void" { "" } else { "return " };
                     let symbol = format!("{}{name}", inline.prefix);
                     let _ = writeln!(
@@ -942,7 +1134,12 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
     let _ = writeln!(
         enums,
         "//\n// The enumerations and the constant macros of the C API, without the C prefix: `{}`.",
-        config.renames.iter().map(|(from, to)| format!("{from}X` is `{to}X")).collect::<Vec<_>>().join("`, `")
+        config
+            .renames
+            .iter()
+            .map(|(from, to)| format!("{from}X` is `{to}X"))
+            .collect::<Vec<_>>()
+            .join("`, `")
     );
     let mut seen = BTreeSet::new();
     for e in api["enums"].as_array().unwrap().iter().filter(|_| config.typed_enums) {
@@ -950,7 +1147,9 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
         let name = renamed(config, ename);
         assert!(seen.insert(name.clone()), "two enumerations are called {name}");
         enums.push('\n');
-        let platform = if let Some((_, description)) = config.portable_enums.iter().find(|(kind, _)| *kind == ename) {
+        let platform = if let Some((_, description)) =
+            config.portable_enums.iter().find(|(kind, _)| *kind == ename)
+        {
             let _ = writeln!(enums, "/// {description}");
             ""
         } else {
@@ -968,7 +1167,11 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
             if !cfg(c).is_empty() {
                 let _ = write!(enums, "    {}", cfg(c));
             }
-            let _ = writeln!(enums, "    {variant} = 0x{:08X},", c["value"].as_str().unwrap().parse::<u32>().unwrap());
+            let _ = writeln!(
+                enums,
+                "    {variant} = 0x{:08X},",
+                c["value"].as_str().unwrap().parse::<u32>().unwrap()
+            );
         }
         enums.push_str("}\n");
     }
@@ -1004,7 +1207,12 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
         }
         doc(&mut enums, "", v);
         let value = v["value"].as_str().unwrap().parse::<u64>().unwrap();
-        let _ = writeln!(enums, "{}pub const {name}: {} = 0x{value:08X};", cfg(v), v["type"].as_str().unwrap());
+        let _ = writeln!(
+            enums,
+            "{}pub const {name}: {} = 0x{value:08X};",
+            cfg(v),
+            v["type"].as_str().unwrap()
+        );
     }
     let mut group = String::new();
     for c in api["constants"].as_array().unwrap() {
@@ -1012,7 +1220,11 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
         let name = constant_name(config, cname);
         assert!(seen.insert(name.clone()), "two constants are called {name}");
         // a blank line between families of names: `HINT_..`, `PROP_WINDOW_..`
-        let family: String = name.split('_').take(if name.starts_with("PROP_") { 2 } else { 1 }).collect::<Vec<_>>().join("_");
+        let family: String = name
+            .split('_')
+            .take(if name.starts_with("PROP_") { 2 } else { 1 })
+            .collect::<Vec<_>>()
+            .join("_");
         if family != group {
             enums.push('\n');
             group = family;
@@ -1022,11 +1234,20 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
         let (ty, value) = match ty {
             "str" => ("str".to_string(), format!("{value:?}")),
             "f32" | "f64" if value == "nan" => (ty.to_string(), format!("{ty}::NAN")),
-            "f32" | "f64" => (ty.to_string(), if value.contains(['.', 'e', 'n', 'i']) { value.to_string() } else { format!("{value}.0") }),
+            "f32" | "f64" => (
+                ty.to_string(),
+                if value.contains(['.', 'e', 'n', 'i']) {
+                    value.to_string()
+                } else {
+                    format!("{value}.0")
+                },
+            ),
             _ => match config.constant_types.iter().find(|(prefix, _)| cname.starts_with(prefix)) {
                 // the description is made where a `size_t` has 64 bits: its largest value
                 // is another one in the browser
-                Some((_, narrow)) if *narrow == "usize" && value == u64::MAX.to_string() => (narrow.to_string(), "usize::MAX".to_string()),
+                Some((_, narrow)) if *narrow == "usize" && value == u64::MAX.to_string() => {
+                    (narrow.to_string(), "usize::MAX".to_string())
+                }
                 Some((_, narrow)) => (narrow.to_string(), value.to_string()),
                 None => (ty.to_string(), value.to_string()),
             },

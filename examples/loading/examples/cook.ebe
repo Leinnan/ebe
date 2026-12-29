@@ -1,0 +1,73 @@
+//! Cooks the benchmark's assets for the system named by the first argument (`desktop`,
+//! `ios`, `android` or `web`): textures in the GPU's block format and cooked models, in
+//! `assets/cooked.pak`. `ebe run` runs it before the benchmark, because `[assets] cook` in
+//! ebe.toml names it.
+
+use core::process;
+use ebegine::assets::BakeManifest;
+use loading::gen;
+use ebegine_bake;
+
+const MANIFEST: str = "
+out_dir = \"cooked\"
+pak = \"cooked.pak\"
+
+# BC7 on the desktop, ASTC on phones; a browser's GPU is unknown, so the pictures stay
+[[rules]]
+glob = \"level*/*.png\"
+targets = [\"desktop\"]
+kind = \"ktx2_color\"
+deflate = false
+
+[[rules]]
+glob = \"level*/*.png\"
+targets = [\"ios\", \"android\"]
+kind = \"ktx2_astc_color\"
+deflate = false
+
+[[rules]]
+glob = \"level*/*.png\"
+deflate = false
+
+[[rules]]
+glob = \"level*/*.glb\"
+targets = [\"desktop\"]
+kind = \"emodel\"
+deflate = false
+
+[[rules]]
+glob = \"level*/*.glb\"
+targets = [\"ios\", \"android\"]
+kind = \"emodel_astc\"
+deflate = false
+
+[[rules]]
+glob = \"level*/*.glb\"
+kind = \"emodel_plain\"
+deflate = false
+
+[[rules]]
+glob = \"level*/*.wav\"
+deflate = false
+
+[[rules]]
+glob = \"level*/*.ron\"
+";
+
+fn run(target: str) -> Result<(), String> {
+    gen::generate("assets")?;
+    let manifest = BakeManifest::from_toml(MANIFEST)?;
+    let report = ebegine_bake::bake_for_target("assets", &manifest, target)?;
+    if report.baked > 0 {
+        eprintln("cooked {} files for {}", report.baked, target);
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let target = if args.len() > 1 { args[1].as_str() } else { "desktop" };
+    if let Err(why) = run(target) {
+        eprintln("cook: {}", why);
+        process::exit(1);
+    }
+}

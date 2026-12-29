@@ -128,6 +128,7 @@ ast_node! {
     TupleType = TUPLE_TYPE;
     ClosureType = CLOSURE_TYPE;
     DynType = DYN_TYPE;
+    ImplType = IMPL_TYPE;
 
     LetStmt = LET_STMT;
     ExprStmt = EXPR_STMT;
@@ -214,6 +215,7 @@ ast_enum!(Type {
     Tuple(TupleType),
     Closure(ClosureType),
     Dyn(DynType),
+    Impl(ImplType),
 });
 
 ast_enum!(Stmt {
@@ -375,7 +377,9 @@ impl Attr {
         let literal = |toks: &[SyntaxToken]| -> Option<String> {
             match toks {
                 [t] if t.kind() == STRING => crate::unescape_string(t.text()).ok(),
-                [t] if matches!(t.kind(), INT | FLOAT | TRUE_KW | FALSE_KW) => Some(t.text().to_string()),
+                [t] if matches!(t.kind(), INT | FLOAT | TRUE_KW | FALSE_KW) => {
+                    Some(t.text().to_string())
+                }
                 [minus, t] if minus.kind() == MINUS && matches!(t.kind(), INT | FLOAT) => {
                     Some(format!("-{}", t.text()))
                 }
@@ -392,7 +396,9 @@ impl Attr {
         }
         for part in inner.split(|t| t.kind() == COMMA) {
             let arg = match part {
-                [key] if key.kind() == IDENT => AttrArg { key: key.text().to_string(), value: String::new() },
+                [key] if key.kind() == IDENT => {
+                    AttrArg { key: key.text().to_string(), value: String::new() }
+                }
                 [key, eq, value @ ..] if key.kind() == IDENT && eq.kind() == EQ => {
                     AttrArg { key: key.text().to_string(), value: literal(value)? }
                 }
@@ -412,7 +418,10 @@ impl Attr {
             .filter(|t| !t.kind().is_trivia())
             .collect();
         for w in toks.windows(3) {
-            if w[0].kind() == IDENT && w[0].text() == key && w[1].kind() == EQ && w[2].kind() == STRING
+            if w[0].kind() == IDENT
+                && w[0].text() == key
+                && w[1].kind() == EQ
+                && w[2].kind() == STRING
             {
                 return crate::unescape_string(w[2].text()).ok();
             }
@@ -546,6 +555,13 @@ impl AssocTypeArg {
     }
     pub fn ty(&self) -> Option<Type> {
         child(&self.0)
+    }
+}
+
+impl ImplType {
+    /// The traits of `impl A + B`.
+    pub fn bounds(&self) -> impl Iterator<Item = TypeBound> {
+        child::<TypeBoundList>(&self.0).into_iter().flat_map(|l| children::<TypeBound>(&l.0))
     }
 }
 
@@ -685,6 +701,10 @@ impl Struct {
     }
     pub fn fields(&self) -> impl Iterator<Item = Field> {
         child::<FieldList>(&self.0).into_iter().flat_map(|l| children::<Field>(&l.0))
+    }
+    /// The fields of `struct Id(u32);`.
+    pub fn tuple_fields(&self) -> Option<TupleFieldList> {
+        child(&self.0)
     }
 }
 
@@ -967,7 +987,16 @@ impl Variant {
     }
 }
 
+impl TupleField {
+    pub fn ty(&self) -> Option<Type> {
+        child(&self.0)
+    }
+}
+
 impl TupleFieldList {
+    pub fn fields(&self) -> impl Iterator<Item = TupleField> {
+        children::<TupleField>(&self.0)
+    }
     pub fn types(&self) -> impl Iterator<Item = Type> {
         children::<TupleField>(&self.0).filter_map(|f| child::<Type>(&f.0))
     }
@@ -1162,8 +1191,15 @@ impl LetStmt {
     /// `let pattern = value else { .. };`: the block that runs when the pattern does not
     /// match the value.
     pub fn else_block(&self) -> Option<BlockExpr> {
-        let else_kw = self.0.children_with_tokens().filter_map(|e| e.into_token()).find(|t| t.kind() == ELSE_KW)?;
-        self.0.children().filter(|c| c.text_range().start() >= else_kw.text_range().end()).find_map(BlockExpr::cast)
+        let else_kw = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == ELSE_KW)?;
+        self.0
+            .children()
+            .filter(|c| c.text_range().start() >= else_kw.text_range().end())
+            .find_map(BlockExpr::cast)
     }
 }
 
@@ -1186,8 +1222,14 @@ impl DeferStmt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiteralKind {
-    Int { value: u128, suffix: Option<String> },
-    Float { value: f64, suffix: Option<String> },
+    Int {
+        value: u128,
+        suffix: Option<String>,
+    },
+    Float {
+        value: f64,
+        suffix: Option<String>,
+    },
     String(String),
     /// The bytes before the terminating NUL.
     CString(Vec<u8>),
@@ -1221,8 +1263,8 @@ pub fn parse_literal(kind: SyntaxKind, text: &str) -> Result<LiteralKind, String
                 .find(|(_, c)| !c.is_digit(radix))
                 .map_or(digits.len(), |(i, _)| i);
             let (num, suffix) = digits.split_at(split);
-            let value =
-                u128::from_str_radix(num, radix).map_err(|_| "invalid integer literal".to_string())?;
+            let value = u128::from_str_radix(num, radix)
+                .map_err(|_| "invalid integer literal".to_string())?;
             let suffix = if suffix.is_empty() { None } else { Some(suffix.to_string()) };
             Ok(LiteralKind::Int { value, suffix })
         }
@@ -1241,8 +1283,13 @@ pub fn parse_literal(kind: SyntaxKind, text: &str) -> Result<LiteralKind, String
             };
             let value: f64 = num.parse().map_err(|_| "invalid float literal".to_string())?;
             // a number too large to write down is not infinity: `f64::INFINITY` is
-            if value.is_infinite() || (suffix.as_deref() == Some("f32") && (value as f32).is_infinite()) {
-                return Err(format!("literal out of range for `{}`", suffix.as_deref().unwrap_or("f64")));
+            if value.is_infinite()
+                || (suffix.as_deref() == Some("f32") && (value as f32).is_infinite())
+            {
+                return Err(format!(
+                    "literal out of range for `{}`",
+                    suffix.as_deref().unwrap_or("f64")
+                ));
             }
             Ok(LiteralKind::Float { value, suffix })
         }
@@ -1429,8 +1476,10 @@ impl ClosureType {
     }
     /// The word before the bars, `send` or `sync`, which says what the closure may be
     /// used for.
-    pub fn kind_word(&self) -> Option<String> {
-        token(&self.0, IDENT).map(|t| t.text().to_string())
+    /// The words the type starts with: `send`, `sync`, `once`, or `send once`.
+    pub fn kind_words(&self) -> Vec<String> {
+        let tokens = self.0.children_with_tokens().filter_map(|el| el.into_token());
+        tokens.filter(|t| t.kind() == IDENT).map(|t| t.text().to_string()).collect()
     }
     pub fn ret(&self) -> Option<Type> {
         child::<RetType>(&self.0).and_then(|r| r.ty())
@@ -1663,10 +1712,7 @@ impl BinExpr {
             .find_map(Expr::cast)
     }
     pub fn op_token(&self) -> Option<SyntaxToken> {
-        self.0
-            .children_with_tokens()
-            .filter_map(|e| e.into_token())
-            .find(|t| !t.kind().is_trivia())
+        self.0.children_with_tokens().filter_map(|e| e.into_token()).find(|t| !t.kind().is_trivia())
     }
     pub fn op(&self) -> Option<BinaryOp> {
         let mut toks = self

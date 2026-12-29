@@ -174,7 +174,7 @@ on Ebe text; see LSP-016.
 ## Findings
 
 ### LSP-001: VS Code: the language server of a second project fails to start, because every server registers the command `ebe.fetch`
-- Status: open
+- Status: not re-checked. Checked at 6415328d on 2026-12-22. Needs VS Code, to run `smoke.test.ts`. The server side passes test `commands_of_the_client_are_used_only_when_it_says_it_has_them`.
 - Severity: high
 - Kind: bug
 - Feature: VS Code extension: manifest, commands, tasks, problem matcher, settings
@@ -230,7 +230,7 @@ client, or advertise a per-workspace unique id. Add a two-project case to the sm
 **Related**: LSP-014
 
 ### LSP-002: Completion after `.` offers no members for `Box<T>`, `Box<dyn Trait>`, `&dyn Trait` and bounded type parameters
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `members_come_through_a_box_a_dyn_value_and_the_bounds_of_a_type_parameter` passes.
 - Severity: high
 - Kind: missing capability
 - Feature: Completion after `.`
@@ -318,7 +318,7 @@ bounds when listing trait methods.
 **Related**: LSP-006
 
 ### LSP-003: Go to definition into `core` opens writable files of the shared compiler cache; a saved edit there breaks every project and is never detected
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. The cached file is read-only, and an edit to it was undone at the next daemon start (scratch cache directory).
 - Severity: medium
 - Kind: bug
 - Feature: Go to definition
@@ -380,7 +380,7 @@ copy when the daemon starts (cheap: ~100 files), rewriting what differs.
 **Related**: none
 
 ### LSP-004: References of a trait method and of its impls are two disjoint sets
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Tests `a_trait_method_and_the_methods_implementing_it_are_found_together` and `a_trait_method_stands_for_its_impls_in_references_rename_and_calls` pass.
 - Severity: medium
 - Kind: missing capability
 - Feature: Find references
@@ -423,7 +423,7 @@ already has to, see LSP-005).
 **Related**: LSP-005, LSP-009
 
 ### LSP-005: A trait method that has impls cannot be renamed, and the refusal does not say why
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `renaming_a_trait_method_renames_its_impls_and_calls` passes.
 - Severity: medium
 - Kind: missing capability
 - Feature: Rename + prepareRename
@@ -462,7 +462,7 @@ Build the rename set from the trait method's reference group (LSP-004).
 **Related**: LSP-004
 
 ### LSP-006: Completion ignores the syntactic context: no fields in struct literals and patterns, no packages in `use` paths, full list inside strings and comments
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `completion_follows_the_place_the_cursor_is_at` passes.
 - Severity: medium
 - Kind: missing capability
 - Feature: Completion of bare names, `use`, struct literals, patterns
@@ -509,7 +509,7 @@ candidate set.
 **Related**: LSP-002, LSP-007
 
 ### LSP-007: Bare-name completion is one unranked list dominated by compiler intrinsics; imported items come as kind "module" without detail
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Checked over the protocol with a small project. Test `bare_names_are_ranked_by_how_near_they_are` passes.
 - Severity: low
 - Kind: usability
 - Feature: Completion of bare names, `use`, struct literals, patterns
@@ -558,7 +558,7 @@ Set `sortText` by scope distance; resolve an import to its target for kind/detai
 **Related**: LSP-006
 
 ### LSP-008: `ebe lsp` exits before the handshake when `ebe.toml` is invalid or missing
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `a_manifest_that_cannot_be_read_is_reported_by_a_server_that_starts` passes.
 - Severity: medium
 - Kind: usability
 - Feature: Start-up outside a project or with an invalid `ebe.toml`
@@ -623,7 +623,7 @@ a reload instead of failing start-up.
 **Related**: none
 
 ### LSP-009: Call hierarchy leaves out calls through trait objects and names every impl method `package::method`
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `a_trait_method_stands_for_its_impls_in_references_rename_and_calls` passes.
 - Severity: low
 - Kind: bug
 - Feature: Call hierarchy
@@ -659,7 +659,7 @@ Record dynamic calls against the trait method; include the self type in the item
 **Related**: LSP-004
 
 ### LSP-010: Type hierarchy is advertised only under `experimental`, so no client uses it
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `commands_of_the_client_are_used_only_when_it_says_it_has_them` checks the capability. The VS Code view was not opened.
 - Severity: low
 - Kind: facade
 - Feature: Type hierarchy
@@ -699,7 +699,7 @@ capabilities to JSON and add the key, or move to an `lsp-types` that has the fie
 **Related**: none
 
 ### LSP-011: The outline lists impl methods as top-level entries without their type
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Checked over the protocol. Test `variants_and_self_are_shown_as_they_are_written` passes.
 - Severity: low
 - Kind: usability
 - Feature: Document symbols
@@ -749,7 +749,7 @@ Emit one symbol per `impl` block with its methods as children.
 **Related**: LSP-009
 
 ### LSP-012: Hover shows struct-like enum variants as tuple variants and a `self` parameter as `mut self`
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `variants_and_self_are_shown_as_they_are_written` passes.
 - Severity: low
 - Kind: bug
 - Feature: Hover
@@ -784,7 +784,7 @@ Print struct-like variants with their field names in hover, enum bodies and the 
 **Related**: none
 
 ### LSP-013: References, bare completion and workspace symbols slow down sharply in a large file
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. In a generated file of 17,500 lines, repeated references took under 110 ms and `workspace/symbol` under 10 ms. The first references request took 670 ms.
 - Severity: low
 - Kind: performance
 - Feature: Find references
@@ -827,7 +827,7 @@ Build one `LineIndex` per file per request (a small map keyed by path).
 **Related**: LSP-007
 
 ### LSP-014: Code lenses carry VS Code-only commands and icon syntax to every client
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `commands_of_the_client_are_used_only_when_it_says_it_has_them` passes.
 - Severity: low
 - Kind: usability
 - Feature: Code lens (tests, doc tests, examples)
@@ -863,7 +863,7 @@ extension), or implement the commands via `workspace/executeCommand`.
 **Related**: LSP-001
 
 ### LSP-015: `docs/editor-setup.md` leaves out shipped features and one limit
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Every command and setting of `package.json` is in `editor-setup.md`, and both rows are in the table.
 - Severity: low
 - Kind: docs mismatch
 - Feature: `docs/editor-setup.md` and README "Editor support"
@@ -899,7 +899,7 @@ Bring the page in line with `editors/vscode/README.md` and add the limits above.
 **Related**: LSP-003, LSP-005, LSP-008
 
 ### LSP-016: Zed: structure comes from the Rust grammar, which has no rules for Ebe-only syntax; outline and token rules have gaps
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. The token rules cover the legend and `sync.test.mjs` passes. There is still no Ebe grammar, and Zed was not opened.
 - Severity: low
 - Kind: missing capability
 - Feature: Zed tree-sitter queries on Ebe-only syntax

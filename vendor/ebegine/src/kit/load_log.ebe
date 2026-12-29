@@ -7,6 +7,13 @@
 //! loading steps with [LoadTimer]. Without the variable, a timer costs one check and records
 //! nothing.
 //!
+//! # The startup timeline
+//!
+//! [load_mark] records a named moment with the age of the process at that moment
+//! ([process_age_ms]). The engine marks `app_new`, `device_ready` and `first_frame`, and
+//! `App::interactive` marks `interactive`. With `EBEGINE_LOAD_REPORT` set to a path, the marks,
+//! the totals and the number of bytes read are written there as JSON ([load_report_json]).
+//!
 //! ```ebe
 //! # fn decode(bytes: [u8]) -> Vec<u8> { bytes.to_vec() }
 //! # let (bytes, path) = ([0u8, 1, 2].as_slice(), "hero.png");
@@ -17,15 +24,27 @@
 //! print_load_totals("race");
 //! ```
 
-use core::sync::Mutex;
+use core::fs;
+use core::json;
+use core::sync::{Atomic, Mutex};
+use core::thread;
 use core::time::Instant;
+
+extern "C" {
+    fn ebegine_process_age_us() -> u64;
+}
 
 static LOAD_LOG: u32 = load_log_mode();
 static LOAD_TOTALS: Mutex<Vec<LoadTotal>> = Mutex::new(Vec::new());
+static LOAD_MARKS: Mutex<Vec<LoadMark>> = Mutex::new(Vec::new());
+static LOAD_BYTES: Atomic<u64> = Atomic::new(0);
+static LOAD_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+// the thread that made the first mark, which is the program's main thread
+static LOAD_MAIN: Atomic<u64> = Atomic::new(0);
 
 // 0 off, 1 lines and totals, 2 totals alone
 fn load_log_mode() -> u32 {
-    match core::env::var("EBEGINE_LOAD_LOG") {
+    let asked = match core::env::var("EBEGINE_LOAD_LOG") {
         Some(value) => {
             if value.as_str() == "totals" {
                 2
@@ -36,7 +55,8 @@ fn load_log_mode() -> u32 {
             }
         }
         None => 0,
-    }
+    };
+    if asked == 0 && core::env::var("EBEGINE_LOAD_REPORT").is_some() { 2 } else { asked }
 }
 
 /// Returns whether loading is being timed (`EBEGINE_LOAD_LOG` is set).
@@ -46,18 +66,120 @@ pub fn load_log_on() -> bool {
 
 /// The milliseconds one sort of work took in total while loading, and how many times it
 /// was done.
+#[reflect]
 pub struct LoadTotal {
     /// The sort of work: "texture", "model", "shaders" and the like.
     pub sort: String,
-    /// Milliseconds in total.
+    /// Milliseconds in total, on all threads.
     pub ms: f64,
+    /// The part of `ms` that was spent on threads other than the main one.
+    pub worker_ms: f64,
     /// How many times it was done.
     pub count: u32,
 }
 
 impl Clone for LoadTotal {
     fn clone(&self) -> LoadTotal {
-        LoadTotal { sort: self.sort.clone(), ms: self.ms, count: self.count }
+        LoadTotal { sort: self.sort.clone(), ms: self.ms, worker_ms: self.worker_ms, count: self.count }
+    }
+}
+
+/// A named moment of the startup timeline ([load_mark]).
+#[reflect]
+pub struct LoadMark {
+    /// The event, such as "app_new" or "first_frame".
+    pub name: String,
+    /// The age of the process at that moment, in milliseconds.
+    pub ms: f64,
+}
+
+impl Clone for LoadMark {
+    fn clone(&self) -> LoadMark {
+        LoadMark { name: self.name.clone(), ms: self.ms }
+    }
+}
+
+/// The report that [load_report_json] writes.
+#[reflect]
+struct LoadReport {
+    marks: Vec<LoadMark>,
+    totals: Vec<LoadTotal>,
+    bytes_read: u64,
+    files: Vec<String>,
+}
+
+/// Returns how long ago the process started, in milliseconds. In a browser it is the time since
+/// the page started to load. Returns 0 where the system does not say.
+///
+/// A launcher that replaces itself with the program, such as `ebe run` on Linux and macOS,
+/// leaves its own time in the number.
+pub fn process_age_ms() -> f64 {
+    unchecked { ebegine_process_age_us() as f64 / 1000.0 }
+}
+
+/// Records the moment `name` of the startup timeline, while loading is timed. The thread of the
+/// first mark counts as the main thread in the totals.
+pub fn load_mark(name: str) {
+    if LOAD_LOG == 0 {
+        return;
+    }
+    let _ = LOAD_MAIN.compare_exchange(0, thread::current_id());
+    let ms = process_age_ms();
+    if LOAD_LOG == 1 {
+        eprintln("load mark: {} at {:.1} ms", name, ms);
+    }
+    LOAD_MARKS.lock().push(LoadMark { name: String::from(name), ms });
+}
+
+/// The moments recorded by [load_mark], in order. Empty when loading is not timed.
+pub fn load_marks() -> Vec<LoadMark> {
+    let marks = LOAD_MARKS.lock();
+    (*marks).clone()
+}
+
+/// Records that the asset file `name` of `count` bytes was read, while loading is timed.
+pub fn load_count_read(name: str, count: usize) {
+    if LOAD_LOG == 0 {
+        return;
+    }
+    let _ = LOAD_BYTES.fetch_add(count as u64);
+    let mut files = LOAD_FILES.lock();
+    if !files.iter().any(|known| known.as_str() == name) {
+        files.push(String::from(name));
+    }
+}
+
+/// The names of the asset files read since the program began, each once, in the order they
+/// were first read. A bake can put them in that order in a pak
+/// ([BakeManifest::order](ebegine::assets::BakeManifest)). Empty when loading is not timed.
+pub fn load_files_read() -> Vec<String> {
+    let files = LOAD_FILES.lock();
+    (*files).clone()
+}
+
+/// The number of bytes of asset files read since the program began. It is 0 when loading is not
+/// timed.
+pub fn load_bytes_read() -> u64 {
+    LOAD_BYTES.load()
+}
+
+/// The timeline, the totals, the bytes read and the names of the files read, as JSON.
+pub fn load_report_json() -> String {
+    let report = LoadReport { marks: load_marks(), totals: load_totals(), bytes_read: load_bytes_read(), files: load_files_read() };
+    match json::to_string_pretty(&report) {
+        Ok(text) => text,
+        Err(_) => String::from("{}"),
+    }
+}
+
+/// Writes [load_report_json] to the path in `EBEGINE_LOAD_REPORT`. Does nothing without the
+/// variable. A file that cannot be written is reported on standard error.
+pub fn write_load_report() {
+    let Some(path) = core::env::var("EBEGINE_LOAD_REPORT") else {
+        return;
+    };
+    if let Err(why) = fs::write(path.as_str(), load_report_json().as_str().bytes()) {
+        eprintln("load report {}: {}", path, why);
     }
 }
 
@@ -100,15 +222,18 @@ pub fn load_note(sort: str, label: str, ms: f64) {
     if LOAD_LOG == 1 {
         eprintln("load: {} {} {:.1} ms", sort, label, ms);
     }
+    let main = LOAD_MAIN.load();
+    let worker_ms = if main != 0 && main != thread::current_id() { ms } else { 0.0 };
     let mut totals = LOAD_TOTALS.lock();
     for total in totals.iter_mut() {
         if total.sort.as_str() == sort {
             total.ms += ms;
+            total.worker_ms += worker_ms;
             total.count += 1;
             return;
         }
     }
-    totals.push(LoadTotal { sort: String::from(sort), ms, count: 1 });
+    totals.push(LoadTotal { sort: String::from(sort), ms, worker_ms, count: 1 });
 }
 
 /// The totals of each sort of work since the program began or [reset_load_totals], in the

@@ -17,10 +17,17 @@ use crate::{dir_url, url};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     Package(String),
-    Item { package: String, kind: DocKind, name: String },
+    Item {
+        package: String,
+        kind: DocKind,
+        name: String,
+    },
     /// A program of a library's `examples/`; its page sits below the library's top package,
     /// whose path is the library's name (`""` for the project).
-    Example { library: String, name: String },
+    Example {
+        library: String,
+        name: String,
+    },
 }
 
 impl Target {
@@ -40,7 +47,9 @@ impl Target {
     pub(crate) fn id(&self) -> String {
         match self {
             Target::Package(package) => package.clone(),
-            Target::Item { package, kind, name } if package.is_empty() => format!("{}.{name}", kind.word()),
+            Target::Item { package, kind, name } if package.is_empty() => {
+                format!("{}.{name}", kind.word())
+            }
             Target::Item { package, kind, name } => format!("{package}/{}.{name}", kind.word()),
             Target::Example { library, name } if library.is_empty() => format!("example.{name}"),
             Target::Example { library, name } => format!("{library}/example.{name}"),
@@ -51,8 +60,12 @@ impl Target {
     pub(crate) fn html_file(&self) -> String {
         match self {
             Target::Package(package) => format!("{}index.html", dir_url(package)),
-            Target::Item { package, kind, name } => format!("{}{}", dir_url(package), url(&type_file(*kind, name))),
-            Target::Example { library, name } => format!("{}examples/{}.html", dir_url(library), url(name)),
+            Target::Item { package, kind, name } => {
+                format!("{}{}", dir_url(package), url(&type_file(*kind, name)))
+            }
+            Target::Example { library, name } => {
+                format!("{}examples/{}.html", dir_url(library), url(name))
+            }
         }
     }
 
@@ -62,7 +75,9 @@ impl Target {
         match self {
             Target::Package(package) if package.is_empty() => "index.md".to_string(),
             Target::Package(package) => format!("{package}.md"),
-            Target::Item { package, kind, name } if package.is_empty() => format!("{}.{name}.md", kind.word()),
+            Target::Item { package, kind, name } if package.is_empty() => {
+                format!("{}.{name}.md", kind.word())
+            }
             Target::Item { package, kind, name } => format!("{package}/{}.{name}.md", kind.word()),
             Target::Example { .. } => format!("{}.md", self.id()),
         }
@@ -133,7 +148,11 @@ pub(crate) fn package_name(docs: &Docs, package: &str) -> String {
 
 /// An item's name as code outside its package writes it.
 pub(crate) fn qualified(package: &str, name: &str) -> String {
-    if package.is_empty() { name.to_string() } else { format!("{}::{name}", package.replace('/', "::")) }
+    if package.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}::{name}", package.replace('/', "::"))
+    }
 }
 
 /// One documented thing: its name, its qualified name, its kind, where it is and what its
@@ -150,10 +169,18 @@ pub(crate) struct Place<'a> {
 /// show them: `` `Stack::push` (src/stack.ebe:12) ``, or the package with the file whose
 /// comment it is.
 fn link_sites(docs: &Docs, package: &str, name: &str) -> Vec<String> {
-    let has = |doc: &Option<String>| doc.as_deref().is_some_and(|doc| doc.contains(&format!("[{name}]")) || doc.contains(&format!("[`{name}`]")));
+    let has = |doc: &Option<String>| {
+        doc.as_deref().is_some_and(|doc| {
+            doc.contains(&format!("[{name}]")) || doc.contains(&format!("[`{name}`]"))
+        })
+    };
     let mut sites = Vec::new();
     for found in docs.packages.iter().filter(|p| p.path == package) {
-        let whole = if package.is_empty() { "the root package".to_string() } else { format!("package `{}`", package.replace('/', "::")) };
+        let whole = if package.is_empty() {
+            "the root package".to_string()
+        } else {
+            format!("package `{}`", package.replace('/', "::"))
+        };
         let before = sites.len();
         for file in found.files.iter().filter(|file| has(&file.doc)) {
             sites.push(format!("{whole} ({})", file.path));
@@ -162,14 +189,23 @@ fn link_sites(docs: &Docs, package: &str, name: &str) -> Vec<String> {
             sites.push(whole);
         }
         for item in &found.items {
-            let place = |source: &Option<ebe_doc_model::DocSource>| match source.as_ref().or(item.source.as_ref()) {
+            let place = |source: &Option<ebe_doc_model::DocSource>| match source
+                .as_ref()
+                .or(item.source.as_ref())
+            {
                 Some(source) => format!(" ({}:{})", source.file, source.line),
                 None => String::new(),
             };
             if has(&item.doc) {
                 sites.push(format!("`{}`{}", item.name, place(&None)));
             }
-            fn members(of: &str, list: &[ebe_doc_model::DocMember], has: &dyn Fn(&Option<String>) -> bool, place: &str, sites: &mut Vec<String>) {
+            fn members(
+                of: &str,
+                list: &[ebe_doc_model::DocMember],
+                has: &dyn Fn(&Option<String>) -> bool,
+                place: &str,
+                sites: &mut Vec<String>,
+            ) {
                 for member in list {
                     let name = format!("{of}::{}", member.name);
                     if has(&member.doc) {
@@ -205,15 +241,35 @@ pub(crate) fn places<'a>(docs: &Docs, package: &'a DocPackage) -> Vec<Place<'a>>
         if !item.kind.has_page() {
             let anchor = Some(format!("{}.{}", item.kind.word(), item.name));
             let address = Address { target: page.clone(), anchor };
-            out.push(Place { name: item.name.clone(), qualified: name, kind: item.kind.word(), address, doc: item.doc.as_deref() });
+            out.push(Place {
+                name: item.name.clone(),
+                qualified: name,
+                kind: item.kind.word(),
+                address,
+                doc: item.doc.as_deref(),
+            });
             continue;
         }
-        let target = Target::Item { package: here.clone(), kind: item.kind, name: item.name.clone() };
+        let target =
+            Target::Item { package: here.clone(), kind: item.kind, name: item.name.clone() };
         let address = Address::page(target.clone());
-        out.push(Place { name: item.name.clone(), qualified: name.clone(), kind: item.kind.word(), address, doc: item.doc.as_deref() });
+        out.push(Place {
+            name: item.name.clone(),
+            qualified: name.clone(),
+            kind: item.kind.word(),
+            address,
+            doc: item.doc.as_deref(),
+        });
         let mut member = |kind: &'static str, member: &str, doc: Option<&'a str>| {
-            let address = Address { target: target.clone(), anchor: Some(format!("{kind}.{member}")) };
-            out.push(Place { name: member.to_string(), qualified: format!("{name}::{member}"), kind, address, doc });
+            let address =
+                Address { target: target.clone(), anchor: Some(format!("{kind}.{member}")) };
+            out.push(Place {
+                name: member.to_string(),
+                qualified: format!("{name}::{member}"),
+                kind,
+                address,
+                doc,
+            });
         };
         for field in &item.fields {
             member("field", &field.name, field.doc.as_deref());
@@ -246,7 +302,11 @@ pub(crate) fn example_places(library: &DocLibrary) -> Vec<Place<'_>> {
 
 /// What an example of a library is called where it is looked up by name.
 pub(crate) fn example_name(library: &str, name: &str) -> String {
-    if library.is_empty() { format!("examples::{name}") } else { format!("{library}::examples::{name}") }
+    if library.is_empty() {
+        format!("examples::{name}")
+    } else {
+        format!("{library}::examples::{name}")
+    }
 }
 
 pub(crate) fn example_target(library: &str, example: &DocExample) -> Target {
@@ -257,7 +317,9 @@ pub(crate) fn example_target(library: &str, example: &DocExample) -> Target {
 /// directory when it is a dependency.
 pub(crate) fn example_command(library: &DocLibrary, name: &str) -> String {
     match library.dir.as_deref() {
-        Some(dir) if !dir.is_empty() && dir != "." => format!("cd {dir} && ebe run --example {name}"),
+        Some(dir) if !dir.is_empty() && dir != "." => {
+            format!("cd {dir} && ebe run --example {name}")
+        }
         _ => format!("ebe run --example {name}"),
     }
 }
@@ -267,7 +329,8 @@ pub(crate) fn is_path(text: &str) -> bool {
     !text.is_empty()
         && text.split("::").all(|part| {
             let mut chars = part.chars();
-            chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
 }
 
@@ -304,15 +367,20 @@ impl Linker {
     pub(crate) fn new(docs: &Docs, style: Style) -> Linker {
         let mut targets = Vec::new();
         for package in &docs.packages {
-            targets.extend(places(docs, package).into_iter().map(|place| (place.qualified, place.address)));
+            targets.extend(
+                places(docs, package).into_iter().map(|place| (place.qualified, place.address)),
+            );
         }
         let mut example_files = BTreeMap::new();
         for library in &docs.libraries {
-            targets.extend(example_places(library).into_iter().map(|place| (place.qualified, place.address)));
+            targets.extend(
+                example_places(library).into_iter().map(|place| (place.qualified, place.address)),
+            );
             for example in &library.examples {
                 for file in &example.files {
                     let key = (library.name.clone(), file.path.clone());
-                    example_files.insert(key, Address::page(example_target(&library.name, example)));
+                    example_files
+                        .insert(key, Address::page(example_target(&library.name, example)));
                 }
             }
         }
@@ -353,7 +421,9 @@ impl Linker {
                 None => format!("package `{}`", package.replace('/', "::")),
             };
             *nth += 1;
-            warnings.push(format!("the link `[{name}]` in the documentation of {at} names nothing that is documented"));
+            warnings.push(format!(
+                "the link `[{name}]` in the documentation of {at} names nothing that is documented"
+            ));
         }
         warnings
     }
@@ -361,7 +431,11 @@ impl Linker {
     /// What a name in a doc comment of `here` names: an item of the package, a qualified
     /// name, or a name only one documented thing ends with.
     pub(crate) fn find(&self, here: &str, name: &str) -> Option<&Address> {
-        let local = if here.is_empty() { name.to_string() } else { format!("{}::{name}", here.replace('/', "::")) };
+        let local = if here.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{name}", here.replace('/', "::"))
+        };
         let tail = format!("::{name}");
         self.targets
             .iter()
@@ -384,13 +458,18 @@ impl Linker {
             return vec![(q.as_str(), address)];
         }
         let tail = format!("::{query}");
-        let found: Vec<(&str, &Address)> =
-            self.targets.iter().filter(|(q, _)| q.ends_with(&tail)).map(|(q, a)| (q.as_str(), a)).collect();
+        let found: Vec<(&str, &Address)> = self
+            .targets
+            .iter()
+            .filter(|(q, _)| q.ends_with(&tail))
+            .map(|(q, a)| (q.as_str(), a))
+            .collect();
         // the project's own things under its name, as its dependants and its examples
         // write them: `app::Stack::push` for `Stack::push`
         if found.is_empty()
             && !self.root.is_empty()
-            && let Some(rest) = query.strip_prefix(self.root.as_str()).and_then(|rest| rest.strip_prefix("::"))
+            && let Some(rest) =
+                query.strip_prefix(self.root.as_str()).and_then(|rest| rest.strip_prefix("::"))
         {
             return self.candidates(rest);
         }
@@ -415,10 +494,14 @@ impl Linker {
         let anchor = address.anchor.as_ref().map(|a| format!("#{}", url(a))).unwrap_or_default();
         match self.style {
             // a page below its package's directory, as an example's, says which file it is
-            Style::Html if !from.file.is_empty() => format!("{}{}{anchor}", up(dir_of(from.file)), address.target.html_file()),
+            Style::Html if !from.file.is_empty() => {
+                format!("{}{}{anchor}", up(dir_of(from.file)), address.target.html_file())
+            }
             Style::Html => format!("{}{}{anchor}", up(from.package), address.target.html_file()),
             Style::Id => format!("ebe:{}", address.id()),
-            Style::Markdown | Style::Plain => relative(dir_of(from.file), &address.target.md_file()),
+            Style::Markdown | Style::Plain => {
+                relative(dir_of(from.file), &address.target.md_file())
+            }
         }
     }
 

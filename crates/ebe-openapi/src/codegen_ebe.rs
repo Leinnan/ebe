@@ -47,7 +47,8 @@ pub fn lower_to_ebe(doc: &OpenApiDoc, api_name: &str) -> SynthesizedEbe {
         emit_api_item(doc, api_name, &mut body, &mut map);
     }
 
-    let mut header = format!("// Synthesized in-memory from OpenAPI {} (`{}`)\n", doc.openapi, doc.info.title);
+    let mut header =
+        format!("// Synthesized in-memory from OpenAPI {} (`{}`)\n", doc.openapi, doc.info.title);
     let uses_nullable = body.contains("Nullable<");
     let uses_patch = body.contains("Patch<");
     match (uses_nullable, uses_patch) {
@@ -83,7 +84,8 @@ fn emit_named_schema(s: &NamedSchemaIr, out: &mut String, map: &mut SourceMap) {
         SchemaKindIr::Newtype { inner } => {
             let mut merged = inner.constraints.clone();
             merge_constraints(&mut merged, &s.constraints);
-            let _ = write!(out, "pub schema {} = {}", s.name, fmt_schema_type_no_constraints(inner));
+            let _ =
+                write!(out, "pub schema {} = {}", s.name, fmt_schema_type_no_constraints(inner));
             if !merged.is_empty() {
                 let _ = write!(out, " where {{ {} }}", fmt_constraints(&merged));
             }
@@ -128,7 +130,8 @@ fn emit_named_schema(s: &NamedSchemaIr, out: &mut String, map: &mut SourceMap) {
                         let _ = writeln!(out, "    {},", v.name);
                     }
                     VariantPayloadIr::Tuple(items) => {
-                        let ts: Vec<String> = items.iter().map(fmt_schema_type_no_constraints).collect();
+                        let ts: Vec<String> =
+                            items.iter().map(fmt_schema_type_no_constraints).collect();
                         let _ = writeln!(out, "    {}({}),", v.name, ts.join(", "));
                     }
                     VariantPayloadIr::Record(fields) => {
@@ -212,7 +215,12 @@ fn emit_api_item(doc: &OpenApiDoc, api_name: &str, out: &mut String, map: &mut S
                 }
             }
             SecuritySchemeIr::ApiKey { name: wire, location, .. } => {
-                let _ = writeln!(out, "    security {name}: api_key({}: {});", location.as_str(), quote(wire));
+                let _ = writeln!(
+                    out,
+                    "    security {name}: api_key({}: {});",
+                    location.as_str(),
+                    quote(wire)
+                );
             }
         }
     }
@@ -234,10 +242,21 @@ fn emit_api_item(doc: &OpenApiDoc, api_name: &str, out: &mut String, map: &mut S
             first = false;
             let ty_str = {
                 let base = fmt_schema_type_no_constraints(&p.ty);
-                if p.required || p.location == ParamIn::Path { base } else { format!("Option<{base}>") }
+                if p.required || p.location == ParamIn::Path {
+                    base
+                } else {
+                    format!("Option<{base}>")
+                }
             };
             if p.wire_name != p.name {
-                let _ = write!(out, "{} {} {}: {}", p.location.as_str(), quote(&p.wire_name), p.name, ty_str);
+                let _ = write!(
+                    out,
+                    "{} {} {}: {}",
+                    p.location.as_str(),
+                    quote(&p.wire_name),
+                    p.name,
+                    ty_str
+                );
             } else {
                 let _ = write!(out, "{} {}: {}", p.location.as_str(), p.name, ty_str);
             }
@@ -274,7 +293,9 @@ fn fmt_schema_type_no_constraints(ty: &SchemaTypeIr) -> String {
         SchemaKindIr::Array { items, fixed_len: None } => {
             format!("Vec<{}>", fmt_schema_type_no_constraints(items))
         }
-        SchemaKindIr::Map { values } => format!("Map<String, {}>", fmt_schema_type_no_constraints(values)),
+        SchemaKindIr::Map { values } => {
+            format!("Map<String, {}>", fmt_schema_type_no_constraints(values))
+        }
         SchemaKindIr::Tuple { items } => {
             let parts: Vec<String> = items.iter().map(fmt_schema_type_no_constraints).collect();
             format!("({})", parts.join(", "))
@@ -328,21 +349,43 @@ fn fmt_constraints(c: &ConstraintIr) -> String {
 }
 
 fn merge_constraints(dst: &mut ConstraintIr, src: &ConstraintIr) {
-    if src.min.is_some() { dst.min = src.min; }
-    if src.max.is_some() { dst.max = src.max; }
-    if src.multiple_of.is_some() { dst.multiple_of = src.multiple_of; }
-    if src.min_len.is_some() { dst.min_len = src.min_len; }
-    if src.max_len.is_some() { dst.max_len = src.max_len; }
+    if src.min.is_some() {
+        dst.min = src.min;
+    }
+    if src.max.is_some() {
+        dst.max = src.max;
+    }
+    if src.multiple_of.is_some() {
+        dst.multiple_of = src.multiple_of;
+    }
+    if src.min_len.is_some() {
+        dst.min_len = src.min_len;
+    }
+    if src.max_len.is_some() {
+        dst.max_len = src.max_len;
+    }
     if src.pattern.is_some() {
         dst.pattern = src.pattern.clone();
         dst.pattern_nfa = src.pattern_nfa.clone();
     }
-    if src.format.is_some() { dst.format = src.format.clone(); }
-    if src.min_items.is_some() { dst.min_items = src.min_items; }
-    if src.max_items.is_some() { dst.max_items = src.max_items; }
-    if src.unique_items { dst.unique_items = true; }
-    if src.min_props.is_some() { dst.min_props = src.min_props; }
-    if src.max_props.is_some() { dst.max_props = src.max_props; }
+    if src.format.is_some() {
+        dst.format = src.format.clone();
+    }
+    if src.min_items.is_some() {
+        dst.min_items = src.min_items;
+    }
+    if src.max_items.is_some() {
+        dst.max_items = src.max_items;
+    }
+    if src.unique_items {
+        dst.unique_items = true;
+    }
+    if src.min_props.is_some() {
+        dst.min_props = src.min_props;
+    }
+    if src.max_props.is_some() {
+        dst.max_props = src.max_props;
+    }
 }
 
 fn quote(s: &str) -> String {

@@ -183,7 +183,8 @@ fn main() {
 
 #[test]
 fn c_calls_ebe_functions_and_closures() {
-    let ws = Workspace::with_manifest(MANIFEST, &[("src/main.ebe", EBE_WIDE), ("native/cb.c", C_WIDE)]);
+    let ws =
+        Workspace::with_manifest(MANIFEST, &[("src/main.ebe", EBE_WIDE), ("native/cb.c", C_WIDE)]);
     let out = run_workspace(&ws);
     assert_eq!(
         out.stdout,
@@ -242,12 +243,13 @@ fn main() {
 
 #[test]
 fn narrow_integers_are_widened_at_the_c_boundary() {
-    let ws =
-        Workspace::with_manifest(MANIFEST, &[("src/main.ebe", EBE_NARROW), ("native/cb.c", C_NARROW)]);
+    let ws = Workspace::with_manifest(
+        MANIFEST,
+        &[("src/main.ebe", EBE_NARROW), ("native/cb.c", C_NARROW)],
+    );
     let out = run_workspace(&ws);
     assert_eq!(
-        out.stdout,
-        "narrow -56\nshort -1\nflag 41 40\nwiden -56\n",
+        out.stdout, "narrow -56\nshort -1\nflag 41 40\nwiden -56\n",
         "stderr: {}",
         out.stderr
     );

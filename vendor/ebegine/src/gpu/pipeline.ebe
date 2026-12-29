@@ -6,6 +6,9 @@ use wgpu;
 /// A compiled WGSL module, which holds the vertex and fragment functions of pipelines.
 pub struct Shader {
     raw: wgpu::ShaderModule,
+    // the hash and the text of its source, which a recorded pipeline is made from
+    hash: i64,
+    source: String,
 }
 
 impl Shader {
@@ -17,6 +20,7 @@ impl Shader {
 
 /// One attribute of a vertex: its format, its offset in the vertex and its `@location` in the
 /// vertex function.
+#[reflect]
 #[copy]
 pub struct VertexAttr {
     /// The `@location` in the shader.
@@ -58,6 +62,7 @@ impl VertexLayout {
 }
 
 /// The format, blending and write mask of one color target of a pipeline.
+#[reflect]
 #[copy]
 pub struct ColorTarget {
     /// The target's format.
@@ -89,6 +94,7 @@ impl ColorTarget {
 }
 
 /// The stencil test and stencil updates for one side of a triangle.
+#[reflect]
 #[copy]
 pub struct StencilFace {
     /// The comparison of the reference value ([RenderPass::set_stencil_reference]) with the stored
@@ -132,6 +138,7 @@ impl StencilFace {
 }
 
 /// The stencil test and stencil updates of a pipeline.
+#[reflect]
 #[copy]
 pub struct StencilState {
     /// Stencil operations for front-facing triangles.
@@ -170,6 +177,7 @@ impl StencilState {
 }
 
 /// The depth test, depth writes and optional stencil test of a pipeline.
+#[reflect]
 #[copy]
 pub struct DepthState {
     /// The depth target's format.
@@ -283,7 +291,7 @@ impl Gpu {
     pub fn shader(&self, label: str, wgsl: str) -> Result<Shader, Error> {
         let timer = LoadTimer::start();
         let made = match self.device.create_shader_module(label, wgsl) {
-            Ok(raw) => Ok(Shader { raw }),
+            Ok(raw) => Ok(Shader { raw, hash: hash_of(wgsl.bytes()), source: String::from(wgsl) }),
             Err(error) => Err(Error::Shader(String::from(error.message()))),
         };
         timer.done("shader", label);
@@ -310,7 +318,7 @@ impl Gpu {
         for raw in made.into_iter() {
             match &answers[index] {
                 Some(error) => shaders.push(Err(Error::Shader(String::from(error.message())))),
-                None => shaders.push(Ok(Shader { raw })),
+                None => shaders.push(Ok(Shader { raw, hash: hash_of(sources[index].1.bytes()), source: String::from(sources[index].1) })),
             }
             index += 1;
         }
@@ -327,7 +335,8 @@ impl Gpu {
     /// [Gpu::take_errors]). Pipelines that use the shader then draw nothing.
     pub fn shader_now(&self, label: str, wgsl: str) -> Shader {
         let timer = LoadTimer::start();
-        let shader = Shader { raw: self.device.create_shader_module_unchecked(label, wgsl) };
+        let raw = self.device.create_shader_module_unchecked(label, wgsl);
+        let shader = Shader { raw, hash: hash_of(wgsl.bytes()), source: String::from(wgsl) };
         timer.done("shader", label);
         shader
     }
@@ -341,7 +350,7 @@ impl Gpu {
     /// [shader](Gpu::shader).
     pub fn pipeline(&self, desc: &PipelineDesc) -> Result<Pipeline, Error> {
         let timer = LoadTimer::start();
-        let made = self.make_pipeline(desc, true);
+        let made = self.render_pipeline_of(desc, true);
         timer.done("pipeline", desc.label);
         made
     }
@@ -354,7 +363,7 @@ impl Gpu {
     /// and the pipeline draws nothing.
     pub fn pipeline_now(&self, desc: &PipelineDesc) -> Result<Pipeline, Error> {
         let timer = LoadTimer::start();
-        let made = self.make_pipeline(desc, false);
+        let made = self.render_pipeline_of(desc, false);
         timer.done("pipeline", desc.label);
         made
     }

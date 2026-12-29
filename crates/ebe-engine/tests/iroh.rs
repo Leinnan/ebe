@@ -28,7 +28,10 @@ fn header_functions() -> Vec<String> {
         .lines()
         .filter_map(|line| line.split_once(" ("))
         .map(|(name, _)| name)
-        .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+        .filter(|name| {
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        })
         .map(str::to_string)
         .collect();
     names.sort();
@@ -57,7 +60,10 @@ fn every_function_of_the_header_is_declared() {
 
 /// A manifest for a program that depends on the iroh package.
 fn manifest(name: &str) -> String {
-    format!("[package]\nname = \"{name}\"\n\n[dependencies]\niroh = {{ path = '{}' }}\n", repo("vendor/iroh").display())
+    format!(
+        "[package]\nname = \"{name}\"\n\n[dependencies]\niroh = {{ path = '{}' }}\n",
+        repo("vendor/iroh").display()
+    )
 }
 
 /// The structs of `iroh::sys`, with their fields, as C names them.
@@ -77,14 +83,22 @@ const STRUCTS: &[(&str, &[&str])] = &[
 #[test]
 #[ignore = "builds iroh with cargo"]
 fn the_structs_are_laid_out_as_in_c() {
-    let mut c = String::from("#include <stdio.h>\n#include <stddef.h>\n#include \"irohnet.h\"\nint main(void) {\n");
-    let mut e = String::from("use core::{alloc, dealloc};\nuse iroh::sys;\n\nfn main() {\n    unchecked {\n");
+    let mut c = String::from(
+        "#include <stdio.h>\n#include <stddef.h>\n#include \"irohnet.h\"\nint main(void) {\n",
+    );
+    let mut e = String::from(
+        "use core::{alloc, dealloc};\nuse iroh::sys;\n\nfn main() {\n    unchecked {\n",
+    );
     for (name, fields) in STRUCTS {
-        c.push_str(&format!("    printf(\"{name} %zu %zu\\n\", sizeof({name}), _Alignof({name}));\n"));
+        c.push_str(&format!(
+            "    printf(\"{name} %zu %zu\\n\", sizeof({name}), _Alignof({name}));\n"
+        ));
         e.push_str(&format!("        println(\"{name} {{}} {{}}\", size_of::<sys::{name}>(), align_of::<sys::{name}>());\n"));
         e.push_str(&format!("        let p = alloc::<sys::{name}>(1);\n"));
         for field in *fields {
-            c.push_str(&format!("    printf(\"{name}.{field} %zu\\n\", offsetof({name}, {field}));\n"));
+            c.push_str(&format!(
+                "    printf(\"{name}.{field} %zu\\n\", offsetof({name}, {field}));\n"
+            ));
             e.push_str(&format!("        println(\"{name}.{field} {{}}\", (&(*p).{field}) as *u8 as usize - p as usize);\n"));
         }
         e.push_str("        dealloc(p);\n");
@@ -517,9 +531,15 @@ fn main() -> Result<(), Error> {
 fn the_sleds_example_ends_with_nothing_left_allocated() {
     let mut manifest = String::from("[package]\nname = \"sleds\"\n\n[dependencies]\n");
     for package in ["box3d", "iroh", "netcode", "netcode_box3d", "netcode_iroh"] {
-        manifest.push_str(&format!("{package} = {{ path = '{}' }}\n", repo(&format!("vendor/{package}")).display()));
+        manifest.push_str(&format!(
+            "{package} = {{ path = '{}' }}\n",
+            repo(&format!("vendor/{package}")).display()
+        ));
     }
-    let ws = Workspace::with_manifest(&manifest, &[("src/main.ebe", &read("vendor/netcode_box3d/examples/sleds/main.ebe"))]);
+    let ws = Workspace::with_manifest(
+        &manifest,
+        &[("src/main.ebe", &read("vendor/netcode_box3d/examples/sleds/main.ebe"))],
+    );
     let out = run_workspace_with(&ws, &["2"], "");
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stderr, "");

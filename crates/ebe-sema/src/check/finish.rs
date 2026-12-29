@@ -14,15 +14,19 @@ impl<'a> Checker<'a> {
         let mut spans: Vec<Span> = Vec::new();
         if let Some(list) = f.param_list() {
             if let Some(s) = list.self_param()
-                && self.sig.self_kind.is_some() {
-                    spans.push(sp(s.syntax()));
-                }
+                && self.sig.self_kind.is_some()
+            {
+                spans.push(sp(s.syntax()));
+            }
             spans.extend(list.params().filter_map(|p| p.name()).map(|n| sp(n.syntax())));
         }
         let sig = self.sig;
         // `mut self`: a `self` taken by value is changed only when it says so, as any other
         // parameter
-        let mut_self = f.param_list().and_then(|list| list.self_param()).is_some_and(|s| !s.is_ref() && s.is_mut());
+        let mut_self = f
+            .param_list()
+            .and_then(|list| list.self_param())
+            .is_some_and(|s| !s.is_ref() && s.is_mut());
         for (i, (name, ty)) in sig.params.iter().enumerate() {
             let span = spans.get(i).copied().unwrap_or(name_span);
             let mutable = sig.param_mut.get(i).copied().unwrap_or(false)
@@ -33,35 +37,42 @@ impl<'a> Checker<'a> {
             let id = self.declare(name, ty.clone(), mutable, span);
             self.params.push(id);
         }
-        let ret = sig.ret.clone();
+        let ret_span = f.ret_type().map_or(name_span, |t| sp(t.syntax()));
+        self.hide_result();
+        let ret = self.ret_ty.clone();
         // the result is what the value of the body is expected to be: branches of
         // different types meet in a pointer to a `dyn` value, and a constructor makes one
         if ret.has_dyn() {
             self.tail_hint = Some(ret.clone());
-            if ret.is_fat_pointer() || matches!(&ret, Ty::Adt(_, args) if matches!(args.as_slice(), [Ty::Dyn(_)])) {
+            if ret.is_fat_pointer()
+                || matches!(&ret, Ty::Adt(_, args) if matches!(args.as_slice(), [Ty::Dyn(_)]))
+            {
                 self.branch_target = Some(ret.clone());
             }
         }
         let root = self.block(body);
         self.branch_target = None;
         if self.shallow(&self.ty(root)) != Ty::Never {
-            // Point the mismatch at the tail expression or the closing brace.
-            let before = self.diags.len();
-            self.coerce(&ret, root);
-            if self.diags.len() > before {
-                let tail_span = body
-                    .tail_expr()
-                    .map(|e| sp(e.syntax()))
-                    .or_else(|| body.r_brace().map(|t| span(t.text_range())))
-                    .unwrap_or(fn_span);
-                self.diags.last_mut().unwrap().span = tail_span;
-            }
+            // Point a mismatch at the tail expression or the closing brace.
+            let tail_span = body
+                .tail_expr()
+                .map(|e| sp(e.syntax()))
+                .or_else(|| body.r_brace().map(|t| span(t.text_range())))
+                .unwrap_or(fn_span);
+            self.coerce_ret(root, Some(tail_span));
         }
+        self.require_hidden(ret_span);
+        self.ret_span = ret_span;
         self.finish(root, fn_span)
     }
 
     /// Check the value a static starts as, as the body of a function that returns it.
-    pub(super) fn check_static(mut self, value: &ast::Expr, sig: &crate::scope::StaticSig, span: Span) -> (Vec<Body>, Vec<Diagnostic>, Vec<IdeRef>) {
+    pub(super) fn check_static(
+        mut self,
+        value: &ast::Expr,
+        sig: &crate::scope::StaticSig,
+        span: Span,
+    ) -> (Vec<Body>, Vec<Diagnostic>, Vec<IdeRef>) {
         self.scopes.push(HashMap::new());
         let root = self.expr_expecting(value, Some(&sig.ty));
         if self.shallow(&self.ty(root)) != Ty::Never {
@@ -104,9 +115,17 @@ impl<'a> Checker<'a> {
                 Ty::Error | Ty::Never => Ok(None),
                 Ty::Adt(id, _) => match self.env.adt(*id).and_then(|a| a.simd_lane()) {
                     Some(lane) => Ok(Some(lane.clone())),
-                    None => Err(format!("`{}` works on `#[simd]` structs, not on a `{}`", op.name(), self.show(t))),
+                    None => Err(format!(
+                        "`{}` works on `#[simd]` structs, not on a `{}`",
+                        op.name(),
+                        self.show(t)
+                    )),
                 },
-                _ => Err(format!("`{}` works on `#[simd]` structs, not on a `{}`", op.name(), self.show(t))),
+                _ => Err(format!(
+                    "`{}` works on `#[simd]` structs, not on a `{}`",
+                    op.name(),
+                    self.show(t)
+                )),
             }
         };
         let is_int = |t: &Ty| matches!(t, Ty::Int(_));
@@ -117,10 +136,18 @@ impl<'a> Checker<'a> {
         };
         match op.lanes() {
             SimdLanes::Float if is_int(&vl) => {
-                return Some(format!("`{}` works on lanes of `f32`, not of `{}`", op.name(), self.show(&vl)));
+                return Some(format!(
+                    "`{}` works on lanes of `f32`, not of `{}`",
+                    op.name(),
+                    self.show(&vl)
+                ));
             }
             SimdLanes::Int if !is_int(&vl) => {
-                return Some(format!("`{}` works on lanes of integers, not of `{}`", op.name(), self.show(&vl)));
+                return Some(format!(
+                    "`{}` works on lanes of integers, not of `{}`",
+                    op.name(),
+                    self.show(&vl)
+                ));
             }
             _ => {}
         }
@@ -143,8 +170,16 @@ impl<'a> Checker<'a> {
         None
     }
 
-    pub(super) fn finish(mut self, root: ExprId, fn_span: Span) -> (Vec<Body>, Vec<Diagnostic>, Vec<IdeRef>) {
+    pub(super) fn finish(
+        mut self,
+        root: ExprId,
+        fn_span: Span,
+    ) -> (Vec<Body>, Vec<Diagnostic>, Vec<IdeRef>) {
+        // the defaults of literals are a last resort; with them, the bounds may say more
+        self.solve_goals();
         self.infer.apply_defaults();
+        self.solve_goals();
+        let (reported, handled) = self.report_unknown();
         let env = self.env;
 
         for ob in std::mem::take(&mut self.obligations) {
@@ -152,7 +187,8 @@ impl<'a> Checker<'a> {
                 Obligation::Numeric(t, span) => {
                     let t = self.infer.resolve(&t);
                     if !matches!(t, Ty::Int(_) | Ty::Float(_) | Ty::Error | Ty::Never) {
-                        let msg = format!("arithmetic is not supported for type `{}`", self.show(&t));
+                        let msg =
+                            format!("arithmetic is not supported for type `{}`", self.show(&t));
                         self.error(span, msg);
                     }
                 }
@@ -166,7 +202,11 @@ impl<'a> Checker<'a> {
                 Obligation::Int(op, t, span) => {
                     let t = self.infer.resolve(&t);
                     if let Some(wanted) = op.problem(&t) {
-                        let msg = format!("`{}` works on {wanted}, not on a `{}`", op.name(), self.show(&t));
+                        let msg = format!(
+                            "`{}` works on {wanted}, not on a `{}`",
+                            op.name(),
+                            self.show(&t)
+                        );
                         self.error(span, msg);
                     }
                 }
@@ -203,10 +243,9 @@ impl<'a> Checker<'a> {
                 Obligation::Compare(t, span) => {
                     let t = self.infer.resolve(&t);
                     // most comparisons are of numbers and text: nothing to look for there
-                    let plain = matches!(t, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str);
-                    if !plain
-                        && let Some(held) = env.dyn_inside(&t, false)
-                    {
+                    let plain =
+                        matches!(t, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str);
+                    if !plain && let Some(held) = env.dyn_inside(&t, false) {
                         let msg = format!(
                             "cannot compare values of type `{}`: they hold a `{}`, a value of a \
                              type that is only known when the program runs",
@@ -259,15 +298,14 @@ impl<'a> Checker<'a> {
                         // calling what comes out is only as safe as the pointer was
                         (Ty::Ptr(_), Ty::FnPtr(..)) => unchecked,
                         // a plain enum casts to the number of its variant
-                        (Ty::Adt(id, _), Ty::Int(_)) => env.adt(*id).is_some_and(|a| a.is_plain_enum()),
+                        (Ty::Adt(id, _), Ty::Int(_)) => {
+                            env.adt(*id).is_some_and(|a| a.is_plain_enum())
+                        }
                         _ => from == to,
                     };
                     if !ok {
-                        let msg = format!(
-                            "cannot cast `{}` to `{}`",
-                            self.show(&from),
-                            self.show(&to)
-                        );
+                        let msg =
+                            format!("cannot cast `{}` to `{}`", self.show(&from), self.show(&to));
                         self.error(span, msg);
                     }
                 }
@@ -296,7 +334,11 @@ impl<'a> Checker<'a> {
                 Obligation::Precision(t, span, exp) => {
                     let t = self.infer.resolve(&t);
                     if !matches!(t, Ty::Float(_) | Ty::Error | Ty::Never) {
-                        let what = if exp { "scientific notation, `{:e}`," } else { "a precision such as `{:.2}`" };
+                        let what = if exp {
+                            "scientific notation, `{:e}`,"
+                        } else {
+                            "a precision such as `{:.2}`"
+                        };
                         let msg = format!("{what} needs a float, found `{}`", self.show(&t));
                         self.error(span, msg);
                     }
@@ -359,8 +401,18 @@ impl<'a> Checker<'a> {
                             crate::scope::reflect_blocker_reason(env, blocker)
                         );
                         self.error(span, msg);
-                    } else if let Some(reason) = crate::schema_check::schema_blocker(&t, env, &std::collections::BTreeMap::new()) {
-                        self.error(span, format!("cannot build an OpenAPI schema for `{}`: {reason}", self.show(&t)));
+                    } else if let Some(reason) = crate::schema_check::schema_blocker(
+                        &t,
+                        env,
+                        &std::collections::BTreeMap::new(),
+                    ) {
+                        self.error(
+                            span,
+                            format!(
+                                "cannot build an OpenAPI schema for `{}`: {reason}",
+                                self.show(&t)
+                            ),
+                        );
                     }
                 }
                 Obligation::Bound { bound, span, origin } => {
@@ -370,16 +422,21 @@ impl<'a> Checker<'a> {
                         args: bound.trait_ref.args.iter().map(|a| self.infer.resolve(a)).collect(),
                     };
                     if ty.has_infer() || tr.args.iter().any(Ty::has_infer) {
-                        continue; // the missing type is reported where it is missing
+                        continue; // reported above, when it matters what the missing type is
                     }
                     let viewer = env.owner_of(self.file);
                     let ty = traits::normalize(env, &self.assumed, Some(viewer), &ty);
                     let tr = TraitRef {
                         trait_id: tr.trait_id,
-                        args: tr.args.iter().map(|a| traits::normalize(env, &self.assumed, Some(viewer), a)).collect(),
+                        args: tr
+                            .args
+                            .iter()
+                            .map(|a| traits::normalize(env, &self.assumed, Some(viewer), a))
+                            .collect(),
                     };
                     let viewer = env.owner_of(self.file);
-                    if let Some(failed) = traits::unmet(env, &self.assumed, Some(viewer), &ty, &tr) {
+                    if let Some(failed) = traits::unmet(env, &self.assumed, Some(viewer), &ty, &tr)
+                    {
                         let origin = origin.format(env);
                         let msg = self.not_implemented(&ty, &tr, &failed, &origin);
                         self.error(span, msg);
@@ -388,7 +445,11 @@ impl<'a> Checker<'a> {
                     let asked = Bound {
                         ty,
                         trait_ref: tr,
-                        assoc_eq: bound.assoc_eq.iter().map(|(i, t)| (*i, self.infer.resolve(t))).collect(),
+                        assoc_eq: bound
+                            .assoc_eq
+                            .iter()
+                            .map(|(i, t)| (*i, self.infer.resolve(t)))
+                            .collect(),
                     };
                     if let Some((index, found, wanted)) =
                         traits::assoc_mismatch(env, &self.assumed, Some(viewer), &asked)
@@ -415,7 +476,13 @@ impl<'a> Checker<'a> {
                             "`{}` is narrower than C's `int`: convert it with `as i32`",
                             i.name()
                         )),
-                        Ty::Int(_) | Ty::Float(_) | Ty::Ptr(_) | Ty::Ref(..) | Ty::FnPtr(..) | Ty::Error | Ty::Never => None,
+                        Ty::Int(_)
+                        | Ty::Float(_)
+                        | Ty::Ptr(_)
+                        | Ty::Ref(..)
+                        | Ty::FnPtr(..)
+                        | Ty::Error
+                        | Ty::Never => None,
                         other => Some(format!("`{}` cannot be passed there", self.show(other))),
                     };
                     if let Some(problem) = problem {
@@ -437,15 +504,14 @@ impl<'a> Checker<'a> {
                     if let Ty::Int(int) = self.infer.resolve(&t) {
                         let (min, max) = int.range();
                         if value < min || value > max {
-                            self.error(
-                                span,
-                                format!("literal out of range for `{}`", int.name()),
-                            );
+                            self.error(span, format!("literal out of range for `{}`", int.name()));
                         }
                     }
                 }
             }
         }
+
+        let hidden = self.hidden_types(self.ret_span);
 
         // Resolve every type; inference variables that were never constrained become `()`.
         let infer = std::mem::take(&mut self.infer);
@@ -473,17 +539,23 @@ impl<'a> Checker<'a> {
             .collect();
         let unsized_here = &unsized_here;
         // `P::Target` where the trait says `type Target: ?Sized;`
-        let open_ended = |t: &Ty| {
-            matches!(t, Ty::Proj(p) if env.trait_def(p.trait_ref.trait_id).is_some_and(|tr| tr.assoc_unsized.contains(&p.assoc)))
-        };
+        let open_ended = |t: &Ty| matches!(t, Ty::Proj(p) if env.trait_def(p.trait_ref.trait_id).is_some_and(|tr| tr.assoc_unsized.contains(&p.assoc)));
         let params = &self.params;
         for (index, local) in self.locals.iter_mut().enumerate() {
             let resolved = infer.resolve(&local.ty);
             if resolved.has_infer() {
-                self.diags.push(Diagnostic::error(
-                    local.span,
-                    format!("cannot infer the type of `{}`; add a type annotation", local.name),
-                ));
+                let mut vars = Vec::new();
+                resolved.walk(&mut |t| {
+                    if let Ty::Infer(v) = t {
+                        vars.push(*v);
+                    }
+                });
+                if !vars.iter().all(|v| reported.contains(v)) {
+                    self.diags.push(Diagnostic::error(
+                        local.span,
+                        format!("cannot infer the type of `{}`; add a type annotation", local.name),
+                    ));
+                }
                 local.ty = zonk(&resolved);
             } else if saw_proj && resolved.has_proj() {
                 local.ty = traits::normalize(env, &assumed, Some(viewer), &resolved);
@@ -504,7 +576,8 @@ impl<'a> Checker<'a> {
             }
             // a parameter of such a type is reported with the signature
             let is_param = params.contains(&(index as LocalId));
-            if (matches!(&local.ty, Ty::Param(i) if unsized_here.contains(i)) || open_ended(&local.ty))
+            if (matches!(&local.ty, Ty::Param(i) if unsized_here.contains(i))
+                || open_ended(&local.ty))
                 && local.span != (0, 0)
                 && !is_param
             {
@@ -520,23 +593,35 @@ impl<'a> Checker<'a> {
             }
         }
         // whether the type a trait's method is called for was left open, and whether the
-        // arguments of the trait were
-        let unknown: Vec<(bool, bool)> = self
+        // arguments of the trait were; and the type as a message shows it, which has `_`
+        // for what is unknown, not the `()` that stands for it from here on
+        let unknown: Vec<(bool, bool, String)> = self
             .trait_calls
             .iter()
             .map(|id| match &self.exprs[*id as usize].kind {
-                ExprKind::Call { callee: Callee::Fn(id, targs), .. } | ExprKind::FnRef(id, targs) => {
-                    let arity = env.fn_sig(*id).map_or(1, |s| s.impl_arity as usize).min(targs.len());
+                ExprKind::Call { callee: Callee::Fn(id, targs), .. }
+                | ExprKind::FnRef(id, targs) => {
+                    let arity =
+                        env.fn_sig(*id).map_or(1, |s| s.impl_arity as usize).min(targs.len());
                     let open = |t: &Ty| infer.resolve(t).has_infer();
-                    (targs.first().is_some_and(open), targs[1.min(arity)..arity].iter().any(open))
+                    let shown = targs.first().map_or_else(String::new, |t| {
+                        env.display(&infer.resolve(t), &self.sig.generics)
+                    });
+                    (
+                        targs.first().is_some_and(open),
+                        targs[1.min(arity)..arity].iter().any(open),
+                        shown,
+                    )
                 }
-                _ => (false, false),
+                _ => (false, false, String::new()),
             })
             .collect();
         for e in &mut self.exprs {
             e.ty = zonk(&e.ty);
             match &mut e.kind {
-                ExprKind::Call { callee: Callee::Fn(_, targs) | Callee::Builtin(_, targs), .. }
+                ExprKind::Call {
+                    callee: Callee::Fn(_, targs) | Callee::Builtin(_, targs), ..
+                }
                 | ExprKind::FnRef(_, targs)
                 | ExprKind::GenericConst(_, targs)
                 | ExprKind::VariantCtor { targs, .. }
@@ -552,10 +637,13 @@ impl<'a> Checker<'a> {
             // A type without a size of its own, a `dyn` type or a type parameter that may
             // be one, can only be the argument of a type parameter marked `?Sized`.
             let sizeless = |t: &Ty| {
-                matches!(t, Ty::Dyn(_)) || matches!(t, Ty::Param(i) if unsized_here.contains(i)) || open_ended(t)
+                matches!(t, Ty::Dyn(_))
+                    || matches!(t, Ty::Param(i) if unsized_here.contains(i))
+                    || open_ended(t)
             };
             let (targs, allowed, what): (&[Ty], &[u32], String) = match &e.kind {
-                ExprKind::Call { callee: Callee::Fn(id, targs), .. } | ExprKind::FnRef(id, targs)
+                ExprKind::Call { callee: Callee::Fn(id, targs), .. }
+                | ExprKind::FnRef(id, targs)
                     if targs.iter().any(sizeless) =>
                 {
                     match env.fn_sig(*id) {
@@ -573,15 +661,16 @@ impl<'a> Checker<'a> {
                         None => continue,
                     }
                 }
-                ExprKind::Call { callee: Callee::Builtin(Builtin::SizeOf | Builtin::AlignOf, targs), .. }
-                    if targs.iter().any(sizeless) =>
-                {
-                    (targs, &[], "the size of a type".to_string())
-                }
+                ExprKind::Call {
+                    callee: Callee::Builtin(Builtin::SizeOf | Builtin::AlignOf, targs),
+                    ..
+                } if targs.iter().any(sizeless) => (targs, &[], "the size of a type".to_string()),
                 _ => continue,
             };
-            if let Some((_, bad)) =
-                targs.iter().enumerate().find(|(i, t)| sizeless(t) && !allowed.contains(&(*i as u32)))
+            if let Some((_, bad)) = targs
+                .iter()
+                .enumerate()
+                .find(|(i, t)| sizeless(t) && !allowed.contains(&(*i as u32)))
             {
                 self.diags.push(Diagnostic::error(
                     e.span,
@@ -596,7 +685,9 @@ impl<'a> Checker<'a> {
         // A call of a method as its trait declares it: now that the type is known, it is
         // the method of that type's impl, the trait's own body, or, for a type parameter,
         // something an instance of this function settles.
-        for (call, (unknown, unknown_args)) in std::mem::take(&mut self.trait_calls).into_iter().zip(unknown) {
+        for (call, (unknown, unknown_args, shown)) in
+            std::mem::take(&mut self.trait_calls).into_iter().zip(unknown)
+        {
             let e = &mut self.exprs[call as usize];
             let (id, targs, is_call) = match &mut e.kind {
                 ExprKind::Call { callee: Callee::Fn(id, targs), .. } => (id, targs, true),
@@ -605,7 +696,6 @@ impl<'a> Checker<'a> {
             };
             let Some(sig) = env.fn_sig(*id) else { continue };
             let Some(trait_id) = sig.trait_decl else { continue };
-            let shown = env.display(&targs[0], &self.sig.generics);
             let tr = TraitRef {
                 trait_id,
                 args: targs[1..(sig.impl_arity as usize).min(targs.len())].to_vec(),
@@ -616,16 +706,22 @@ impl<'a> Checker<'a> {
                 Method::Found(method, method_targs) => {
                     // an impl is for the type; what it asks of its own type parameters
                     // has to hold as well
-                    if let Some(failed) = traits::unmet(env, &assumed, Some(viewer), &targs[0], &tr) {
+                    if let Some(failed) = traits::unmet(env, &assumed, Some(viewer), &targs[0], &tr)
+                        && !handled.contains(&call)
+                    {
                         let needs = env.display_trait(&failed.trait_ref, &self.sig.generics);
                         let gave_up = traits::gave_up();
                         self.diags.push(Diagnostic::error(
                             e.span,
-                            if gave_up { traits::gave_up_message(&shown, trait_name) } else { format!(
-                                "`{shown}` does not implement `{trait_name}`: `{}` does not \
+                            if gave_up {
+                                traits::gave_up_message(&shown, trait_name)
+                            } else {
+                                format!(
+                                    "`{shown}` does not implement `{trait_name}`: `{}` does not \
                                  implement `{needs}`",
-                                env.display(&failed.ty, &self.sig.generics)
-                            ) },
+                                    env.display(&failed.ty, &self.sig.generics)
+                                )
+                            },
                         ));
                     }
                     *id = method;
@@ -659,7 +755,7 @@ impl<'a> Checker<'a> {
                         ),
                     ));
                 }
-                Method::Missing if targs[0].has_error() => {}
+                Method::Missing if targs[0].has_error() || handled.contains(&call) => {}
                 Method::Missing => {
                     let bare = env.trait_def(trait_id).map_or("?", |t| t.name.as_str());
                     let message = if unknown {
@@ -681,7 +777,8 @@ impl<'a> Checker<'a> {
                              `{shown}: {trait_name}`"
                         )
                     } else {
-                        format!("`{shown}` does not implement `{trait_name}`")
+                        let hint = self.operator_hints.get(&call).map_or("", String::as_str);
+                        format!("`{shown}` does not implement `{trait_name}`{hint}")
                     };
                     self.diags.push(Diagnostic::error(e.span, message));
                 }
@@ -705,6 +802,7 @@ impl<'a> Checker<'a> {
             has_errors: false,
             has_proj: saw_proj,
             closure: None,
+            hidden,
         };
         let lifted: Vec<(Lifted, Ty)> = std::mem::take(&mut self.lifted)
             .into_iter()
@@ -726,18 +824,26 @@ impl<'a> Checker<'a> {
             let report = exhaust::check_match(&body, env, &scrut_ty, &pats, &guarded);
             if let Some(missing) = report.missing {
                 // the fix writes the missing arms before the `}` that ends the match
-                let data = DiagData { name: None, span: Some(body.expr(*m).span), items: report.missing_arms };
+                let data = DiagData {
+                    span: Some(body.expr(*m).span),
+                    items: report.missing_arms,
+                    ..Default::default()
+                };
                 self.diags.push(
-                    Diagnostic::error(body.expr(*scrutinee).span, format!("non-exhaustive patterns: {missing}"))
-                        .with_code(Code::NonExhaustive)
-                        .with_data(data),
+                    Diagnostic::error(
+                        body.expr(*scrutinee).span,
+                        format!("non-exhaustive patterns: {missing}"),
+                    )
+                    .with_code(Code::NonExhaustive)
+                    .with_data(data),
                 );
             }
             for i in report.unreachable {
-                self.diags.push(
-                    Diagnostic::warning(body.pat(pats[i]).span, "unreachable pattern: earlier arms already cover it")
-                        .with_code(Code::Unreachable),
-                );
+                self.diags.push(Diagnostic::warning(
+                    Code::Unreachable,
+                    body.pat(pats[i]).span,
+                    "unreachable pattern: earlier arms already cover it",
+                ));
             }
         }
 
@@ -772,21 +878,31 @@ impl<'a> Checker<'a> {
                 if local.name.starts_with('_') || local.name == "self" || local.span == (0, 0) {
                     continue;
                 }
-                let data = DiagData { name: Some(local.name.clone()), span: Some(local.span), items: Vec::new() };
+                let data = DiagData {
+                    name: Some(local.name.clone()),
+                    span: Some(local.span),
+                    ..Default::default()
+                };
                 if !self.used.contains(&id) {
                     self.diags.push(
                         Diagnostic::warning(
+                            Code::UnusedVariable,
                             local.span,
-                            format!("unused variable `{}`; name it `_{}` if that is intended", local.name, local.name),
+                            format!(
+                                "unused variable `{}`; name it `_{}` if that is intended",
+                                local.name, local.name
+                            ),
                         )
-                        .with_code(Code::UnusedVariable)
                         .with_data(data),
                     );
                 } else if local.mutable && !self.mutated.contains(&id) {
                     self.diags.push(
-                        Diagnostic::warning(local.span, format!("variable `{}` does not need to be `mut`", local.name))
-                            .with_code(Code::UnneededMut)
-                            .with_data(data),
+                        Diagnostic::warning(
+                            Code::UnneededMut,
+                            local.span,
+                            format!("variable `{}` does not need to be `mut`", local.name),
+                        )
+                        .with_data(data),
                     );
                 }
             }
@@ -814,7 +930,7 @@ impl<'a> Checker<'a> {
                 } else {
                     format!("`{name}` is deprecated: {note}")
                 };
-                self.diags.push(Diagnostic::warning(r.span, message).with_code(Code::Deprecated));
+                self.diags.push(Diagnostic::warning(Code::Deprecated, r.span, message));
             }
         }
 
@@ -823,7 +939,9 @@ impl<'a> Checker<'a> {
             let own_id = self.sig.id;
             for r in &self.refs {
                 let target = match &r.target {
-                    RefTarget::Symbol(Symbol::Def(d) | Symbol::Variant(d, _) | Symbol::Field(d, _, _)) => *d,
+                    RefTarget::Symbol(
+                        Symbol::Def(d) | Symbol::Variant(d, _) | Symbol::Field(d, _, _),
+                    ) => *d,
                     RefTarget::Field(adt, _, _, _) => *adt,
                     _ => continue,
                 };
@@ -837,15 +955,27 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let mut lifted = lifted;
+        if !self.collect_ide && env.hides_types() {
+            super::opaque::reveal_hidden(env, env.owner_of(self.file), &mut body);
+            for (_, ret) in &mut lifted {
+                *ret = env.reveal(ret).into_owned();
+            }
+        }
+
         let refs = if self.collect_ide {
             let generics = &self.sig.generics;
             let shorthands = std::mem::take(&mut self.shorthands);
             self.refs
                 .into_iter()
                 .map(|r| match r.target {
-                    RefTarget::Symbol(symbol) => {
-                        IdeRef { span: r.span, symbol, detail: None, decl: r.decl, shorthand: false }
-                    }
+                    RefTarget::Symbol(symbol) => IdeRef {
+                        span: r.span,
+                        symbol,
+                        detail: None,
+                        decl: r.decl,
+                        shorthand: false,
+                    },
                     RefTarget::Local(id) => {
                         let local = body.local(id);
                         let param = body.params.contains(&id);
@@ -854,13 +984,21 @@ impl<'a> Checker<'a> {
                             if param { "" } else { "let " },
                             // a `self` taken by value can be changed without being
                             // written `mut`, and is shown as it is written
-                            if local.mutable && !(param && local.name == "self") { "mut " } else { "" },
+                            if local.mutable && !(param && local.name == "self") {
+                                "mut "
+                            } else {
+                                ""
+                            },
                             local.name,
                             env.display(&local.ty, generics)
                         );
                         IdeRef {
                             span: r.span,
-                            symbol: Symbol::Local { decl: local.span, mutable: local.mutable, param },
+                            symbol: Symbol::Local {
+                                decl: local.span,
+                                mutable: local.mutable,
+                                param,
+                            },
                             detail: Some(detail),
                             decl: r.decl,
                             shorthand: shorthands.contains(&r.span),
@@ -910,7 +1048,6 @@ impl<'a> Checker<'a> {
         bodies.insert(0, body);
         (bodies, self.diags, refs)
     }
-
 }
 
 /// The name a deprecation warning gives a definition.

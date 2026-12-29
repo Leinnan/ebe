@@ -18,7 +18,8 @@ raw pointers for low-level work, and `Result` as the built-in way to handle fail
    `#[copy]`, references without lifetimes, raw pointers and `unchecked`, `Drop`, `defer`
    and temporaries.
 5. [Debugging memory](debugging-memory.md): the debug allocator, which finds memory errors
-   in `unchecked` code in development builds, guard pages and leak reports.
+   in `unchecked` code in development builds, guard pages, leak reports and memory that
+   grows.
 6. [Errors: `Result`, `Option` and `?`](errors.md): `?`, the automatic wrapping of errors,
    and a `main` that returns a `Result`.
 7. [Generics and traits](generics-and-traits.md): monomorphized generics and bounds, traits
@@ -36,7 +37,7 @@ raw pointers for low-level work, and `Result` as the built-in way to handle fail
     `Arc`, locks, channels, pools and atomics.
 12. [Tests, documentation and warnings](tests-and-docs.md): `#[test]` and `_test.ebe` files,
     `ebe test`, coverage, doc comments, `ebe doc`, examples run as tests, and the compiler's
-    warnings.
+    warnings, `#[allow]` and `[lints]`.
 13. [The core library](core-library.md): collections, text, I/O, paths, files, time,
     processes, command-line arguments, terminals, signals, networking, HTTP and WebSocket.
 14. [Calling C](calling-c.md): `extern "C"` blocks, structs by value, C calling Ebe, closures

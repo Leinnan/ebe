@@ -62,4 +62,4 @@ fs::write("house.glb", w.to_glb().as_slice())?;
 gltf = { vendor = true }
 ```
 
-[`engine3d_sdl`](../engine3d_sdl)'s `Model` puts a `Document` on the GPU.
+[`ebegine`](../ebegine/README.md)'s `render::Model` loads a glTF file onto the GPU.

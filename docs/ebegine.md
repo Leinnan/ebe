@@ -2,11 +2,15 @@
 
 ebegine is the game engine in [`vendor/ebegine`](../vendor/ebegine/README.md), built on
 WebGPU and SDL3. One program runs on the desktop, on iOS and Android phones, and in a
-browser with WebGPU. This guide is for developers who have a game on raylib,
-[`gamekit`](../vendor/gamekit/README.md), `engine3d`, `engine3d_sdl`, `gamekit_sdl`, `gl` or
-`canvas` and want to move it to ebegine, for example to run it on phones or in browsers
-with WebGPU. It maps each of their APIs to the ebegine equivalent. The [example pairs](#examples-to-start-from) show the same scenes on both
-renderers, so you can compare render passes, draw lists, materials and cameras.
+browser with WebGPU. This guide is for developers who have a game on raylib and want to move
+it to ebegine, for example to run it on phones or in browsers with WebGPU. It maps each
+raylib API to the ebegine equivalent.
+
+It also covers games on the `gamekit`, `engine3d`, `engine3d_sdl`, `gamekit_sdl`, `gl` and
+`canvas` packages. `vendor/` no longer has these packages, and ebegine replaces them. A game
+that still depends on one can copy it from an earlier revision of Ebe while it moves. The
+[examples](#examples-to-start-from) show render passes, draw lists, materials and cameras in
+complete programs.
 
 The guide uses four terms:
 
@@ -21,7 +25,7 @@ The guide uses four terms:
 - **High tier**: `Tier::High`, the level that `Caps::tier` reports for a GPU with all of
   WebGPU: compute shaders, storage buffers and textures, and indirect draws. Every desktop
   GPU and every browser with WebGPU is on it. Below it, `Tier::Baseline` has only the
-  portable profile.
+  portable profile, which is what the OpenGL fallback supports.
 
 ## Order of the work
 
@@ -277,14 +281,140 @@ shader variants that drawing requested and that are not compiled yet. Call
 `renderer.prepare` between frames to compile them. The renderer uses the base variant until
 the requested one is ready.
 
+## Loading assets
+
+A game reads its files through `ebegine::assets::Source`, from a directory or from a pak,
+which is a zip archive. Loose files are enough in development. For a release, a cook step
+([`[assets] cook`](packages-and-native/shipping.md#cooking-assets-assets)) writes a pak with
+`ebegine_bake`, from a manifest of rules.
+
+| Source file | Cooked as | Rule `kind` |
+|---|---|---|
+| PNG or JPEG texture | KTX2 with mipmaps: BC7 on the desktop, ASTC 4×4 on phones | `ktx2_color`, `ktx2_data`, `ktx2_normal`, `ktx2_astc_color`, `ktx2_astc_data` |
+| GLB model | a cooked model: vertices and triangles as the GPU reads them, textures compressed | `emodel`, `emodel_astc`, `emodel_plain` |
+
+A cooked file can keep the name of its source. The engine knows a KTX2 file and a cooked
+model by their first bytes, so the game asks for `hero.png` and `hero.glb` in both cases.
+Set `deflate = false` for these rules, and name an `order` file in the manifest to put the
+entries in the order the game reads them.
+
+`TextureOptions::max_size` limits a cooked texture too: the engine leaves out the mip levels
+whose longer side is over the limit, so a low quality setting uses less memory. A texture
+with one level keeps its size.
+
+A browser game cannot know the GPU it will run on, so it keeps its PNG textures.
+
+## Loading a level
+
+`ebegine::load::Loading` loads over several frames. It is a list of items. A _job_ has a
+`prepare` closure, which runs on a job thread, and a `commit` closure, which receives the
+result on the main thread. A _step_ runs on the main thread only. Jobs start as soon as they
+are added. `poll` commits what is ready, in the order of the list, for at most the time you
+give it.
+
+| Asset | On the job | On the main thread |
+|---|---|---|
+| Texture | `TextureData::decode` | `AssetCache::insert_texture` |
+| Model | `ModelData::from_source` | `ModelData::build` |
+| Sound | `Source::bytes` | `Mixer::load_sound_streamed` |
+
+```ebe no_run
+# use ebegine::app::{App, AppDesc};
+# use ebegine::assets::{AssetCache, Source, TextureData, TextureHandle, TextureOptions};
+use ebegine::load::Loading;
+use core::time::Duration;
+
+struct Level {
+    app: App,
+    assets: AssetCache,
+    floor: Option<TextureHandle>,
+}
+
+fn list(level: &Level) -> Loading<Level> {
+    let mut loading = Loading::new();
+    let source = level.assets.source().clone();
+    loading.job("floor.png", || -> Result<TextureData, String> {
+        let bytes = source.bytes("floor.png").map_err(|e| String::from(e.message()))?;
+        TextureData::decode("floor.png", bytes, &TextureOptions::color())
+    }, |level, data| {
+        level.floor = Some(level.assets.insert_texture(level.app.gpu(), "floor.png", data)?);
+        Ok(())
+    });
+    loading
+}
+
+# fn main() {
+# let app = App::new(&AppDesc::new("Game", 1280, 720)).unwrap();
+let mut level = Level { app, assets: AssetCache::resources(), floor: None };
+let mut loading = list(&level);
+// each frame, with 4 ms for the commits
+if loading.poll(&mut level, Duration::from_millis(4))? {
+    // everything is loaded
+}
+# }
+```
+
+To load the next level while the current one runs, make its list with `Loading::ahead`,
+whose jobs run at low priority, and poll it with a small budget in each frame of play. A
+screen of `game::ScreenStack` returns `ScreenAction::Replace` when `poll` returns `true`.
+[`examples/loading`](../examples/loading) measures both ways.
+
+`Renderer::kind` compiles a material's shader when it is called, and a level with many
+materials holds several frames that way. For a level that loads ahead, call
+`Renderer::set_deferred_shaders(true)` on its renderer. Then add an item with
+`Loading::until` that calls `Renderer::prepare_within` with the frame's budget and returns
+`true` when `Renderer::pending` is zero. A draw that needs a shader that is not compiled
+requests it and leaves the mesh out, so end the list with a frame drawn off screen and
+repeat the two until nothing is pending. Set `set_deferred_shaders(false)` before the level
+is shown.
+
+Listing a load needs no window and no GPU. To shorten the launch, list the first level before
+`App::new`, so that its jobs run while the engine creates the window and the GPU device. Set
+`AppDesc::splash` to a color, and `App::new` shows it as soon as the device is ready.
+
+An asset cache keeps textures for the levels that follow if you give it a memory budget with
+`set_budget`. At the end of a level, `release_all` releases its textures. A released texture
+stays on the GPU while the budget allows, and a later load of the same file returns it
+without reading the file.
+
+## Pipelines and the first launch
+
+A GPU driver compiles a shader for its hardware when a pipeline is first made. The driver
+keeps the result, so this happens at the first launch on a machine and after a driver or
+system update, and it can take seconds. Ebegine makes its own effects' pipelines on threads
+when the renderer is created, and waits only for those a frame uses.
+
+For the game's pipelines, record a _pipeline list_ and compile it at start:
+
+```sh
+EBEGINE_RECORD_PIPELINES=assets/pipelines.bin ebe run   # play through the game
+```
+
+```ebe no_run
+# use ebegine::app::{App, AppDesc};
+# use core::fs;
+# fn main() {
+# let app = App::new(&AppDesc::new("Game", 1280, 720)).unwrap();
+if let Ok(list) = fs::read("assets/pipelines.bin") {
+    let _ = app.gpu().precache_pipelines(list.as_slice());
+}
+# }
+```
+
+The list holds each pipeline's settings and its WGSL, so record it again after a change to
+the game's shaders or to ebegine. A pipeline that is not in the list, or whose shader has
+changed, is compiled when first drawn, as before.
+
+`Renderer::warm` compiles the pipelines of a level's materials side by side behind a loading
+screen. A game that would rather show a mesh late than a frame late calls
+`Renderer::set_skip_unready_pipelines(true)`.
+
 ## Examples to start from
 
-Each ebegine example has a counterpart that draws the same scene on an older renderer.
-
-| ebegine example | Same scene on the old renderer | What it shows |
-|---|---|---|
-| [Torches on ebegine](../vendor/ebegine/examples/torches/main.ebe) | [Torches on gamekit](../vendor/gamekit/examples/torches/main.ebe) | Point lights, shadows and a procedural texture |
-| [Sled on ebegine](../vendor/ebegine/examples/sled/main.ebe) | [Sled on engine3d](../vendor/engine3d/examples/sled/main.ebe) | Procedural terrain, post-processing and split-screen views |
+| Example | What it shows |
+|---|---|
+| [Torches](../vendor/ebegine/examples/torches/main.ebe) | Point lights, shadows and a procedural texture |
+| [Sled](../vendor/ebegine/examples/sled/main.ebe) | Procedural terrain, post-processing and split-screen views |
 
 ## Porting tips
 

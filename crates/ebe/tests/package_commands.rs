@@ -58,7 +58,11 @@ impl Scratch {
         let at = self.base.join(dir);
         std::fs::create_dir_all(&at).unwrap();
         let mut command = Command::new(EBE);
-        command.args(args).current_dir(at).env("EBE_HOME", self.base.join("home")).env("EBE_DAEMON_IDLE_SECS", "600");
+        command
+            .args(args)
+            .current_dir(at)
+            .env("EBE_HOME", self.base.join("home"))
+            .env("EBE_DAEMON_IDLE_SECS", "600");
         for (name, value) in vars {
             command.env(name, value);
         }
@@ -72,7 +76,11 @@ impl Scratch {
         git(&work, &["init", "--quiet", "--initial-branch=main"]);
         commit(&work, words);
         let path = work.to_string_lossy().replace('\\', "/");
-        let url = if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") };
+        let url = if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            format!("file:///{path}")
+        };
         (work, url)
     }
 }
@@ -104,7 +112,9 @@ fn a_new_library_has_a_function_and_a_test() {
     let out = s.ebe("", &["new", "lib", "--lib"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("Created library `lib`"), "{}", text(&out));
-    assert!(s.base.join("lib/src/lib.ebe").is_file() && s.base.join("lib/src/lib_test.ebe").is_file());
+    assert!(
+        s.base.join("lib/src/lib.ebe").is_file() && s.base.join("lib/src/lib_test.ebe").is_file()
+    );
     // what a coding agent working in the project is to know
     let agents = read(&s.base.join("lib/AGENTS.md"));
     assert!(agents.contains("Ebe looks like Rust but is a language of its own"), "{agents}");
@@ -112,7 +122,11 @@ fn a_new_library_has_a_function_and_a_test() {
     let out = s.ebe("lib", &["test"]);
     assert!(out.status.success() && text(&out).contains("1 passed"), "{}", text(&out));
     let out = s.ebe("", &["new", "my-lib", "--lib"]);
-    assert!(!out.status.success() && text(&out).contains("cannot name a library"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("cannot name a library"),
+        "{}",
+        text(&out)
+    );
     assert!(!s.base.join("my-lib").exists());
 }
 
@@ -131,7 +145,11 @@ fn init_makes_the_current_directory_a_project() {
     let out = s.ebe("here", &["run"]);
     assert!(text(&out).contains("kept"), "{}", text(&out));
     let out = s.ebe("here", &["init"]);
-    assert!(!out.status.success() && text(&out).contains("has an `ebe.toml` already"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("has an `ebe.toml` already"),
+        "{}",
+        text(&out)
+    );
     let out = s.ebe("other-dir", &["init", "--lib"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(read(&s.base.join("other-dir/ebe.toml")).contains("name = \"other_dir\""));
@@ -164,7 +182,10 @@ fn local_templates_render_names_and_text_and_keep_assets_and_pins() {
     write(&source.join("ebe.toml"), manifest);
     write(&source.join("ebe.lock"), lock);
     write(&source.join("src/main.ebe"), main);
-    write(&source.join("assets/{{project_name}}/about-{{project_name}}.txt"), "This is {{project_name}}.\n");
+    write(
+        &source.join("assets/{{project_name}}/about-{{project_name}}.txt"),
+        "This is {{project_name}}.\n",
+    );
     std::fs::write(source.join("assets/blob"), binary).unwrap();
     write(&source.join(".git/config"), "metadata");
     write(&source.join("assets/.ebe/cache"), "cache");
@@ -241,7 +262,12 @@ fn git_templates_select_refs_and_preserve_pinned_dependencies() {
     let (repo, url) = s.repo("starter-repo", "root package");
     let template_dir = "starters/sample";
     let source = repo.join(template_dir);
-    write(&source.join("ebe.toml"), &format!("[package]\nname = \"starter\"\n\n[dependencies]\ngreet = {{ git = \"{dependency_url}\", branch = \"main\" }}\n"));
+    write(
+        &source.join("ebe.toml"),
+        &format!(
+            "[package]\nname = \"starter\"\n\n[dependencies]\ngreet = {{ git = \"{dependency_url}\", branch = \"main\" }}\n"
+        ),
+    );
     write(&source.join("src/main.ebe"), USE_GREET);
     write(&source.join(".gitignore"), ".ebe/\n");
     write(&source.join(".gitattributes"), "* text=auto eol=lf\nebe.lock text eol=crlf\n");
@@ -260,11 +286,28 @@ fn git_templates_select_refs_and_preserve_pinned_dependencies() {
     let newer_greeting = commit(&dependency, "new greeting");
     assert!(!lock.contains(&newer_greeting), "{lock}");
 
-    let out = s.ebe("", &["new", "uncached", "--template-git", &url, "--dir", template_dir, "--offline"]);
-    assert!(!out.status.success() && text(&out).contains("`--offline` does not fetch"), "{}", text(&out));
+    let out =
+        s.ebe("", &["new", "uncached", "--template-git", &url, "--dir", template_dir, "--offline"]);
+    assert!(
+        !out.status.success() && text(&out).contains("`--offline` does not fetch"),
+        "{}",
+        text(&out)
+    );
     assert!(!s.base.join("uncached").exists());
 
-    let out = s.ebe("", &["new", "app", "--template-git", &url, "--dir", template_dir, "--branch", "release/current"]);
+    let out = s.ebe(
+        "",
+        &[
+            "new",
+            "app",
+            "--template-git",
+            &url,
+            "--dir",
+            template_dir,
+            "--branch",
+            "release/current",
+        ],
+    );
     assert!(out.status.success() && text(&out).contains(&second), "{}", text(&out));
     let app = s.base.join("app");
     assert_eq!(read(&app.join("README.md")), "Version two of app\n");
@@ -274,25 +317,69 @@ fn git_templates_select_refs_and_preserve_pinned_dependencies() {
     assert!(out.status.success() && text(&out).contains("pinned greeting"), "{}", text(&out));
 
     std::fs::remove_dir_all(&repo).unwrap();
-    let out = s.ebe("here", &["init", "--template-git", &url, "--dir", template_dir, "--rev", &first[..12], "--offline"]);
+    let out = s.ebe(
+        "here",
+        &[
+            "init",
+            "--template-git",
+            &url,
+            "--dir",
+            template_dir,
+            "--rev",
+            &first[..12],
+            "--offline",
+        ],
+    );
     assert!(out.status.success() && text(&out).contains(&first), "{}", text(&out));
     assert_eq!(read(&s.base.join("here/README.md")), "Version one of here\n");
-    let out = s.ebe("", &["new", "tagged", "--template-git", &url, "--dir", template_dir, "--tag", "v1", "--offline"]);
+    let out = s.ebe(
+        "",
+        &[
+            "new",
+            "tagged",
+            "--template-git",
+            &url,
+            "--dir",
+            template_dir,
+            "--tag",
+            "v1",
+            "--offline",
+        ],
+    );
     assert!(out.status.success() && text(&out).contains(&first), "{}", text(&out));
-    let out = s.ebe("", &["new", "cached", "--template-git", &url, "--dir", template_dir, "--branch", "release/current", "--offline"]);
+    let out = s.ebe(
+        "",
+        &[
+            "new",
+            "cached",
+            "--template-git",
+            &url,
+            "--dir",
+            template_dir,
+            "--branch",
+            "release/current",
+            "--offline",
+        ],
+    );
     assert!(out.status.success() && text(&out).contains(&second), "{}", text(&out));
 }
 
 #[test]
 fn creating_a_template_project_defers_dependency_resolution() {
     let s = Scratch::new("template-defer");
-    write(&s.base.join("starter/ebe.toml"),
-        "[package]\nname = \"starter\"\n[dependencies]\ngreet = { git = \"file:///missing-synthetic-repository\", branch = \"main\" }\n");
+    write(
+        &s.base.join("starter/ebe.toml"),
+        "[package]\nname = \"starter\"\n[dependencies]\ngreet = { git = \"file:///missing-synthetic-repository\", branch = \"main\" }\n",
+    );
     let out = s.ebe("", &["new", "app", "--template-path", "starter", "--offline"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(!s.base.join("app/ebe.lock").exists());
     let out = s.ebe("app", &["fetch", "--offline"]);
-    assert!(!out.status.success() && text(&out).contains("`--offline` does not fetch"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("`--offline` does not fetch"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -300,16 +387,27 @@ fn add_declares_a_path_dependency() {
     let s = Scratch::new("addpath");
     assert!(s.ebe("", &["new", "app"]).status.success());
     assert!(s.ebe("", &["new", "lib", "--lib"]).status.success());
-    write(&s.base.join("app/src/main.ebe"), "use lib;\n\nfn main() {\n    println(\"{}\", lib::greet(\"you\"));\n}\n");
+    write(
+        &s.base.join("app/src/main.ebe"),
+        "use lib;\n\nfn main() {\n    println(\"{}\", lib::greet(\"you\"));\n}\n",
+    );
     // the path is given from where the command runs, and written from the project
     let out = s.ebe("app/src", &["add", "../../lib"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("Added `lib` from ../lib"), "{}", text(&out));
-    assert!(read(&s.base.join("app/ebe.toml")).contains("lib = { path = \"../lib\" }"), "{}", read(&s.base.join("app/ebe.toml")));
+    assert!(
+        read(&s.base.join("app/ebe.toml")).contains("lib = { path = \"../lib\" }"),
+        "{}",
+        read(&s.base.join("app/ebe.toml"))
+    );
     let out = s.ebe("app", &["run"]);
     assert!(text(&out).contains("Hello, you!"), "{}", text(&out));
     let out = s.ebe("app", &["add", "../lib", "--name", "other"]);
-    assert!(!out.status.success() && text(&out).contains("has to be called as its package is"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("has to be called as its package is"),
+        "{}",
+        text(&out)
+    );
     let out = s.ebe("app", &["tree"]);
     assert_eq!(text(&out), "app\n└── lib ../lib\n");
 }
@@ -321,33 +419,57 @@ fn add_declares_a_path_dependency() {
 fn tree_fails_when_it_reports_an_error() {
     let s = Scratch::new("tree-errors");
     let package = |name: &str, dependencies: &str| {
-        write(&s.base.join(name).join("ebe.toml"), &format!("[package]\nname = \"{name}\"\n\n[dependencies]\n{dependencies}"));
-        let source = if name == "app" { "src/main.ebe".to_string() } else { format!("src/{name}.ebe") };
-        write(&s.base.join(name).join(source), if name == "app" { "fn main() {}\n" } else { "pub fn here() {}\n" });
+        write(
+            &s.base.join(name).join("ebe.toml"),
+            &format!("[package]\nname = \"{name}\"\n\n[dependencies]\n{dependencies}"),
+        );
+        let source =
+            if name == "app" { "src/main.ebe".to_string() } else { format!("src/{name}.ebe") };
+        write(
+            &s.base.join(name).join(source),
+            if name == "app" { "fn main() {}\n" } else { "pub fn here() {}\n" },
+        );
     };
     package("app", "a = { path = \"../a\" }\ngone = { path = \"../gone\" }\n");
     package("a", "b = { path = \"../b\" }\n");
     package("b", "");
     let out = s.ebe("app", &["tree"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).starts_with("app\n├── a ../a\n│   └── b ../b\n└── gone ../gone\n"), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .starts_with("app\n├── a ../a\n│   └── b ../b\n└── gone ../gone\n"),
+        "{}",
+        text(&out)
+    );
     let errors = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(errors.contains("dependency `gone`: directory `../gone` does not exist"), "{errors}");
     // one cause, one error: not also that `gone` has no default features
     assert_eq!(errors.lines().filter(|line| line.starts_with("error in ")).count(), 1, "{errors}");
     let out = s.ebe("app", &["build"]);
     let errors = text(&out);
-    assert!(!out.status.success() && errors.contains("ebe.toml:6:1") && !errors.contains("is not a dependency"), "{errors}");
+    assert!(
+        !out.status.success()
+            && errors.contains("ebe.toml:6:1")
+            && !errors.contains("is not a dependency"),
+        "{errors}"
+    );
 
     package("app", "a = { path = \"../a\" }\n");
     let out = s.ebe("app", &["tree"]);
-    assert_eq!((out.status.code(), text(&out).as_str()), (Some(0), "app\n└── a ../a\n    └── b ../b\n"));
+    assert_eq!(
+        (out.status.code(), text(&out).as_str()),
+        (Some(0), "app\n└── a ../a\n    └── b ../b\n")
+    );
     package("b", "a = { path = \"../a\" }\n");
     let out = s.ebe("app", &["tree"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("dependency cycle: a -> b -> a"), "{}", text(&out));
     let out = s.ebe("app", &["build"]);
-    assert!(!out.status.success() && text(&out).contains("dependency cycle: a -> b -> a"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("dependency cycle: a -> b -> a"),
+        "{}",
+        text(&out)
+    );
     assert!(!text(&out).contains("cyclic dependency involving"), "{}", text(&out));
 }
 
@@ -358,9 +480,18 @@ fn vendor_dependencies_come_with_the_compiler() {
     // packages do
     let vendor = s.base.join("vendor");
     write(&vendor.join("greet/ebe.toml"), "[package]\nname = \"greet\"\n");
-    write(&vendor.join("greet/src/greet.ebe"), "pub fn hello() -> str {\n    \"from the vendor\"\n}\n");
-    write(&vendor.join("loud/ebe.toml"), "[package]\nname = \"loud\"\n\n[dependencies]\ngreet = { path = \"../greet\" }\n");
-    write(&vendor.join("loud/src/loud.ebe"), "use greet;\n\npub fn shout() -> String {\n    format(\"{}!\", greet::hello())\n}\n");
+    write(
+        &vendor.join("greet/src/greet.ebe"),
+        "pub fn hello() -> str {\n    \"from the vendor\"\n}\n",
+    );
+    write(
+        &vendor.join("loud/ebe.toml"),
+        "[package]\nname = \"loud\"\n\n[dependencies]\ngreet = { path = \"../greet\" }\n",
+    );
+    write(
+        &vendor.join("loud/src/loud.ebe"),
+        "use greet;\n\npub fn shout() -> String {\n    format(\"{}!\", greet::hello())\n}\n",
+    );
     let env: &[(&str, &Path)] = &[("EBE_VENDOR", &vendor)];
     assert!(s.ebe("", &["new", "app"]).status.success());
     write(
@@ -370,28 +501,58 @@ fn vendor_dependencies_come_with_the_compiler() {
     for name in ["greet", "loud"] {
         let out = s.ebe_with("app", &["add", name, "--vendor"], env);
         assert!(out.status.success(), "{}", text(&out));
-        assert!(text(&out).contains(&format!("Added `{name}` from the vendor packages (from EBE_VENDOR)")), "{}", text(&out));
+        assert!(
+            text(&out)
+                .contains(&format!("Added `{name}` from the vendor packages (from EBE_VENDOR)")),
+            "{}",
+            text(&out)
+        );
     }
     let manifest = read(&s.base.join("app/ebe.toml"));
-    assert!(manifest.contains("greet = { vendor = true }") && manifest.contains("loud = { vendor = true }"), "{manifest}");
+    assert!(
+        manifest.contains("greet = { vendor = true }")
+            && manifest.contains("loud = { vendor = true }"),
+        "{manifest}"
+    );
     // the project's `greet` and `loud`'s `../greet` are the same package
     let out = s.ebe_with("app", &["run"], env);
     assert!(text(&out).contains("from the vendor from the vendor!"), "{}", text(&out));
     assert!(!s.base.join("app/ebe.lock").exists(), "vendor dependencies are not pinned");
     let out = s.ebe_with("app", &["tree"], env);
-    assert_eq!(text(&out), "app\n├── greet (vendor)\n└── loud (vendor)\n    └── greet ../greet (*)\n");
+    assert_eq!(
+        text(&out),
+        "app\n├── greet (vendor)\n└── loud (vendor)\n    └── greet ../greet (*)\n"
+    );
 
     let out = s.ebe_with("app", &["add", "nope", "--vendor"], env);
-    assert!(!out.status.success() && text(&out).contains("no vendor package `nope`") && text(&out).contains("greet, loud"), "{}", text(&out));
+    assert!(
+        !out.status.success()
+            && text(&out).contains("no vendor package `nope`")
+            && text(&out).contains("greet, loud"),
+        "{}",
+        text(&out)
+    );
     let out = s.ebe_with("app", &["add", "greet"], env);
-    assert!(!out.status.success() && text(&out).contains("`ebe add greet --vendor`"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("`ebe add greet --vendor`"),
+        "{}",
+        text(&out)
+    );
     let out = s.ebe_with("app", &["add", "greet", "--vendor", "--tag", "v1"], env);
     assert!(!out.status.success(), "{}", text(&out));
     // the daemon and the command may not share a directory, so a relative path is refused
     let out = s.ebe_with("app", &["check"], &[("EBE_VENDOR", Path::new("vendor"))]);
-    assert!(!out.status.success() && text(&out).contains("EBE_VENDOR has to be an absolute path"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("EBE_VENDOR has to be an absolute path"),
+        "{}",
+        text(&out)
+    );
     let out = s.ebe_with("app", &["doctor"], env);
-    assert!(text(&out).contains("2 packages in") && text(&out).contains("from EBE_VENDOR"), "{}", text(&out));
+    assert!(
+        text(&out).contains("2 packages in") && text(&out).contains("from EBE_VENDOR"),
+        "{}",
+        text(&out)
+    );
 
     // an `ebe` built from a checkout of the repository finds the checkout's packages
     let out = s.ebe("app", &["add", "gltf", "--vendor"]);
@@ -410,7 +571,10 @@ fn add_and_update_a_git_dependency() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("Added `greet`"), "{}", text(&out));
     let manifest = read(&s.base.join("app/ebe.toml"));
-    assert!(manifest.contains(&format!("greet = {{ git = \"{url}\", branch = \"main\" }}")), "{manifest}");
+    assert!(
+        manifest.contains(&format!("greet = {{ git = \"{url}\", branch = \"main\" }}")),
+        "{manifest}"
+    );
     assert!(!manifest.contains("greet_repo"), "{manifest}");
     let out = s.ebe("app", &["run"]);
     assert!(text(&out).contains("first"), "{}", text(&out));
@@ -426,9 +590,17 @@ fn add_and_update_a_git_dependency() {
     let out = s.ebe("app", &["update"]);
     assert!(text(&out).contains("Every git dependency is up to date"), "{}", text(&out));
     let out = s.ebe("app", &["update", "nope"]);
-    assert!(!out.status.success() && text(&out).contains("no git dependency called `nope`"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("no git dependency called `nope`"),
+        "{}",
+        text(&out)
+    );
     let out = s.ebe("app", &["tree"]);
-    assert!(text(&out).contains(&format!("└── greet {url} (branch main, {})", &second[..12])), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("└── greet {url} (branch main, {})", &second[..12])),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -457,8 +629,14 @@ fn failed_git_adds_and_updates_leave_the_manifest_and_pins_intact() {
 
     let failures = [
         (vec!["add", &url, "--branch", "missing"], "has no branch missing"),
-        (vec!["add", &url, "--rev", &first, "--name", "wrong"], "the selected package is called `greet`"),
-        (vec!["add", &url, "--rev", &first, "--dir", "missing"], "cannot open repository directory"),
+        (
+            vec!["add", &url, "--rev", &first, "--name", "wrong"],
+            "the selected package is called `greet`",
+        ),
+        (
+            vec!["add", &url, "--rev", &first, "--dir", "missing"],
+            "cannot open repository directory",
+        ),
         (vec!["add", &url, "--rev", &first, "--dir", "../outside"], "inside the repository"),
         (vec!["add", &url, "--rev", &first, "--locked"], "not pinned in ebe.lock"),
         (vec!["update", "greet", "missing"], "no git dependency called `missing`"),
@@ -480,7 +658,11 @@ fn failed_git_adds_and_updates_leave_the_manifest_and_pins_intact() {
     // The pinned commit remains usable offline after the branch has been deleted.
     git(&repo, &["branch", "-D", "release/current"]);
     let out = s.ebe("app", &["update", "greet"]);
-    assert!(!out.status.success() && text(&out).contains("has no branch release/current"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("has no branch release/current"),
+        "{}",
+        text(&out)
+    );
     assert_eq!(read(&app.join("ebe.lock")), old_lock);
     git(&repo, &["tag", "-d", "v1"]);
     let out = s.ebe("app", &["add", &url, "--tag", "v1"]);
@@ -493,9 +675,15 @@ fn failed_git_adds_and_updates_leave_the_manifest_and_pins_intact() {
     let out = s.ebe("app", &["add", &url, "--rev", &first[..12]]);
     assert!(out.status.success(), "{}", text(&out));
     let manifest = read(&app.join("ebe.toml"));
-    assert!(manifest.contains("optional = true\ndefault-features = false\nfeatures = [\"extra\"]"), "{manifest}");
+    assert!(
+        manifest.contains("optional = true\ndefault-features = false\nfeatures = [\"extra\"]"),
+        "{manifest}"
+    );
     assert!(manifest.contains("[dependencies.starter_repo]\npath = \"../local\""), "{manifest}");
-    assert!(manifest.contains(&format!("rev = \"{}\"", &first[..12])) && !manifest.contains("branch"), "{manifest}");
+    assert!(
+        manifest.contains(&format!("rev = \"{}\"", &first[..12])) && !manifest.contains("branch"),
+        "{manifest}"
+    );
     let rev_lock = read(&app.join("ebe.lock"));
     let out = s.ebe("app", &["add", &url, "--rev", &first[..12], "--offline", "--locked"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -519,7 +707,11 @@ fn a_failed_branch_refresh_rejects_a_commit_without_a_package() {
     git(&repo, &["rm", "ebe.toml"]);
     git(&repo, &["commit", "-qm", "Remove package manifest"]);
     let out = s.ebe("app", &["update"]);
-    assert!(!out.status.success() && text(&out).contains("no readable package manifest"), "{}", text(&out));
+    assert!(
+        !out.status.success() && text(&out).contains("no readable package manifest"),
+        "{}",
+        text(&out)
+    );
     assert_eq!(read(&app.join("ebe.toml")), manifest);
     assert_eq!(read(&app.join("ebe.lock")), lock);
 }
@@ -537,7 +729,12 @@ fn concurrent_adds_keep_both_edits_and_pins() {
         let first = scope.spawn(|| s.ebe("app", &["add", &greet]));
         let second = s.ebe("app", &["add", &other]);
         let first = first.join().unwrap();
-        assert!(first.status.success() && second.status.success(), "{}{}", text(&first), text(&second));
+        assert!(
+            first.status.success() && second.status.success(),
+            "{}{}",
+            text(&first),
+            text(&second)
+        );
     });
     let manifest = read(&s.base.join("app/ebe.toml"));
     let lock = read(&s.base.join("app/ebe.lock"));
@@ -617,7 +814,11 @@ fn fmt_reads_standard_input_and_files_outside_a_project() {
     child.stdin.take().unwrap().write_all(b"fn main() {\n\n    let = ;\n}\n").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).starts_with("<stdin>:3: error:"), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with("<stdin>:3: error:"),
+        "{}",
+        text(&out)
+    );
 
     let loose = s.base.join("loose.ebe");
     write(&loose, "fn f( ) -> i32 {1}\n");
@@ -634,6 +835,9 @@ fn completions_for_a_shell() {
     let out = s.ebe("", &["completions", "bash"]);
     assert!(out.status.success());
     let script = String::from_utf8_lossy(&out.stdout);
-    assert!(script.contains("_ebe") && script.contains("fetch") && script.contains("--offline"), "{script}");
+    assert!(
+        script.contains("_ebe") && script.contains("fetch") && script.contains("--offline"),
+        "{script}"
+    );
     assert!(s.ebe("", &["completions", "zsh"]).status.success());
 }

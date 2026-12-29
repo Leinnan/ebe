@@ -36,10 +36,18 @@ fn main(args: Vec<String>) {
     let out = run_with(program, &["--version"], "");
     assert_eq!((out.stdout.as_str(), out.code), ("app 1.0\n", 0));
     let out = run_with(program, &["--help"], "");
-    assert!(out.stdout.starts_with("Greets people.\n\nUsage: app [OPTIONS] <NAME>\n"), "{}", out.stdout);
+    assert!(
+        out.stdout.starts_with("Greets people.\n\nUsage: app [OPTIONS] <NAME>\n"),
+        "{}",
+        out.stdout
+    );
     assert_eq!(out.code, 0);
     let out = run_with(program, &["-t", "x", "Ada"], "");
     assert_eq!(out.code, 2);
-    assert!(out.stderr.starts_with("error: invalid value 'x' for '--times': not a whole number"), "{}", out.stderr);
+    assert!(
+        out.stderr.starts_with("error: invalid value 'x' for '--times': not a whole number"),
+        "{}",
+        out.stderr
+    );
     assert_eq!(out.stdout, "");
 }

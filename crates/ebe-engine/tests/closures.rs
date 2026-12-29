@@ -92,6 +92,6 @@ fn main() {
         out,
         "src/main.ebe:5: Error: use of moved value `v`\n\
          \x20 note at line 4: the value was moved here\n\
-         src/main.ebe:9: Error: a closure inside a closure cannot take `outer` with it: the outer closure owns it. Capture a reference or a clone instead\n"
+         src/main.ebe:9: Error: a closure inside a closure cannot take `outer` with it: the outer closure owns it and may be called more than once. Capture a reference or a clone instead, or give the outer closure a `once` type\n"
     );
 }

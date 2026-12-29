@@ -65,9 +65,11 @@ fn build_library(ws: &Workspace) {
     ws.write("sys lib/extra.c", "int extra(int v) { return v + 1; }\n");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let dir = ws.path("sys lib");
-    let status = Command::new(&cc).current_dir(&dir).args(["-c", "extra.c", "-o", "extra.o"]).status();
+    let status =
+        Command::new(&cc).current_dir(&dir).args(["-c", "extra.c", "-o", "extra.o"]).status();
     assert!(status.unwrap().success());
-    let status = Command::new("ar").current_dir(&dir).args(["rcs", "libextra.a", "extra.o"]).status();
+    let status =
+        Command::new("ar").current_dir(&dir).args(["rcs", "libextra.a", "extra.o"]).status();
     assert!(status.unwrap().success());
 }
 
@@ -79,7 +81,11 @@ fn log(ws: &Workspace) -> String {
 fn system_libraries_are_found_with_pkg_config() {
     let ws = Workspace::with_manifest(
         &manifest("extra"),
-        &[("src/main.ebe", MAIN), ("native/calc.c", CALC), ("sys include/scale.h", "#define SCALE 3\n")],
+        &[
+            ("src/main.ebe", MAIN),
+            ("native/calc.c", CALC),
+            ("sys include/scale.h", "#define SCALE 3\n"),
+        ],
     );
     write_script(&ws, 100);
     build_library(&ws);
@@ -96,7 +102,10 @@ fn system_libraries_are_found_with_pkg_config() {
     // name) and the linker the `--libs`
     assert_eq!(run_workspace(&ws).stdout, "118\n");
     let calls = log(&ws);
-    assert!(calls.contains("--cflags extra path=") && calls.contains("--libs extra path="), "{calls}");
+    assert!(
+        calls.contains("--cflags extra path=") && calls.contains("--libs extra path="),
+        "{calls}"
+    );
     assert!(!calls.contains("never"), "{calls}");
 
     // a different answer is a different library
@@ -133,7 +142,10 @@ fn system_libraries_are_found_with_pkg_config() {
     unsafe { std::env::set_var("PKG_CONFIG_PATH", "/from/environment") };
     ws.write(
         "ebe.toml",
-        &manifest_with("missing", "pkg_config_path = [\"pc\", \"absent\"]\npkg_config_hint = \"run the installer\"\n"),
+        &manifest_with(
+            "missing",
+            "pkg_config_path = [\"pc\", \"absent\"]\npkg_config_hint = \"run the installer\"\n",
+        ),
     );
     let text = render(&ws.root, &ws.engine().build());
     assert!(text.contains("run the installer"), "{text}");
@@ -145,7 +157,10 @@ fn system_libraries_are_found_with_pkg_config() {
     // something that is not a library name
     ws.write("ebe.toml", &manifest("--version"));
     let text = render(&ws.root, &ws.engine().build());
-    assert!(text.contains("`--version` in `pkg_config` of package `app` is not a library name"), "{text}");
+    assert!(
+        text.contains("`--version` in `pkg_config` of package `app` is not a library name"),
+        "{text}"
+    );
 
     // no pkg-config at all
     ws.write("ebe.toml", &manifest("extra"));

@@ -61,7 +61,10 @@ pub(crate) fn contents(paths: &[PathBuf]) -> Vec<Hash> {
     }
     let chunk = paths.len().div_ceil(workers);
     std::thread::scope(|scope| {
-        let parts: Vec<_> = paths.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(|p| content(p)).collect::<Vec<_>>())).collect();
+        let parts: Vec<_> = paths
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(|p| content(p)).collect::<Vec<_>>()))
+            .collect();
         parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
     })
 }
@@ -92,7 +95,12 @@ pub(crate) struct NativeEntry {
 /// The headers outside `tracked` that decide an archive besides them, with what they hold:
 /// those of a platform SDK are stood for by its settings file, as in the project's own
 /// fingerprints.
-pub(crate) fn checks(dir: &Path, tracked: &[PathBuf], headers: &[PathBuf], sdk_of: impl Fn(&Path) -> Option<&Path>) -> Vec<(String, Hash)> {
+pub(crate) fn checks(
+    dir: &Path,
+    tracked: &[PathBuf],
+    headers: &[PathBuf],
+    sdk_of: impl Fn(&Path) -> Option<&Path>,
+) -> Vec<(String, Hash)> {
     let tracked: std::collections::HashSet<&PathBuf> = tracked.iter().collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut checked: Vec<PathBuf> = Vec::new();
@@ -124,7 +132,11 @@ pub(crate) fn native_key(prekey: &Hash, checks: &[(String, Hash)]) -> Hash {
 
 /// The entry for `prekey` when the headers it lists still hold what they held, with every
 /// header it names as a path of the package at `dir`.
-pub(crate) fn find_native(store: &SharedStore, prekey: &Hash, dir: &Path) -> Option<(NativeEntry, Vec<PathBuf>)> {
+pub(crate) fn find_native(
+    store: &SharedStore,
+    prekey: &Hash,
+    dir: &Path,
+) -> Option<(NativeEntry, Vec<PathBuf>)> {
     let entry: NativeEntry = postcard::from_bytes(&store.get(NATIVE, prekey)?).ok()?;
     let paths: Vec<PathBuf> = entry.checks.iter().map(|(name, _)| resolve(dir, name)).collect();
     let held = contents(&paths);
@@ -140,12 +152,21 @@ pub(crate) fn find_native(store: &SharedStore, prekey: &Hash, dir: &Path) -> Opt
 
 /// Keep a native archive in the cache: the archive first, so that its entry never names
 /// one that is not there.
-pub(crate) fn keep_native(store: &SharedStore, prekey: &Hash, dir: &Path, archive: &Path, headers: &[PathBuf], checks: Vec<(String, Hash)>, extension: &str) {
+pub(crate) fn keep_native(
+    store: &SharedStore,
+    prekey: &Hash,
+    dir: &Path,
+    archive: &Path,
+    headers: &[PathBuf],
+    checks: Vec<(String, Hash)>,
+    extension: &str,
+) {
     let key = native_key(prekey, &checks);
     if store.store_file(NATIVE, &key, extension, archive).is_err() {
         return;
     }
-    let entry = NativeEntry { key, headers: headers.iter().map(|h| name(dir, h)).collect(), checks };
+    let entry =
+        NativeEntry { key, headers: headers.iter().map(|h| name(dir, h)).collect(), checks };
     if let Ok(bytes) = postcard::to_stdvec(&entry) {
         let _ = store.put_now(NATIVE, prekey, &bytes);
     }
@@ -178,11 +199,17 @@ mod tests {
     fn files_in_the_package_are_named_by_their_place_in_it() {
         let dir = Path::new("/a/pkg");
         assert_eq!(name(dir, Path::new("/a/pkg/src/x.c")), "pkg:src/x.c");
-        assert_eq!(name(dir, Path::new("/a/pkg/../sdl3/include/SDL.h")), "pkg:../sdl3/include/SDL.h");
+        assert_eq!(
+            name(dir, Path::new("/a/pkg/../sdl3/include/SDL.h")),
+            "pkg:../sdl3/include/SDL.h"
+        );
         assert_eq!(name(dir, Path::new("/usr/include/stdio.h")), "abs:/usr/include/stdio.h");
         let other = Path::new("/b/checkout/pkg");
         assert_eq!(resolve(other, "pkg:src/x.c"), other.join("src/x.c"));
-        assert_eq!(resolve(other, "abs:/usr/include/stdio.h"), PathBuf::from("/usr/include/stdio.h"));
+        assert_eq!(
+            resolve(other, "abs:/usr/include/stdio.h"),
+            PathBuf::from("/usr/include/stdio.h")
+        );
     }
 
     #[test]

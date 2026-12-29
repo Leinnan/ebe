@@ -90,6 +90,7 @@ fn tree_of(value: Ref, depth: usize) -> Result<Option<Value>, Error> {
             fields_into(value, info.attrs, &mut table, next)?;
             Value::Table(table)
         }
+        Kind::Tuple if info.is_newtype() => return tree_of(value.field_at(0), next),
         Kind::Tuple | Kind::Array | Kind::List | Kind::Slice => {
             let mut parts: Vec<Ref> = Vec::new();
             match value.kind() {
@@ -207,6 +208,7 @@ fn key_text(key: Ref) -> Result<String, Error> {
             text.push_char(key.as_char().unwrap());
             Ok(text)
         }
+        Kind::Tuple if key.info().is_newtype() => key_text(key.field_at(0)),
         Kind::Enum => {
             let variant = key.variant().unwrap();
             match variant.kind {
@@ -316,22 +318,103 @@ fn take_value<T>(value: reflect::Value) -> Result<T, Error> {
 }
 
 /// Reads a value of the described type from a TOML document.
+///
+/// An error for a value that does not fit has the line and the column of that value.
 pub fn read(text: str, info: &TypeInfo) -> Result<reflect::Value, Error> {
     let table = parse(text)?;
-    read_value(&Value::Table(table), info)
+    // the tree is freed before a failure reads the text a second time
+    let made = reflected(&Value::Table(table), info, "");
+    match made {
+        Ok(value) => Ok(value),
+        Err(misfit) => Err(placed(text, misfit)),
+    }
 }
 
 /// A value of the described type made from a TOML [Value].
+///
+/// A [Value] keeps no positions, so the `line` and `column` of an error are zero.
 pub fn read_value(value: &Value, info: &TypeInfo) -> Result<reflect::Value, Error> {
-    reflected(value, info, "")
+    match reflected(value, info, "") {
+        Ok(made) => Ok(made),
+        Err(misfit) => fail(misfit.message.clone()),
+    }
+}
+
+/// Why a value of a tree did not fit its type.
+struct Misfit {
+    /// The message, which starts with the path.
+    message: String,
+    /// The path from the value that failed out to where reading started. Each level adds its
+    /// step as the failure returns through it, so nothing is built for a value that fits.
+    up: Vec<Step>,
+    /// Whether the key of that entry is at fault and not its value.
+    of_key: bool,
+}
+
+/// `result`, whose failure is under `key` of the value at hand.
+fn under_key<T>(result: Result<T, Misfit>, key: str) -> Result<T, Misfit> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(misfit) => {
+            let mut misfit = misfit;
+            misfit.up.push(Step::Key(String::from(key)));
+            Err(misfit)
+        }
+    }
+}
+
+/// `result`, whose failure is under element `i` of the value at hand.
+fn under_index<T>(result: Result<T, Misfit>, i: usize) -> Result<T, Misfit> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(misfit) => {
+            let mut misfit = misfit;
+            misfit.up.push(Step::Index(i));
+            Err(misfit)
+        }
+    }
+}
+
+/// `result`, whose failure is the fault of the key it is under.
+fn of_key<T>(result: Result<T, Misfit>) -> Result<T, Misfit> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(misfit) => {
+            let mut misfit = misfit;
+            misfit.of_key = true;
+            Err(misfit)
+        }
+    }
+}
+
+fn mark(misfit: &Misfit) -> Mark {
+    let mut path: Vec<Step> = Vec::with_capacity(misfit.up.len());
+    let mut i = misfit.up.len();
+    while i > 0 {
+        i -= 1;
+        match &misfit.up[i] {
+            Step::Key(key) => path.push(Step::Key(key.clone())),
+            Step::Index(n) => path.push(Step::Index(*n)),
+        }
+    }
+    Mark { path, of_key: misfit.of_key, at: 0, found: false, header: false }
+}
+
+/// The error of a failure to read `text`, with its line and column.
+fn placed(text: str, misfit: Misfit) -> Error {
+    let mut marks: Vec<Mark> = Vec::new();
+    marks.push(mark(&misfit));
+    let at = places(text, marks);
+    Error { message: misfit.message.clone(), line: at[0]._0, column: at[0]._1 }
 }
 
 /// The failure of reading the key at `path` (empty for the whole document).
-fn at_path<T>(path: str, message: String) -> Result<T, Error> {
-    if path.len() == 0 { fail(message) } else { fail(format("{}: {}", path, message)) }
+fn at_path<T>(path: str, message: String) -> Result<T, Misfit> {
+    let message = if path.len() == 0 { message } else { format("{}: {}", path, message) };
+    Err(Misfit { message, up: Vec::new(), of_key: false })
 }
 
-fn built<T>(result: Result<T, reflect::Error>, path: str) -> Result<T, Error> {
+fn built<T>(result: Result<T, reflect::Error>, path: str) -> Result<T, Misfit> {
     match result {
         Ok(v) => Ok(v),
         Err(e) => at_path(path, e.message()),
@@ -342,7 +425,7 @@ fn join(path: str, key: str) -> String {
     if path.len() == 0 { String::from(key) } else { format("{}.{}", path, key) }
 }
 
-fn mismatch<T>(path: str, info: &TypeInfo, value: &Value) -> Result<T, Error> {
+fn mismatch<T>(path: str, info: &TypeInfo, value: &Value) -> Result<T, Misfit> {
     let article = match value {
         Value::Integer(_) | Value::Array(_) => "an",
         _ => "a",
@@ -350,7 +433,7 @@ fn mismatch<T>(path: str, info: &TypeInfo, value: &Value) -> Result<T, Error> {
     at_path(path, format("expected `{}`, found {} {}", info.name, article, value.type_name()))
 }
 
-fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value, Misfit> {
     match info.kind {
         Kind::Bool => match value {
             Value::Boolean(b) => built(reflect::Value::from_bool(info, *b), path),
@@ -416,6 +499,12 @@ fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value
             }
             built(builder.finish(), path)
         }
+        Kind::Tuple if info.is_newtype() => {
+            let mut builder = built(Builder::new(info), path)?;
+            let inner = reflected(value, builder.info_of(0), path)?;
+            built(builder.set(0, inner), path)?;
+            built(builder.finish(), path)
+        }
         Kind::Tuple | Kind::Array => {
             let items = match value {
                 Value::Array(items) => items,
@@ -427,7 +516,8 @@ fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value
             }
             let mut i = 0;
             while i < items.len() {
-                let inner = reflected(&items[i], builder.info_of(i), format("{}[{}]", path, i).as_str())?;
+                let element = reflected(&items[i], builder.info_of(i), format("{}[{}]", path, i).as_str());
+                let inner = under_index(element, i)?;
                 built(builder.set(i, inner), path)?;
                 i += 1;
             }
@@ -441,7 +531,8 @@ fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value
             let mut list = built(reflect::Value::list(info), path)?;
             let mut i = 0;
             while i < items.len() {
-                let inner = reflected(&items[i], info.args[0], format("{}[{}]", path, i).as_str())?;
+                let element = reflected(&items[i], info.args[0], format("{}[{}]", path, i).as_str());
+                let inner = under_index(element, i)?;
                 built(list.as_mut().push(inner), path)?;
                 i += 1;
             }
@@ -459,9 +550,10 @@ fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value
             let mut map = built(reflect::Value::map(info), path)?;
             for e in table.entries().iter() {
                 let inner_path = join(path, e.key.as_str());
-                let key = key_value(e.key.as_str(), info.args[0], inner_path.as_str())?;
-                let inner = reflected(&e.value, info.args[1], inner_path.as_str())?;
-                built(map.as_mut().insert(key, inner), inner_path.as_str())?;
+                let name = e.key.as_str();
+                let key = under_key(of_key(key_value(name, info.args[0], inner_path.as_str())), name)?;
+                let inner = under_key(reflected(&e.value, info.args[1], inner_path.as_str()), name)?;
+                under_key(built(map.as_mut().insert(key, inner), inner_path.as_str()), name)?;
             }
             Ok(map)
         }
@@ -477,8 +569,14 @@ fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value
 }
 
 /// The key of a map, from the key of a table.
-fn key_value(text: str, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+fn key_value(text: str, info: &TypeInfo, path: str) -> Result<reflect::Value, Misfit> {
     match info.kind {
+        Kind::Tuple if info.is_newtype() => {
+            let mut builder = built(Builder::new(info), path)?;
+            let inner = key_value(text, builder.info_of(0), path)?;
+            built(builder.set(0, inner), path)?;
+            built(builder.finish(), path)
+        }
         Kind::String => Ok(reflect::Value::of(String::from(text))),
         Kind::Int => match text.parse_int() {
             Ok(n) => built(reflect::Value::from_i64(info, n), path),
@@ -504,7 +602,7 @@ fn fill_fields(
     owner_attrs: [reflect::Attr],
     name: str,
     path: str,
-) -> Result<(), Error> {
+) -> Result<(), Misfit> {
     let fields = builder.fields();
     let mut i = 0;
     while i < fields.len() {
@@ -525,7 +623,8 @@ fn fill_fields(
             let e = &table.entries()[j];
             if e.key.as_str() == key.as_str() {
                 used[j] = true;
-                let inner = reflected(&e.value, field.ty, join(path, key.as_str()).as_str())?;
+                let read = reflected(&e.value, field.ty, join(path, key.as_str()).as_str());
+                let inner = under_key(read, key.as_str())?;
                 built(builder.set(i, inner), path)?;
                 break;
             }
@@ -537,7 +636,7 @@ fn fill_fields(
 }
 
 /// A `flatten` field: a struct made from the keys of the table around it.
-fn flattened(table: &Table, used: &mut Vec<bool>, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+fn flattened(table: &Table, used: &mut Vec<bool>, info: &TypeInfo, path: str) -> Result<reflect::Value, Misfit> {
     match info.kind {
         Kind::Struct => {
             let mut builder = built(Builder::new(info), path)?;
@@ -562,12 +661,12 @@ fn flattened(table: &Table, used: &mut Vec<bool>, info: &TypeInfo, path: str) ->
     }
 }
 
-fn deny_unknown(table: &Table, used: [bool], name: str, path: str) -> Result<(), Error> {
+fn deny_unknown(table: &Table, used: [bool], name: str, path: str) -> Result<(), Misfit> {
     let mut j = 0;
     while j < table.entries().len() {
         if !used[j] {
             let key = table.entries()[j].key.as_str();
-            return at_path(path, format("`{}` has no field `{}`", name, key));
+            return under_key(of_key(at_path(path, format("`{}` has no field `{}`", name, key))), key);
         }
         j += 1;
     }
@@ -575,7 +674,7 @@ fn deny_unknown(table: &Table, used: [bool], name: str, path: str) -> Result<(),
 }
 
 /// The value a missing field gets from its `#[default]`, if it has one.
-fn field_default(field: Field, path: str) -> Result<Option<reflect::Value>, Error> {
+fn field_default(field: Field, path: str) -> Result<Option<reflect::Value>, Misfit> {
     let attr = match field.attr("default") {
         Some(attr) => attr,
         None => return Ok(None),
@@ -606,7 +705,7 @@ fn field_default(field: Field, path: str) -> Result<Option<reflect::Value>, Erro
 }
 
 /// Gives the fields the table left out what their attributes or their type specify.
-fn fill_missing(builder: &mut Builder, owner: &TypeInfo, name: str, path: str) -> Result<(), Error> {
+fn fill_missing(builder: &mut Builder, owner: &TypeInfo, name: str, path: str) -> Result<(), Misfit> {
     let fields = builder.fields();
     let whole_default = match owner.kind {
         Kind::Struct => owner.attr("default").is_some(),
@@ -671,7 +770,7 @@ fn find_variant(info: &TypeInfo, name: str) -> Option<Variant> {
     None
 }
 
-fn variant_value(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+fn variant_value(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value, Misfit> {
     match toml_arg(info.attrs, "tag") {
         Some(tag) => return tagged_variant(value, info, tag, path),
         None => {}
@@ -703,9 +802,13 @@ fn variant_value(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::V
             let e = &table.entries()[0];
             let variant = match find_variant(info, e.key.as_str()) {
                 Some(v) => v,
-                None => return at_path(path, format("`{}` has no variant `{}`", info.name, e.key)),
+                None => {
+                    let why = format("`{}` has no variant `{}`", info.name, e.key);
+                    return under_key(of_key(at_path(path, why)), e.key.as_str());
+                }
             };
-            variant_from_fields(&e.value, info, variant, join(path, e.key.as_str()).as_str())
+            let read = variant_from_fields(&e.value, info, variant, join(path, e.key.as_str()).as_str());
+            under_key(read, e.key.as_str())
         }
         _ => mismatch(path, info, value),
     }
@@ -714,7 +817,7 @@ fn variant_value(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::V
 /// A variant from the value its fields are written as: a string (its name) for a unit
 /// variant, the field itself for a tuple variant of one field, an array for one of more, a
 /// table for a record variant.
-fn variant_from_fields(value: &Value, info: &TypeInfo, variant: Variant, path: str) -> Result<reflect::Value, Error> {
+fn variant_from_fields(value: &Value, info: &TypeInfo, variant: Variant, path: str) -> Result<reflect::Value, Misfit> {
     let mut builder = built(Builder::variant(info, variant.name), path)?;
     match variant.kind {
         VariantKind::Unit => match value {
@@ -744,7 +847,8 @@ fn variant_from_fields(value: &Value, info: &TypeInfo, variant: Variant, path: s
                 }
                 let mut i = 0;
                 while i < items.len() {
-                    let inner = reflected(&items[i], variant.fields[i].ty, format("{}[{}]", path, i).as_str())?;
+                    let element = reflected(&items[i], variant.fields[i].ty, format("{}[{}]", path, i).as_str());
+                    let inner = under_index(element, i)?;
                     built(builder.set(i, inner), path)?;
                     i += 1;
                 }
@@ -768,19 +872,19 @@ fn variant_from_fields(value: &Value, info: &TypeInfo, variant: Variant, path: s
     built(builder.finish(), path)
 }
 
-fn tagged_variant(value: &Value, info: &TypeInfo, tag: str, path: str) -> Result<reflect::Value, Error> {
+fn tagged_variant(value: &Value, info: &TypeInfo, tag: str, path: str) -> Result<reflect::Value, Misfit> {
     let table = match value {
         Value::Table(t) => t,
         _ => return mismatch(path, info, value),
     };
     let name = match table.get(tag) {
         Some(Value::String(s)) => s.as_str(),
-        Some(_) => return at_path(path, format("`{}` must be the name of a variant", tag)),
+        Some(_) => return under_key(at_path(path, format("`{}` must be the name of a variant", tag)), tag),
         None => return at_path(path, format("missing `{}`, the variant of `{}`", tag, info.name)),
     };
     let variant = match find_variant(info, name) {
         Some(v) => v,
-        None => return at_path(path, format("`{}` has no variant `{}`", info.name, name)),
+        None => return under_key(at_path(path, format("`{}` has no variant `{}`", info.name, name)), tag),
     };
     let mut rest = Table::new();
     for e in table.entries().iter() {
@@ -791,7 +895,8 @@ fn tagged_variant(value: &Value, info: &TypeInfo, tag: str, path: str) -> Result
     match variant.kind {
         VariantKind::Unit => {
             if toml_flag(info.attrs, "deny_unknown_fields") && !rest.is_empty() {
-                return at_path(path, format("variant `{}` has no fields", name));
+                let unknown = at_path(path, format("variant `{}` has no fields", name));
+                return under_key(of_key(unknown), rest.entries()[0].key.as_str());
             }
             built(built(Builder::variant(info, variant.name), path)?.finish(), path)
         }
@@ -818,21 +923,48 @@ fn tagged_variant(value: &Value, info: &TypeInfo, tag: str, path: str) -> Result
 /// one.
 ///
 /// A key whose value does not fit its field leaves the field unchanged. The returned list
-/// names each such field with the reason, as `key: why`. Text that is not TOML is an error
+/// has one message for each such field: the key path, the reason, then the line and the
+/// column. Text that is not TOML is an error
 /// and leaves the value unchanged, because the text is read to its end before anything
 /// changes.
 pub fn read_into(text: str, target: Mut) -> Result<Vec<String>, Error> {
     let table = parse(text)?;
-    let mut skipped: Vec<String> = Vec::new();
     match target.kind() {
         Kind::Struct => {}
-        _ => return fail(format("a TOML document is a table, which a `{}` is not", target.info().name)),
+        _ => {
+            let message = format("a TOML document is a table, which a `{}` is not", target.info().name);
+            return Err(Error { message, line: 1, column: 1 });
+        }
     }
-    into(target, &Value::Table(table), "", &mut skipped)?;
+    let mut misfits: Vec<Misfit> = Vec::new();
+    let mut at: Vec<Step> = Vec::new();
+    // the tree is freed before a failure reads the text a second time
+    let done = into(target, &Value::Table(table), "", &mut at, &mut misfits);
+    match done {
+        Ok(_) => {}
+        Err(misfit) => return Err(placed(text, misfit)),
+    }
+    let mut skipped: Vec<String> = Vec::new();
+    if misfits.len() > 0 {
+        // one more pass over the text finds all of them
+        let mut marks: Vec<Mark> = Vec::with_capacity(misfits.len());
+        for misfit in misfits.iter() {
+            marks.push(mark(misfit));
+        }
+        let found = places(text, marks);
+        let mut i = 0;
+        while i < misfits.len() {
+            let error = Error { message: misfits[i].message.clone(), line: found[i]._0, column: found[i]._1 };
+            skipped.push(format("{}", error));
+            i += 1;
+        }
+    }
     Ok(skipped)
 }
 
-fn into(target: Mut, value: &Value, path: str, skipped: &mut Vec<String>) -> Result<(), Error> {
+/// Reads `value` into `target`, which is at the path `at` from the root table. A value that does not
+/// fit is added to `skipped`, with its path from the root too.
+fn into(target: Mut, value: &Value, path: str, at: &mut Vec<Step>, skipped: &mut Vec<Misfit>) -> Result<(), Misfit> {
     let info = target.info();
     let table = match (target.kind(), value) {
         (Kind::Struct, Value::Table(t)) => {
@@ -863,10 +995,23 @@ fn into(target: Mut, value: &Value, path: str, skipped: &mut Vec<String>) -> Res
             continue;
         }
         let inner = join(path, e.key.as_str());
-        match into(target.field_at(found), &e.value, inner.as_str(), skipped) {
+        at.push(Step::Key(e.key.clone()));
+        match into(target.field_at(found), &e.value, inner.as_str(), at, skipped) {
             Ok(_) => {}
-            Err(err) => skipped.push(format("{}", err)),
+            Err(misfit) => {
+                let mut misfit = misfit;
+                let mut i = at.len();
+                while i > 0 {
+                    i -= 1;
+                    match &at[i] {
+                        Step::Key(key) => misfit.up.push(Step::Key(key.clone())),
+                        Step::Index(n) => misfit.up.push(Step::Index(*n)),
+                    }
+                }
+                skipped.push(misfit);
+            }
         }
+        at.pop();
     }
     // a flattened struct takes the keys it has fields for from the same table
     let mut i = 0;
@@ -874,7 +1019,7 @@ fn into(target: Mut, value: &Value, path: str, skipped: &mut Vec<String>) -> Res
         let f = fields[i];
         if toml_flag(f.attrs, "flatten") && !toml_flag(f.attrs, "skip") {
             match f.ty.kind {
-                Kind::Struct => into(target.field_at(i), value, path, skipped)?,
+                Kind::Struct => into(target.field_at(i), value, path, at, skipped)?,
                 _ => {}
             }
         }

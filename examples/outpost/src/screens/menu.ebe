@@ -1,0 +1,625 @@
+//! The menus: the title, the settings, the pause and the end of a match.
+
+use chrome::{Align, Chrome, Nudge, entered, slid};
+use chrome::{ALLY, AMBER, FOE, GOOD, INK, MUTED, TEXT};
+use core::math3d::Vec2;
+use ebegine::app::{Frame, Platform};
+use ebegine::game::{GameCtx, GameTime, Screen, ScreenAction};
+use ebegine::ui::{Focus, Nav};
+use game::{Level, Map, Mode, Rank, yard};
+use gfx_core::Rect;
+use hud::{clock, floor_plan, scoreboard};
+
+/// The first screen: what to play.
+pub struct Title {
+    focus: Focus,
+    picked: Option<usize>,
+    /// Seconds it has been up.
+    age: f32,
+    /// The maps of the two missions and of a skirmish, for their briefings.
+    maps: Vec<Map>,
+}
+
+impl Title {
+    pub fn new() -> Title {
+        let mut maps: Vec<Map> = Vec::new();
+        maps.push(Level::Training.map());
+        maps.push(Level::Station.map());
+        maps.push(yard());
+        Title { focus: Focus::new(), picked: None, age: 0.0, maps }
+    }
+}
+
+fn has_network(ctx: &GameCtx) -> bool {
+    match ctx.app.platform() {
+        Platform::Web => false,
+        Platform::Desktop | Platform::Ios | Platform::Android => true,
+    }
+}
+
+// what the briefing says of the entry at `entry`: its kind, its name and what it is about
+fn briefing(entry: usize) -> (str, str, str) {
+    match entry {
+        0 => ("Mission 01", "Training compound", "Hack both terminals of the compound and walk out. The guards are few and slow to react. A good place to learn the sticks."),
+        1 => ("Mission 02", "Space station", "Lead a squad of three to the reactor and make it safe before the station is lost. You have ninety seconds."),
+        2 => ("Skirmish", "Deathmatch", "Eight soldiers, each for themself. The fallen come back. First to 15 kills wins."),
+        3 => ("Skirmish", "Team deathmatch", "Four against four in the yard. Buy at your end, hold the middle, watch each other's backs. First side to 25 kills wins."),
+        4 => ("Multiplayer", "Local network", "Host a match or join one on the same network. Bots hold the places nobody has taken."),
+        5 => ("Options", "Settings", "Volume, touch controls and how much the graphics are to do."),
+        _ => ("", "Quit", "Back to the desktop."),
+    }
+}
+
+// a map as the briefing shows it
+fn plan(chrome: &mut Chrome, map: &Map, rect: Rect, contest: bool) {
+    chrome.radar(rect, 14.0);
+    let (at, scale) = floor_plan(chrome, map, Rect::new(rect.x + 10.0, rect.y + 10.0, rect.width - 20.0, rect.height - 20.0));
+    for terminal in map.terminals.iter() {
+        chrome.diamond(at + terminal.center * scale, 7.0, AMBER);
+    }
+    if let Some(reactor) = map.reactor {
+        chrome.diamond(at + reactor.center * scale, 9.0, AMBER);
+    }
+    if let Some(exit) = map.exit {
+        chrome.diamond(at + exit * scale, 7.0, GOOD);
+    }
+    // where the sides begin
+    if contest {
+        for i in 0..4 {
+            chrome.disc(at + map.starts[0][i] * scale, 3.5, ALLY);
+            chrome.disc(at + map.starts[1][i] * scale, 3.5, FOE);
+        }
+    } else {
+        chrome.disc(at + map.starts[0][0] * scale, 4.5, ALLY);
+    }
+}
+
+impl Title {
+    // the card at the right that says what the focused entry is
+    fn card(&self, chrome: &mut Chrome, progress: Progress, entry: usize, screen: Rect) {
+        if screen.width < 940.0 {
+            return;
+        }
+        let shown = entered(self.focus.moved, 0).min(entered(self.age, 3));
+        chrome.alpha = shown;
+        let card = Rect::new(screen.x + screen.width - 476.0 + (1.0 - shown) * 24.0, screen.y + 132.0, 420.0, 468.0);
+        chrome.panel(card, 22.0);
+        chrome.brackets(Rect::new(card.x - 8.0, card.y - 8.0, card.width + 16.0, card.height + 16.0), 22.0, 2.0, AMBER.with_alpha(0.6));
+        let (kind, name, about) = briefing(entry);
+        let x = card.x + 26.0;
+        chrome.title(kind, Vec2::new(x, card.y + 22.0), 14.0, AMBER, Align::Left, 3.0);
+        chrome.title(name, Vec2::new(x, card.y + 42.0), 30.0, TEXT, Align::Left, 1.0);
+        let _ = chrome.paragraph(about, Vec2::new(x, card.y + 88.0), card.width - 52.0, 18.0, MUTED);
+        let picture = Rect::new(x, card.y + 186.0, card.width - 52.0, 212.0);
+        let foot = card.y + card.height - 46.0;
+        match entry {
+            0 | 1 => {
+                plan(chrome, &self.maps[entry], picture, false);
+                let (done, best) = if entry == 0 { (progress.training_done, progress.training_best) } else { (progress.station_done, progress.station_best) };
+                if done {
+                    chrome.label("Completed. Best time", Vec2::new(x, foot), 18.0, GOOD, Align::Left);
+                    chrome.title(clock(best).as_str(), Vec2::new(card.x + card.width - 26.0, foot - 2.0), 22.0, TEXT, Align::Right, 1.0);
+                } else {
+                    chrome.label("Not completed yet", Vec2::new(x, foot), 18.0, MUTED, Align::Left);
+                }
+            }
+            2 | 3 => {
+                plan(chrome, &self.maps[2], picture, true);
+                let won = if entry == 2 { progress.deathmatch_wins } else { progress.team_wins };
+                chrome.label("Matches won", Vec2::new(x, foot), 18.0, MUTED, Align::Left);
+                chrome.title(format("{}", won).as_str(), Vec2::new(card.x + card.width - 26.0, foot - 2.0), 22.0, TEXT, Align::Right, 1.0);
+            }
+            _ => {
+                // nothing to draw a map of
+                chrome.radar(picture, 14.0);
+                let middle = Vec2::new(picture.x + picture.width * 0.5, picture.y + picture.height * 0.5);
+                for i in 1..4 {
+                    chrome.arc(middle, i as f32 * 30.0, 0.0, f32::TAU, 1.5, ALLY.with_alpha(0.45));
+                }
+                chrome.diamond(middle, 7.0, AMBER);
+                chrome.stripes(Rect::new(x, foot + 6.0, card.width - 52.0, 8.0), AMBER.with_alpha(0.5));
+            }
+        }
+        chrome.alpha = 1.0;
+    }
+}
+
+// the name of the game, over the top left corner
+fn wordmark(chrome: &mut Chrome, x: f32, y: f32, age: f32) {
+    let t = entered(age, 0);
+    chrome.alpha = t;
+    chrome.title("Outpost", Vec2::new(x - (1.0 - t) * 40.0, y), 76.0, TEXT, Align::Left, 10.0);
+    chrome.stripes(Rect::new(x + 2.0, y + 92.0, 64.0, 7.0), AMBER);
+    chrome.label("Tactical squad combat", Vec2::new(x + 78.0, y + 83.0), 20.0, MUTED, Align::Left);
+    chrome.alpha = 1.0;
+}
+
+impl Screen<Shared> for Title {
+    fn on_enter(&mut self, shared: &mut Shared, ctx: &mut GameCtx) {
+        shared.audio.menu_music(ctx);
+        ctx.app.set_cursor_visible(true);
+    }
+
+    fn update(&mut self, shared: &mut Shared, ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        shared.update_scenery();
+        let Some(picked) = self.picked.take() else { return ScreenAction::None };
+        shared.audio.click(ctx);
+        // a page has no way to the local network, and no button for it
+        let picked = if picked >= 4 && !has_network(ctx) { picked + 1 } else { picked };
+        match picked {
+            0 => ScreenAction::Replace(Box::new(Match::new(Setup::mission(Level::Training)))),
+            1 => ScreenAction::Replace(Box::new(Match::new(Setup::mission(Level::Station)))),
+            2 => ScreenAction::Replace(Box::new(Match::new(Setup::contest(Mode::Deathmatch)))),
+            3 => ScreenAction::Replace(Box::new(Match::new(Setup::contest(Mode::TeamDeathmatch)))),
+            4 => ScreenAction::Push(Box::new(Lobby::new())),
+            5 => ScreenAction::Push(Box::new(Options::new())),
+            _ => ScreenAction::Pop,
+        }
+    }
+
+    fn draw(&mut self, shared: &mut Shared, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        shared.shown = String::from("title");
+        self.age += time.real_dt;
+        shared.menu_frame(ctx, frame, time);
+        let screen = shared.safe(ctx);
+        let progress = shared.progress;
+        let mut entries: Vec<usize> = Vec::new();
+        for entry in 0..7usize {
+            // a phone's apps and a page are not left from within
+            let there = match entry {
+                4 => has_network(ctx),
+                6 => match ctx.app.platform() {
+                    Platform::Desktop => true,
+                    Platform::Ios | Platform::Android | Platform::Web => false,
+                },
+                _ => true,
+            };
+            if there {
+                entries.push(entry);
+            }
+        }
+        let nav = Nav::read(&ctx.input, ctx.pad_snapshots.as_slice());
+        self.focus.update(&nav, entries.len() as i32, time.real_dt);
+        let x = screen.x + 64.0;
+        wordmark(&mut shared.chrome, x, screen.y + 36.0, self.age);
+        for i in 0..entries.len() {
+            let entry = entries[i];
+            let t = entered(self.age, i as i32 + 1);
+            shared.chrome.alpha = t;
+            let rect = Rect::new(x, screen.y + 188.0 + i as f32 * 60.0, 372.0, 52.0);
+            let (_, name, _) = briefing(entry);
+            if shared.chrome.row(format("title{}", i).as_str(), slid(rect, t, 60.0), name, "", &mut self.focus, i as i32) {
+                self.picked = Some(i);
+            }
+            // a mission that has been done says so
+            let done = (entry == 0 && progress.training_done) || (entry == 1 && progress.station_done);
+            if done {
+                let on = if self.focus.is(i as i32) { 10.0 } else { 0.0 };
+                shared.chrome.title("Done", Vec2::new(rect.x + rect.width - 40.0 + on, rect.y + 18.0), 13.0, GOOD, Align::Right, 2.0);
+            }
+        }
+        shared.chrome.alpha = 1.0;
+        let entry = entries.get(self.focus.index as usize).map_or(0, |e| *e);
+        self.card(&mut shared.chrome, progress, entry, screen);
+        shared.menu_hints(ctx, false, false);
+    }
+}
+
+/// The settings, over whatever screen asked for them.
+pub struct Options {
+    /// The row something was asked of, and what.
+    asked: Option<(usize, Nudge)>,
+    focus: Focus,
+    age: f32,
+    back: bool,
+    /// Whether a match lies beneath, which then stays in sight.
+    over_match: bool,
+}
+
+impl Options {
+    pub fn new() -> Options {
+        Options { focus: Focus::new(), asked: None, back: false, age: 0.0, over_match: false }
+    }
+}
+
+// a number of `count` moved as `nudge` asks: round and round when the row is chosen, and no
+// further than the ends by the arrows
+fn nudged(value: i32, count: i32, nudge: Nudge) -> i32 {
+    match nudge {
+        Nudge::None => value,
+        Nudge::Less => (value - 1).max(0),
+        Nudge::More => (value + 1).min(count - 1),
+        Nudge::Next => (value + 1) % count,
+    }
+}
+
+// one of a ring of values moved as `nudge` asks
+fn turned(value: i32, count: i32, nudge: Nudge) -> i32 {
+    match nudge {
+        Nudge::None => value,
+        Nudge::Less => (value + count - 1) % count,
+        Nudge::More | Nudge::Next => (value + 1) % count,
+    }
+}
+
+impl Screen<Shared> for Options {
+    fn on_enter(&mut self, shared: &mut Shared, _ctx: &mut GameCtx) {
+        shared.covered += 1;
+        self.over_match = shared.covered > 1;
+    }
+
+    fn on_exit(&mut self, shared: &mut Shared, ctx: &mut GameCtx) {
+        shared.covered -= 1;
+        if !shared.autopilot {
+            save_settings(&mut ctx.store, &shared.settings);
+        }
+    }
+
+    fn blocks_draw(&self) -> bool {
+        !self.over_match
+    }
+
+    fn update(&mut self, shared: &mut Shared, ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        if !self.over_match {
+            shared.update_scenery();
+        }
+        if self.back {
+            self.back = false;
+            return ScreenAction::Pop;
+        }
+        let Some(asked) = self.asked.take() else { return ScreenAction::None };
+        let (row, nudge) = (asked.0, asked.1);
+        // a phone has no window to leave fullscreen for, and no row for it
+        let row = if row >= 3 && on_phone(ctx) { row + 1 } else { row };
+        match row {
+            0 => shared.settings.music = nudged(shared.settings.music, VOLUME_STEPS + 1, nudge),
+            1 => shared.settings.effects = nudged(shared.settings.effects, VOLUME_STEPS + 1, nudge),
+            2 => {
+                let next = shared.settings.touch.next();
+                shared.settings.touch = match nudge {
+                    // three of them, so that the one before is two on
+                    Nudge::Less => next.next(),
+                    _ => next,
+                };
+            }
+            3 => shared.settings.fullscreen = turned(if shared.settings.fullscreen { 1 } else { 0 }, 2, nudge) == 1,
+            4 => {
+                let next = shared.settings.quality.next();
+                shared.settings.quality = match nudge {
+                    Nudge::Less => next.next().next(),
+                    _ => next,
+                };
+            }
+            _ => return ScreenAction::Pop,
+        }
+        shared.apply_settings(ctx);
+        shared.audio.click(ctx);
+        ScreenAction::None
+    }
+
+    fn draw(&mut self, shared: &mut Shared, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        shared.shown = String::from("settings");
+        self.age += time.real_dt;
+        if self.over_match {
+            shared.begin_ui(ctx, frame, time.real_dt);
+            let all = shared.chrome.screen();
+            shared.chrome.rect(all, INK.with_alpha(0.75));
+        } else {
+            shared.menu_frame(ctx, frame, time);
+        }
+        let screen = shared.safe(ctx);
+        let settings = shared.settings;
+        let phone = on_phone(ctx);
+        let count = if phone { 5 } else { 6 };
+        let nav = Nav::read(&ctx.input, ctx.pad_snapshots.as_slice());
+        self.focus.update(&nav, count, time.real_dt);
+        let x = screen.x + 64.0;
+        shared.chrome.alpha = entered(self.age, 0);
+        shared.chrome.title("Settings", Vec2::new(x, screen.y + 60.0), 46.0, TEXT, Align::Left, 6.0);
+        shared.chrome.stripes(Rect::new(x + 2.0, screen.y + 122.0, 64.0, 7.0), AMBER);
+        let mut about = "";
+        for i in 0..count {
+            let row = if i >= 3 && phone { i + 1 } else { i } as usize;
+            let t = entered(self.age, i + 1);
+            shared.chrome.alpha = t;
+            let rect = slid(Rect::new(x, screen.y + 156.0 + i as f32 * 62.0, 560.0, 54.0), t, 60.0);
+            let id = format("setting{}", row);
+            let chrome = &mut shared.chrome;
+            let asked = match row {
+                0 => chrome.level(id.as_str(), rect, "Music", settings.music, VOLUME_STEPS, &nav, &mut self.focus, i),
+                1 => chrome.level(id.as_str(), rect, "Effects", settings.effects, VOLUME_STEPS, &nav, &mut self.focus, i),
+                2 => chrome.choice(id.as_str(), rect, "Touch controls", settings.touch.name(), &nav, &mut self.focus, i),
+                3 => chrome.choice(id.as_str(), rect, "Fullscreen", if settings.fullscreen { "on" } else { "off" }, &nav, &mut self.focus, i),
+                4 => chrome.choice(id.as_str(), rect, "Graphics", settings.quality.name(), &nav, &mut self.focus, i),
+                _ => if chrome.button(id.as_str(), rect, "Back", &mut self.focus, i) { Nudge::Next } else { Nudge::None },
+            };
+            match asked {
+                Nudge::None => {}
+                _ => self.asked = Some((i as usize, asked)),
+            }
+            if self.focus.is(i) {
+                about = match row {
+                    0 => "How loud the music plays.",
+                    1 => "How loud shots, steps and blasts are.",
+                    2 => "Sticks and buttons on the screen. Auto shows them on a touch screen.",
+                    3 => "The whole display, without a window round the game.",
+                    4 => "Shadows, resolution and smoothing. Auto suits the device.",
+                    _ => "Settings are saved as you leave.",
+                };
+            }
+        }
+        shared.chrome.alpha = entered(self.age, 4);
+        shared.chrome.label(about, Vec2::new(x + 2.0, screen.y + 156.0 + count as f32 * 62.0 + 12.0), 18.0, MUTED, Align::Left);
+        shared.chrome.alpha = 1.0;
+        self.back = self.back || nav.back;
+        shared.menu_hints(ctx, true, true);
+    }
+}
+
+/// Over a match, which waits unless others are in it.
+pub struct Pause {
+    setup: Setup,
+    /// What is said under the title.
+    lines: Vec<String>,
+    focus: Focus,
+    picked: Option<usize>,
+    age: f32,
+}
+
+impl Pause {
+    pub fn new(setup: Setup, lines: Vec<String>) -> Pause {
+        Pause { setup, lines, focus: Focus::new(), picked: None, age: 0.0 }
+    }
+}
+
+impl Screen<Shared> for Pause {
+    fn on_enter(&mut self, shared: &mut Shared, ctx: &mut GameCtx) {
+        shared.covered += 1;
+        ctx.set_touch_pad(None);
+        ctx.app.set_cursor_visible(true);
+    }
+
+    fn on_exit(&mut self, shared: &mut Shared, _ctx: &mut GameCtx) {
+        shared.covered -= 1;
+    }
+
+    fn blocks_draw(&self) -> bool {
+        false
+    }
+
+    fn blocks_update(&self) -> bool {
+        !self.setup.is_online()
+    }
+
+    fn update(&mut self, shared: &mut Shared, ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        let Some(picked) = self.picked.take() else { return ScreenAction::None };
+        shared.audio.click(ctx);
+        // a match on the network has no settings screen over it, which would stop it, and no
+        // second start
+        let picked = if self.setup.is_online() && picked == 1 { 3 } else { picked };
+        match picked {
+            0 => ScreenAction::Pop,
+            1 => ScreenAction::Push(Box::new(Options::new())),
+            2 => ScreenAction::ClearTo(Box::new(Match::new(self.setup))),
+            _ => ScreenAction::ClearTo(Box::new(Title::new())),
+        }
+    }
+
+    fn draw(&mut self, shared: &mut Shared, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        // with the settings over it, it is out of sight
+        if shared.covered > 1 {
+            return;
+        }
+        shared.shown = String::from("pause");
+        self.age += time.real_dt;
+        shared.begin_ui(ctx, frame, time.real_dt);
+        let screen = shared.safe(ctx);
+        let all = shared.chrome.screen();
+        let t = entered(self.age, 0);
+        shared.chrome.rect(all, INK.with_alpha(0.5 * t));
+        // a drawer out of the left side
+        let edge = screen.x + 500.0 - (1.0 - t) * 120.0;
+        shared.chrome.alpha = t;
+        shared.chrome.rect(Rect::new(0.0, 0.0, edge, all.height), INK.with_alpha(0.9));
+        shared.chrome.shade_across(Rect::new(edge, 0.0, 90.0, all.height), INK.with_alpha(0.9), INK.with_alpha(0.0));
+        shared.chrome.rect(Rect::new(edge - 2.0, 0.0, 2.0, all.height), AMBER.with_alpha(0.7));
+        let x = screen.x + 64.0;
+        let title = if self.setup.is_online() { "Menu" } else { "Paused" };
+        shared.chrome.title(title, Vec2::new(x, screen.y + 110.0), 46.0, TEXT, Align::Left, 6.0);
+        shared.chrome.stripes(Rect::new(x + 2.0, screen.y + 172.0, 64.0, 7.0), AMBER);
+        let mut y = screen.y + 196.0;
+        if self.setup.is_online() {
+            shared.chrome.label("The match goes on while this is up", Vec2::new(x, y), 18.0, MUTED, Align::Left);
+            y += 28.0;
+        }
+        for line in self.lines.iter() {
+            shared.chrome.label(line.as_str(), Vec2::new(x, y), 18.0, AMBER, Align::Left);
+            y += 28.0;
+        }
+        let mut labels: Vec<str> = Vec::new();
+        labels.push("Resume");
+        if self.setup.is_online() {
+            labels.push("Leave");
+        } else {
+            labels.push("Settings");
+            labels.push("Start again");
+            labels.push("Main menu");
+        }
+        let nav = Nav::read(&ctx.input, ctx.pad_snapshots.as_slice());
+        self.focus.update(&nav, labels.len() as i32, time.real_dt);
+        for i in 0..labels.len() {
+            let shown = entered(self.age, i as i32 + 1);
+            shared.chrome.alpha = shown;
+            let rect = slid(Rect::new(x, y + 16.0 + i as f32 * 62.0, 360.0, 52.0), shown, 50.0);
+            if shared.chrome.row(format("pause{}", i).as_str(), rect, labels[i], "", &mut self.focus, i as i32) {
+                self.picked = Some(i);
+            }
+        }
+        shared.chrome.alpha = 1.0;
+        if nav.back {
+            self.picked = Some(0);
+        }
+        shared.menu_hints(ctx, false, true);
+    }
+}
+
+/// How a match ended for the player.
+#[copy]
+pub enum Tone {
+    Won,
+    Lost,
+    Even,
+}
+
+/// What the screen after a match says.
+pub struct Report {
+    pub title: String,
+    /// Why there was no match to speak of.
+    pub why: String,
+    /// How everybody stood.
+    pub ranks: Vec<Rank>,
+    /// The player's kills and deaths and the seconds it took, when it was played.
+    pub kills: i32,
+    pub deaths: i32,
+    pub seconds: f32,
+    pub tone: Tone,
+    pub mode: Mode,
+    /// The player's slot and side.
+    pub me: u8,
+    pub team: u8,
+    pub played: bool,
+}
+
+impl Report {
+    /// A match that did not come about, or did not come to its end.
+    pub fn trouble(title: str, why: String) -> Report {
+        Report { title: String::from(title), tone: Tone::Lost, why, kills: 0, deaths: 0, seconds: 0.0, played: false, mode: Mode::Deathmatch, ranks: Vec::new(), me: 0, team: 0 }
+    }
+}
+
+/// Over a match that has ended: how it went.
+pub struct Results {
+    setup: Setup,
+    report: Report,
+    focus: Focus,
+    picked: Option<usize>,
+    /// Ticks it has been up.
+    age: u32,
+    /// Seconds it has been in sight.
+    seen: f32,
+}
+
+impl Results {
+    pub fn new(setup: Setup, report: Report) -> Results {
+        Results { setup, report, focus: Focus::new(), picked: None, age: 0, seen: 0.0 }
+    }
+
+    // a number in a box with its name, counting up as the screen comes in
+    fn stat(&self, chrome: &mut Chrome, rect: Rect, name: str, value: String, order: i32) {
+        let t = entered(self.seen, order);
+        chrome.alpha = t;
+        let rect = Rect::new(rect.x, rect.y + (1.0 - t) * 18.0, rect.width, rect.height);
+        chrome.panel(rect, 14.0);
+        chrome.title(value.as_str(), Vec2::new(rect.x + rect.width * 0.5, rect.y + 10.0), 34.0, TEXT, Align::Center, 1.0);
+        chrome.title(name, Vec2::new(rect.x + rect.width * 0.5, rect.y + rect.height - 24.0), 13.0, MUTED, Align::Center, 3.0);
+        chrome.alpha = 1.0;
+    }
+}
+
+impl Screen<Shared> for Results {
+    fn on_enter(&mut self, shared: &mut Shared, ctx: &mut GameCtx) {
+        shared.covered += 1;
+        ctx.set_touch_pad(None);
+        ctx.app.set_cursor_visible(true);
+    }
+
+    fn on_exit(&mut self, shared: &mut Shared, _ctx: &mut GameCtx) {
+        shared.covered -= 1;
+    }
+
+    fn blocks_draw(&self) -> bool {
+        false
+    }
+
+    fn blocks_update(&self) -> bool {
+        !self.setup.is_online()
+    }
+
+    fn update(&mut self, shared: &mut Shared, ctx: &mut GameCtx, _time: GameTime) -> ScreenAction<Shared> {
+        self.age += 1;
+        // with nobody to choose, the next match comes by itself
+        if shared.autopilot && self.age >= 180 && !self.setup.is_online() {
+            return ScreenAction::ClearTo(Box::new(Match::new(self.setup)));
+        }
+        let Some(picked) = self.picked.take() else { return ScreenAction::None };
+        shared.audio.click(ctx);
+        // a match on the network is not played again from here
+        match picked {
+            0 if !self.setup.is_online() => ScreenAction::ClearTo(Box::new(Match::new(self.setup))),
+            _ => ScreenAction::ClearTo(Box::new(Title::new())),
+        }
+    }
+
+    fn draw(&mut self, shared: &mut Shared, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        shared.shown = String::from("results");
+        self.seen += time.real_dt;
+        shared.begin_ui(ctx, frame, time.real_dt);
+        let screen = shared.safe(ctx);
+        let all = shared.chrome.screen();
+        let middle = screen.x + screen.width * 0.5;
+        let t = entered(self.seen, 0);
+        let accent = match self.report.tone {
+            Tone::Won => AMBER,
+            Tone::Lost => FOE,
+            Tone::Even => TEXT,
+        };
+        let chrome = &mut shared.chrome;
+        chrome.rect(all, INK.with_alpha(0.72 * t));
+        chrome.glow(Rect::new(middle - 460.0, screen.y - 120.0, 920.0, 360.0), accent.with_alpha(0.22 * t), 1.6);
+        chrome.alpha = t;
+        let top = screen.y + 34.0;
+        chrome.shout(self.report.title.as_str(), Vec2::new(middle, top + (1.0 - t) * 24.0), 58.0, accent, 8.0);
+        let half = chrome.title_width(self.report.title.as_str(), 58.0, 8.0) * 0.5 + 26.0;
+        for side in [-1.0f32, 1.0].iter() {
+            let near = middle + *side * half;
+            chrome.stripes(Rect::new(if *side < 0.0 { near - 110.0 * t } else { near }, top + 34.0, 110.0 * t, 8.0), accent.with_alpha(0.8));
+        }
+        chrome.alpha = 1.0;
+        let mut y = screen.y + 128.0;
+        if self.report.played {
+            // the numbers run up to what they are
+            let up = entered(self.seen, 2);
+            self.stat(chrome, Rect::new(middle - 310.0, y, 196.0, 84.0), "Kills", format("{}", (self.report.kills as f32 * up).round() as i32), 1);
+            self.stat(chrome, Rect::new(middle - 98.0, y, 196.0, 84.0), "Deaths", format("{}", (self.report.deaths as f32 * up).round() as i32), 2);
+            self.stat(chrome, Rect::new(middle + 114.0, y, 196.0, 84.0), "Time", clock(self.report.seconds * up), 3);
+            y += 100.0;
+            let report = &self.report;
+            y += scoreboard(chrome, Rect::new(middle - 310.0, y, 620.0, 0.0), report.mode, report.ranks.as_slice(), report.me, report.team, self.seen) + 20.0;
+        } else {
+            chrome.label(self.report.why.as_str(), Vec2::new(middle, y + 40.0), 24.0, TEXT, Align::Center);
+            y += 150.0;
+        }
+        let mut labels: Vec<str> = Vec::new();
+        if !self.setup.is_online() {
+            labels.push("Play again");
+        }
+        labels.push("Main menu");
+        let nav = Nav::read(&ctx.input, ctx.pad_snapshots.as_slice());
+        self.focus.update(&nav, labels.len() as i32, time.real_dt);
+        let mut picked: Option<usize> = None;
+        for i in 0..labels.len() {
+            chrome.alpha = entered(self.seen, i as i32 + 4);
+            let rect = Rect::new(middle - 160.0, y + i as f32 * 58.0, 320.0, 48.0);
+            if chrome.button(format("results{}", i).as_str(), rect, labels[i], &mut self.focus, i as i32) {
+                picked = Some(i);
+            }
+        }
+        chrome.alpha = 1.0;
+        // a shot fired as the match ended does not choose
+        if self.age > 30 {
+            if picked.is_some() {
+                self.picked = picked;
+            }
+        }
+    }
+}

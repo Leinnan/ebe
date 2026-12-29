@@ -93,13 +93,24 @@ pub fn dump(lib: &Library, scratch: &Path) -> String {
             c["value"] = json!(value);
         }
     }
-    let enum_constants: BTreeSet<String> =
-        api.enums.iter().flat_map(|e| e["constants"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string())).collect();
+    let enum_constants: BTreeSet<String> = api
+        .enums
+        .iter()
+        .flat_map(|e| {
+            e["constants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap().to_string())
+        })
+        .collect();
     let constants: Vec<Value> = api
         .macros_in_order
         .iter()
         .filter(|name| !enum_constants.contains(*name))
-        .filter_map(|name| values.get(name).map(|(ty, value)| json!({"name": name, "type": ty, "value": value})))
+        .filter_map(|name| {
+            values.get(name).map(|(ty, value)| json!({"name": name, "type": ty, "value": value}))
+        })
         .collect();
 
     let mut headers = BTreeMap::new();
@@ -244,7 +255,9 @@ impl Api {
                     .into_iter()
                     .flatten()
                     .filter(|n| n["kind"] == "ParmVarDecl")
-                    .map(|p| json!({"name": p["name"].as_str().unwrap_or(""), "type": qual_type(p)}))
+                    .map(
+                        |p| json!({"name": p["name"].as_str().unwrap_or(""), "type": qual_type(p)}),
+                    )
                     .collect();
                 let mut f = json!({"name": name, "return": ret, "params": params});
                 if decl["variadic"] == true {
@@ -291,7 +304,9 @@ impl Api {
                 // `typedef enum { .. } SDL_Name;` names the enumeration in the typedef after it
                 let name = if name.is_empty() {
                     match next {
-                        Some(n) if n["kind"] == "TypedefDecl" && anonymous(&qual_type(n)) => n["name"].as_str().unwrap_or_default(),
+                        Some(n) if n["kind"] == "TypedefDecl" && anonymous(&qual_type(n)) => {
+                            n["name"].as_str().unwrap_or_default()
+                        }
                         _ => "",
                     }
                 } else {
@@ -315,7 +330,9 @@ impl Api {
                         v
                     })
                     .collect();
-                if constants.is_empty() || !constants.iter().any(|c| owned(lib, c["name"].as_str().unwrap())) {
+                if constants.is_empty()
+                    || !constants.iter().any(|c| owned(lib, c["name"].as_str().unwrap()))
+                {
                     return;
                 }
                 let mut e = json!({"name": name, "constants": constants});
@@ -339,7 +356,10 @@ impl Api {
             "TypedefDecl" if owned(lib, name) => {
                 let ty = qual_type(decl);
                 // `typedef struct SDL_Window SDL_Window;` adds nothing to the struct
-                let tag = ty.trim_start_matches("struct ").trim_start_matches("union ").trim_start_matches("enum ");
+                let tag = ty
+                    .trim_start_matches("struct ")
+                    .trim_start_matches("union ")
+                    .trim_start_matches("enum ");
                 if tag == name && ty != name {
                     if let Some(d) = doc(decl)
                         && let Some(&i) = self.record_index.get(name)
@@ -359,7 +379,11 @@ impl Api {
                 if anonymous(&ty) && (ty.starts_with("struct") || ty.starts_with("union")) {
                     return;
                 }
-                let ty = if anonymous(&ty) { if ty.starts_with("enum") { "enum".to_string() } else { ty } } else { ty };
+                let ty = if anonymous(&ty) {
+                    if ty.starts_with("enum") { "enum".to_string() } else { ty }
+                } else {
+                    ty
+                };
                 let mut t = json!({"name": name, "type": ty});
                 if let Some(d) = doc(decl) {
                     t["doc"] = json!(d);
@@ -373,7 +397,8 @@ impl Api {
 
 /// The header each function is declared in, from `marker .. name(` in the header files.
 fn function_headers(dir: &Path, marker: &str, out: &mut BTreeMap<String, String>) {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
     files.sort();
     for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "h")) {
         let text = std::fs::read_to_string(file).unwrap();
@@ -386,7 +411,14 @@ fn function_headers(dir: &Path, marker: &str, out: &mut BTreeMap<String, String>
                 continue;
             }
             let before = rest[..open].trim_end();
-            let name: String = before.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>().chars().rev().collect();
+            let name: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
             if !name.is_empty() {
                 out.entry(name).or_insert_with(|| header.clone());
             }
@@ -432,7 +464,9 @@ fn candidate_macros(lib: &Library, macros: &[(String, String)]) -> Vec<String> {
     macros
         .iter()
         // include guards are no constants, and a struct's initializer is described with it
-        .filter(|(name, value)| !name.ends_with("_h_") && !name.ends_with("_H") && initialized(lib, value).is_none())
+        .filter(|(name, value)| {
+            !name.ends_with("_h_") && !name.ends_with("_H") && initialized(lib, value).is_none()
+        })
         .filter(|(name, _)| owned(lib, name) && !lib.platform.iter().any(|p| name.starts_with(p)))
         .map(|(name, _)| name.clone())
         .collect()
@@ -461,7 +495,13 @@ fn evaluate(lib: &Library, scratch: &Path, api: &Api) -> BTreeMap<String, (Strin
     let mut names: Vec<String> = api
         .enums
         .iter()
-        .flat_map(|e| e["constants"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()))
+        .flat_map(|e| {
+            e["constants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap().to_string())
+        })
         .collect();
     names.extend(api.variables.iter().map(|v| v["name"].as_str().unwrap().to_string()));
     names.extend(api.macros_in_order.iter().cloned());
@@ -492,7 +532,8 @@ fn evaluate(lib: &Library, scratch: &Path, api: &Api) -> BTreeMap<String, (Strin
                 .lines()
                 .map(|line| {
                     let mut parts = line.splitn(3, ' ');
-                    let (name, ty, value) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
+                    let (name, ty, value) =
+                        (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
                     let value = if ty == "str" { decode_hex(value) } else { value.to_string() };
                     (name.to_string(), (ty.to_string(), value))
                 })
@@ -504,7 +545,9 @@ fn evaluate(lib: &Library, scratch: &Path, api: &Api) -> BTreeMap<String, (Strin
         let mut any = false;
         for line in stderr.lines().filter(|l| l.contains(": error:")) {
             let Some(rest) = line.strip_prefix(&format!("{file}:")) else { continue };
-            let Some(number) = rest.split(':').next().and_then(|n| n.parse::<usize>().ok()) else { continue };
+            let Some(number) = rest.split(':').next().and_then(|n| n.parse::<usize>().ok()) else {
+                continue;
+            };
             if number >= first_line && number - first_line < kept.len() {
                 dropped.insert(kept[number - first_line].clone());
                 any = true;
@@ -564,7 +607,9 @@ fn leaves(api: &Api, fields: &[Value], prefix: &str, out: &mut Vec<String>) {
             None => record_of(api, f["type"].as_str().unwrap()),
         };
         match nested {
-            Some(r) if r["kind"] == "struct" => leaves(api, r["fields"].as_array().unwrap(), &format!("{path}."), out),
+            Some(r) if r["kind"] == "struct" => {
+                leaves(api, r["fields"].as_array().unwrap(), &format!("{path}."), out)
+            }
             Some(_) => {}
             None if f["type"].as_str().unwrap().contains('[') || f["bitfield"] == true => {}
             None => out.push(path),
@@ -610,13 +655,16 @@ fn initial_values(lib: &Library, scratch: &Path, api: &mut Api, macros: &[(Strin
     assert!(run.status.success());
     for line in String::from_utf8_lossy(&run.stdout).lines() {
         let mut parts = line.splitn(3, ' ');
-        let (ty, path, value) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let (ty, path, value) =
+            (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
         let i = api.record_index[ty];
         api.records[i]["init"]["values"][path] = json!(value);
     }
 }
 
 fn decode_hex(text: &str) -> String {
-    let bytes: Vec<u8> = (0..text.len() / 2).map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap()).collect();
+    let bytes: Vec<u8> = (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
     String::from_utf8(bytes).unwrap()
 }

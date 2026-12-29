@@ -11,21 +11,68 @@ use core::char_from;
 /// assert(doc.at("owner.name").unwrap().as_str() == Some("Mira"));
 /// ```
 pub fn parse(text: str) -> Result<Table, Error> {
-    let mut parser = Parser {
-        text,
-        bytes: text.bytes(),
-        pos: 0,
-        root: Table::new(),
-        current: Vec::new(),
-        current_key: String::new(),
-        defined: Set::new(),
-        dotted: Set::new(),
-        frozen: Set::new(),
-        arrays: Set::new(),
-        depth: 0,
-    };
+    let mut parser = Parser::new(text);
     parser.document()?;
     Ok(core::replace(&mut parser.root, Table::new()))
+}
+
+/// A path into a document whose place in the text is wanted.
+struct Mark {
+    /// The keys and positions from the root table. Empty for the whole document.
+    path: Vec<Step>,
+    /// Whether the key is wanted and not its value.
+    of_key: bool,
+    /// The byte where it starts, once found. The start of the text until then.
+    at: usize,
+    found: bool,
+    /// Whether the place found is the header of the table itself.
+    header: bool,
+}
+
+/// The line and the column of each mark, in `text`, which [parse] has accepted.
+///
+/// A [Table] keeps no positions, so that reading a document that fits costs nothing for them.
+/// A failure reads the text a second time to find its place.
+fn places(text: str, marks: Vec<Mark>) -> Vec<(usize, usize)> {
+    let mut parser = Parser::new(text);
+    parser.marks = marks;
+    // the same text was read before, so this pass cannot fail
+    let _ = parser.document();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(parser.marks.len());
+    for mark in parser.marks.iter() {
+        out.push(parser.line_column(mark.at));
+    }
+    out
+}
+
+fn copy_path(path: [Step]) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::with_capacity(path.len());
+    for step in &path {
+        match step {
+            Step::Key(key) => out.push(Step::Key(key.clone())),
+            Step::Index(i) => out.push(Step::Index(*i)),
+        }
+    }
+    out
+}
+
+fn same_path(a: [Step], b: [Step]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        let same = match (&a[i], &b[i]) {
+            (Step::Key(x), Step::Key(y)) => x.as_str() == y.as_str(),
+            (Step::Index(x), Step::Index(y)) => *x == *y,
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Reads one value written as it would stand after `key = `: `1.5`, `"text"`, `[1, 2]`.
@@ -62,6 +109,14 @@ struct Parser {
     /// Arrays made by `[[headers]]`.
     arrays: Set<String>,
     depth: usize,
+    /// The paths to find. Empty while reading a document, and then the paths below stay empty too.
+    marks: Vec<Mark>,
+    /// The path of the value being read.
+    path: Vec<Step>,
+    /// The path of the table that the last header opened.
+    header_path: Vec<Step>,
+    /// Where each part of the last key starts.
+    part_at: Vec<usize>,
 }
 
 fn is_bare(b: u8) -> bool {
@@ -94,11 +149,58 @@ fn join_key(base: str, key: str) -> String {
 }
 
 impl Parser {
+    fn new(text: str) -> Parser {
+        Parser {
+            text,
+            bytes: text.bytes(),
+            pos: 0,
+            root: Table::new(),
+            current: Vec::new(),
+            current_key: String::new(),
+            defined: Set::new(),
+            dotted: Set::new(),
+            frozen: Set::new(),
+            arrays: Set::new(),
+            depth: 0,
+            marks: Vec::new(),
+            path: Vec::new(),
+            header_path: Vec::new(),
+            part_at: Vec::new(),
+        }
+    }
+
+    fn tracing(&self) -> bool {
+        self.marks.len() > 0
+    }
+
+    /// Records that the entry at `self.path` has its key at `key_at` and its value at
+    /// `value_at`. The first place found stays, except that the header of a table replaces
+    /// the place that made the table on the way to another one.
+    fn note(&mut self, key_at: usize, value_at: usize, header: bool) {
+        let mut i = 0;
+        while i < self.marks.len() {
+            let here = same_path(self.marks[i].path.as_slice(), self.path.as_slice());
+            let mark = &mut self.marks[i];
+            if here && (!mark.found || (header && !mark.header)) {
+                mark.at = if mark.of_key { key_at } else { value_at };
+                mark.found = true;
+                mark.header = header;
+            }
+            i += 1;
+        }
+    }
+
     fn fail<T>(&self, message: String) -> Result<T, Error> {
         self.fail_at(message, self.pos)
     }
 
     fn fail_at<T>(&self, message: String, at: usize) -> Result<T, Error> {
+        let (line, column) = self.line_column(at);
+        Err(Error { message, line, column })
+    }
+
+    /// The line and the column, both from 1 and the column in characters, of a byte.
+    fn line_column(&self, at: usize) -> (usize, usize) {
         let mut line = 1;
         let mut column = 1;
         let mut i = 0;
@@ -114,7 +216,7 @@ impl Parser {
             }
             i += 1;
         }
-        Err(Error { message, line, column })
+        (line, column)
     }
 
     fn peek(&self) -> u8 {
@@ -223,8 +325,15 @@ impl Parser {
     /// A key, dotted or not: its parts.
     fn keys(&mut self) -> Result<Vec<String>, Error> {
         let mut keys: Vec<String> = Vec::new();
+        let tracing = self.tracing();
+        if tracing {
+            self.part_at.clear();
+        }
         loop {
             self.skip_blank();
+            if tracing {
+                self.part_at.push(self.pos);
+            }
             let b = self.peek();
             if b == b'"' {
                 if self.starts_with("\"\"\"") {
@@ -298,10 +407,16 @@ impl Parser {
         // walk to the table the last key belongs to, making tables on the way
         let mut walked: Vec<String> = Vec::new();
         let mut set_key = String::new();
+        let tracing = self.tracing();
+        self.path.clear();
         let mut i = 0;
         while i + 1 < keys.len() {
             let key = keys[i].as_str();
             set_key = join_key(set_key.as_str(), key);
+            if tracing {
+                self.path.push(Step::Key(String::from(key)));
+                self.note(start, start, false);
+            }
             let kind = self.kind_of(walked.as_slice(), key);
             if kind == 0 {
                 self.table_at(walked.as_slice()).insert(key, Value::Table(Table::new()));
@@ -315,6 +430,9 @@ impl Parser {
                 }
                 let n = self.array_len(walked.as_slice(), key);
                 format_into(&mut set_key, "#{}", n - 1);
+                if tracing {
+                    self.path.push(Step::Index(n - 1));
+                }
             } else {
                 return self.fail_at(format("`{}` is already a value, not a table", key), start);
             }
@@ -341,6 +459,12 @@ impl Parser {
             }
             let n = self.array_len(walked.as_slice(), last);
             format_into(&mut set_key, "#{}", n - 1);
+            if tracing {
+                self.path.push(Step::Key(String::from(last)));
+                self.note(start, start, false);
+                self.path.push(Step::Index(n - 1));
+                self.note(start, start, true);
+            }
         } else {
             if kind == 0 {
                 self.table_at(walked.as_slice()).insert(last, Value::Table(Table::new()));
@@ -354,6 +478,13 @@ impl Parser {
                 return self.fail_at(format("`{}` is already a value, not a table", last), start);
             }
             self.defined.insert(set_key.clone());
+            if tracing {
+                self.path.push(Step::Key(String::from(last)));
+                self.note(start, start, true);
+            }
+        }
+        if tracing {
+            self.header_path = copy_path(self.path.as_slice());
         }
         walked.push(String::from(last));
         self.current = walked;
@@ -387,6 +518,10 @@ impl Parser {
         }
         self.pos += 1;
         self.skip_blank();
+        if self.tracing() {
+            self.path = copy_path(self.header_path.as_slice());
+            self.enter_key(keys.as_slice());
+        }
         let value = self.value()?;
 
         let mut walked = self.current.clone();
@@ -420,6 +555,19 @@ impl Parser {
             self.frozen.insert(set_key);
         }
         Ok(())
+    }
+
+    /// Adds the parts of the key just read to `self.path`, before its value is read.
+    fn enter_key(&mut self, keys: [String]) {
+        let value_at = self.pos;
+        let mut i = 0;
+        while i < keys.len() {
+            let at = self.part_at[i];
+            self.path.push(Step::Key(keys[i].clone()));
+            // a table that a dotted key makes starts at its part of the key
+            self.note(at, if i + 1 < keys.len() { at } else { value_at }, false);
+            i += 1;
+        }
     }
 
     // --- values --------------------------------------------------------------------------------
@@ -470,7 +618,15 @@ impl Parser {
                 self.pos += 1;
                 return Ok(Value::Array(items));
             }
+            let tracing = self.tracing();
+            if tracing {
+                self.path.push(Step::Index(items.len()));
+                self.note(self.pos, self.pos, false);
+            }
             items.push(self.value()?);
+            if tracing {
+                self.path.pop();
+            }
             self.skip_space()?;
             if self.peek() == b',' {
                 self.pos += 1;
@@ -501,7 +657,12 @@ impl Parser {
             }
             self.pos += 1;
             self.skip_blank();
+            let outer = self.path.len();
+            if self.tracing() {
+                self.enter_key(keys.as_slice());
+            }
             let value = self.value()?;
+            self.path.truncate(outer);
             let mut here = &mut table;
             let mut set_key = String::new();
             let mut i = 0;

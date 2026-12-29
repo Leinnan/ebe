@@ -1,0 +1,337 @@
+// Tests of signals that leave the program running: each test is a process of its own, which
+// signals only itself. What ends a program, such as a second Ctrl-C or the default action of
+// a signal, is in the engine's tests, which run a program as a child.
+//
+// `raise` returns after the handler has run, so what it sends is there to be read at once.
+
+use core::io::{Error, ErrorKind};
+use core::os::{errno, set_errno};
+use core::sync::{Atomic, channel};
+use core::thread;
+use core::time;
+use core::time::{Duration, Instant};
+
+/// Far longer than anything here takes: a wait this long that ends empty is a failure.
+fn long() -> Duration {
+    Duration::from_secs(60)
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_kill(thread: usize, signal: i32) -> i32;
+}
+
+#[test]
+fn a_signal_has_a_name_and_a_number() {
+    assert_eq(format("{} {} {}", Signal::Hup, Signal::Int, Signal::Term), "SIGHUP SIGINT SIGTERM");
+    assert_eq(format("{}", Signal::Other(40)), "SIG40");
+    assert_eq((Signal::Hup.number(), Signal::Int.number(), Signal::Kill.number(), Signal::Term.number()), (1, 2, 9, 15));
+    let mut number = 1;
+    while number < 64 {
+        assert_eq(Signal::from_number(number).number(), number);
+        number += 1;
+    }
+    assert(Signal::from_number(15) == Signal::Term);
+    assert(Signal::Other(2) == Signal::Int);
+    assert(Signal::Usr1 != Signal::Usr2);
+}
+
+#[test]
+fn a_signal_waits_until_it_is_read() -> Result<(), Error> {
+    let mut signals = Signals::new([Signal::Usr1].as_slice())?;
+    assert_eq(signals.try_next(), None);
+    raise(Signal::Usr1)?;
+    assert_eq(signals.wait(), Signal::Usr1);
+    assert_eq(signals.try_next(), None);
+    Ok(())
+}
+
+#[test]
+fn a_signal_sent_twice_may_be_read_once() -> Result<(), Error> {
+    let mut signals = Signals::new([Signal::Usr1].as_slice())?;
+    raise(Signal::Usr1)?;
+    raise(Signal::Usr1)?;
+    assert_eq(signals.try_next(), Some(Signal::Usr1));
+    if let Some(second) = signals.try_next() {
+        assert_eq(second, Signal::Usr1);
+    }
+    assert_eq(signals.try_next(), None);
+    Ok(())
+}
+
+#[test]
+fn several_signals_are_each_kept() -> Result<(), Error> {
+    let mut signals = Signals::new([Signal::Usr1, Signal::Usr2, Signal::Int].as_slice())?;
+    raise(Signal::Usr2)?;
+    raise(Signal::Int)?;
+    raise(Signal::Usr1)?;
+    let mut seen: Vec<i32> = Vec::new();
+    while let Some(signal) = signals.try_next() {
+        seen.push(signal.number());
+    }
+    seen.sort();
+    let mut wanted = Vec::new();
+    wanted.push(Signal::Int.number());
+    wanted.push(Signal::Usr1.number());
+    wanted.push(Signal::Usr2.number());
+    wanted.sort();
+    assert_eq(seen, wanted);
+    Ok(())
+}
+
+#[test]
+fn every_listener_is_told_of_what_it_asked_for() -> Result<(), Error> {
+    let mut first = Signals::new([Signal::Usr1, Signal::Usr2].as_slice())?;
+    let mut second = Signals::new([Signal::Usr1].as_slice())?;
+    let mut third = Signals::new([Signal::Usr1].as_slice())?;
+    raise(Signal::Usr1)?;
+    assert_eq(first.try_next(), Some(Signal::Usr1));
+    assert_eq(second.try_next(), Some(Signal::Usr1));
+    assert_eq(third.try_next(), Some(Signal::Usr1));
+    raise(Signal::Usr2)?;
+    assert_eq(first.try_next(), Some(Signal::Usr2));
+    assert_eq(second.try_next(), None);
+    Ok(())
+}
+
+fn release_now(_signals: Signals) {}
+
+#[test]
+fn dropping_one_listener_keeps_the_others() -> Result<(), Error> {
+    let first = Signals::new([Signal::Usr1].as_slice())?;
+    let mut second = Signals::new([Signal::Usr1].as_slice())?;
+    release_now(first);
+    // the default action would end the test here
+    raise(Signal::Usr1)?;
+    assert_eq(second.try_next(), Some(Signal::Usr1));
+    Ok(())
+}
+
+#[test]
+fn a_wait_ends_at_its_limit() -> Result<(), Error> {
+    let mut signals = Signals::new([Signal::Usr1].as_slice())?;
+    assert_eq(signals.wait_timeout(Duration::zero()), None);
+    let started = Instant::now();
+    assert_eq(signals.wait_timeout(Duration::from_millis(50)), None);
+    // the system may count in whole milliseconds
+    assert(started.elapsed() >= Duration::from_millis(45));
+    raise(Signal::Usr1)?;
+    assert_eq(signals.wait_timeout(long()), Some(Signal::Usr1));
+    raise(Signal::Usr1)?;
+    assert_eq(signals.wait_timeout(Duration::max()), Some(Signal::Usr1));
+    Ok(())
+}
+
+#[test]
+fn a_listener_on_another_thread_is_woken() -> Result<(), Error> {
+    let mut signals = Signals::new([Signal::Usr1].as_slice())?;
+    let listener = thread::spawn(|| {
+        let mut signals = signals;
+        let first = signals.wait_timeout(long());
+        (first, signals.try_next())
+    });
+    raise(Signal::Usr1)?;
+    assert_eq(listener.join(), (Some(Signal::Usr1), None));
+    Ok(())
+}
+
+#[test]
+fn what_cannot_be_asked_for_is_refused() {
+    for signal in [Signal::Kill, Signal::Stop, Signal::Other(0), Signal::Other(-1), Signal::Other(64)] {
+        let error = Signals::new([Signal::Usr1, signal].as_slice()).err().unwrap();
+        assert(error.is(ErrorKind::InvalidInput), "{}", error);
+    }
+    let error = Signals::new([Signal::Kill].as_slice()).err().unwrap();
+    assert_eq(format("{}", error), "SIGKILL cannot be asked for: invalid input");
+}
+
+#[test]
+fn only_so_many_listen_at_once() -> Result<(), Error> {
+    // a slot that was not given back would run out
+    for _ in 0..200 {
+        Signals::new([Signal::Usr1].as_slice())?;
+    }
+    let mut all: Vec<Signals> = Vec::new();
+    for _ in 0..32 {
+        all.push(Signals::new([Signal::Usr1].as_slice())?);
+    }
+    let error = Signals::new([Signal::Usr1].as_slice()).err().unwrap();
+    assert(format("{}", error).contains("too many `Signals` at once"), "{}", error);
+    all.pop();
+    all.push(Signals::new([Signal::Usr2].as_slice())?);
+    raise(Signal::Usr2)?;
+    assert_eq(all[31].try_next(), Some(Signal::Usr2));
+    assert_eq(all[0].try_next(), None);
+    Ok(())
+}
+
+#[test]
+fn an_interrupt_calls_its_closure() -> Result<(), Error> {
+    let (sender, receiver) = channel::<String>();
+    let message = String::from("interrupted");
+    on_interrupt(|| {
+        let _ = sender.send(message);
+    })?;
+    assert_eq(receiver.try_recv(), None);
+    // once: a second one would end the test with status 130
+    raise(Signal::Term)?;
+    assert_eq(receiver.recv_timeout(long()), Some(String::from("interrupted")));
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn an_ignored_signal_does_nothing() -> Result<(), Error> {
+    ignore(Signal::Usr1)?;
+    raise(Signal::Usr1)?;
+    // a listener takes the signal over from `ignore`
+    let mut signals = Signals::new([Signal::Usr1].as_slice())?;
+    raise(Signal::Usr1)?;
+    assert_eq(signals.try_next(), Some(Signal::Usr1));
+    assert(ignore(Signal::Kill).is_err());
+    assert(reset(Signal::Stop).is_err());
+    Ok(())
+}
+
+// Signals 32 and 33 belong to glibc's threads: `sigaction` refuses them.
+#[cfg(os = "linux")]
+#[test]
+fn a_refused_request_changes_no_other_signal() -> Result<(), Error> {
+    ignore(Signal::Other(40))?;
+    assert(Signals::new([Signal::Other(32), Signal::Other(40)].as_slice()).is_err());
+    // the default action would end the test here
+    raise(Signal::Other(40))?;
+    Ok(())
+}
+
+#[test]
+fn a_listener_that_does_not_read_holds_up_nothing() -> Result<(), Error> {
+    let mut signals = Signals::new([Signal::Usr1].as_slice())?;
+    // more than a pipe holds
+    for _ in 0..70000 {
+        raise(Signal::Usr1)?;
+    }
+    // the handler leaves `errno` as it found it, though its write fails
+    unchecked {
+        set_errno(12345);
+    }
+    raise(Signal::Usr1)?;
+    assert_eq(errno(), 12345);
+    let mut count = 0;
+    while let Some(signal) = signals.try_next() {
+        assert_eq(signal, Signal::Usr1);
+        count += 1;
+    }
+    assert(count >= 1 && count <= 70001, "{}", count);
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_poller_is_woken_by_a_signal() -> Result<(), Error> {
+    let mut signals = Signals::new([Signal::Usr1].as_slice())?;
+    let poller = core::io::Poller::new()?;
+    poller.add(&signals, 7, core::io::Interest::readable())?;
+    let mut events: Vec<core::io::Event> = Vec::new();
+    assert_eq(poller.wait(&mut events, Some(Duration::zero()))?, 0);
+    raise(Signal::Usr1)?;
+    assert_eq(poller.wait(&mut events, Some(long()))?, 1);
+    assert_eq(events[0].key, 7);
+    assert_eq(signals.try_next(), Some(Signal::Usr1));
+    Ok(())
+}
+
+/// Sends `SIGUSR1` to the thread `target` a hundred times, each after the one before has
+/// arrived, so that signals reach it in whatever it waits in.
+#[cfg(family = "unix")]
+fn pester(target: usize, arrived: Signals) {
+    let mut arrived = arrived;
+    for _ in 0..100 {
+        assert_eq(unchecked { pthread_kill(target, Signal::Usr1.number()) }, 0);
+        assert_eq(arrived.wait_timeout(long()), Some(Signal::Usr1));
+    }
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_sleep_that_signals_interrupt_lasts_its_time() -> Result<(), Error> {
+    let arrived = Signals::new([Signal::Usr1].as_slice())?;
+    let me = unchecked { pthread_self() };
+    let sender = thread::spawn(|| pester(me, arrived));
+    let started = Instant::now();
+    time::sleep(Duration::from_millis(200));
+    assert(started.elapsed() >= Duration::from_millis(200));
+    sender.join();
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_read_that_signals_interrupt_gets_its_bytes() -> Result<(), Error> {
+    let arrived = Signals::new([Signal::Usr1].as_slice())?;
+    let (read, write_end) = signal_pipe()?;
+    let me = unchecked { pthread_self() };
+    let sender = thread::spawn(|| {
+        pester(me, arrived);
+        assert(write_end.write([42u8].as_slice()).is_ok());
+    });
+    // nothing is written until every signal has arrived
+    let mut byte: [u8; 1] = [0; 1];
+    assert(read.read(byte.as_mut_slice()).is_ok());
+    assert_eq(byte[0], 42);
+    sender.join();
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_join_that_signals_interrupt_returns_the_result() -> Result<(), Error> {
+    let arrived = Signals::new([Signal::Usr1].as_slice())?;
+    let me = unchecked { pthread_self() };
+    let sender = thread::spawn(|| {
+        pester(me, arrived);
+        7
+    });
+    assert_eq(sender.join(), 7);
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn waits_that_other_signals_interrupt_keep_their_limits() -> Result<(), Error> {
+    let arrived = Signals::new([Signal::Usr1].as_slice())?;
+    let mut other = Signals::new([Signal::Usr2].as_slice())?;
+    let poller = core::io::Poller::new()?;
+    poller.add(&other, 0, core::io::Interest::readable())?;
+    let me = unchecked { pthread_self() };
+    let sender = thread::spawn(|| pester(me, arrived));
+    let started = Instant::now();
+    assert_eq(other.wait_timeout(Duration::from_millis(100)), None);
+    assert(started.elapsed() >= Duration::from_millis(95));
+    let started = Instant::now();
+    let mut events: Vec<core::io::Event> = Vec::new();
+    assert_eq(poller.wait(&mut events, Some(Duration::from_millis(100)))?, 0);
+    assert(started.elapsed() >= Duration::from_millis(95));
+    sender.join();
+    Ok(())
+}
+
+static CHURNED_ENOUGH: Atomic<bool> = Atomic::new(false);
+
+#[test]
+fn listeners_come_and_go_while_signals_arrive() -> Result<(), Error> {
+    let mut always = Signals::new([Signal::Usr1].as_slice())?;
+    let churn = thread::spawn(|| {
+        while !CHURNED_ENOUGH.load() {
+            assert(Signals::new([Signal::Usr1].as_slice()).is_ok());
+        }
+    });
+    for _ in 0..500 {
+        raise(Signal::Usr1)?;
+        assert_eq(always.wait_timeout(long()), Some(Signal::Usr1));
+    }
+    CHURNED_ENOUGH.store(true);
+    churn.join();
+    Ok(())
+}

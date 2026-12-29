@@ -1,5 +1,11 @@
-// Tests of the parts of `core::term` that need no terminal: decoding keys, the width of
-// text, wrapping and padding, and the escape sequences of styles.
+// Tests of `core::term` that need no terminal of the person's: decoding keys, the width of
+// text, wrapping and padding, styles, what the package says where output is piped, and, on a
+// pseudo-terminal, size, typing and raw mode. `ebe test` runs a test with its output piped
+// and no input.
+
+use core::env;
+use core::io::{AsFd, Error, ErrorKind, Read, Write};
+use core::testing::Test;
 
 /// The key the text decodes to and how many bytes it took, as `Key 3`.
 fn decoded(text: str) -> String {
@@ -119,4 +125,168 @@ fn a_style_is_an_escape_sequence() {
     assert_eq(Style::new().underline().fg(Color::Ansi256(208)).prefix(), "\x1b[4;38;5;208m");
     assert_eq(Style::new().bg(Color::Rgb(1, 20, 255)).prefix(), "\x1b[48;2;1;20;255m");
     assert_eq(format("{} {} {}", move_to(0, 0), move_to(4, 9), move_up(3)), "\x1b[1;1H \x1b[5;10H \x1b[3A");
+}
+
+/// Sets or removes each variable that decides about colors. Each test is a process of its
+/// own, and no other thread of it runs.
+fn color_variables(no_color: Option<str>, force: Option<str>, term: Option<str>) -> Result<(), Error> {
+    let names = ["NO_COLOR", "CLICOLOR_FORCE", "TERM"];
+    let values = [no_color, force, term];
+    for i in 0..3 {
+        unchecked {
+            match values[i] {
+                Some(value) => env::set_var(names[i], value)?,
+                None => env::remove_var(names[i])?,
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn output_that_is_piped_has_no_colors() -> Result<(), Error> {
+    assert(!stdout_is_terminal() && !stderr_is_terminal() && !stdin_is_terminal());
+    let red = Style::new().fg(Color::Red);
+    for term in [None, Some("xterm-256color"), Some("dumb")] {
+        color_variables(None, None, term)?;
+        assert(!colors_enabled(Stream::Stdout) && !colors_enabled(Stream::Stderr));
+        assert_eq(format("{} {}", red.paint("a"), red.paint_for(Stream::Stderr, "b")), "a b");
+    }
+    Ok(())
+}
+
+#[test]
+fn variables_decide_about_colors() -> Result<(), Error> {
+    let painted = || format("{}", Color::Red.paint("a"));
+    // forced, for a dumb terminal too
+    color_variables(None, Some("1"), Some("dumb"))?;
+    assert(colors_enabled(Stream::Stdout) && colors_enabled(Stream::Stderr));
+    assert_eq(painted(), "\x1b[31ma\x1b[0m");
+    // `0` and nothing force nothing
+    color_variables(None, Some("0"), None)?;
+    assert(!colors_enabled(Stream::Stdout));
+    color_variables(None, Some(""), None)?;
+    assert(!colors_enabled(Stream::Stdout));
+    // `NO_COLOR` outweighs, unless it is empty
+    color_variables(Some("1"), Some("1"), None)?;
+    assert(!colors_enabled(Stream::Stdout) && !colors_enabled(Stream::Stderr));
+    assert_eq(painted(), "a");
+    color_variables(Some(""), Some("1"), None)?;
+    assert(colors_enabled(Stream::Stdout));
+    Ok(())
+}
+
+#[test]
+fn without_a_terminal_there_is_no_size() -> Result<(), Error> {
+    assert(size().is_none());
+    unchecked {
+        env::remove_var("COLUMNS")?;
+    }
+    assert_eq(width(), 80);
+    for (columns, wanted) in [("132", 132), ("0", 80), ("", 80), ("wide", 80), ("-4", 80)] {
+        unchecked {
+            env::set_var("COLUMNS", columns)?;
+        }
+        assert_eq(width(), wanted, "COLUMNS={}", columns);
+    }
+    Ok(())
+}
+
+// A pseudo-terminal, both of its sides held by the test.
+
+/// Reads what the terminal shows until `marker` is in it.
+#[cfg(family = "unix", not(os = "ios"))]
+fn shown_until(pty: &mut Pty, marker: str) -> Result<String, Error> {
+    let poller = core::io::Poller::new()?;
+    poller.add(pty, 0, core::io::Interest::readable())?;
+    let mut events: Vec<core::io::Event> = Vec::new();
+    let mut seen = String::new();
+    let mut chunk: [u8; 256] = [0; 256];
+    while !seen.contains(marker) {
+        assert(poller.wait(&mut events, Some(core::time::Duration::from_secs(60)))? > 0, "{:?}", seen);
+        let count = pty.read(chunk.as_mut_slice())?;
+        assert(count > 0, "the terminal closed after {:?}", seen);
+        seen.push_str(String::from_utf8_lossy(chunk.as_slice()[0..count]).as_str());
+    }
+    Ok(seen)
+}
+
+#[cfg(family = "unix", not(os = "ios"))]
+#[test]
+fn a_pseudo_terminal_has_a_size() -> Result<(), Error> {
+    let mut pty = Pty::open()?;
+    assert(pty.name().starts_with("/dev/"), "{}", pty.name());
+    pty.set_size(Size { cols: 100, rows: 30 })?;
+    let tty = pty.open_terminal()?;
+    assert(is_terminal(&tty) && is_terminal(&pty));
+    let size = size_of_fd(tty.fd()).unwrap();
+    assert_eq((size.cols, size.rows), (100u16, 30u16));
+    // a change is seen by what has the terminal open
+    pty.set_size(Size { cols: 40, rows: 10 })?;
+    let size = size_of_fd(tty.fd()).unwrap();
+    assert_eq((size.cols, size.rows), (40u16, 10u16));
+    Ok(())
+}
+
+#[cfg(family = "unix", not(os = "ios"))]
+#[test]
+fn what_is_typed_and_printed_passes_a_pseudo_terminal() -> Result<(), Error> {
+    let mut pty = Pty::open()?;
+    let mut tty = pty.open_terminal()?;
+    tty.write_str("shown\n")?;
+    assert_eq(shown_until(&mut pty, "\n")?, "shown\r\n");
+    pty.write_str("typed\r")?;
+    let mut line: [u8; 64] = [0; 64];
+    let count = tty.read(line.as_mut_slice())?;
+    assert_eq(String::from_utf8_lossy(line.as_slice()[0..count]).as_str(), "typed\n");
+    // the terminal shows what is typed
+    assert_eq(shown_until(&mut pty, "\n")?, "typed\r\n");
+    // the end, once no one has the terminal open
+    close_terminal(tty);
+    assert_eq(pty.read(line.as_mut_slice())?, 0);
+    Ok(())
+}
+
+#[cfg(family = "unix", not(os = "ios"))]
+fn close_terminal(_tty: core::fs::File) {}
+
+#[cfg(family = "unix", not(os = "ios"))]
+#[test]
+fn raw_mode_passes_keys_as_they_are_typed() -> Result<(), Error> {
+    let mut pty = Pty::open()?;
+    let tty = pty.open_terminal()?;
+    let limit = core::time::Duration::from_secs(60);
+    {
+        let _raw = RawMode::enable_fd(tty.fd())?;
+        let mut keys = Keys::from_fd(tty.fd());
+        assert_eq(keys.next_timeout(core::time::Duration::zero())?, None);
+        // no Enter is waited for, and Ctrl-C is a key
+        pty.write_str("a")?;
+        assert_eq(keys.next_timeout(limit)?, Some(Key::Char('a')));
+        pty.write_str("\x03\x1b[Aé")?;
+        assert_eq(keys.next_timeout(limit)?, Some(Key::Ctrl('c')));
+        assert_eq(keys.next_timeout(limit)?, Some(Key::Up));
+        assert_eq(keys.next_timeout(limit)?, Some(Key::Char('é')));
+        pty.write_str("\x1b")?;
+        assert_eq(keys.next_timeout(limit)?, Some(Key::Esc));
+    }
+    // echo is back, and nothing that was typed in raw mode was echoed
+    pty.write_str("z\r")?;
+    assert_eq(shown_until(&mut pty, "\n")?, "z\r\n");
+    Ok(())
+}
+
+#[test]
+fn a_file_is_no_terminal(t: &mut Test) {
+    let path = t.temp_dir().join("file");
+    let file = core::fs::File::create(path.as_path()).unwrap();
+    assert(!is_terminal(&file));
+    assert(size_of_fd(file.fd()).is_none());
+    assert(RawMode::enable_fd(file.fd()).err().unwrap().is(ErrorKind::Unsupported));
+}
+
+#[cfg(os = "windows")]
+#[test]
+fn there_are_no_pseudo_terminals_yet() {
+    assert(Pty::open().err().unwrap().is(ErrorKind::Unsupported));
 }

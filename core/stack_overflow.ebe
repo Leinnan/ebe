@@ -242,7 +242,8 @@ unchecked fn report_stack_overflow(context: *u8) -> ! {
     line.put("panic: stack overflow");
     if pc != 0 {
         line.put(" in `");
-        put_frame_name(&mut line, pc);
+        // the lookup is of the instruction before a return address
+        put_frame_name(&mut line, pc + 1);
         line.put("`");
     }
     if !kept.is_null() {
@@ -256,29 +257,23 @@ unchecked fn report_stack_overflow(context: *u8) -> ! {
         // the same. A function that calls itself is listed once.
         let mut frames: [usize; 32] = [0; 32];
         let count = capture_stack_from(frame, frames.as_mut_slice(), 0);
-        let mut list = Line::new();
-        list.put("stack backtrace:\n   0: ");
-        put_frame_name(&mut list, pc);
-        list.put("\n");
-        write_whole(2, list.text());
+        let mut shown: [usize; 8] = [0; 8];
+        shown[0] = pc + 1;
+        let mut listed = 1;
         let mut last = function_of(pc);
-        let mut shown = 1;
         let mut i = 0;
-        while i < count && shown < 8 {
+        while i < count && listed < 8 {
             // inside the call, not after it
-            let inside = frames[i] - 1;
-            let function = function_of(inside);
+            let function = function_of(frames[i] - 1);
             if function != last {
-                let mut entry = Line::new();
-                entry.put("   ").number(shown).put(": ");
-                put_frame_name(&mut entry, inside);
-                entry.put("\n");
-                write_whole(2, entry.text());
+                shown[listed] = frames[i];
+                listed += 1;
                 last = function;
-                shown += 1;
             }
             i += 1;
         }
+        write_whole(2, "stack backtrace:\n".bytes());
+        write_stack(shown.as_slice()[0..listed], true);
         if i < count || count == frames.len() {
             write_whole(2, "   ...\n".bytes());
         }

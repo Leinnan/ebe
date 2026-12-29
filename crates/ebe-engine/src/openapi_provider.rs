@@ -15,10 +15,12 @@ pub struct LoadedSpec {
 
 /// Load, parse, and lower an OpenAPI 3.1 spec file, reusing the `Stage::OpenApi` cache when unchanged.
 pub fn load_spec(cache: &Cache, spec_path: &Path, api_name: &str) -> Result<LoadedSpec, String> {
-    let bytes = std::fs::read(spec_path)
-        .map_err(|e| format!("could not read OpenAPI specification `{}`: {e}", spec_path.display()))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("OpenAPI specification `{}` is not valid UTF-8", spec_path.display()))?;
+    let bytes = std::fs::read(spec_path).map_err(|e| {
+        format!("could not read OpenAPI specification `{}`: {e}", spec_path.display())
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        format!("OpenAPI specification `{}` is not valid UTF-8", spec_path.display())
+    })?;
     let spec_hash = *blake3::hash(text.as_bytes()).as_bytes();
 
     let mut fp = Fingerprint::new("openapi-v1");
@@ -44,12 +46,7 @@ pub fn load_spec(cache: &Cache, spec_path: &Path, api_name: &str) -> Result<Load
     let payload = postcard::to_stdvec(&synthesized).unwrap_or_default();
     let pending_entry = Some(Entry { stage: Stage::OpenApi, key, fingerprint, payload });
 
-    Ok(LoadedSpec {
-        spec_path: spec_path.to_path_buf(),
-        spec_hash,
-        synthesized,
-        pending_entry,
-    })
+    Ok(LoadedSpec { spec_path: spec_path.to_path_buf(), spec_hash, synthesized, pending_entry })
 }
 
 /// Resolve an OpenAPI path relative to the directory of a source file (or project root).

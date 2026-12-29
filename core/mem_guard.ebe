@@ -13,6 +13,9 @@
 // `ptr` is a page before the page `ptr` is in. Everything the debug allocator checks is
 // checked as well, and the leak reports work the same.
 //
+// The pages come from `mmap` and `VirtualAlloc`. A fault on a closed page reaches a signal
+// handler, and on Windows a vectored exception handler.
+//
 // It costs at least three pages a block, and a system call for every allocation and free,
 // so it is for finding a mistake, not for running everything under. Linux allows about
 // 65 thousand mappings to a process, and each block takes two: a program with more than
@@ -36,6 +39,7 @@ const PROT_NONE: i32 = 0;
 const PROT_READ_WRITE: i32 = 3;
 const MAP_PRIVATE: i32 = 2;
 const MADV_DONTNEED: i32 = 4;
+const MAP_FIXED: i32 = 0x10;
 const SIGSEGV: i32 = 11;
 
 #[cfg(apple)]
@@ -78,12 +82,12 @@ const SIGACTION_FLAGS: usize = 0;
 const SIGINFO_ADDRESS: usize = 16;
 
 /// Whether this system supports `EBE_ALLOC=guard`.
-#[cfg(family = "unix", not(arch = "wasm32"))]
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
 fn guard_supported() -> bool {
     true
 }
 
-#[cfg(any(os = "windows", arch = "wasm32"))]
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
 fn guard_supported() -> bool {
     false
 }
@@ -104,14 +108,94 @@ fn page_bytes() -> usize {
     4096
 }
 
+// What the guard pages need of the system.
+
+/// New pages that can be read and written, which read as zeros, or null.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn map_pages(length: usize) -> *u8 {
+    let base = mmap(null(), length, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if base as isize == -1 { null() } else { base }
+}
+
+/// A range of addresses that nothing can access until [open_pages], or null.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn reserve_pages(length: usize) -> *u8 {
+    let base = mmap(null(), length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if base as isize == -1 { null() } else { base }
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn open_pages(first: *u8, length: usize) -> bool {
+    mprotect(first, length, PROT_READ_WRITE) == 0
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn forbid_pages(first: *u8, length: usize) {
+    mprotect(first, length, PROT_NONE);
+}
+
+/// Closes pages to every access and gives their memory back to the system.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn discard_pages(first: *u8, length: usize) {
+    madvise(first, length, MADV_DONTNEED);
+    mprotect(first, length, PROT_NONE);
+}
+
+/// Gives back a whole range that [map_pages] or [reserve_pages] returned.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn release_pages(base: *u8, length: usize) {
+    munmap(base, length);
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+extern "C" {
+    fn VirtualAlloc(address: *u8, length: usize, kind: u32, protection: u32) -> *u8;
+    fn VirtualProtect(address: *u8, length: usize, protection: u32, old: *u32) -> i32;
+    fn VirtualFree(address: *u8, length: usize, kind: u32) -> i32;
+    fn AddVectoredExceptionHandler(first: u32, handler: fn(*usize) -> i32) -> *u8;
+}
+
+// MEM_COMMIT 0x1000, MEM_RESERVE 0x2000, MEM_DECOMMIT 0x4000, MEM_RELEASE 0x8000,
+// PAGE_NOACCESS 1, PAGE_READWRITE 4
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn map_pages(length: usize) -> *u8 {
+    VirtualAlloc(null(), length, 0x3000, 4)
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn reserve_pages(length: usize) -> *u8 {
+    VirtualAlloc(null(), length, 0x2000, 1)
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn open_pages(first: *u8, length: usize) -> bool {
+    !VirtualAlloc(first, length, 0x1000, 4).is_null()
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn forbid_pages(first: *u8, length: usize) {
+    let mut old: u32 = 0;
+    VirtualProtect(first, length, 1, &mut old as *u32);
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn discard_pages(first: *u8, length: usize) {
+    VirtualFree(first, length, 0x4000);
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn release_pages(base: *u8, length: usize) {
+    VirtualFree(base, 0, 0x8000);
+}
+
 /// `address` rounded up to a whole number of `unit`s, a power of two.
 fn round_up(address: usize, unit: usize) -> usize {
     (address + unit - 1) & !(unit - 1)
 }
 
 /// Allocates a block of `size` bytes with guard pages. [debug_alloc] describes `skip`.
-#[cfg(family = "unix", not(arch = "wasm32"))]
-unchecked fn guard_alloc(size: usize, align: usize, zeroed: bool, skip: usize) -> *u8 {
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+unchecked fn guard_alloc(size: usize, align: usize, zeroed: bool, kind: usize, skip: usize) -> *u8 {
     let page = page_bytes();
     let align = if align > SYSTEM_ALIGN { align } else { SYSTEM_ALIGN };
     if align > page {
@@ -124,65 +208,77 @@ unchecked fn guard_alloc(size: usize, align: usize, zeroed: bool, skip: usize) -
     }
     let rounded = round_up(size, align);
     let pages = round_up(rounded, page);
-    let base = mmap(null(), page + pages + page, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if base as isize == -1 {
+    let base = map_pages(page + pages + page);
+    if base.is_null() {
         let mut line = Line::new();
         line.put("EBE_ALLOC=guard could not map pages for a block of ").number(size).put(" bytes, with ");
         line.number(DEBUG_HEAP.live_count).put(" blocks in use: memory, or on Linux the limit on");
         line.put(" mappings (vm.max_map_count), ran out");
         heap_failure(line, null(), false);
     }
-    let closed = base as usize + page + pages;
-    mprotect(closed as *u8, page, PROT_NONE);
-    let user = closed - rounded;
+    forbid_pages((base as usize + page + pages) as *u8, page);
+    let serial = atomic_add(&DEBUG_HEAP.serial as *usize, 1) + 1;
+    guard_fill(base, pages, size, align, zeroed, kind, serial, skip + 1)
+}
+
+/// Lays out a block of `size` bytes in fresh pages: the header in the page at `base`, then
+/// `data` bytes of pages that the block ends at. [debug_alloc] describes `skip`.
+unchecked fn guard_fill(
+    base: *u8,
+    data: usize,
+    size: usize,
+    align: usize,
+    zeroed: bool,
+    kind: usize,
+    serial: usize,
+    skip: usize,
+) -> *u8 {
+    let rounded = round_up(size, align);
+    let user = base as usize + page_bytes() + data - rounded;
     let header = base as *usize;
-    let heap = &DEBUG_HEAP as *DebugHeap;
-    let serial = atomic_add(&(*heap).serial as *usize, 1) + 1;
     // the system's pages come zeroed
     header.add(AT_MAGIC).write(BLOCK_LIVE);
     header.add(AT_SIZE).write(size);
     header.add(AT_SERIAL).write(serial);
-    header.add(AT_ALIGN).write(align);
-    header.add(AT_OFFSET).write(user - header as usize);
+    header.add(AT_LAYOUT).write(align | ((user - header as usize) << OFFSET_SHIFT));
+    header.add(AT_TYPE).write(kind);
     capture_stack(slice_from_raw_mut(header.add(AT_ALLOCATED), ALLOCATED_FRAMES), skip + 1);
     if !zeroed {
         memset(user as *u8, FRESH_BYTE, size);
     }
     memset((user + size) as *u8, TAIL_BYTE, rounded - size);
-    register_block(header, serial);
+    register_block(header, size, serial);
     user as *u8
 }
 
-#[cfg(any(os = "windows", arch = "wasm32"))]
-unchecked fn guard_alloc(size: usize, align: usize, zeroed: bool, skip: usize) -> *u8 {
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn guard_alloc(size: usize, align: usize, zeroed: bool, kind: usize, skip: usize) -> *u8 {
     null()
 }
 
 /// Where the block of a guard header ends, and the closed page starts.
 unchecked fn guard_end(header: *usize) -> usize {
-    round_up(header as usize + header.add(AT_OFFSET).read() + header.add(AT_SIZE).read(), page_bytes())
+    round_up(header as usize + offset_of_block(header) + header.add(AT_SIZE).read(), page_bytes())
 }
 
 /// Closes the pages of a freed block to every access and returns their memory to the system. The
 /// addresses stay reserved.
-#[cfg(family = "unix", not(arch = "wasm32"))]
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
 unchecked fn close_block(header: *usize) {
     let first = header as usize + page_bytes();
-    let length = guard_end(header) - first;
-    madvise(first as *u8, length, MADV_DONTNEED);
-    mprotect(first as *u8, length, PROT_NONE);
+    discard_pages(first as *u8, guard_end(header) - first);
 }
 
-#[cfg(any(os = "windows", arch = "wasm32"))]
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
 unchecked fn close_block(header: *usize) {}
 
 /// Unmaps the pages of a block that leaves the quarantine, which returns them to the system.
-#[cfg(family = "unix", not(arch = "wasm32"))]
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
 unchecked fn unmap_block(header: *usize) {
-    munmap(header as *u8, guard_end(header) + page_bytes() - header as usize);
+    release_pages(header as *u8, guard_end(header) + page_bytes() - header as usize);
 }
 
-#[cfg(any(os = "windows", arch = "wasm32"))]
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
 unchecked fn unmap_block(header: *usize) {}
 
 /// Registers a handler for the faults a closed page causes, at the first allocation in guard mode.
@@ -195,7 +291,33 @@ fn catch_guard_faults() {
     set_fault_action(SIGBUS, handler, SA_SIGINFO | SA_ONSTACK);
 }
 
-#[cfg(any(os = "windows", arch = "wasm32"))]
+#[cfg(os = "windows", arch = "x86_64")]
+fn catch_guard_faults() {
+    unchecked {
+        AddVectoredExceptionHandler(1, on_access_violation);
+    }
+}
+
+/// The handler of an access to memory the program may not touch, as `on_guard_fault` is on
+/// other systems. `pointers` is an `EXCEPTION_POINTERS`: the record and the registers. It
+/// returns 0 for a fault that is not about a closed page, and the system goes on to the
+/// next handler.
+#[cfg(os = "windows", arch = "x86_64")]
+fn on_access_violation(pointers: *usize) -> i32 {
+    unchecked {
+        let record = pointers.read() as *u8;
+        // EXCEPTION_ACCESS_VIOLATION, whose second parameter is the address
+        if (record as *u32).read() == 0xC000_0005 {
+            let address = (record.add(40) as *usize).read();
+            let context = pointers.add(1).read() as *u8;
+            report_closed_page(address, context);
+            report_sampled_page(address, context);
+        }
+    }
+    0
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
 fn catch_guard_faults() {}
 
 #[cfg(family = "unix", not(arch = "wasm32"))]
@@ -209,6 +331,53 @@ fn set_fault_action(signal: i32, handler: usize, flags: i32) {
     }
 }
 
+/// Reports a fault at `address` that is about a closed page of a block, and ends the
+/// program. It returns for any other fault. `context` holds the registers at the fault.
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+unchecked fn report_closed_page(address: usize, context: *u8) {
+    let page = page_bytes();
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    // only blocks with guard pages are laid out as the search below reads them
+    let all = guard_heap();
+    let some = all || sampling();
+    // the lock may be held by the thread that faulted: the lists are read as they are
+    let mut block = if all { (*heap).oldest } else if some { SAMPLER.oldest } else { 0 };
+    while block != 0 {
+        let header = block as *usize;
+        if address >= block + page && address < guard_end(header) + page {
+            let mut line = Line::new();
+            line.put("a block of ").number(header.add(AT_SIZE).read()).put(" bytes was used after it was freed");
+            fault_failure(line, header, true, context);
+        }
+        block = header.add(AT_NEXT).read();
+    }
+    let mut block = if some { (*heap).live } else { 0 };
+    while block != 0 {
+        let header = block as *usize;
+        if guarded(block) {
+            let end = guard_end(header);
+            if address >= end && address < end + page {
+                let mut line = Line::new();
+                line.put("a block of ").number(header.add(AT_SIZE).read());
+                line.put(" bytes was read or written past its end");
+                fault_failure(line, header, false, context);
+            }
+        }
+        block = header.add(AT_NEXT).read();
+    }
+}
+
+/// Reports a fault in the range of the sampled blocks of which no record is kept.
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
+unchecked fn report_sampled_page(address: usize, context: *u8) {
+    if in_sample_pool(address) {
+        let mut line = Line::new();
+        line.put("memory at ").hex(address).put(" was used after it was freed, or past the end of a block.");
+        line.put(" The record of that block is no longer kept");
+        fault_failure(line, null(), false, context);
+    }
+}
+
 /// The signal handler for an access to memory the program may not touch. It reports a
 /// closed page of a block, with the stacks, and the end of the thread's stack (see
 /// `stack_overflow.ebe`). For any other address it restores the previous handling and
@@ -217,50 +386,37 @@ fn set_fault_action(signal: i32, handler: usize, flags: i32) {
 fn on_guard_fault(signal: i32, info: *u8, context: *u8) {
     unchecked {
         let address = (info.add(SIGINFO_ADDRESS) as *usize).read();
-        let page = page_bytes();
-        let heap = &DEBUG_HEAP as *DebugHeap;
-        // only blocks with guard pages are laid out as the search below reads them
-        let guarded = atomic_load(&(*heap).mode as *usize) == HEAP_GUARD;
-        // the lock may be held by the thread that faulted: the lists are read as they are
-        let mut block = if guarded { (*heap).oldest } else { 0 };
-        while block != 0 {
-            let header = block as *usize;
-            if address >= block + page && address < guard_end(header) + page {
-                let mut line = Line::new();
-                line.put("a block of ").number(header.add(AT_SIZE).read()).put(" bytes was used after it was freed");
-                fault_failure(line, header, true, context);
-            }
-            block = header.add(AT_NEXT).read();
-        }
-        let mut block = if guarded { (*heap).live } else { 0 };
-        while block != 0 {
-            let header = block as *usize;
-            let end = guard_end(header);
-            if address >= end && address < end + page {
-                let mut line = Line::new();
-                line.put("a block of ").number(header.add(AT_SIZE).read()).put(" bytes was read or written past its end");
-                fault_failure(line, header, false, context);
-            }
-            block = header.add(AT_NEXT).read();
-        }
+        report_closed_page(address, context);
         if stack_overflowed(address) {
             report_stack_overflow(context);
         }
+        report_sampled_page(address, context);
         set_fault_action(signal, 0, 0);
     }
 }
 
 /// Reports a fault on a closed page and ends the program, with the stack of the access.
-#[cfg(family = "unix", not(arch = "wasm32"))]
+#[cfg(any(family = "unix", all(os = "windows", arch = "x86_64")), not(arch = "wasm32"))]
 unchecked fn fault_failure(line: Line, header: *usize, freed: bool, context: *u8) -> ! {
     let mut frames: [usize; 16] = [0; 16];
-    let (pc, frame) = interrupted_at(context);
-    let mut count = 0;
-    if pc != 0 {
-        frames[0] = pc;
-        count = 1 + capture_stack_from(frame, frames.as_mut_slice()[1..], 0);
-    }
+    let count = stack_of_fault(context, frames.as_mut_slice());
     report_heap_failure(line, header, freed, frames.as_slice()[0..count])
+}
+
+/// The stack of the access that faulted, from the context the system saved.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn stack_of_fault(context: *u8, frames: [mut usize]) -> usize {
+    let (pc, frame) = interrupted_at(context);
+    if pc == 0 {
+        return 0;
+    }
+    frames[0] = pc + 1;
+    1 + capture_stack_from(frame, frames[1..], 0)
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn stack_of_fault(context: *u8, frames: [mut usize]) -> usize {
+    capture_from_context(context as *usize, frames)
 }
 
 /// The instruction that faulted and its frame pointer, from the context the system saved.

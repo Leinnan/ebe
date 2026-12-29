@@ -68,7 +68,10 @@ fn relative(from: &Path, to: &Path) -> String {
         if let Ok(below) = to.strip_prefix(parent) {
             // above `from`, or beside it under more than the top of the file system:
             // two places with next to nothing in common are named in full
-            let shared = parent.components().filter(|part| matches!(part, std::path::Component::Normal(_))).count();
+            let shared = parent
+                .components()
+                .filter(|part| matches!(part, std::path::Component::Normal(_)))
+                .count();
             if !below.as_os_str().is_empty() && shared < 3 {
                 break;
             }
@@ -96,7 +99,8 @@ pub fn parts(
     into: &Path,
 ) -> Result<(), String> {
     let [(name, exe)] = outputs else {
-        return Err("`--project-parts` lays out one program: name it with `--bin` or `--example`".to_string());
+        return Err("`--project-parts` lays out one program: name it with `--bin` or `--example`"
+            .to_string());
     };
     let meta = crate::metadata::resolve(manifest, root, name, target);
     std::fs::create_dir_all(into).map_err(|e| format!("cannot make {}: {e}", into.display()))?;
@@ -117,12 +121,17 @@ pub fn parts(
             crate::bundle::fresh(&assets)?;
             for resource in &meta.resources {
                 let from = root.join(resource);
-                let own = from.file_name().ok_or_else(|| format!("the resource `{}` has no name", resource.display()))?;
+                let own = from
+                    .file_name()
+                    .ok_or_else(|| format!("the resource `{}` has no name", resource.display()))?;
                 copy_tree(&from, &assets.join(own))?;
             }
             Ok(())
         }
-        _ => Err("`--project-parts` is for the projects `--export-project` writes, for iOS and Android".to_string()),
+        _ => Err(
+            "`--project-parts` is for the projects `--export-project` writes, for iOS and Android"
+                .to_string(),
+        ),
     }
 }
 
@@ -136,7 +145,8 @@ fn shell_word(word: &str) -> String {
 
 /// A value of a project file, quoted unless it is a plain word.
 fn pbx(text: &str) -> String {
-    let plain = !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/'));
+    let plain = !text.is_empty()
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/'));
     if plain {
         return text.to_string();
     }
@@ -191,7 +201,10 @@ fn xcode_plist(root: &Path, name: &str, meta: &Metadata, phone: &Phone) -> Resul
             entries.remove(key);
         }
         entries.insert("CFBundleExecutable".to_string(), Plist::string("$(EXECUTABLE_NAME)"));
-        entries.insert("CFBundleIdentifier".to_string(), Plist::string("$(PRODUCT_BUNDLE_IDENTIFIER)"));
+        entries.insert(
+            "CFBundleIdentifier".to_string(),
+            Plist::string("$(PRODUCT_BUNDLE_IDENTIFIER)"),
+        );
     }
     Ok(list)
 }
@@ -273,8 +286,14 @@ pub fn export_xcode(
         if let Some(path) = &meta.icon {
             let mut icon = Icon::open(path, &cache)?;
             let catalog = into.join(name).join("Assets.xcassets");
-            write(&catalog.join("Contents.json"), b"{\"info\":{\"author\":\"xcode\",\"version\":1}}\n")?;
-            write(&catalog.join("AppIcon.appiconset").join("icon.png"), &icon.exactly(crate::ios::ICON_SIDE)?)?;
+            write(
+                &catalog.join("Contents.json"),
+                b"{\"info\":{\"author\":\"xcode\",\"version\":1}}\n",
+            )?;
+            write(
+                &catalog.join("AppIcon.appiconset").join("icon.png"),
+                &icon.exactly(crate::ios::ICON_SIDE)?,
+            )?;
             write(
                 &catalog.join("AppIcon.appiconset").join("Contents.json"),
                 b"{\"images\":[{\"filename\":\"icon.png\",\"idiom\":\"universal\",\"platform\":\"ios\",\"size\":\"1024x1024\"}],\
@@ -284,12 +303,19 @@ pub fn export_xcode(
                 "Assets.xcassets",
                 "{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = \"<group>\"; }".to_string(),
             );
-            resources.push(objects.add("Assets.xcassets in Resources", format!("{{isa = PBXBuildFile; fileRef = {reference}; }}")));
+            resources.push(objects.add(
+                "Assets.xcassets in Resources",
+                format!("{{isa = PBXBuildFile; fileRef = {reference}; }}"),
+            ));
             shown.push(reference);
         }
         group_children.push(objects.add(
             name,
-            format!("{{isa = PBXGroup; children = ({}); path = {}; sourceTree = \"<group>\"; }}", shown.join(", "), pbx(name)),
+            format!(
+                "{{isa = PBXGroup; children = ({}); path = {}; sourceTree = \"<group>\"; }}",
+                shown.join(", "),
+                pbx(name)
+            ),
         ));
 
         let product = objects.add(
@@ -317,8 +343,11 @@ pub fn export_xcode(
             ),
         );
 
-        let families: &[DeviceFamily] =
-            if meta.ios.device_family.is_empty() { &[DeviceFamily::Iphone, DeviceFamily::Ipad] } else { &meta.ios.device_family };
+        let families: &[DeviceFamily] = if meta.ios.device_family.is_empty() {
+            &[DeviceFamily::Iphone, DeviceFamily::Ipad]
+        } else {
+            &meta.ios.device_family
+        };
         let families: Vec<&str> = families
             .iter()
             .map(|family| match family {
@@ -333,13 +362,23 @@ pub fn export_xcode(
             ("CURRENT_PROJECT_VERSION", meta.version.clone()),
             ("INFOPLIST_FILE", format!("{name}/Info.plist")),
             ("GENERATE_INFOPLIST_FILE", "NO".to_string()),
-            ("IPHONEOS_DEPLOYMENT_TARGET", meta.ios.min_os.clone().unwrap_or_else(|| phone.minimum.clone())),
+            (
+                "IPHONEOS_DEPLOYMENT_TARGET",
+                meta.ios.min_os.clone().unwrap_or_else(|| phone.minimum.clone()),
+            ),
             ("TARGETED_DEVICE_FAMILY", families.join(",")),
             ("CODE_SIGN_STYLE", "Automatic".to_string()),
             // the program is ebe's: the script reads and writes outside what a sandbox allows
             ("ENABLE_USER_SCRIPT_SANDBOXING", "NO".to_string()),
             // where the project is from Xcode's, or in full when the two are far apart
-            ("EBE_PROJECT", if Path::new(&project_root).is_absolute() { project_root.clone() } else { format!("$(SRCROOT)/{project_root}") }),
+            (
+                "EBE_PROJECT",
+                if Path::new(&project_root).is_absolute() {
+                    project_root.clone()
+                } else {
+                    format!("$(SRCROOT)/{project_root}")
+                },
+            ),
         ];
         if !resources.is_empty() {
             entries.push(("ASSETCATALOG_COMPILER_APPICON_NAME", "AppIcon".to_string()));
@@ -375,10 +414,21 @@ pub fn export_xcode(
         ));
     }
 
-    let products_group =
-        objects.add("Products", format!("{{isa = PBXGroup; children = ({}); name = Products; sourceTree = \"<group>\"; }}", products.join(", ")));
+    let products_group = objects.add(
+        "Products",
+        format!(
+            "{{isa = PBXGroup; children = ({}); name = Products; sourceTree = \"<group>\"; }}",
+            products.join(", ")
+        ),
+    );
     group_children.push(products_group.clone());
-    let main_group = objects.add("", format!("{{isa = PBXGroup; children = ({}); sourceTree = \"<group>\"; }}", group_children.join(", ")));
+    let main_group = objects.add(
+        "",
+        format!(
+            "{{isa = PBXGroup; children = ({}); sourceTree = \"<group>\"; }}",
+            group_children.join(", ")
+        ),
+    );
     let shared: Vec<(&str, String)> = vec![
         ("SDKROOT", "iphoneos".to_string()),
         ("SUPPORTED_PLATFORMS", "iphoneos iphonesimulator".to_string()),
@@ -411,9 +461,15 @@ pub fn export_xcode(
         ),
     );
 
-    let mut text = String::from("// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tclasses = {\n\t};\n\tobjectVersion = 56;\n\tobjects = {\n");
+    let mut text = String::from(
+        "// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tclasses = {\n\t};\n\tobjectVersion = 56;\n\tobjects = {\n",
+    );
     for (id, note, body) in &objects.made {
-        let note = if note.is_empty() { String::new() } else { format!(" /* {} */", note.replace("*/", "")) };
+        let note = if note.is_empty() {
+            String::new()
+        } else {
+            format!(" /* {} */", note.replace("*/", ""))
+        };
         text.push_str(&format!("\t\t{id}{note} = {body};\n"));
     }
     text.push_str(&format!("\t}};\n\trootObject = {project};\n}}\n"));
@@ -439,7 +495,9 @@ fn groovy(text: &str) -> String {
 
 /// The package a Java source says it is of.
 fn java_package(source: &str) -> Option<String> {
-    source.lines().map(str::trim).find_map(|line| Some(line.strip_prefix("package ")?.trim_end_matches(';').trim().to_string()))
+    source.lines().map(str::trim).find_map(|line| {
+        Some(line.strip_prefix("package ")?.trim_end_matches(';').trim().to_string())
+    })
 }
 
 /// The build script of the program `name`'s module.
@@ -619,7 +677,10 @@ pub fn export_gradle(
         groovy(package)
     );
     for name in names {
-        settings.push_str(&format!("include {}\n", groovy(&format!(":{}", crate::bundle::program_file(name)))));
+        settings.push_str(&format!(
+            "include {}\n",
+            groovy(&format!(":{}", crate::bundle::program_file(name)))
+        ));
     }
     write(&into.join("settings.gradle"), settings.as_bytes())?;
     write(
@@ -632,7 +693,10 @@ pub fn export_gradle(
         )
         .as_bytes(),
     )?;
-    write(&into.join("gradle.properties"), b"org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\n")?;
+    write(
+        &into.join("gradle.properties"),
+        b"org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\n",
+    )?;
     write(
         &into.join("gradle").join("wrapper").join("gradle-wrapper.properties"),
         format!(
@@ -663,7 +727,8 @@ pub fn export_gradle(
         // file, and a directory from elsewhere (a vendor package installed with the compiler,
         // which an update replaces and another machine has somewhere else), is copied in
         let mut java_dirs: Vec<String> = Vec::new();
-        let inside = |path: &Path| match (std::fs::canonicalize(path), std::fs::canonicalize(root)) {
+        let inside = |path: &Path| match (std::fs::canonicalize(path), std::fs::canonicalize(root))
+        {
             (Ok(path), Ok(root)) => path.starts_with(root),
             _ => false,
         };
@@ -680,9 +745,12 @@ pub fn export_gradle(
                     java_dirs.push("java".to_string());
                 }
             } else {
-                let text = std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
+                let text = std::fs::read_to_string(source)
+                    .map_err(|e| format!("{}: {e}", source.display()))?;
                 let package_dir = java_package(&text).unwrap_or_default().replace('.', "/");
-                let file = source.file_name().ok_or_else(|| format!("the Java source `{}` has no name", source.display()))?;
+                let file = source
+                    .file_name()
+                    .ok_or_else(|| format!("the Java source `{}` has no name", source.display()))?;
                 write(&copied.join(package_dir).join(file), text.as_bytes())?;
                 if !java_dirs.iter().any(|dir| dir == "java") {
                     java_dirs.push("java".to_string());
@@ -693,7 +761,13 @@ pub fn export_gradle(
             Some(path) => {
                 let mut icon = Icon::open(path, &cache)?;
                 for (density, side) in crate::android::MIPMAPS {
-                    write(&module.join("res").join(format!("mipmap-{density}")).join("ic_launcher.png"), &icon.exactly(side)?)?;
+                    write(
+                        &module
+                            .join("res")
+                            .join(format!("mipmap-{density}"))
+                            .join("ic_launcher.png"),
+                        &icon.exactly(side)?,
+                    )?;
                 }
                 true
             }
@@ -702,7 +776,10 @@ pub fn export_gradle(
         let manifest_file = match &meta.android.manifest {
             Some(own) => relative(&module, &root.join(own)),
             None => {
-                write(&module.join("AndroidManifest.xml"), crate::android::manifest(&meta, phone, has_icon, true).as_bytes())?;
+                write(
+                    &module.join("AndroidManifest.xml"),
+                    crate::android::manifest(&meta, phone, has_icon, true).as_bytes(),
+                )?;
                 "AndroidManifest.xml".to_string()
             }
         };
@@ -710,8 +787,19 @@ pub fn export_gradle(
         let keystore = meta.android.keystore.as_ref().map(|file| relative(into, file));
         write(
             &module.join("build.gradle"),
-            gradle_module(name, &meta, phone, ebe, features, &project_root, &java_dirs, &manifest_file, has_icon, keystore.as_deref())
-                .as_bytes(),
+            gradle_module(
+                name,
+                &meta,
+                phone,
+                ebe,
+                features,
+                &project_root,
+                &java_dirs,
+                &manifest_file,
+                has_icon,
+                keystore.as_deref(),
+            )
+            .as_bytes(),
         )?;
     }
     out.notes.push(format!(
@@ -753,10 +841,15 @@ mod tests {
     fn project(name: &str) -> (PathBuf, Manifest) {
         // a level below the temporary directory, which is `/tmp` itself on Linux: a project's
         // paths are written relative only under a directory three levels deep
-        let root = std::env::temp_dir().join(format!("ebe-project-{}", std::process::id())).join(name);
+        let root =
+            std::env::temp_dir().join(format!("ebe-project-{}", std::process::id())).join(name);
         let _ = std::fs::remove_dir_all(&root);
         write(&root.join("data").join("level.txt"), b"one").unwrap();
-        write(&root.join("java").join("org").join("rock").join("Main.java"), b"package org.rock;\npublic class Main {}\n").unwrap();
+        write(
+            &root.join("java").join("org").join("rock").join("Main.java"),
+            b"package org.rock;\npublic class Main {}\n",
+        )
+        .unwrap();
         write(&root.join("Lone.java"), b"package org.rock.extra;\npublic class Lone {}\n").unwrap();
         let metadata: MetadataLayer = toml::from_str(
             "name = \"Rock & Roll\"\nid = \"dev.example.rock\"\nresources = [\"data\"]\n\
@@ -771,7 +864,16 @@ mod tests {
         let (root, manifest) = project("xcode");
         let phone = Phone { simulator: true, minimum: "16.0".into(), ..Phone::default() };
         let into = root.join("ios");
-        let made = export_xcode(&root, &manifest, &["rock".to_string()], &phone, Path::new("/opt/ebe"), &[], &into).unwrap();
+        let made = export_xcode(
+            &root,
+            &manifest,
+            &["rock".to_string()],
+            &phone,
+            Path::new("/opt/ebe"),
+            &[],
+            &into,
+        )
+        .unwrap();
         assert_eq!(made.project, into.join("rock.xcodeproj"));
         // a team is named, so there is nothing to say
         assert!(made.notes.is_empty(), "{:?}", made.notes);
@@ -792,11 +894,18 @@ mod tests {
         // no icon, no catalog
         assert!(!text.contains("Assets.xcassets"), "{text}");
         let list = std::fs::read_to_string(into.join("rock").join("Info.plist")).unwrap();
-        assert!(list.contains("$(EXECUTABLE_NAME)") && list.contains("$(PRODUCT_BUNDLE_IDENTIFIER)"), "{list}");
+        assert!(
+            list.contains("$(EXECUTABLE_NAME)") && list.contains("$(PRODUCT_BUNDLE_IDENTIFIER)"),
+            "{list}"
+        );
         assert!(list.contains("Rock &amp; Roll") && !list.contains("MinimumOSVersion"), "{list}");
         // the form Xcode reads, by the word of the system's own reader
         if cfg!(target_os = "macos") {
-            let lint = std::process::Command::new("/usr/bin/plutil").arg("-lint").arg(made.project.join("project.pbxproj")).output().unwrap();
+            let lint = std::process::Command::new("/usr/bin/plutil")
+                .arg("-lint")
+                .arg(made.project.join("project.pbxproj"))
+                .output()
+                .unwrap();
             assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stdout));
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -809,7 +918,8 @@ mod tests {
         let names = ["examples/cube".to_string()];
         // an Xcode target of the example's name, which builds the example
         let ios = root.join("ios");
-        let made = export_xcode(&root, &manifest, &names, &phone, Path::new("/opt/ebe"), &[], &ios).unwrap();
+        let made = export_xcode(&root, &manifest, &names, &phone, Path::new("/opt/ebe"), &[], &ios)
+            .unwrap();
         let text = std::fs::read_to_string(made.project.join("project.pbxproj")).unwrap();
         for expected in [
             "PRODUCT_NAME = cube;",
@@ -822,16 +932,22 @@ mod tests {
         assert!(ios.join("cube").join("Info.plist").is_file());
         // a Gradle module of the example's name, which builds the example
         let android = root.join("android");
-        export_gradle(&root, &manifest, &names, &phone, Path::new("/opt/ebe"), &[], None, &android).unwrap();
+        export_gradle(&root, &manifest, &names, &phone, Path::new("/opt/ebe"), &[], None, &android)
+            .unwrap();
         let read = |file: &str| std::fs::read_to_string(android.join(file)).unwrap();
         assert!(read("settings.gradle").contains("include ':cube'"));
         let module = read("cube/build.gradle");
-        assert!(module.contains("'--example', 'cube', '--project-parts'") && module.contains("namespace 'dev.example.rock.cube'"), "{module}");
+        assert!(
+            module.contains("'--example', 'cube', '--project-parts'")
+                && module.contains("namespace 'dev.example.rock.cube'"),
+            "{module}"
+        );
         // and its program lies at the top of the app
         let exe = root.join("cube-program");
         write(&exe, b"program").unwrap();
         let app = root.join("cube.app");
-        parts(&root, &manifest, &[(names[0].clone(), exe)], MetadataTarget::Ios, None, &app).unwrap();
+        parts(&root, &manifest, &[(names[0].clone(), exe)], MetadataTarget::Ios, None, &app)
+            .unwrap();
         assert!(app.join("cube").is_file() && app.join("data").join("level.txt").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -841,7 +957,11 @@ mod tests {
         let (root, manifest) = project("gradle");
         // a package's Java directory outside the project, as an installed vendor package has
         let elsewhere = root.with_extension("vendor");
-        write(&elsewhere.join("java").join("org").join("lib").join("Sdl.java"), b"package org.lib;\npublic class Sdl {}\n").unwrap();
+        write(
+            &elsewhere.join("java").join("org").join("lib").join("Sdl.java"),
+            b"package org.lib;\npublic class Sdl {}\n",
+        )
+        .unwrap();
         let phone = Phone {
             minimum: "28".into(),
             activity: Some("org.rock.Main".into()),
@@ -849,14 +969,26 @@ mod tests {
             ..Phone::default()
         };
         let into = root.join("android");
-        let made =
-            export_gradle(&root, &manifest, &["rock".to_string()], &phone, Path::new("/opt/ebe"), &[], Some(Path::new("/sdk")), &into).unwrap();
+        let made = export_gradle(
+            &root,
+            &manifest,
+            &["rock".to_string()],
+            &phone,
+            Path::new("/opt/ebe"),
+            &[],
+            Some(Path::new("/sdk")),
+            &into,
+        )
+        .unwrap();
         assert_eq!(made.project, into);
         let read = |file: &str| std::fs::read_to_string(into.join(file)).unwrap();
         assert!(read("settings.gradle").contains("include ':rock'"));
         assert!(read("build.gradle").contains(&format!("version '{ANDROID_PLUGIN}' apply false")));
         assert_eq!(read("local.properties"), "sdk.dir=/sdk\n");
-        assert!(read("gradle/wrapper/gradle-wrapper.properties").contains(&format!("gradle-{GRADLE}-bin.zip")));
+        assert!(
+            read("gradle/wrapper/gradle-wrapper.properties")
+                .contains(&format!("gradle-{GRADLE}-bin.zip"))
+        );
         let module = read("rock/build.gradle");
         for expected in [
             "def ebeProject = rootProject.file('..')",
@@ -874,8 +1006,20 @@ mod tests {
             assert!(module.contains(expected), "{expected} in {module}");
         }
         // nothing of what only some apps have
-        assert!(!module.contains("dependencies {") && !module.contains("signingConfigs") && !read("settings.gradle").contains("maven {"));
-        assert!(into.join("rock").join("java").join("org").join("rock").join("extra").join("Lone.java").is_file());
+        assert!(
+            !module.contains("dependencies {")
+                && !module.contains("signingConfigs")
+                && !read("settings.gradle").contains("maven {")
+        );
+        assert!(
+            into.join("rock")
+                .join("java")
+                .join("org")
+                .join("rock")
+                .join("extra")
+                .join("Lone.java")
+                .is_file()
+        );
         assert!(into.join("rock").join("java").join("org").join("lib").join("Sdl.java").is_file());
         assert!(!module.contains("vendor"), "{module}");
         let manifest = read("rock/AndroidManifest.xml");
@@ -890,8 +1034,11 @@ mod tests {
         manifest.metadata.android = Some(Box::new(
             toml::from_str("keystore = \"keys/keystore.properties\"\n[meta_data]\n\"com.example.ads.APPLICATION_ID\" = \"app~1\"\n").unwrap(),
         ));
-        write(&root.join("ads").join("gradle-java").join("org").join("ads").join("Bridge.java"), b"package org.ads;\npublic class Bridge {}\n")
-            .unwrap();
+        write(
+            &root.join("ads").join("gradle-java").join("org").join("ads").join("Bridge.java"),
+            b"package org.ads;\npublic class Bridge {}\n",
+        )
+        .unwrap();
         let phone = Phone {
             minimum: "28".into(),
             activity: Some("org.rock.Main".into()),
@@ -899,12 +1046,25 @@ mod tests {
             gradle: crate::bundle::PhoneGradle {
                 java: vec![root.join("ads").join("gradle-java")],
                 dependencies: vec!["org.example:ads:1.0".into()],
-                repositories: vec!["https://maven.example.org/releases".into(), root.join("ads").join("maven").to_string_lossy().into_owned()],
+                repositories: vec![
+                    "https://maven.example.org/releases".into(),
+                    root.join("ads").join("maven").to_string_lossy().into_owned(),
+                ],
             },
             ..Phone::default()
         };
         let into = root.join("android");
-        export_gradle(&root, &manifest, &["rock".to_string()], &phone, Path::new("/opt/ebe"), &[], None, &into).unwrap();
+        export_gradle(
+            &root,
+            &manifest,
+            &["rock".to_string()],
+            &phone,
+            Path::new("/opt/ebe"),
+            &[],
+            None,
+            &into,
+        )
+        .unwrap();
         let read = |file: &str| std::fs::read_to_string(into.join(file)).unwrap();
         let settings = read("settings.gradle");
         let expected = "        mavenCentral()\n        maven { url = 'https://maven.example.org/releases' }\n        maven { url = uri('../ads/maven') }\n    }\n}\nrootProject";
@@ -919,7 +1079,9 @@ mod tests {
         ] {
             assert!(module.contains(expected), "{expected} in {module}");
         }
-        assert!(read("rock/AndroidManifest.xml").contains("<meta-data android:name=\"com.example.ads.APPLICATION_ID\" android:value=\"app~1\" />"));
+        assert!(read("rock/AndroidManifest.xml").contains(
+            "<meta-data android:name=\"com.example.ads.APPLICATION_ID\" android:value=\"app~1\" />"
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -940,7 +1102,11 @@ mod tests {
         let phone = Phone {
             frameworks: vec![
                 crate::bundle::PhoneFramework { name: "Loaded".into(), dir: loaded, dynamic: true },
-                crate::bundle::PhoneFramework { name: "Inside".into(), dir: inside, dynamic: false },
+                crate::bundle::PhoneFramework {
+                    name: "Inside".into(),
+                    dir: inside,
+                    dynamic: false,
+                },
             ],
             ..Phone::default()
         };
@@ -949,19 +1115,35 @@ mod tests {
         assert_eq!(std::fs::read(app.join("data").join("level.txt")).unwrap(), b"one");
         let carried = app.join("Frameworks").join("Loaded.framework");
         assert_eq!(std::fs::read(carried.join("Loaded")).unwrap(), b"library");
-        assert!(!carried.join("Headers").exists() && !app.join("Frameworks").join("Inside.framework").exists());
-        assert_eq!(std::fs::read(app.join("InsideResources.bundle").join("strings.txt")).unwrap(), b"texts");
+        assert!(
+            !carried.join("Headers").exists()
+                && !app.join("Frameworks").join("Inside.framework").exists()
+        );
+        assert_eq!(
+            std::fs::read(app.join("InsideResources.bundle").join("strings.txt")).unwrap(),
+            b"texts"
+        );
 
         let android = root.join("out").join("android");
         write(&android.join("assets").join("old.txt"), b"gone from the project").unwrap();
         parts(&root, &manifest, &outputs, MetadataTarget::Android, None, &android).unwrap();
-        assert_eq!(std::fs::read(android.join("jniLibs").join("arm64-v8a").join("libmain.so")).unwrap(), b"program");
-        assert_eq!(std::fs::read(android.join("assets").join("data").join("level.txt")).unwrap(), b"one");
+        assert_eq!(
+            std::fs::read(android.join("jniLibs").join("arm64-v8a").join("libmain.so")).unwrap(),
+            b"program"
+        );
+        assert_eq!(
+            std::fs::read(android.join("assets").join("data").join("level.txt")).unwrap(),
+            b"one"
+        );
         assert!(!android.join("assets").join("old.txt").exists());
 
         // one program at a time, and for a phone
         let two = [outputs[0].clone(), outputs[0].clone()];
-        assert!(parts(&root, &manifest, &two, MetadataTarget::Ios, None, &app).unwrap_err().contains("--bin"));
+        assert!(
+            parts(&root, &manifest, &two, MetadataTarget::Ios, None, &app)
+                .unwrap_err()
+                .contains("--bin")
+        );
         assert!(parts(&root, &manifest, &outputs, MetadataTarget::Linux, None, &app).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -972,17 +1154,31 @@ mod tests {
         assert_eq!(relative(root, root), ".");
         assert_eq!(relative(&root.join("ios"), root), "..");
         assert_eq!(relative(&root.join("out").join("ios"), root), "../..");
-        assert_eq!(relative(&root.join("ios"), &root.join("ios").join("app.entitlements")), "app.entitlements");
-        assert_eq!(relative(&root.join("android").join("game"), &root.join("vendor/sdl3/java")), "../../vendor/sdl3/java");
+        assert_eq!(
+            relative(&root.join("ios"), &root.join("ios").join("app.entitlements")),
+            "app.entitlements"
+        );
+        assert_eq!(
+            relative(&root.join("android").join("game"), &root.join("vendor/sdl3/java")),
+            "../../vendor/sdl3/java"
+        );
         // a package beside the project, in the one repository
-        assert_eq!(relative(&root.join("android"), Path::new("/work/me/code/vendor/sdl3/java")), "../../vendor/sdl3/java");
+        assert_eq!(
+            relative(&root.join("android"), Path::new("/work/me/code/vendor/sdl3/java")),
+            "../../vendor/sdl3/java"
+        );
         // and one somewhere else altogether, or a project exported far from itself; on
         // Windows a path from the top of the file system is on the drive of the current one
         let full = |path: &str| match std::env::current_dir().unwrap().components().next() {
-            Some(std::path::Component::Prefix(drive)) => format!("{}{path}", drive.as_os_str().to_string_lossy()),
+            Some(std::path::Component::Prefix(drive)) => {
+                format!("{}{path}", drive.as_os_str().to_string_lossy())
+            }
             _ => path.to_string(),
         };
-        assert_eq!(relative(root, Path::new("/opt/ebe/vendor/sdl3/java")), full("/opt/ebe/vendor/sdl3/java"));
+        assert_eq!(
+            relative(root, Path::new("/opt/ebe/vendor/sdl3/java")),
+            full("/opt/ebe/vendor/sdl3/java")
+        );
         assert_eq!(relative(Path::new("/tmp/export"), root), full("/work/me/code/game"));
         // the top of the file system is still above whatever is in it
         assert_eq!(relative(Path::new("/work/game/ios"), Path::new("/work/game")), "..");
@@ -1002,7 +1198,10 @@ mod tests {
     fn the_build_phase_runs_ebe_for_what_xcode_builds() {
         let script = xcode_script("the game", Path::new("/opt/ebe/bin/ebe"), &[]);
         assert!(script.contains("ebe=\"${EBE:-/opt/ebe/bin/ebe}\""), "{script}");
-        assert!(script.contains("--bin 'the game' --project-parts \"$TARGET_BUILD_DIR/$WRAPPER_NAME\""), "{script}");
+        assert!(
+            script.contains("--bin 'the game' --project-parts \"$TARGET_BUILD_DIR/$WRAPPER_NAME\""),
+            "{script}"
+        );
         assert!(script.contains("target=ios-sim") && script.contains("release=--release"));
     }
 
@@ -1012,16 +1211,35 @@ mod tests {
         let words = feature_arguments(&["store".to_string(), "ads/real".to_string()], true);
         assert_eq!(words, ["--no-default-features", "--features", "store,ads/real"]);
         let script = xcode_script("game", Path::new("/opt/ebe/bin/ebe"), &words);
-        assert!(script.contains("$release '--no-default-features' '--features' 'store,ads/real' --bin 'game' "), "{script}");
+        assert!(
+            script.contains(
+                "$release '--no-default-features' '--features' 'store,ads/real' --bin 'game' "
+            ),
+            "{script}"
+        );
         let (root, manifest) = project("rock-features");
         let meta = crate::metadata::resolve(&manifest, &root, "rock", MetadataTarget::Android);
-        let module = gradle_module("rock", &meta, &Phone::default(), Path::new("/opt/ebe"), &words, "..", &[], "AndroidManifest.xml", false, None);
+        let module = gradle_module(
+            "rock",
+            &meta,
+            &Phone::default(),
+            Path::new("/opt/ebe"),
+            &words,
+            "..",
+            &[],
+            "AndroidManifest.xml",
+            false,
+            None,
+        );
         assert!(module.contains("['--no-default-features', '--features', 'store,ads/real', '--bin', 'rock', '--project-parts', parts.path]"), "{module}");
     }
 
     #[test]
     fn a_java_source_says_its_package() {
-        assert_eq!(java_package("// a class\npackage org.ebe.app;\n\npublic class A {}\n").as_deref(), Some("org.ebe.app"));
+        assert_eq!(
+            java_package("// a class\npackage org.ebe.app;\n\npublic class A {}\n").as_deref(),
+            Some("org.ebe.app")
+        );
         assert_eq!(java_package("public class A {}\n"), None);
     }
 }

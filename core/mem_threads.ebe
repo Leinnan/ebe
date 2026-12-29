@@ -1,0 +1,1019 @@
+// Stopping the other threads of the program, so that the leak check can search their stacks
+// and registers for pointers. The system lists the threads, so those that C libraries made
+// are found as those of `core::thread` are.
+//
+// A stopped thread may hold the lock of `malloc`, of the dynamic loader or of standard
+// output. So between [stop_other_threads] and [resume_other_threads] nothing here or in the
+// caller may do more than read and write memory and make system calls: no allocation, no
+// lookup of names, no output. The caller holds the heap lock, so that no thread is stopped
+// inside the debug allocator's lists, and only one check stops threads at a time.
+//
+// macOS and iOS suspend the threads through Mach and ask for their registers. Linux and
+// Android send each thread a real-time signal. Its handler records the registers and waits
+// until the search is over. A thread that blocks the signal does not answer, and after a
+// second the check is given up. The handler is installed only while a check runs. Windows
+// suspends the threads and asks for their registers, as macOS does. The thread's
+// environment block says where its stack is.
+
+/// The words of a record of one thread.
+#[cfg(not(os = "windows"))]
+const THREAD_RECORD: usize = 112;
+/// The registers are a `CONTEXT`, which is aligned to 16 bytes.
+#[cfg(os = "windows")]
+const THREAD_RECORD: usize = 168;
+const AT_ID: usize = 0;
+const AT_STATE: usize = 1;
+/// The lowest and the highest address of the thread's stack, or 0 where not known.
+const AT_STACK_LOW: usize = 2;
+const AT_STACK_TOP: usize = 3;
+/// The stack pointer the thread was stopped at, or 0.
+const AT_STACK_POINTER: usize = 4;
+/// The handle of the thread, on Windows.
+#[cfg(os = "windows")]
+const AT_HANDLE: usize = 5;
+/// The registers, as far as the system gives them, and zeros.
+const AT_REGISTERS: usize = 8;
+
+/// The bytes below the stack pointer that a function may use without moving it.
+#[cfg(not(os = "windows"))]
+const RED_ZONE: usize = 128;
+#[cfg(os = "windows")]
+const RED_ZONE: usize = 0;
+
+/// The number of threads there is room for at first.
+const FIRST_THREADS: usize = 64;
+
+/// The other threads of the program. `count` records are at `records`.
+struct Stopped {
+    records: *usize,
+    count: usize,
+    /// Whether every other thread is stopped. When not, none is.
+    all: bool,
+    /// How many could not be stopped, or 0 where that is not known.
+    failed: usize,
+}
+
+fn none_stopped(failed: usize) -> Stopped {
+    Stopped { records: null(), count: 0, all: false, failed }
+}
+
+/// Searches the registers and stacks of the stopped threads for pointers to the blocks of
+/// `scan`.
+unchecked fn search_threads(stopped: &Stopped, scan: *LeakScan) {
+    let mut i = 0;
+    while i < stopped.count {
+        let record = stopped.records.add(i * THREAD_RECORD);
+        let sp = record.add(AT_STACK_POINTER).read();
+        if sp != 0 {
+            let registers = record.add(AT_REGISTERS) as usize;
+            scan_words(scan, registers, registers + (THREAD_RECORD - AT_REGISTERS) * size_of::<usize>());
+            let from = sp - RED_ZONE;
+            let low = record.add(AT_STACK_LOW).read();
+            let top = record.add(AT_STACK_TOP).read();
+            let own = top != 0 && from < top && (low == 0 || sp >= low);
+            if own {
+                search_stack(scan, if from < low { low } else { from }, top);
+            } else {
+                // a stack that is not known, or a signal handler on a stack of its own
+                search_stack(scan, from, mapping_end(from));
+                if low != 0 && top > low {
+                    search_stack(scan, low, top);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// The web and Windows for ARM: the check does not run there.
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn stop_other_threads() -> Stopped {
+    none_stopped(0)
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn resume_other_threads(stopped: &Stopped) {}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn search_stack(scan: *LeakScan, low: usize, high: usize) {}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+fn mapping_end(address: usize) -> usize {
+    address
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+fn prepare_to_stop_threads() {}
+
+// Windows.
+
+#[cfg(os = "windows", arch = "x86_64")]
+extern "C" {
+    fn SuspendThread(thread: isize) -> u32;
+    fn ResumeThread(thread: isize) -> u32;
+    fn GetThreadContext(thread: isize, context: *usize) -> i32;
+    fn GetThreadId(thread: isize) -> u32;
+    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+    fn ReadProcessMemory(process: isize, address: usize, into: *u8, size: usize, read: *usize) -> i32;
+    fn VirtualQuery(address: usize, information: *usize, length: usize) -> usize;
+    #[link_name("CloseHandle")]
+    fn close_thread(handle: isize) -> i32;
+}
+
+// The system calls that list the threads of a process without allocating, as the snapshot
+// functions of `kernel32` do.
+#[cfg(os = "windows", arch = "x86_64")]
+#[link(name = "ntdll")]
+extern "C" {
+    fn NtGetNextThread(process: isize, thread: isize, access: u32, attributes: u32, flags: u32, next: *isize) -> i32;
+    fn NtQueryInformationThread(thread: isize, class: i32, information: *usize, length: u32, needed: *u32) -> i32;
+}
+
+/// THREAD_SUSPEND_RESUME, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION and SYNCHRONIZE.
+#[cfg(os = "windows", arch = "x86_64")]
+const THREAD_ACCESS: u32 = 0x10004A;
+
+// What a record's state says on Windows. A zeroed record is of a thread just found.
+/// Suspended, and to be resumed.
+#[cfg(os = "windows", arch = "x86_64")]
+const SUSPENDED: usize = 1;
+/// The thread ended before it could be suspended.
+#[cfg(os = "windows", arch = "x86_64")]
+const ENDED: usize = 2;
+
+#[cfg(os = "windows", arch = "x86_64")]
+fn prepare_to_stop_threads() {}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn stop_other_threads() -> Stopped {
+    let process = GetCurrentProcess();
+    let me = GetCurrentThreadId();
+    let mut capacity = FIRST_THREADS;
+    loop {
+        let records = calloc(capacity * THREAD_RECORD, size_of::<usize>()) as *usize;
+        if records.is_null() {
+            return none_stopped(0);
+        }
+        let mut stopped = Stopped { records, count: 0, all: false, failed: 0 };
+        // again until no thread is new: one that was still running may have started one
+        loop {
+            let known = stopped.count;
+            let mut full = false;
+            // the walk goes on from a thread's handle, which the record keeps when the
+            // thread is new
+            let mut thread: isize = 0;
+            let mut kept = true;
+            let status = loop {
+                let mut next: isize = 0;
+                let status = NtGetNextThread(process, thread, THREAD_ACCESS, 0, 0, &mut next as *isize);
+                if !kept {
+                    close_thread(thread);
+                }
+                if status != 0 {
+                    break status;
+                }
+                thread = next;
+                kept = false;
+                let id = GetThreadId(thread);
+                if id == me {
+                    continue;
+                }
+                let mut new = true;
+                let mut k = 0;
+                while new && k < stopped.count {
+                    new = records.add(k * THREAD_RECORD + AT_ID).read() != id as usize;
+                    k += 1;
+                }
+                if !new {
+                    continue;
+                }
+                if stopped.count == capacity {
+                    full = true;
+                    continue;
+                }
+                let record = records.add(stopped.count * THREAD_RECORD);
+                record.add(AT_ID).write(id as usize);
+                // the handle, for as long as the thread is stopped
+                record.add(AT_STACK_LOW).write(thread as usize);
+                stopped.count += 1;
+                kept = true;
+            };
+            // STATUS_NO_MORE_ENTRIES ends the list
+            if status as u32 != 0x8000_001A {
+                resume_other_threads(&stopped);
+                return none_stopped(0);
+            }
+            if full {
+                stopped.failed = usize::MAX;
+                break;
+            }
+            if stopped.count == known {
+                break;
+            }
+            let mut k = known;
+            while k < stopped.count {
+                suspend_thread(&mut stopped, k);
+                k += 1;
+            }
+        }
+        if stopped.failed == usize::MAX {
+            resume_other_threads(&stopped);
+            capacity *= 4;
+            continue;
+        }
+        if stopped.failed != 0 {
+            let failed = stopped.failed;
+            resume_other_threads(&stopped);
+            return none_stopped(failed);
+        }
+        stopped.all = true;
+        return stopped;
+    }
+}
+
+/// Suspends the thread of a record and notes its registers and where its stack is. Until
+/// then the record holds the thread's handle where the low end of the stack goes.
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn suspend_thread(stopped: &mut Stopped, index: usize) {
+    let record = stopped.records.add(index * THREAD_RECORD);
+    let thread = record.add(AT_STACK_LOW).read() as isize;
+    record.add(AT_HANDLE).write(thread as usize);
+    record.add(AT_STACK_LOW).write(0);
+    if SuspendThread(thread) == 0xFFFF_FFFF {
+        record.add(AT_STATE).write(ENDED);
+        // a thread that is ending cannot be suspended, and is soon gone
+        if WaitForSingleObject(thread, 1000) != 0 {
+            stopped.failed += 1;
+        }
+        return;
+    }
+    record.add(AT_STATE).write(SUSPENDED);
+    let context = record.add(AT_REGISTERS);
+    // CONTEXT_AMD64 with the control, general and floating point registers
+    (context.add(6) as *u32).write(0x10000B);
+    // this call also waits until the thread has stopped
+    if GetThreadContext(thread, context) == 0 {
+        if WaitForSingleObject(thread, 0) != 0 {
+            stopped.failed += 1;
+        }
+        return;
+    }
+    let sp = context.add(CONTEXT_STACK_POINTER).read();
+    record.add(AT_STACK_POINTER).write(sp);
+    // THREAD_BASIC_INFORMATION: the second word is the address of the environment block
+    let mut basic: [usize; 6] = [0; 6];
+    if NtQueryInformationThread(thread, 0, basic.as_mut_slice().ptr(), 48, null::<u32>()) != 0 {
+        return;
+    }
+    let block = basic[1];
+    let mut top: usize = 0;
+    let mut low: usize = 0;
+    let process = GetCurrentProcess();
+    let word = size_of::<usize>();
+    // the block of a thread that is ending may be gone: read it as another process's
+    if ReadProcessMemory(process, block + 8, &mut top as *usize as *u8, word, null::<usize>()) != 0
+        && ReadProcessMemory(process, block + 0x1478, &mut low as *usize as *u8, word, null::<usize>()) != 0 {
+            record.add(AT_STACK_TOP).write(top);
+            record.add(AT_STACK_LOW).write(low);
+        }
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn resume_other_threads(stopped: &Stopped) {
+    let mut k = 0;
+    while k < stopped.count {
+        let record = stopped.records.add(k * THREAD_RECORD);
+        let mut thread = record.add(AT_HANDLE).read() as isize;
+        if thread == 0 {
+            // found, and never asked to stop
+            thread = record.add(AT_STACK_LOW).read() as isize;
+        }
+        if record.add(AT_STATE).read() == SUSPENDED {
+            ResumeThread(thread);
+        }
+        close_thread(thread);
+        k += 1;
+    }
+    free(stopped.records as *u8);
+}
+
+/// The start and end of the region of memory that holds `address`, and whether it can be
+/// read: a `MEMORY_BASIC_INFORMATION`. Reading a guard page would move a stack's limit.
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn region_at(address: usize) -> (usize, usize, bool) {
+    let mut information: [usize; 6] = [0; 6];
+    if VirtualQuery(address, information.as_mut_slice().ptr(), 48) == 0 {
+        return (0, 0, false);
+    }
+    let start = information[0];
+    let state = information[4] & 0xFFFF_FFFF;
+    let protection = information[4] >> 32;
+    // MEM_COMMIT, and neither PAGE_NOACCESS nor PAGE_GUARD
+    (start, start + information[3], state == 0x1000 && protection & 0x101 == 0)
+}
+
+/// Searches what is committed of the stack from `low` to `high`.
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn search_stack(scan: *LeakScan, low: usize, high: usize) {
+    let mut at = low;
+    while at < high {
+        let (_, end, readable) = region_at(at);
+        if end <= at {
+            return;
+        }
+        if readable {
+            scan_words(scan, at, if end < high { end } else { high });
+        }
+        at = end;
+    }
+}
+
+/// The end of the region that holds `address`, or `address`.
+#[cfg(os = "windows", arch = "x86_64")]
+fn mapping_end(address: usize) -> usize {
+    let (_, end, readable) = unchecked { region_at(address) };
+    if readable { end } else { address }
+}
+
+// macOS and iOS.
+
+#[cfg(apple)]
+extern "C" {
+    fn task_self_trap() -> u32;
+    fn mach_thread_self() -> u32;
+    fn task_threads(task: u32, list: **u32, count: *u32) -> i32;
+    fn thread_suspend(thread: u32) -> i32;
+    fn thread_resume(thread: u32) -> i32;
+    fn thread_get_state(thread: u32, flavor: i32, state: *u32, count: *u32) -> i32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    fn vm_deallocate(task: u32, address: usize, size: usize) -> i32;
+    fn vm_region_64(task: u32, address: *usize, size: *usize, flavor: i32, info: *u32, count: *u32, object: *u32) -> i32;
+    fn pthread_from_mach_thread_np(thread: u32) -> usize;
+}
+
+// The state of a thread: the general registers, then those for floating point and vectors,
+// which copies of memory go through.
+#[cfg(apple, arch = "aarch64")]
+const GENERAL_STATE: i32 = 6;
+#[cfg(apple, arch = "aarch64")]
+const GENERAL_STATE_COUNT: u32 = 68;
+#[cfg(apple, arch = "aarch64")]
+const VECTOR_STATE: i32 = 17;
+#[cfg(apple, arch = "aarch64")]
+const VECTOR_STATE_COUNT: u32 = 132;
+/// The word of the general registers that holds the stack pointer.
+#[cfg(apple, arch = "aarch64")]
+const STATE_STACK_POINTER: usize = 31;
+#[cfg(apple, arch = "x86_64")]
+const GENERAL_STATE: i32 = 4;
+#[cfg(apple, arch = "x86_64")]
+const GENERAL_STATE_COUNT: u32 = 42;
+#[cfg(apple, arch = "x86_64")]
+const VECTOR_STATE: i32 = 5;
+#[cfg(apple, arch = "x86_64")]
+const VECTOR_STATE_COUNT: u32 = 131;
+#[cfg(apple, arch = "x86_64")]
+const STATE_STACK_POINTER: usize = 7;
+
+// What a record's state says on macOS.
+#[cfg(apple)]
+#[allow(dead-code, reason = "the state of a zeroed record, listed with the others")]
+const FOUND: usize = 0;
+#[cfg(apple)]
+const SUSPENDED: usize = 1;
+/// The thread ended before it could be suspended.
+#[cfg(apple)]
+const ENDED: usize = 2;
+
+/// Whether a Mach call failed because the thread is gone.
+#[cfg(apple)]
+fn thread_ended(status: i32) -> bool {
+    // KERN_TERMINATED, MACH_SEND_INVALID_DEST, MIG_SERVER_DIED
+    status == 37 || status == 0x10000003 || status == -308
+}
+
+#[cfg(apple)]
+fn prepare_to_stop_threads() {}
+
+#[cfg(apple)]
+unchecked fn stop_other_threads() -> Stopped {
+    let task = task_self_trap();
+    let me = mach_thread_self();
+    mach_port_deallocate(task, me);
+    let mut capacity = FIRST_THREADS;
+    loop {
+        let records = calloc(capacity * THREAD_RECORD, size_of::<usize>()) as *usize;
+        if records.is_null() {
+            return none_stopped(0);
+        }
+        let mut stopped = Stopped { records, count: 0, all: false, failed: 0 };
+        // again until no thread is new: one that was still running may have started one
+        loop {
+            let mut list: *u32 = null();
+            let mut found: u32 = 0;
+            if task_threads(task, &mut list as **u32, &mut found as *u32) != 0 {
+                resume_other_threads(&stopped);
+                return none_stopped(0);
+            }
+            let known = stopped.count;
+            let mut full = false;
+            let mut i = 0;
+            while i < found as usize {
+                let port = list.add(i).read();
+                let mut new = port != me;
+                let mut k = 0;
+                while new && k < known {
+                    new = records.add(k * THREAD_RECORD + AT_ID).read() != port as usize;
+                    k += 1;
+                }
+                if new && stopped.count < capacity {
+                    records.add(stopped.count * THREAD_RECORD + AT_ID).write(port as usize);
+                    stopped.count += 1;
+                } else {
+                    full = full || new;
+                    mach_port_deallocate(task, port);
+                }
+                i += 1;
+            }
+            vm_deallocate(task, list as usize, found as usize * 4);
+            if full {
+                stopped.failed = usize::MAX;
+                break;
+            }
+            if stopped.count == known {
+                break;
+            }
+            // the bounds of the stacks take a lock, so they are asked before any thread is
+            // suspended; a thread found later has its stack searched to the end of its mapping
+            if known == 0 {
+                let mut k = 0;
+                while k < stopped.count {
+                    let record = records.add(k * THREAD_RECORD);
+                    let thread = pthread_from_mach_thread_np(record.add(AT_ID).read() as u32);
+                    if thread != 0 {
+                        let top = pthread_get_stackaddr_np(thread) as usize;
+                        let size = pthread_get_stacksize_np(thread);
+                        if top > size {
+                            record.add(AT_STACK_TOP).write(top);
+                            record.add(AT_STACK_LOW).write(top - size);
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            let mut k = known;
+            while k < stopped.count {
+                let record = records.add(k * THREAD_RECORD);
+                let status = thread_suspend(record.add(AT_ID).read() as u32);
+                if status == 0 {
+                    record.add(AT_STATE).write(SUSPENDED);
+                } else {
+                    record.add(AT_STATE).write(ENDED);
+                    // KERN_INVALID_ARGUMENT here is a port that has lost its thread
+                    if status != 4 && !thread_ended(status) {
+                        stopped.failed += 1;
+                    }
+                }
+                k += 1;
+            }
+        }
+        if stopped.failed == usize::MAX {
+            resume_other_threads(&stopped);
+            capacity *= 4;
+            continue;
+        }
+        let mut k = 0;
+        while k < stopped.count {
+            read_thread_state(&mut stopped, k);
+            k += 1;
+        }
+        if stopped.failed != 0 {
+            let failed = stopped.failed;
+            resume_other_threads(&stopped);
+            return none_stopped(failed);
+        }
+        stopped.all = true;
+        return stopped;
+    }
+}
+
+#[cfg(apple)]
+unchecked fn read_thread_state(stopped: &mut Stopped, index: usize) {
+    let record = stopped.records.add(index * THREAD_RECORD);
+    if record.add(AT_STATE).read() != SUSPENDED {
+        return;
+    }
+    let thread = record.add(AT_ID).read() as u32;
+    let general = record.add(AT_REGISTERS) as *u32;
+    let mut count = GENERAL_STATE_COUNT;
+    let status = thread_get_state(thread, GENERAL_STATE, general, &mut count as *u32);
+    if status != 0 {
+        // The thread may have been ending when it was suspended, and the status does not
+        // always say so. One that is gone cannot be suspended again.
+        if !thread_ended(status) && thread_suspend(thread) == 0 {
+            thread_resume(thread);
+            stopped.failed += 1;
+        }
+        return;
+    }
+    record.add(AT_STACK_POINTER).write((general as *usize).add(STATE_STACK_POINTER).read());
+    let mut count = VECTOR_STATE_COUNT;
+    let vectors = general.add(GENERAL_STATE_COUNT as usize);
+    thread_get_state(thread, VECTOR_STATE, vectors, &mut count as *u32);
+}
+
+#[cfg(apple)]
+unchecked fn resume_other_threads(stopped: &Stopped) {
+    let task = task_self_trap();
+    let mut k = 0;
+    while k < stopped.count {
+        let record = stopped.records.add(k * THREAD_RECORD);
+        let thread = record.add(AT_ID).read() as u32;
+        if record.add(AT_STATE).read() == SUSPENDED {
+            thread_resume(thread);
+        }
+        mach_port_deallocate(task, thread);
+        k += 1;
+    }
+    free(stopped.records as *u8);
+}
+
+/// The start and end of the first mapping that ends after `address`, when it can be read,
+/// and whether there is one.
+#[cfg(apple)]
+unchecked fn mapping_at(address: usize) -> (usize, usize, bool) {
+    let mut start = address;
+    let mut size: usize = 0;
+    // `vm_region_basic_info_64`, whose first word is the protection
+    let mut info: [u32; 16] = [0; 16];
+    let mut count: u32 = 9;
+    let mut object: u32 = 0;
+    let status = vm_region_64(
+        task_self_trap(), &mut start as *usize, &mut size as *usize, 9,
+        info.as_mut_slice().ptr(), &mut count as *u32, &mut object as *u32,
+    );
+    if status != 0 {
+        return (0, 0, false);
+    }
+    (start, start + size, info[0] & 1 != 0)
+}
+
+/// Searches what is mapped of the stack from `low` to `high`. A thread that is ending may
+/// have given its stack back already.
+#[cfg(apple)]
+unchecked fn search_stack(scan: *LeakScan, low: usize, high: usize) {
+    let mut at = low;
+    while at < high {
+        let (start, end, readable) = mapping_at(at);
+        if end <= at || start >= high {
+            return;
+        }
+        if readable {
+            let from = if start > at { start } else { at };
+            scan_words(scan, from, if end < high { end } else { high });
+        }
+        at = end;
+    }
+}
+
+/// The end of the mapping that holds `address`, or `address`.
+#[cfg(apple)]
+fn mapping_end(address: usize) -> usize {
+    let (start, end, readable) = unchecked { mapping_at(address) };
+    if readable && start <= address { end } else { address }
+}
+
+// Linux and Android.
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+extern "C" {
+    fn syscall(number: i64, ...) -> i64;
+    fn getpid() -> i32;
+    fn __libc_current_sigrtmin() -> i32;
+    fn __libc_current_sigrtmax() -> i32;
+    #[link_name("open")]
+    fn open_file(path: *u8, flags: i32, ...) -> i32;
+    #[link_name("lseek")]
+    fn seek_file(fd: i32, offset: i64, whence: i32) -> i64;
+    #[link_name("close")]
+    fn close_file(fd: i32) -> i32;
+    #[link_name("clock_gettime")]
+    fn read_clock(clock: i32, time: *i64) -> i32;
+}
+
+#[cfg(linux_like, arch = "x86_64")]
+const SYS_GETTID: i64 = 186;
+#[cfg(linux_like, arch = "x86_64")]
+const SYS_TGKILL: i64 = 234;
+#[cfg(linux_like, arch = "x86_64")]
+const SYS_FUTEX: i64 = 202;
+#[cfg(linux_like, arch = "x86_64")]
+const SYS_GETDENTS: i64 = 217;
+#[cfg(linux_like, arch = "x86_64")]
+const SYS_RT_SIGPROCMASK: i64 = 14;
+#[cfg(linux_like, arch = "aarch64")]
+const SYS_GETTID: i64 = 178;
+#[cfg(linux_like, arch = "aarch64")]
+const SYS_TGKILL: i64 = 131;
+#[cfg(linux_like, arch = "aarch64")]
+const SYS_FUTEX: i64 = 98;
+#[cfg(linux_like, arch = "aarch64")]
+const SYS_GETDENTS: i64 = 61;
+#[cfg(linux_like, arch = "aarch64")]
+const SYS_RT_SIGPROCMASK: i64 = 135;
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+const EFAULT: i32 = 14;
+/// Not above the size of a page on any system.
+#[cfg(linux_like, not(arch = "wasm32"))]
+const PROBE_STEP: usize = 4096;
+#[cfg(linux_like, not(arch = "wasm32"))]
+const PROBE_LIMIT: usize = 64 * 1024 * 1024;
+
+// FUTEX_WAIT and FUTEX_WAKE, private to the process
+#[cfg(linux_like, not(arch = "wasm32"))]
+const FUTEX_WAIT: i32 = 128;
+#[cfg(linux_like, not(arch = "wasm32"))]
+const FUTEX_WAKE: i32 = 129;
+#[cfg(linux_like)]
+const SA_RESTART: i32 = 0x10000000;
+/// Where C's `struct sigaction` keeps the signals blocked while the handler runs, and how
+/// many bytes they are.
+#[cfg(os = "linux")]
+const SIGACTION_MASK: usize = 8;
+#[cfg(os = "linux")]
+const SIGACTION_MASK_BYTES: usize = 128;
+#[cfg(os = "android")]
+const SIGACTION_MASK: usize = 16;
+#[cfg(os = "android")]
+const SIGACTION_MASK_BYTES: usize = 8;
+
+// What a record's state says on Linux.
+#[cfg(linux_like, not(arch = "wasm32"))]
+const ASKED: usize = 0;
+#[cfg(linux_like, not(arch = "wasm32"))]
+const ANSWERED: usize = 1;
+#[cfg(linux_like, not(arch = "wasm32"))]
+const GONE: usize = 2;
+
+// `core::os` and `core::time` import this package, so it cannot use theirs.
+#[cfg(os = "linux")]
+extern "C" {
+    #[link_name("__errno_location")]
+    fn thread_errno() -> *i32;
+}
+
+#[cfg(os = "android")]
+extern "C" {
+    #[link_name("__errno")]
+    fn thread_errno() -> *i32;
+}
+
+/// The nanoseconds of the clock that never goes back.
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn monotonic_nanos() -> u64 {
+    // C's `struct timespec`, and CLOCK_MONOTONIC
+    let mut time: [i64; 2] = [0, 0];
+    read_clock(1, time.as_mut_slice().ptr());
+    time[0] as u64 * 1_000_000_000 + time[1] as u64
+}
+
+/// How long the threads have to answer, in nanoseconds.
+#[cfg(linux_like, not(arch = "wasm32"))]
+const STOP_LIMIT: u64 = 1_000_000_000;
+
+/// The state that the signal handler shares with the check.
+struct StopState {
+    records: usize,
+    count: usize,
+    /// How many threads are in the handler and may still read the records.
+    inside: usize,
+    /// Set to let the stopped threads go on.
+    release: u32,
+}
+
+static STOP: StopState = StopState { records: 0, count: 0, inside: 0, release: 0 };
+
+/// Prepares for stopping threads, before the heap is locked. The handler must not be the
+/// first to compute a static. The loader binds each function that runs while threads are
+/// stopped at its first call, so each one is called here, while no thread can be stopped
+/// with the loader's lock.
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn prepare_to_stop_threads() {
+    unchecked {
+        atomic_load(&STOP.inside as *usize);
+        let key = STACK_TOP_KEY;
+        let other = SIGNAL_STACK_KEY;
+        if key != usize::MAX {
+            pthread_getspecific(key);
+        }
+        if other != usize::MAX {
+            pthread_getspecific(other);
+        }
+        thread_errno().write(thread_errno().read());
+        syscall(SYS_GETTID);
+        getpid();
+        sched_yield();
+        usleep(1);
+        close_file(-1);
+        seek_file(-1, 0, 0);
+        is_readable(0);
+    }
+    unchecked { monotonic_nanos() };
+}
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn thread_id() -> usize {
+    unchecked { syscall(SYS_GETTID) as usize }
+}
+
+/// The handler of the signal that stops a thread. Only system calls and memory: it may have
+/// interrupted anything.
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn on_stop(signal: i32, info: *u8, context: *u8) {
+    unchecked {
+        let error = thread_errno().read();
+        let stop = &STOP as *StopState;
+        atomic_add(&(*stop).inside as *usize, 1);
+        let records = atomic_load(&(*stop).records as *usize) as *usize;
+        if !records.is_null() {
+            let me = thread_id();
+            let count = atomic_load(&(*stop).count as *usize);
+            let mut i = 0;
+            while i < count {
+                let record = records.add(i * THREAD_RECORD);
+                if record.add(AT_ID).read() == me && atomic_load(record.add(AT_STATE)) == ASKED {
+                    record_thread(record, context);
+                    atomic_store(record.add(AT_STATE), ANSWERED);
+                    while atomic_load(&(*stop).release as *u32) == 0 {
+                        syscall(SYS_FUTEX, &(*stop).release as *u32, FUTEX_WAIT, 0, null::<u8>());
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+        atomic_sub(&(*stop).inside as *usize, 1);
+        thread_errno().write(error);
+    }
+}
+
+/// Writes where the interrupted thread's stack is and what its registers hold.
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn record_thread(record: *usize, context: *u8) {
+    let key = STACK_TOP_KEY;
+    if key != usize::MAX {
+        record.add(AT_STACK_TOP).write(pthread_getspecific(key) as usize);
+    }
+    let key = SIGNAL_STACK_KEY;
+    if key != usize::MAX {
+        let kept = pthread_getspecific(key) as *usize;
+        if !kept.is_null() {
+            record.add(AT_STACK_LOW).write(kept.add(SIGNAL_STACK_LOW).read());
+            record.add(AT_STACK_TOP).write(kept.add(SIGNAL_STACK_TOP).read());
+        }
+    }
+    copy_registers(record.add(AT_REGISTERS), context);
+    record.add(AT_STACK_POINTER).write(interrupted_stack(context));
+}
+
+#[cfg(linux_like, arch = "x86_64")]
+unchecked fn interrupted_stack(context: *u8) -> usize {
+    (context.add(160) as *usize).read()
+}
+
+/// The 23 general registers, and the 16 vector registers that the pointer to the floating
+/// point state leads to.
+#[cfg(linux_like, arch = "x86_64")]
+unchecked fn copy_registers(into: *usize, context: *u8) {
+    memcpy(into as *u8, context.add(40), 23 * 8);
+    let floating = (context.add(224) as **u8).read();
+    if !floating.is_null() {
+        memcpy(into.add(23) as *u8, floating.add(160), 256);
+    }
+}
+
+#[cfg(linux_like, arch = "aarch64")]
+unchecked fn interrupted_stack(context: *u8) -> usize {
+    (context.add(432) as *usize).read()
+}
+
+/// The 31 general registers, and the 32 vector registers when the first record after them
+/// is that of the floating point state.
+#[cfg(linux_like, arch = "aarch64")]
+unchecked fn copy_registers(into: *usize, context: *u8) {
+    memcpy(into as *u8, context.add(184), 31 * 8);
+    if (context.add(464) as *u32).read() == 0x46508001 {
+        memcpy(into.add(31) as *u8, context.add(480), 512);
+    }
+}
+
+/// A real-time signal that nothing handles or ignores, with its current action in `old`, or
+/// 0 when there is none. Those that programs use are mostly the lowest ones.
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn unused_signal(old: *u8) -> i32 {
+    let low = __libc_current_sigrtmin();
+    let mut signal = __libc_current_sigrtmax() - 4;
+    while signal > low {
+        if sigaction(signal, null::<u8>(), old) == 0 && (old.add(SIGACTION_HANDLER) as *usize).read() == 0 {
+            return signal;
+        }
+        signal -= 1;
+    }
+    0
+}
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn stop_other_threads() -> Stopped {
+    let mut old: [usize; 20] = [0; 20];
+    let old_at = old.as_mut_slice().ptr() as *u8;
+    let signal = unused_signal(old_at);
+    let directory = open_file("/proc/self/task\0".ptr(), 0);
+    if signal == 0 || directory < 0 {
+        if directory >= 0 {
+            close_file(directory);
+        }
+        return none_stopped(0);
+    }
+    let f: fn(i32, *u8, *u8) = on_stop;
+    let mut action: [usize; 20] = [0; 20];
+    let at = action.as_mut_slice().ptr() as *u8;
+    (at.add(SIGACTION_HANDLER) as *usize).write((&f as *fn(i32, *u8, *u8) as *usize).read());
+    (at.add(SIGACTION_FLAGS) as *i32).write(SA_SIGINFO | SA_RESTART);
+    // no handler of the program may run while its thread is stopped
+    memset(at.add(SIGACTION_MASK), 0xFF, SIGACTION_MASK_BYTES);
+    if sigaction(signal, at, null::<u8>()) != 0 {
+        close_file(directory);
+        return none_stopped(0);
+    }
+    let mut stopped = none_stopped(0);
+    let mut capacity = FIRST_THREADS;
+    loop {
+        let records = calloc(capacity * THREAD_RECORD, size_of::<usize>()) as *usize;
+        if records.is_null() {
+            break;
+        }
+        let stop = &STOP as *StopState;
+        atomic_store(&(*stop).release as *u32, 0);
+        atomic_store(&(*stop).count as *usize, 0);
+        atomic_store(&(*stop).records as *usize, records as usize);
+        stopped = ask_threads(directory, signal, records, capacity);
+        if stopped.all {
+            break;
+        }
+        let failed = stopped.failed;
+        release_threads(records);
+        stopped = none_stopped(failed);
+        if failed != usize::MAX {
+            break;
+        }
+        stopped.failed = 0;
+        capacity *= 4;
+    }
+    close_file(directory);
+    // ignoring a signal discards one that is still pending, which the default action would
+    // end the program with once its thread unblocks it
+    let mut ignore: [usize; 20] = [0; 20];
+    (ignore.as_mut_slice().ptr().add(SIGACTION_HANDLER / size_of::<usize>())).write(1);
+    sigaction(signal, ignore.as_mut_slice().ptr() as *u8, null::<u8>());
+    sigaction(signal, old_at, null::<u8>());
+    stopped
+}
+
+/// Signals every other thread that `directory`, `/proc/self/task`, lists and waits for each
+/// to answer. `failed` of the result is [usize::MAX] when there is no room for them all.
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn ask_threads(directory: i32, signal: i32, records: *usize, capacity: usize) -> Stopped {
+    let stop = &STOP as *StopState;
+    let me = thread_id();
+    let process = getpid() as i64;
+    let started = monotonic_nanos();
+    let mut count = 0;
+    let mut entries: [u64; 128] = [0; 128];
+    let buffer = entries.as_mut_slice().ptr() as *u8;
+    loop {
+        // the threads that are listed and not yet asked
+        let known = count;
+        seek_file(directory, 0, 0);
+        loop {
+            let filled = syscall(SYS_GETDENTS, directory, buffer, 1024usize);
+            if filled <= 0 {
+                break;
+            }
+            let mut offset = 0;
+            while offset < filled as usize {
+                // `struct linux_dirent64`: the length is at 16, the name at 19
+                let entry = buffer.add(offset);
+                offset += (entry.add(16) as *u16).read() as usize;
+                let mut name = entry.add(19);
+                let mut id = 0;
+                while name.read() >= b'0' && name.read() <= b'9' {
+                    id = id * 10 + (name.read() - b'0') as usize;
+                    name = name.add(1);
+                }
+                if id == 0 || id == me {
+                    continue;
+                }
+                let mut new = true;
+                let mut k = 0;
+                while new && k < count {
+                    new = records.add(k * THREAD_RECORD + AT_ID).read() != id;
+                    k += 1;
+                }
+                if !new {
+                    continue;
+                }
+                if count == capacity {
+                    return Stopped { records, count, all: false, failed: usize::MAX };
+                }
+                let record = records.add(count * THREAD_RECORD);
+                record.add(AT_ID).write(id);
+                count += 1;
+                atomic_store(&(*stop).count as *usize, count);
+                if syscall(SYS_TGKILL, process, id as i64, signal as i64) != 0 {
+                    atomic_store(record.add(AT_STATE), GONE);
+                }
+            }
+        }
+        if count == known {
+            return Stopped { records, count, all: true, failed: 0 };
+        }
+        let mut waiting = 1;
+        let mut tries = 0;
+        while waiting > 0 {
+            waiting = 0;
+            tries += 1;
+            let mut k = 0;
+            while k < count {
+                let record = records.add(k * THREAD_RECORD);
+                if atomic_load(record.add(AT_STATE)) == ASKED {
+                    // a thread that is ending blocks every signal, and then is gone
+                    if tries % 64 == 0 && syscall(SYS_TGKILL, process, record.add(AT_ID).read() as i64, 0i64) != 0 {
+                        atomic_store(record.add(AT_STATE), GONE);
+                    } else {
+                        waiting += 1;
+                    }
+                }
+                k += 1;
+            }
+            if waiting > 0 {
+                if monotonic_nanos() - started > STOP_LIMIT {
+                    return Stopped { records, count, all: false, failed: waiting };
+                }
+                if tries < 64 {
+                    sched_yield();
+                } else {
+                    usleep(100);
+                }
+            }
+        }
+    }
+}
+
+/// Lets the stopped threads go on, waits until none is left in the handler, and frees the
+/// records.
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn release_threads(records: *usize) {
+    let stop = &STOP as *StopState;
+    atomic_store(&(*stop).records as *usize, 0);
+    atomic_store(&(*stop).release as *u32, 1);
+    syscall(SYS_FUTEX, &(*stop).release as *u32, FUTEX_WAKE, i32::MAX, null::<u8>());
+    while atomic_load(&(*stop).inside as *usize) != 0 {
+        sched_yield();
+    }
+    free(records as *u8);
+}
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn resume_other_threads(stopped: &Stopped) {
+    release_threads(stopped.records);
+}
+
+/// A stopped thread waits in the handler, so its stack stays where it is.
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn search_stack(scan: *LeakScan, low: usize, high: usize) {
+    scan_words(scan, low, high);
+}
+
+/// The end of the readable memory that starts at `address`, or `address`. Only for a stack
+/// whose bounds no thread recorded: one that is starting, or one that C made. The list in
+/// `/proc/self/maps` cannot answer this, because a guard page need not end a mapping there.
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn mapping_end(address: usize) -> usize {
+    let mut at = address & !7;
+    // the limit is for a stack without a guard page, far above the size of a usual one
+    while at - address < PROBE_LIMIT && unchecked { is_readable(at) } {
+        at = (at & !(PROBE_STEP - 1)) + PROBE_STEP;
+    }
+    if at > address { at } else { address }
+}
+
+/// Whether the 8 bytes at `address` can be read. `rt_sigprocmask` reads a set of signals
+/// before it looks at how to apply it, so with a way that does not exist it changes nothing
+/// and fails with `EFAULT` only for memory that cannot be read.
+#[cfg(linux_like, not(arch = "wasm32"))]
+unchecked fn is_readable(address: usize) -> bool {
+    syscall(SYS_RT_SIGPROCMASK, -1i64, address, 0usize, 8usize);
+    thread_errno().read() != EFAULT
+}

@@ -1,0 +1,73 @@
+use core::math3d::Vec2;
+
+// a terminal in the middle and the way out on the right, with the two starts at the left
+fn room(limit: Option<f32>) -> Sim {
+    let open = "..........";
+    let middle = "....T.....";
+    let ends = "b.......E.";
+    let map = Map::from_rows([open, middle, open, ends].as_slice()).unwrap();
+    let mut sim = Sim::new(map, 1);
+    sim.mode = Mode::Mission;
+    sim.limit = limit;
+    sim
+}
+
+#[test]
+fn the_way_out_opens_when_the_rest_is_done() {
+    let mut sim = room(None);
+    let me = sim.spawn(0, Vec2::new(8.5, 3.5));
+    run(&mut sim, 30);
+    assert(!sim.exit_is_open() && !sim.is_over(), "left before the terminal was hacked");
+
+    let other = sim.spawn(0, Vec2::new(3.5, 1.5));
+    run(&mut sim, (Goal::Hack.seconds() * RATE) as i32 - 2);
+    assert(!sim.exit_is_open());
+    run(&mut sim, 4);
+    assert(sim.exit_is_open());
+    assert_eq(sim.purse(other).money, START_MONEY + OBJECTIVE_MONEY);
+    assert(sim.is_alive(me));
+    let won = match sim.outcome() {
+        Some(Outcome::Team(0)) => true,
+        _ => false,
+    };
+    assert(won, "the soldier at the way out did not leave");
+}
+
+#[test]
+fn a_timed_mission_is_lost_when_the_time_is_up() {
+    let mut sim = room(Some(1.0));
+    sim.spawn(0, Vec2::new(0.5, 3.5));
+    run(&mut sim, 59);
+    assert(!sim.is_over());
+    run(&mut sim, 2);
+    let lost = match sim.outcome() {
+        Some(Outcome::Team(1)) => true,
+        _ => false,
+    };
+    assert(lost);
+    assert_eq(sim.time_left(), Some(0.0));
+}
+
+#[test]
+fn the_missions_maps_can_be_walked() {
+    for level in [Level::Training, Level::Station].iter() {
+        let map = level.map();
+        let start = map.starts[0][0];
+        assert(map.starts[0].len() >= level.squad(), "{}: too few starts", level.name());
+        assert(!map.posts.is_empty());
+        let mut goals: Vec<Vec2> = Vec::new();
+        for solid in map.terminals.iter() {
+            goals.push(map.beside(solid.center));
+        }
+        if let Some(solid) = map.reactor {
+            goals.push(map.beside(solid.center));
+        }
+        if let Some(at) = map.exit {
+            goals.push(at);
+        }
+        assert(!goals.is_empty(), "{}: nothing to do", level.name());
+        for at in goals.iter().chain(map.posts.iter()) {
+            assert(map.grid.find_path(start, *at).is_some(), "{}: no way to {} {}", level.name(), at.x, at.y);
+        }
+    }
+}

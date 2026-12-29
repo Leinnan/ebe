@@ -1,0 +1,87 @@
+// The fog of war darkens the ground outside a game's outlines, and leaves the sky.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Format, GpuDesc, Tier};
+use ebegine::post::{fill_outline, FogOfWar, FogSettings};
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, MeshBuilder, SceneSettings, ViewId, Viewport};
+
+fn square(left: f32, top: f32, right: f32, bottom: f32) -> Vec<Vec2> {
+    let mut outline: Vec<Vec2> = Vec::new();
+    outline.push(Vec2::new(left, top));
+    outline.push(Vec2::new(right, top));
+    outline.push(Vec2::new(right, bottom));
+    outline.push(Vec2::new(left, bottom));
+    outline
+}
+
+#[test]
+fn an_outline_fills_the_texels_whose_middles_it_holds() {
+    let mut mask: [u8; 24] = [0; 24];
+    fill_outline(mask.as_mut_slice(), 6, Vec2::ZERO, Vec2::ONE, square(1.0, 1.0, 4.2, 3.0).as_slice());
+    let mut filled = 0;
+    for y in 0..4 {
+        for x in 0..6 {
+            let inside = x >= 1 && x <= 3 && y >= 1 && y <= 2;
+            assert_eq(mask[y * 6 + x] == 255, inside);
+            if mask[y * 6 + x] == 255 {
+                filled += 1;
+            }
+        }
+    }
+    assert_eq(filled, 6);
+    // a line has no inside
+    let mut two: Vec<Vec2> = Vec::new();
+    two.push(Vec2::ZERO);
+    two.push(Vec2::new(6.0, 4.0));
+    let mut none: [u8; 24] = [0; 24];
+    fill_outline(none.as_mut_slice(), 6, Vec2::ZERO, Vec2::ONE, two.as_slice());
+    assert(none.as_slice().iter().all(|t| *t == 0));
+}
+
+#[test]
+fn the_fog_darkens_what_is_outside_the_outlines() {
+    fog_darkens(&mut stage(Format::Rgba16Float));
+}
+
+// a baseline device draws its depth the other way round
+#[test]
+fn the_fog_darkens_on_a_baseline_device() {
+    fog_darkens(&mut stage_on(Format::Rgba16Float, &GpuDesc::at_most(Tier::Baseline)));
+}
+
+fn fog_darkens(stage: &mut Stage) {
+    let mut fog = FogOfWar::new(&stage.gpu, &mut stage.library, Vec2::new(-4.0, -4.0), Vec2::new(8.0, 8.0), 4.0).unwrap();
+    // the left half of the ground is seen
+    let mut outlines: Vec<Vec<Vec2>> = Vec::new();
+    outlines.push(square(-4.0, -4.0, 0.0, 4.0));
+    fog.reveal(&stage.gpu, outlines.as_slice(), 0.0);
+    assert(fog.is_seen(Vec2::new(-1.0, 0.0)));
+    assert(!fog.is_seen(Vec2::new(1.0, 0.0)));
+    assert(!fog.is_seen(Vec2::new(-9.0, 0.0)));
+
+    // a white ground seen from straight above, filling the lower part of the picture
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(8.0, 8.0));
+    let ground = builder.build(&stage.gpu, "ground");
+    let white = stage.renderer.material(&stage.gpu, &plain(stage, Vec4::new(1.0, 1.0, 1.0, 1.0)));
+    let mut list = DrawList::new();
+    list.draw(&ground, &white, Mat4::IDENTITY);
+    let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 8.0, 0.01), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, clear: Vec4::new(1.0, 1.0, 1.0, 1.0), ..SceneSettings::new().with_format(Format::Rgba16Float) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &view, &Lighting::new(), &list, &settings);
+    let dark = FogSettings { darkness: 0.75, ..FogSettings::new() };
+    assert(fog.apply(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &scene, &view, &dark));
+    stage.gpu.submit(encoder);
+
+    assert(light_at(stage, &scene.color, 20, 32).x > 0.99, "the seen half is left as it is");
+    let unseen = light_at(stage, &scene.color, 44, 32).x;
+    assert((unseen - 0.25).abs() < 0.02, "the other half is {}", unseen);
+    // past the ground there is only sky
+    assert(light_at(stage, &scene.color, 62, 2).x > 0.99);
+    assert(clean(stage));
+}

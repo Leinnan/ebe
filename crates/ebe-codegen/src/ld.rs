@@ -129,7 +129,9 @@ pub(crate) fn linker_args(driver: &[String]) -> Option<Vec<String>> {
             out.push(next.clone());
         } else if word == "-pthread" {
             // threads are in libSystem
-        } else if (word.starts_with("-l") || word.starts_with("-L") || word.starts_with("-F")) && word.len() > 2 {
+        } else if (word.starts_with("-l") || word.starts_with("-L") || word.starts_with("-F"))
+            && word.len() > 2
+        {
             out.push(word.clone());
         } else if !word.starts_with('-') {
             // an object, an archive or a library to link
@@ -165,7 +167,15 @@ mod tests {
     fn only_plain_linker_inputs_are_translated() {
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            linker_args(&args(&["a.o", "-lz", "-L/x", "-framework", "Cocoa", "-Wl,-w,-rpath,/y", "-pthread"])),
+            linker_args(&args(&[
+                "a.o",
+                "-lz",
+                "-L/x",
+                "-framework",
+                "Cocoa",
+                "-Wl,-w,-rpath,/y",
+                "-pthread"
+            ])),
             Some(args(&["a.o", "-lz", "-L/x", "-framework", "Cocoa", "-w", "-rpath", "/y"]))
         );
         assert_eq!(linker_args(&args(&["-fsanitize=address"])), None);

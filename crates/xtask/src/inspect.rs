@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
-use object::read::elf::{Dyn, FileHeader, SectionHeader};
 use object::Object;
+use object::read::elf::{Dyn, FileHeader, SectionHeader};
 
 use crate::util::Result;
 
@@ -35,7 +35,9 @@ pub fn report(path: &Path) -> Result<Report> {
             let mut commands = macho.macho_load_commands().map_err(|e| e.to_string())?;
             while let Some(command) = commands.next().map_err(|e| e.to_string())? {
                 if let Ok(Some(dylib)) = command.dylib() {
-                    let name = command.string(macho.endian(), dylib.dylib.name).map_err(|e| e.to_string())?;
+                    let name = command
+                        .string(macho.endian(), dylib.dylib.name)
+                        .map_err(|e| e.to_string())?;
                     libraries.push(String::from_utf8_lossy(name).into_owned());
                 }
                 if let Ok(Some((build, _))) = command.build_version(macho.endian()) {
@@ -59,12 +61,18 @@ pub fn report(path: &Path) -> Result<Report> {
     Ok(Report { libraries, glibc: glibc_needed(&data), macos_minimum })
 }
 
-fn elf_needed(header: &object::elf::FileHeader64<object::Endianness>, data: &[u8]) -> Result<Vec<String>> {
+fn elf_needed(
+    header: &object::elf::FileHeader64<object::Endianness>,
+    data: &[u8],
+) -> Result<Vec<String>> {
     let endian = header.endian().map_err(|e| e.to_string())?;
     let sections = header.sections(endian, data).map_err(|e| e.to_string())?;
     let mut needed = Vec::new();
     for section in sections.iter() {
-        let Some((entries, link)) = section.dynamic(endian, data).map_err(|e| e.to_string())? else { continue };
+        let Some((entries, link)) = section.dynamic(endian, data).map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
         let strings = sections.strings(endian, data, link).map_err(|e| e.to_string())?;
         for entry in entries {
             if entry.tag(endian) == object::elf::DT_NEEDED {
@@ -83,7 +91,8 @@ fn glibc_needed(data: &[u8]) -> Option<(u32, u32)> {
     let mut at = 0;
     while let Some(found) = data[at..].windows(needle.len()).position(|w| w == needle) {
         let start = at + found + needle.len();
-        let digits: String = data[start..].iter().take_while(|b| b.is_ascii_digit()).map(|&b| b as char).collect();
+        let digits: String =
+            data[start..].iter().take_while(|b| b.is_ascii_digit()).map(|&b| b as char).collect();
         if let Ok(minor) = digits.parse::<u32>() {
             newest = newest.max(Some((2, minor)));
         }
@@ -100,11 +109,15 @@ fn allowed(library: &str, target: &str) -> bool {
     }
     if target.contains("linux") {
         let base = lower.split(".so").next().unwrap_or(&lower);
-        return matches!(base, "libc" | "libm" | "libdl" | "libpthread" | "librt" | "libgcc_s" | "libutil")
-            || base.starts_with("ld-linux");
+        return matches!(
+            base,
+            "libc" | "libm" | "libdl" | "libpthread" | "librt" | "libgcc_s" | "libutil"
+        ) || base.starts_with("ld-linux");
     }
     // Windows: anything but the libraries LLVM may be built against
-    !["llvm", "lto", "zlib", "zstd", "libxml2", "libffi", "libz"].iter().any(|bad| lower.starts_with(bad))
+    !["llvm", "lto", "zlib", "zstd", "libxml2", "libffi", "libz"]
+        .iter()
+        .any(|bad| lower.starts_with(bad))
 }
 
 /// Check what the executable needs against what a release may need.
@@ -163,7 +176,10 @@ mod tests {
     #[test]
     fn system_libraries_are_allowed_and_toolchain_ones_are_not() {
         assert!(allowed("/usr/lib/libSystem.B.dylib", "aarch64-apple-darwin"));
-        assert!(allowed("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", "aarch64-apple-darwin"));
+        assert!(allowed(
+            "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+            "aarch64-apple-darwin"
+        ));
         assert!(!allowed("/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib", "aarch64-apple-darwin"));
         assert!(!allowed("@rpath/libLLVM.dylib", "aarch64-apple-darwin"));
         assert!(allowed("libc.so.6", "x86_64-unknown-linux-gnu"));
@@ -187,10 +203,18 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let report = report(&exe).unwrap();
         if cfg!(target_os = "macos") {
-            assert!(report.libraries.iter().any(|l| l.contains("libSystem")), "{:?}", report.libraries);
+            assert!(
+                report.libraries.iter().any(|l| l.contains("libSystem")),
+                "{:?}",
+                report.libraries
+            );
         }
         if cfg!(target_os = "linux") {
-            assert!(report.libraries.iter().any(|l| l.starts_with("libc.so")), "{:?}", report.libraries);
+            assert!(
+                report.libraries.iter().any(|l| l.starts_with("libc.so")),
+                "{:?}",
+                report.libraries
+            );
         }
     }
 }

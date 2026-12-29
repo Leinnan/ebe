@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ebe_engine::{Session, Span};
 use ebe_ide::{CompletionKind, Fix, IdeSession};
@@ -39,26 +39,33 @@ pub(super) async fn completion(
                     ..CompletionItem::default()
                 })
                 .collect();
-            let imports: Vec<_> = session.import_completions(&path, offset).unwrap_or_default()
-                .into_iter().filter(|import| !items.iter().any(|item| item.label == import.name))
+            let imports: Vec<_> = session
+                .import_completions(&path, offset)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|import| !items.iter().any(|item| item.label == import.name))
                 .take(64)
                 .map(|import| CompletionItem {
                     sort_text: Some(format!("~{} {}", import.name, import.path)),
                     text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                        range: index.range(import.replacement), new_text: import.name.clone(),
+                        range: index.range(import.replacement),
+                        new_text: import.name.clone(),
                     })),
                     additional_text_edits: Some(vec![TextEdit {
-                        range: index.range(import.import.0), new_text: import.import.1,
+                        range: index.range(import.import.0),
+                        new_text: import.import.1,
                     }]),
                     label: import.name,
                     detail: Some(import.path),
                     kind: Some(completion_kind(import.kind)),
                     ..CompletionItem::default()
-                }).collect();
+                })
+                .collect();
             let imports = (!imports.is_empty()).then(|| (imports, EditSource::new(path, text)));
             Some((items, imports))
         })
-        .await.flatten()?;
+        .await
+        .flatten()?;
     if let Some((imports, source)) = imports
         && check_edit_sources(inner, &snapshot, [&source]).await.is_ok()
     {
@@ -128,7 +135,8 @@ pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Opt
     let path = file_path(&params.text_document.uri)?;
     let utf8 = inner.utf8();
     let root = inner.shared.engine.root().to_string_lossy().into_owned();
-    let runs = [RUN_EXAMPLE, RUN_DOC_TEST, RUN_TEST, DEBUG_TEST].map(|command| inner.client_runs(command));
+    let runs =
+        [RUN_EXAMPLE, RUN_DOC_TEST, RUN_TEST, DEBUG_TEST].map(|command| inner.client_runs(command));
     if !runs.contains(&true) {
         return Some(Vec::new());
     }
@@ -154,15 +162,28 @@ pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Opt
             }
             // "Run doc test" at the opening fence of each example in a doc comment, as
             // `ebe test --doc --exact` names it
-            if run_doc_test && let Some(logical) = session.logical(&path).filter(|l| l.starts_with("src/")) {
+            if run_doc_test
+                && let Some(logical) = session.logical(&path).filter(|l| l.starts_with("src/"))
+            {
                 let package = session.package_of(&logical);
                 let mut line_starts = vec![0usize];
                 line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-                for example in ebe_doc_model::examples::extract(&logical, &text).into_iter().filter(|e| !e.ignore) {
+                for example in ebe_doc_model::examples::extract(&logical, &text)
+                    .into_iter()
+                    .filter(|e| !e.ignore)
+                {
                     let function = ebe_doc_model::examples::test_function(&example);
-                    let name = if package.is_empty() { function } else { format!("{}::{function}", package.replace('/', "::")) };
+                    let name = if package.is_empty() {
+                        function
+                    } else {
+                        format!("{}::{function}", package.replace('/', "::"))
+                    };
                     let at = line_starts.get(example.line - 1).copied().unwrap_or_default() as u32;
-                    let title = if example.no_run { titled("tools", "Build doc test") } else { titled("play", "Run doc test") };
+                    let title = if example.no_run {
+                        titled("tools", "Build doc test")
+                    } else {
+                        titled("play", "Run doc test")
+                    };
                     out.push(CodeLens {
                         range: index.range((at, at)),
                         command: Some(Command {
@@ -177,18 +198,27 @@ pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Opt
             for test in session.tests_in(&path) {
                 let range = index.range(test.span);
                 let args = Some(vec![serde_json::json!(root), serde_json::json!(test.name)]);
-                let run = titled("play", if test.ignored { "Run ignored test" } else { "Run test" });
+                let run =
+                    titled("play", if test.ignored { "Run ignored test" } else { "Run test" });
                 if run_test {
                     out.push(CodeLens {
                         range,
-                        command: Some(Command { title: run, command: RUN_TEST.to_string(), arguments: args.clone() }),
+                        command: Some(Command {
+                            title: run,
+                            command: RUN_TEST.to_string(),
+                            arguments: args.clone(),
+                        }),
                         data: None,
                     });
                 }
                 if debug_test {
                     out.push(CodeLens {
                         range,
-                        command: Some(Command { title: titled("debug-alt", "Debug"), command: DEBUG_TEST.to_string(), arguments: args }),
+                        command: Some(Command {
+                            title: titled("debug-alt", "Debug"),
+                            command: DEBUG_TEST.to_string(),
+                            arguments: args,
+                        }),
                         data: None,
                     });
                 }
@@ -231,11 +261,15 @@ fn locations<'p>(
     for (path, _) in &places {
         if !paths.contains(path) {
             paths.push(path);
-            texts.push(session.source(path).and_then(|text| Some((Url::from_file_path(path).ok()?, text))));
+            texts.push(
+                session.source(path).and_then(|text| Some((Url::from_file_path(path).ok()?, text))),
+            );
         }
     }
-    let indexes: Vec<Option<LineIndex>> =
-        texts.iter().map(|file| file.as_ref().map(|(_, text)| LineIndex::new(text, utf8))).collect();
+    let indexes: Vec<Option<LineIndex>> = texts
+        .iter()
+        .map(|file| file.as_ref().map(|(_, text)| LineIndex::new(text, utf8)))
+        .collect();
     places
         .iter()
         .map(|(path, span)| {
@@ -248,12 +282,19 @@ fn locations<'p>(
 
 /// The project's symbols whose names match the query.
 #[allow(deprecated)] // `SymbolInformation::deprecated` has to be given a value
-pub(super) async fn workspace_symbol(inner: &Arc<Inner>, params: WorkspaceSymbolParams) -> Option<Vec<SymbolInformation>> {
+pub(super) async fn workspace_symbol(
+    inner: &Arc<Inner>,
+    params: WorkspaceSymbolParams,
+) -> Option<Vec<SymbolInformation>> {
     let utf8 = inner.utf8();
     inner
         .query(move |session| {
             let symbols = session.workspace_symbols(&params.query);
-            let places = locations(session, symbols.iter().map(|symbol| (&symbol.location.path, symbol.location.span)), utf8);
+            let places = locations(
+                session,
+                symbols.iter().map(|symbol| (&symbol.location.path, symbol.location.span)),
+                utf8,
+            );
             let mut out = Vec::new();
             for (symbol, location) in symbols.into_iter().zip(places) {
                 let Some(location) = location else { continue };
@@ -272,7 +313,10 @@ pub(super) async fn workspace_symbol(inner: &Arc<Inner>, params: WorkspaceSymbol
 }
 
 /// The impls of a trait, the methods of a trait's method in them, the impls for a type.
-pub(super) async fn implementation(inner: &Arc<Inner>, params: TextDocumentPositionParams) -> Option<Vec<Location>> {
+pub(super) async fn implementation(
+    inner: &Arc<Inner>,
+    params: TextDocumentPositionParams,
+) -> Option<Vec<Location>> {
     let path = file_path(&params.text_document.uri)?;
     let utf8 = inner.utf8();
     inner
@@ -292,7 +336,10 @@ pub(super) async fn implementation(inner: &Arc<Inner>, params: TextDocumentPosit
 }
 
 /// Every place in the file the symbol at the cursor is written.
-pub(super) async fn document_highlight(inner: &Arc<Inner>, params: DocumentHighlightParams) -> Option<Vec<DocumentHighlight>> {
+pub(super) async fn document_highlight(
+    inner: &Arc<Inner>,
+    params: DocumentHighlightParams,
+) -> Option<Vec<DocumentHighlight>> {
     let pos = params.text_document_position_params;
     let path = file_path(&pos.text_document.uri)?;
     let utf8 = inner.utf8();
@@ -307,7 +354,11 @@ pub(super) async fn document_highlight(inner: &Arc<Inner>, params: DocumentHighl
                     .into_iter()
                     .map(|(span, decl)| DocumentHighlight {
                         range: index.range(span),
-                        kind: Some(if decl { DocumentHighlightKind::WRITE } else { DocumentHighlightKind::READ }),
+                        kind: Some(if decl {
+                            DocumentHighlightKind::WRITE
+                        } else {
+                            DocumentHighlightKind::READ
+                        }),
                     })
                     .collect(),
             )
@@ -316,7 +367,10 @@ pub(super) async fn document_highlight(inner: &Arc<Inner>, params: DocumentHighl
         .flatten()
 }
 
-pub(super) async fn folding_range(inner: &Arc<Inner>, params: FoldingRangeParams) -> Option<Vec<FoldingRange>> {
+pub(super) async fn folding_range(
+    inner: &Arc<Inner>,
+    params: FoldingRangeParams,
+) -> Option<Vec<FoldingRange>> {
     let path = file_path(&params.text_document.uri)?;
     let utf8 = inner.utf8();
     inner
@@ -349,7 +403,10 @@ pub(super) async fn folding_range(inner: &Arc<Inner>, params: FoldingRangeParams
         .flatten()
 }
 
-pub(super) async fn selection_range(inner: &Arc<Inner>, params: SelectionRangeParams) -> Option<Vec<SelectionRange>> {
+pub(super) async fn selection_range(
+    inner: &Arc<Inner>,
+    params: SelectionRangeParams,
+) -> Option<Vec<SelectionRange>> {
     let path = file_path(&params.text_document.uri)?;
     let utf8 = inner.utf8();
     inner
@@ -365,9 +422,12 @@ pub(super) async fn selection_range(inner: &Arc<Inner>, params: SelectionRangePa
                         // the outermost first, each holding the one inside it
                         let mut parent: Option<Box<SelectionRange>> = None;
                         for span in spans.into_iter().rev() {
-                            parent = Some(Box::new(SelectionRange { range: index.range(span), parent }));
+                            parent =
+                                Some(Box::new(SelectionRange { range: index.range(span), parent }));
                         }
-                        parent.map(|b| *b).unwrap_or(SelectionRange { range: Range::default(), parent: None })
+                        parent
+                            .map(|b| *b)
+                            .unwrap_or(SelectionRange { range: Range::default(), parent: None })
                     })
                     .collect(),
             )
@@ -408,7 +468,10 @@ pub(super) async fn document_symbol(
         .flatten()
 }
 
-pub(super) async fn references(inner: &Arc<Inner>, params: ReferenceParams) -> Option<Vec<Location>> {
+pub(super) async fn references(
+    inner: &Arc<Inner>,
+    params: ReferenceParams,
+) -> Option<Vec<Location>> {
     let pos = params.text_document_position;
     let path = file_path(&pos.text_document.uri)?;
     let with_declaration = params.context.include_declaration;
@@ -418,13 +481,21 @@ pub(super) async fn references(inner: &Arc<Inner>, params: ReferenceParams) -> O
             let text = session.source(&path)?;
             let offset = LineIndex::new(&text, utf8).offset(pos.position);
             let found = session.references(&path, offset, with_declaration);
-            Some(locations(session, found.iter().map(|found| (&found.path, found.span)), utf8).into_iter().flatten().collect())
+            Some(
+                locations(session, found.iter().map(|found| (&found.path, found.span)), utf8)
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )
         })
         .await
         .flatten()
 }
 
-pub(super) async fn rename(inner: &Arc<Inner>, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+pub(super) async fn rename(
+    inner: &Arc<Inner>,
+    params: RenameParams,
+) -> Result<Option<WorkspaceEdit>> {
     let pos = params.text_document_position;
     let Some(path) = file_path(&pos.text_document.uri) else { return Ok(None) };
     let new_name = params.new_name;
@@ -436,69 +507,101 @@ pub(super) async fn rename(inner: &Arc<Inner>, params: RenameParams) -> Result<O
             let offset = LineIndex::new(&text, utf8).offset(pos.position);
             let mut changes = Vec::new();
             for (file, edits) in session.rename(&path, offset, &new_name)? {
-                changes.push(DocumentEdits::new(session, file, edits, utf8).ok_or("a file disappeared")?);
+                changes.push(
+                    DocumentEdits::new(session, file, edits, utf8).ok_or("a file disappeared")?,
+                );
             }
             Ok((EditSource::new(path, text), changes))
         })
         .await;
     match result {
         Some(Ok((source, changes))) => {
-            check_edit_sources(inner, &snapshot, std::iter::once(&source).chain(changes.iter().map(|edit| &edit.source))).await?;
-            Ok(Some(workspace_edit(&snapshot, inner.document_changes.load(Ordering::SeqCst), changes)))
+            check_edit_sources(
+                inner,
+                &snapshot,
+                std::iter::once(&source).chain(changes.iter().map(|edit| &edit.source)),
+            )
+            .await?;
+            Ok(Some(workspace_edit(
+                &snapshot,
+                inner.document_changes.load(Ordering::SeqCst),
+                changes,
+            )))
         }
         Some(Err(message)) => Err(Error::invalid_params(message)),
         None => Ok(None),
     }
 }
 
-pub(super) async fn prepare_rename(inner: &Arc<Inner>, params: TextDocumentPositionParams) -> Option<PrepareRenameResponse> {
+pub(super) async fn prepare_rename(
+    inner: &Arc<Inner>,
+    params: TextDocumentPositionParams,
+) -> Option<PrepareRenameResponse> {
     let path = file_path(&params.text_document.uri)?;
     let utf8 = inner.utf8();
-    inner.query(move |session| {
-        let text = session.source(&path)?;
-        let index = LineIndex::new(&text, utf8);
-        let span = session.prepare_rename(&path, index.offset(params.position))?;
-        Some(PrepareRenameResponse::Range(index.range(span)))
-    }).await.flatten()
-}
-
-pub(super) async fn type_definition(inner: &Arc<Inner>, params: TextDocumentPositionParams) -> Option<Location> {
-    let path = file_path(&params.text_document.uri)?;
-    let utf8 = inner.utf8();
-    inner.query(move |session| {
-        let text = session.source(&path)?;
-        let offset = LineIndex::new(&text, utf8).offset(params.position);
-        let target = session.type_definition(&path, offset)?;
-        let text = session.source(&target.path)?;
-        Some(Location {
-            uri: Url::from_file_path(target.path).ok()?,
-            range: LineIndex::new(&text, utf8).range(target.span),
+    inner
+        .query(move |session| {
+            let text = session.source(&path)?;
+            let index = LineIndex::new(&text, utf8);
+            let span = session.prepare_rename(&path, index.offset(params.position))?;
+            Some(PrepareRenameResponse::Range(index.range(span)))
         })
-    }).await.flatten()
+        .await
+        .flatten()
 }
 
-pub(super) async fn formatting(inner: &Arc<Inner>, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+pub(super) async fn type_definition(
+    inner: &Arc<Inner>,
+    params: TextDocumentPositionParams,
+) -> Option<Location> {
+    let path = file_path(&params.text_document.uri)?;
+    let utf8 = inner.utf8();
+    inner
+        .query(move |session| {
+            let text = session.source(&path)?;
+            let offset = LineIndex::new(&text, utf8).offset(params.position);
+            let target = session.type_definition(&path, offset)?;
+            let text = session.source(&target.path)?;
+            Some(Location {
+                uri: Url::from_file_path(target.path).ok()?,
+                range: LineIndex::new(&text, utf8).range(target.span),
+            })
+        })
+        .await
+        .flatten()
+}
+
+pub(super) async fn formatting(
+    inner: &Arc<Inner>,
+    params: DocumentFormattingParams,
+) -> Result<Option<Vec<TextEdit>>> {
     let Some(path) = file_path(&params.text_document.uri) else { return Ok(None) };
     let utf8 = inner.utf8();
     let snapshot = inner.snapshot();
-    let result = inner.query_with(snapshot.clone(), move |session| {
-        let text = session.source(&path)?;
-        let formatted = session.format(&path)?;
-        let edits = if formatted == *text {
-            Vec::new()
-        } else {
-            let index = LineIndex::new(&text, utf8);
-            vec![TextEdit { range: index.range((0, text.len() as u32)), new_text: formatted }]
-        };
-        Some((EditSource::new(path, text), edits))
-    }).await.flatten();
+    let result = inner
+        .query_with(snapshot.clone(), move |session| {
+            let text = session.source(&path)?;
+            let formatted = session.format(&path)?;
+            let edits = if formatted == *text {
+                Vec::new()
+            } else {
+                let index = LineIndex::new(&text, utf8);
+                vec![TextEdit { range: index.range((0, text.len() as u32)), new_text: formatted }]
+            };
+            Some((EditSource::new(path, text), edits))
+        })
+        .await
+        .flatten();
     let Some((source, edits)) = result else { return Ok(None) };
     check_edit_sources(inner, &snapshot, std::iter::once(&source)).await?;
     Ok(Some(edits))
 }
 
 /// The types of variables and the names of parameters in the range asked about.
-pub(super) async fn inlay_hint(inner: &Arc<Inner>, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+pub(super) async fn inlay_hint(
+    inner: &Arc<Inner>,
+    params: InlayHintParams,
+) -> Result<Option<Vec<InlayHint>>> {
     let Some(path) = file_path(&params.text_document.uri) else { return Ok(None) };
     let utf8 = inner.utf8();
     let range = params.range;
@@ -515,7 +618,11 @@ pub(super) async fn inlay_hint(inner: &Arc<Inner>, params: InlayHintParams) -> R
                     InlayHint {
                         position: index.range((h.offset, h.offset)).start,
                         label: InlayHintLabel::String(h.label),
-                        kind: Some(if parameter { InlayHintKind::PARAMETER } else { InlayHintKind::TYPE }),
+                        kind: Some(if parameter {
+                            InlayHintKind::PARAMETER
+                        } else {
+                            InlayHintKind::TYPE
+                        }),
                         text_edits: None,
                         tooltip: None,
                         padding_left: None,
@@ -530,7 +637,10 @@ pub(super) async fn inlay_hint(inner: &Arc<Inner>, params: InlayHintParams) -> R
 }
 
 /// The quick fixes the engine has for the diagnostics in the range asked about.
-pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+pub(super) async fn code_action(
+    inner: &Arc<Inner>,
+    params: CodeActionParams,
+) -> Result<Option<CodeActionResponse>> {
     let Some(path) = file_path(&params.text_document.uri) else { return Ok(None) };
     let utf8 = inner.utf8();
     let snapshot = inner.snapshot();
@@ -538,8 +648,12 @@ pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) ->
     let requested = |kind: &CodeActionKind, by_default| {
         params.context.only.as_ref().map_or(by_default, |only| {
             only.iter().any(|parent| {
-                kind == parent || parent.as_str().is_empty()
-                    || kind.as_str().strip_prefix(parent.as_str()).is_some_and(|tail| tail.starts_with('.'))
+                kind == parent
+                    || parent.as_str().is_empty()
+                    || kind
+                        .as_str()
+                        .strip_prefix(parent.as_str())
+                        .is_some_and(|tail| tail.starts_with('.'))
             })
         })
     };
@@ -551,7 +665,11 @@ pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) ->
             let text = session.source(&path).unwrap_or_default();
             // a manifest is no source of the program: the places of its problems, which a
             // fix is asked for at, are places in the file on disk
-            let on_disk = session.source(&path).is_none().then(|| std::fs::read_to_string(&path).ok()).flatten();
+            let on_disk = session
+                .source(&path)
+                .is_none()
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten();
             let index = LineIndex::new(on_disk.as_deref().unwrap_or(&text), utf8);
             let span = (index.offset(range.start), index.offset(range.end));
             let mut fixes: Vec<_> = if quick_fixes || refactors {
@@ -559,38 +677,67 @@ pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) ->
                     .code_actions(&path, span)
                     .into_iter()
                     .filter(|fix| if fix.refactor { refactors } else { quick_fixes })
-                    .map(|fix| (if fix.refactor { CodeActionKind::REFACTOR_REWRITE } else { CodeActionKind::QUICKFIX }, fix))
+                    .map(|fix| {
+                        (
+                            if fix.refactor {
+                                CodeActionKind::REFACTOR_REWRITE
+                            } else {
+                                CodeActionKind::QUICKFIX
+                            },
+                            fix,
+                        )
+                    })
                     .collect()
             } else {
                 Vec::new()
             };
-            if organize && let Some(edits) = session.organize_imports(&path) && !edits.is_empty() {
-                fixes.push((CodeActionKind::SOURCE_ORGANIZE_IMPORTS, Fix {
-                    title: "Organize imports".to_string(),
-                    edits: vec![(path.clone(), edits)],
-                    preferred: false,
-                    diagnostic: None,
-                    command: None,
-                    refactor: false,
-                }));
+            if organize
+                && let Some(edits) = session.organize_imports(&path)
+                && !edits.is_empty()
+            {
+                fixes.push((
+                    CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                    Fix {
+                        title: "Organize imports".to_string(),
+                        edits: vec![(path.clone(), edits)],
+                        preferred: false,
+                        diagnostic: None,
+                        command: None,
+                        refactor: false,
+                    },
+                ));
             }
             // the ranges of the edits, as the editor counts
             let mut out = Vec::new();
             for (kind, fix) in fixes {
-                let Some(changes) = fix.edits.iter().map(|(file, edits)| {
-                    DocumentEdits::new(session, file.clone(), edits.clone(), utf8)
-                }).collect::<Option<Vec<_>>>() else { continue };
-                let diagnostic = fix.diagnostic.as_ref().map(|(span, message)| (index.range(*span), message.clone()));
+                let Some(changes) = fix
+                    .edits
+                    .iter()
+                    .map(|(file, edits)| {
+                        DocumentEdits::new(session, file.clone(), edits.clone(), utf8)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let diagnostic = fix
+                    .diagnostic
+                    .as_ref()
+                    .map(|(span, message)| (index.range(*span), message.clone()));
                 out.push((kind, fix, changes, diagnostic));
             }
             (EditSource::new(path, text), out)
         })
         .await;
     let Some((source, fixes)) = fixes else { return Ok(None) };
-    let targets: Vec<_> = fixes.iter()
-        .flat_map(|(_, _, changes, _)| changes.iter().map(|edit| &edit.source)).collect();
+    let targets: Vec<_> = fixes
+        .iter()
+        .flat_map(|(_, _, changes, _)| changes.iter().map(|edit| &edit.source))
+        .collect();
     let edit_sources_current = targets.is_empty()
-        || check_edit_sources(inner, &snapshot, std::iter::once(&source).chain(targets)).await.is_ok();
+        || check_edit_sources(inner, &snapshot, std::iter::once(&source).chain(targets))
+            .await
+            .is_ok();
     let mut actions = Vec::new();
     for (kind, fix, changes, diagnostic) in fixes {
         let edit = if changes.is_empty() {
@@ -602,14 +749,23 @@ pub(super) async fn code_action(inner: &Arc<Inner>, params: CodeActionParams) ->
             Some(workspace_edit(&snapshot, inner.document_changes.load(Ordering::SeqCst), changes))
         };
         let diagnostics = diagnostic.map(|(range, message)| {
-            vec![Diagnostic { range, message, source: Some("ebe".to_string()), ..Diagnostic::default() }]
+            vec![Diagnostic {
+                range,
+                message,
+                source: Some("ebe".to_string()),
+                ..Diagnostic::default()
+            }]
         });
         // the fetch is run by this server; an editor that has a server for each project
         // takes it as a command of its own, with the project it is for
         let command = fix.command.map(|name| {
             if name == super::FETCH && inner.client_runs(super::CLIENT_FETCH) {
                 let root = inner.shared.engine.root().to_string_lossy().into_owned();
-                Command { title: fix.title.clone(), command: super::CLIENT_FETCH.to_string(), arguments: Some(vec![serde_json::json!(root)]) }
+                Command {
+                    title: fix.title.clone(),
+                    command: super::CLIENT_FETCH.to_string(),
+                    arguments: Some(vec![serde_json::json!(root)]),
+                }
             } else {
                 Command { title: fix.title.clone(), command: name, arguments: None }
             }
@@ -650,12 +806,18 @@ struct DocumentEdits {
 }
 
 impl DocumentEdits {
-    fn new(session: &mut Session<'_>, file: PathBuf, replacements: Vec<(Span, String)>, utf8: bool) -> Option<Self> {
+    fn new(
+        session: &mut Session<'_>,
+        file: PathBuf,
+        replacements: Vec<(Span, String)>,
+        utf8: bool,
+    ) -> Option<Self> {
         let text = session.source(&file)?;
         let index = LineIndex::new(&text, utf8);
-        let edits = replacements.into_iter().map(|(span, new_text)| TextEdit {
-            range: index.range(span), new_text,
-        }).collect();
+        let edits = replacements
+            .into_iter()
+            .map(|(span, new_text)| TextEdit { range: index.range(span), new_text })
+            .collect();
         let uri = Url::from_file_path(&file).ok()?;
         Some(Self { source: EditSource::new(file, text), uri, edits })
     }
@@ -676,7 +838,10 @@ async fn check_edit_sources<'a>(
     }
     if !closed.is_empty() {
         let closed: Vec<_> = closed.into_values().cloned().collect();
-        if !tokio::task::spawn_blocking(move || closed.iter().all(EditSource::matches_disk)).await.unwrap_or(false) {
+        if !tokio::task::spawn_blocking(move || closed.iter().all(EditSource::matches_disk))
+            .await
+            .unwrap_or(false)
+        {
             return Err(Error::content_modified());
         }
     }
@@ -701,11 +866,20 @@ fn workspace_edit(
     changes: Vec<DocumentEdits>,
 ) -> WorkspaceEdit {
     if document_changes {
-        let edits = changes.into_iter().map(|DocumentEdits { source, uri, edits }| TextDocumentEdit {
-            text_document: OptionalVersionedTextDocumentIdentifier { uri, version: snapshot.version(&source.path) },
-            edits: edits.into_iter().map(OneOf::Left).collect(),
-        }).collect();
-        WorkspaceEdit { document_changes: Some(DocumentChanges::Edits(edits)), ..WorkspaceEdit::default() }
+        let edits = changes
+            .into_iter()
+            .map(|DocumentEdits { source, uri, edits }| TextDocumentEdit {
+                text_document: OptionalVersionedTextDocumentIdentifier {
+                    uri,
+                    version: snapshot.version(&source.path),
+                },
+                edits: edits.into_iter().map(OneOf::Left).collect(),
+            })
+            .collect();
+        WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Edits(edits)),
+            ..WorkspaceEdit::default()
+        }
     } else {
         let changes = changes.into_iter().map(|edit| (edit.uri, edit.edits)).collect();
         WorkspaceEdit { changes: Some(changes), ..WorkspaceEdit::default() }
@@ -774,9 +948,9 @@ fn call_item(
     utf8: bool,
 ) -> Option<CallHierarchyItem> {
     let (uri, range) = symbol_range(session, sym, utf8)?;
-    let selection_range = session.text(&sym.file).map_or(range, |(text, _)| {
-        LineIndex::new(&text, utf8).range(sym.identifier_span)
-    });
+    let selection_range = session
+        .text(&sym.file)
+        .map_or(range, |(text, _)| LineIndex::new(&text, utf8).range(sym.identifier_span));
     Some(CallHierarchyItem {
         name: sym.qualified.clone(),
         kind: lsp_symbol_kind(sym.kind),
@@ -841,7 +1015,12 @@ fn find_symbol_at_cursor<'a>(
     if let Some(sym) = graph
         .symbols
         .iter()
-        .filter(|s| s.file == logical && matches_kind(s.kind) && s.span.0 <= target_offset && target_offset <= s.span.1)
+        .filter(|s| {
+            s.file == logical
+                && matches_kind(s.kind)
+                && s.span.0 <= target_offset
+                && target_offset <= s.span.1
+        })
         .min_by_key(|s| s.span.1.saturating_sub(s.span.0))
     {
         return Some(sym);
@@ -852,7 +1031,9 @@ fn find_symbol_at_cursor<'a>(
     graph
         .symbols
         .iter()
-        .filter(|s| s.file == logical && matches_kind(s.kind) && s.start_line <= line && line <= s.end_line)
+        .filter(|s| {
+            s.file == logical && matches_kind(s.kind) && s.start_line <= line && line <= s.end_line
+        })
         .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
 }
 
@@ -873,7 +1054,10 @@ fn in_call_hierarchy(kind: ebe_inspect_model::CallKind) -> bool {
 /// Where in the calling function an edge is: the call, or for the step from a trait's
 /// method to the method of an impl, which is written nowhere, the name of the trait's
 /// method (the place the edge itself has is the impl's method, in another file).
-fn call_site(edge: &ebe_inspect_model::CallEdge, from: Option<&ebe_inspect_model::SymbolNode>) -> (u32, u32) {
+fn call_site(
+    edge: &ebe_inspect_model::CallEdge,
+    from: Option<&ebe_inspect_model::SymbolNode>,
+) -> (u32, u32) {
     match (edge.kind, from) {
         (ebe_inspect_model::CallKind::TraitImpl, Some(from)) => from.identifier_span,
         _ => edge.span,
@@ -891,7 +1075,8 @@ pub(super) async fn prepare_call_hierarchy(
         .query_named("prepareCallHierarchy", inner.snapshot(), move |session| {
             let text = session.source(&path)?;
             let offset = LineIndex::new(&text, utf8).offset(pos.position);
-            let graph = session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
+            let graph =
+                session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
             let sym = find_symbol_at_cursor(session, &graph, &path, offset, true)?;
             call_item(session, sym, utf8).map(|item| vec![item])
         })
@@ -913,7 +1098,8 @@ pub(super) async fn incoming_calls(
     let utf8 = inner.utf8();
     inner
         .query_named("incomingCalls", inner.snapshot(), move |session| {
-            let graph = session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
+            let graph =
+                session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
             let sym_map: HashMap<&str, &ebe_inspect_model::SymbolNode> =
                 graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
             let mut by_caller: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
@@ -953,7 +1139,8 @@ pub(super) async fn outgoing_calls(
     let utf8 = inner.utf8();
     inner
         .query_named("outgoingCalls", inner.snapshot(), move |session| {
-            let graph = session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
+            let graph =
+                session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
             let sym_map: HashMap<&str, &ebe_inspect_model::SymbolNode> =
                 graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
             let mut by_callee: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
@@ -990,7 +1177,8 @@ pub(super) async fn prepare_type_hierarchy(
         .query_named("prepareTypeHierarchy", inner.snapshot(), move |session| {
             let text = session.source(&path)?;
             let offset = LineIndex::new(&text, utf8).offset(pos.position);
-            let graph = session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
+            let graph =
+                session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
             let sym = find_symbol_at_cursor(session, &graph, &path, offset, false)?;
             type_item(session, sym, utf8).map(|item| vec![item])
         })
@@ -1012,7 +1200,8 @@ pub(super) async fn supertypes(
     let utf8 = inner.utf8();
     inner
         .query_named("supertypes", inner.snapshot(), move |session| {
-            let graph = session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
+            let graph =
+                session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
             let sym_map: HashMap<&str, &ebe_inspect_model::SymbolNode> =
                 graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
             let mut out = Vec::new();
@@ -1047,7 +1236,8 @@ pub(super) async fn subtypes(
     let utf8 = inner.utf8();
     inner
         .query_named("subtypes", inner.snapshot(), move |session| {
-            let graph = session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
+            let graph =
+                session.inspect_graph(ebe_inspect_model::InspectScope::WithDependencies, false);
             let sym_map: HashMap<&str, &ebe_inspect_model::SymbolNode> =
                 graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
             let mut out = Vec::new();
@@ -1144,8 +1334,8 @@ pub(super) async fn ebe_type_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::OpenBuffers;
+    use super::*;
 
     #[test]
     fn rename_rejects_an_affected_buffer_that_changed_after_analysis() {

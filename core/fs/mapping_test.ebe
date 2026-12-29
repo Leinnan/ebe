@@ -1,0 +1,92 @@
+// Tests of file mappings: whole files, parts of them, and sharing one with a thread.
+
+use core::bytes;
+use core::io::{Error, ErrorKind};
+use core::sync::Arc;
+use core::thread;
+
+// more than one page on every system, and more than the step between views on Windows
+const SIZE: usize = 200_000;
+
+fn pattern() -> Vec<u8> {
+    let mut content: Vec<u8> = Vec::new();
+    for i in 0..SIZE {
+        content.push((i % 251) as u8);
+    }
+    content
+}
+
+#[test]
+fn a_mapping_has_the_bytes_of_its_file() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-mapping-")?;
+    let path = scratch.path().join("data.bin");
+    let content = pattern();
+    write(path.as_path(), content.as_slice())?;
+
+    let mapping = Mapping::open(path.as_path())?;
+    assert_eq(mapping.len(), SIZE);
+    assert_eq(mapping.as_slice(), content.as_slice());
+    Ok(())
+}
+
+#[test]
+fn a_part_starts_at_any_offset_and_outlives_the_file_handle() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-mapping-")?;
+    let path = scratch.path().join("data.bin");
+    let content = pattern();
+    write(path.as_path(), content.as_slice())?;
+
+    let offsets: [usize; 5] = [0, 5, 4096, 70_000, SIZE - 3];
+    for offset in offsets.as_slice().iter() {
+        let offset = *offset;
+        let len = 1000usize.min(SIZE - offset);
+        let mapping = {
+            let file = File::open(path.as_path())?;
+            Mapping::of_range(&file, offset as u64, len)?
+        };
+        assert_eq(mapping.as_slice(), content.as_slice()[offset..offset + len]);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_empty_part_and_a_part_past_the_end() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-mapping-")?;
+    let path = scratch.path().join("empty");
+    write_str(path.as_path(), "")?;
+    let empty = Mapping::open(path.as_path())?;
+    assert(empty.is_empty());
+    assert_eq(empty.as_slice().len(), 0);
+
+    let file = File::open(path.as_path())?;
+    let past = Mapping::of_range(&file, 0, 1).err().unwrap();
+    assert(past.kind == ErrorKind::UnexpectedEof, "{}", past.detail);
+    assert(Mapping::of_range(&file, 2, 0).is_err());
+    assert(Mapping::open(scratch.path().join("missing")).err().unwrap().kind == ErrorKind::NotFound);
+    Ok(())
+}
+
+#[test]
+fn a_thread_reads_a_mapping_as_typed_data() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-mapping-")?;
+    let path = scratch.path().join("numbers.bin");
+    let mut numbers: Vec<u64> = Vec::new();
+    for i in 0..10_000u64 {
+        numbers.push(i);
+    }
+    write(path.as_path(), bytes::bytes_of(numbers.as_slice()))?;
+
+    let mapping = Arc::new(Mapping::open(path.as_path())?);
+    let shared = mapping.clone();
+    let sum = thread::spawn(|| {
+        let mut sum = 0u64;
+        for n in bytes::view::<u64>(shared.as_slice()).unwrap().iter() {
+            sum += *n;
+        }
+        sum
+    })
+        .join();
+    assert_eq(sum, 49_995_000);
+    assert_eq(mapping.len(), 80_000);
+    Ok(())
+}

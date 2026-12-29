@@ -9,7 +9,10 @@ use std::path::Path;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use redb::{CompactionMode, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    CompactionMode, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition,
+    WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 
 pub mod shared;
@@ -109,7 +112,12 @@ impl Stage {
     pub fn shareable(self) -> bool {
         matches!(
             self,
-            Stage::Syntax | Stage::Items | Stage::Checked | Stage::Objects | Stage::Instances | Stage::OpenApi
+            Stage::Syntax
+                | Stage::Items
+                | Stage::Checked
+                | Stage::Objects
+                | Stage::Instances
+                | Stage::OpenApi
         )
     }
 
@@ -131,7 +139,7 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
 
 /// Bump when the on-disk format of any table changes.
-const SCHEMA_VERSION: u32 = 31;
+const SCHEMA_VERSION: u32 = 48;
 
 /// Identity and change timestamps from a single metadata read. On Windows `device` and
 /// `inode` are zero and `changed` is the creation time.
@@ -206,7 +214,13 @@ fn windows_identity(path: &Path) -> Option<(u64, u64, u64)> {
         }
         let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
         let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
-        if GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, (&raw mut basic).cast(), size) == 0 {
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size,
+        ) == 0
+        {
             return None;
         }
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
@@ -268,7 +282,13 @@ impl SharedTier {
         fp.finish()
     }
 
-    fn get_if<T>(&self, stage: Stage, key: &str, expected: Hash, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    fn get_if<T>(
+        &self,
+        stage: Stage,
+        key: &str,
+        expected: Hash,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
         if !stage.shareable() {
             return None;
         }
@@ -283,7 +303,11 @@ impl SharedTier {
             // what a build computes replaces what the store held under the same key, which
             // the build found wanting (a checked file whose dependencies are not this
             // project's) or did not find
-            self.store.put(&self.namespace(entry.stage), &Self::key(entry.stage, &entry.key, &entry.fingerprint), entry.payload.clone());
+            self.store.put(
+                &self.namespace(entry.stage),
+                &Self::key(entry.stage, &entry.key, &entry.fingerprint),
+                entry.payload.clone(),
+            );
         }
     }
 }
@@ -315,10 +339,15 @@ impl Opened {
         use redb::{DatabaseError, StorageError};
         match self {
             Opened::Panicked(_) => true,
-            Opened::Failed(DatabaseError::RepairAborted | DatabaseError::UpgradeRequired(_)) => true,
+            Opened::Failed(DatabaseError::RepairAborted | DatabaseError::UpgradeRequired(_)) => {
+                true
+            }
             Opened::Failed(DatabaseError::Storage(StorageError::Corrupted(_))) => true,
             Opened::Failed(DatabaseError::Storage(StorageError::Io(e))) => {
-                matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof)
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                )
             }
             Opened::Failed(_) => false,
         }
@@ -366,13 +395,15 @@ impl Cache {
                     {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
-                    result => return result.map(|db| Cache {
-                        db: RwLock::new(db),
-                        dirty_gen: AtomicU64::new(0),
-                        synced_gen: AtomicU64::new(0),
-                        pruned: AtomicBool::new(false),
-                        shared: SharedTier::of(build_id),
-                    }),
+                    result => {
+                        return result.map(|db| Cache {
+                            db: RwLock::new(db),
+                            dirty_gen: AtomicU64::new(0),
+                            synced_gen: AtomicU64::new(0),
+                            pruned: AtomicBool::new(false),
+                            shared: SharedTier::of(build_id),
+                        });
+                    }
                 }
             }
         };
@@ -585,7 +616,8 @@ impl Cache {
                     .collect(),
             ),
         ];
-        let stale_files: Vec<String> = self.files().into_keys().filter(|path| !keep(path)).collect();
+        let stale_files: Vec<String> =
+            self.files().into_keys().filter(|path| !keep(path)).collect();
         if stale_files.is_empty() && stale_stages.iter().all(|(_, keys)| keys.is_empty()) {
             return Ok(());
         }
@@ -631,7 +663,11 @@ impl Cache {
     }
 
     /// Write file records and optionally advance `next_file_id` in one transaction.
-    pub fn put_files_and_id(&self, records: &[(String, FileRecord)], next_file_id: Option<u32>) -> Result<(), String> {
+    pub fn put_files_and_id(
+        &self,
+        records: &[(String, FileRecord)],
+        next_file_id: Option<u32>,
+    ) -> Result<(), String> {
         if records.is_empty() && next_file_id.is_none() {
             return Ok(());
         }
@@ -678,7 +714,11 @@ pub struct ReadSession {
 
 impl ReadSession {
     pub fn stage(&self, stage: Stage) -> Option<StageReader> {
-        Some(StageReader { table: self.txn.open_table(stage.table()).ok()?, stage, shared: self.shared.clone() })
+        Some(StageReader {
+            table: self.txn.open_table(stage.table()).ok()?,
+            stage,
+            shared: self.shared.clone(),
+        })
     }
 
     pub fn get_if<T>(
@@ -798,7 +838,8 @@ mod tests {
         let path = dir.join("cache.redb");
         let aside = dir.join("cache.redb.corrupt");
 
-        std::fs::write(&path, b"this is not a database, only some text that ended up here").unwrap();
+        std::fs::write(&path, b"this is not a database, only some text that ended up here")
+            .unwrap();
         let cache = Cache::open(&path, "build-a").unwrap();
         cache.set_next_file_id(3).unwrap();
         cache.sync().unwrap();

@@ -21,11 +21,15 @@ pub struct Icon {
 impl Icon {
     /// The icon in the PNG at `path`, with what is made of it kept under `cache`.
     pub fn open(path: &Path, cache: &Path) -> Result<Icon, String> {
-        let source = std::fs::read(path).map_err(|e| format!("cannot read the icon `{}`: {e}", path.display()))?;
+        let source = std::fs::read(path)
+            .map_err(|e| format!("cannot read the icon `{}`: {e}", path.display()))?;
         let (w, h) = crate::metadata::png_size(&source)
             .ok_or_else(|| format!("the icon `{}` is not a PNG file", path.display()))?;
         if w != h {
-            return Err(format!("the icon `{}` is {w}x{h} pixels; an icon is square", path.display()));
+            return Err(format!(
+                "the icon `{}` is {w}x{h} pixels; an icon is square",
+                path.display()
+            ));
         }
         let hash = blake3::hash(&source).to_hex().to_string();
         let dir = cache.join(format!("icon-{}-{VERSION}", &hash[..24]));
@@ -63,12 +67,14 @@ impl Icon {
         let decoded = match &self.decoded {
             Some(decoded) => decoded,
             None => {
-                let image = image::load_from_memory_with_format(&self.source, image::ImageFormat::Png)
-                    .map_err(|e| format!("cannot read the icon: {e}"))?;
+                let image =
+                    image::load_from_memory_with_format(&self.source, image::ImageFormat::Png)
+                        .map_err(|e| format!("cannot read the icon: {e}"))?;
                 self.decoded.insert(image.to_rgba8())
             }
         };
-        let scaled = image::imageops::resize(decoded, size, size, image::imageops::FilterType::Lanczos3);
+        let scaled =
+            image::imageops::resize(decoded, size, size, image::imageops::FilterType::Lanczos3);
         let mut png = Vec::new();
         scaled
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -90,7 +96,12 @@ impl Icon {
         }
         let image = image::load_from_memory_with_format(&self.source, image::ImageFormat::Png)
             .map_err(|e| format!("cannot read the icon: {e}"))?;
-        let scaled = image::imageops::resize(&image.to_rgba8(), size, size, image::imageops::FilterType::Lanczos3);
+        let scaled = image::imageops::resize(
+            &image.to_rgba8(),
+            size,
+            size,
+            image::imageops::FilterType::Lanczos3,
+        );
         let mut png = Vec::new();
         scaled
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -127,7 +138,8 @@ mod tests {
     use super::*;
 
     fn square_png(side: u32) -> Vec<u8> {
-        let image = image::RgbaImage::from_fn(side, side, |x, y| image::Rgba([x as u8, y as u8, 128, 255]));
+        let image =
+            image::RgbaImage::from_fn(side, side, |x, y| image::Rgba([x as u8, y as u8, 128, 255]));
         let mut png = Vec::new();
         image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         png

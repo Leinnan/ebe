@@ -132,7 +132,8 @@ pub fn run_workspace_with(ws: &Workspace, args: &[&str], stdin: &str) -> Output 
     );
     #[cfg(feature = "llvm")]
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        let options = BuildOptions { backend: ebe_engine::Backend::Llvm, profile, ..BuildOptions::default() };
+        let options =
+            BuildOptions { backend: ebe_engine::Backend::Llvm, profile, ..BuildOptions::default() };
         assert_eq!(run_program(ws, &engine, options, args, stdin), baseline, "{profile:?}");
     }
     baseline
@@ -144,7 +145,13 @@ pub fn run_built(ws: &Workspace, options: BuildOptions) -> Output {
     run_program(ws, &ws.engine(), options, &[], "")
 }
 
-fn run_program(ws: &Workspace, engine: &Engine, options: BuildOptions, args: &[&str], stdin: &str) -> Output {
+fn run_program(
+    ws: &Workspace,
+    engine: &Engine,
+    options: BuildOptions,
+    args: &[&str],
+    stdin: &str,
+) -> Output {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -220,7 +227,8 @@ pub fn diagnostics(main: &str) -> String {
 /// members of the archives the engine puts them in (an archive's members as `<archive>/<member>`).
 pub fn object_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut paths: Vec<PathBuf> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     paths.sort();
     for path in paths {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -232,7 +240,10 @@ pub fn object_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
                 for member in archive.members() {
                     let member = member.unwrap();
                     let member_name = String::from_utf8_lossy(member.name()).into_owned();
-                    out.push((format!("{name}/{member_name}"), member.data(&*bytes).unwrap().to_vec()));
+                    out.push((
+                        format!("{name}/{member_name}"),
+                        member.data(&*bytes).unwrap().to_vec(),
+                    ));
                 }
             }
             _ => {}

@@ -75,6 +75,11 @@ pub struct Native {
     /// to the package directory.
     #[serde(default)]
     pub pre_js: Vec<String>,
+    /// In `[native.emscripten]` of the program: build for the browser with threads, on shared
+    /// memory. The page must be cross-origin isolated (`Cross-Origin-Opener-Policy` and
+    /// `Cross-Origin-Embedder-Policy`).
+    #[serde(default)]
+    pub threads: bool,
     /// System libraries found with `pkg-config`, which supplies their compiler and linker
     /// arguments.
     #[serde(default)]
@@ -171,10 +176,16 @@ impl Native {
             out.include.extend(extra.include.iter().cloned());
             out.defines.extend(extra.defines.iter().cloned());
             for (feature, defines) in &extra.feature_defines {
-                out.feature_defines.entry(feature.clone()).or_default().extend(defines.iter().cloned());
+                out.feature_defines
+                    .entry(feature.clone())
+                    .or_default()
+                    .extend(defines.iter().cloned());
             }
             for (feature, defines) in &extra.feature_defines_off {
-                out.feature_defines_off.entry(feature.clone()).or_default().extend(defines.iter().cloned());
+                out.feature_defines_off
+                    .entry(feature.clone())
+                    .or_default()
+                    .extend(defines.iter().cloned());
             }
             out.cflags.extend(extra.cflags.iter().cloned());
             for (source, flags) in &extra.source_cflags {
@@ -183,7 +194,10 @@ impl Native {
             out.libs.extend(extra.libs.iter().cloned());
             out.frameworks.extend(extra.frameworks.iter().cloned());
             for (feature, frameworks) in &extra.feature_frameworks {
-                out.feature_frameworks.entry(feature.clone()).or_default().extend(frameworks.iter().cloned());
+                out.feature_frameworks
+                    .entry(feature.clone())
+                    .or_default()
+                    .extend(frameworks.iter().cloned());
             }
             out.link_args.extend(extra.link_args.iter().cloned());
             out.js_libraries.extend(extra.js_libraries.iter().cloned());
@@ -257,41 +271,60 @@ pub struct Framework {
 /// what a framework's binary says of itself, for the first of the architectures it holds.
 fn is_dynamic_library(file: &Path) -> bool {
     let Ok(bytes) = std::fs::read(file) else { return false };
-    let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let word =
+        |at: usize| bytes.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let mut start = 0;
     // a file for several architectures begins with where each of them is
     if matches!(word(0), Some(0xcafe_babe)) {
         start = word(16).unwrap_or(0) as usize;
     } else if matches!(word(0), Some(0xcafe_babf)) {
-        start = bytes.get(24..32).map(|b| u64::from_be_bytes(b.try_into().unwrap_or_default()) as usize).unwrap_or(0);
+        start = bytes
+            .get(24..32)
+            .map(|b| u64::from_be_bytes(b.try_into().unwrap_or_default()) as usize)
+            .unwrap_or(0);
     }
     // a 64-bit Mach-O file of a little-endian machine, whose kind is its fourth word
     const DYLIB: u32 = 6;
     bytes.get(start..start + 4) == Some(&[0xcf, 0xfa, 0xed, 0xfe])
-        && bytes.get(start + 12..start + 16).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) == Some(DYLIB)
+        && bytes.get(start + 12..start + 16).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            == Some(DYLIB)
 }
 
 /// The framework of the `.xcframework` at `file` (relative to the package's directory
 /// `dir`) for an iPhone, or for the simulator of an Apple-silicon Mac.
-pub fn xcframework(package: &str, dir: &Path, file: &str, simulator: bool, hint: Option<&str>) -> Result<Framework, String> {
+pub fn xcframework(
+    package: &str,
+    dir: &Path,
+    file: &str,
+    simulator: bool,
+    hint: Option<&str>,
+) -> Result<Framework, String> {
     let root = dir.join(file);
     let hint = hint.map(|hint| format!("\n{hint}")).unwrap_or_default();
-    let entries = std::fs::read_dir(&root)
-        .map_err(|e| format!("package `{package}` links the framework `{file}`, which is not at {} ({e}){hint}", root.display()))?;
+    let entries = std::fs::read_dir(&root).map_err(|e| {
+        format!(
+            "package `{package}` links the framework `{file}`, which is not at {} ({e}){hint}",
+            root.display()
+        )
+    })?;
     let mut kinds: Vec<PathBuf> = entries
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| {
             // `ios-arm64` for a device, `ios-arm64_x86_64-simulator` for the simulator
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name =
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let Some(rest) = name.strip_prefix("ios-") else { return false };
             let (architectures, variant) = rest.split_once('-').unwrap_or((rest, ""));
-            architectures.split('_').any(|a| a == "arm64") && variant == if simulator { "simulator" } else { "" }
+            architectures.split('_').any(|a| a == "arm64")
+                && variant == if simulator { "simulator" } else { "" }
         })
         .collect();
     kinds.sort();
     let what = if simulator { "the iOS simulator" } else { "iOS" };
     let Some(kind) = kinds.first() else {
-        return Err(format!("the framework `{file}` of package `{package}` has nothing for {what} on arm64{hint}"));
+        return Err(format!(
+            "the framework `{file}` of package `{package}` has nothing for {what} on arm64{hint}"
+        ));
     };
     let framework = std::fs::read_dir(kind)
         .ok()
@@ -320,7 +353,8 @@ fn swift_library_dirs(env: &NativeEnv) -> Vec<PathBuf> {
     let found = Command::new("/usr/bin/xcrun").args(["--find", "swiftc"]).output();
     if let Ok(found) = found
         && found.status.success()
-        && let Some(toolchain) = Path::new(String::from_utf8_lossy(&found.stdout).trim()).ancestors().nth(2)
+        && let Some(toolchain) =
+            Path::new(String::from_utf8_lossy(&found.stdout).trim()).ancestors().nth(2)
     {
         dirs.push(toolchain.join("lib").join("swift").join(platform));
     }
@@ -374,22 +408,44 @@ pub struct NativeEnv {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event<'a> {
     /// Another process is building the package's libraries; this one waits for it.
-    Waiting { package: &'a str },
+    Waiting {
+        package: &'a str,
+    },
     /// A line `cargo` wrote while building the package's Rust library.
-    Cargo { package: &'a str, line: &'a str },
+    Cargo {
+        package: &'a str,
+        line: &'a str,
+    },
     /// One Cargo invocation finished.
-    CargoFinished { package: &'a str, elapsed: Duration },
+    CargoFinished {
+        package: &'a str,
+        elapsed: Duration,
+    },
     /// The C sources of every package that has to be built are about to be compiled.
-    Sources { total: usize },
+    Sources {
+        total: usize,
+    },
     /// A compiler was started for a source.
-    Compiling { package: &'a str, source: &'a str },
+    Compiling {
+        package: &'a str,
+        source: &'a str,
+    },
     /// The compiler is done with a source.
-    Compiled { package: &'a str, source: &'a str },
+    Compiled {
+        package: &'a str,
+        source: &'a str,
+    },
     /// The batch of C, C++, and Objective-C compilers finished.
-    SourcesFinished { elapsed: Duration },
-    Archiving { package: &'a str },
+    SourcesFinished {
+        elapsed: Duration,
+    },
+    Archiving {
+        package: &'a str,
+    },
     /// The archive and its metadata were prepared.
-    ArchiveFinished { elapsed: Duration },
+    ArchiveFinished {
+        elapsed: Duration,
+    },
 }
 
 /// Who is told the events. Compilers run on several threads, which all tell it.
@@ -435,7 +491,11 @@ impl NativeLib {
     pub fn note(&self) -> Option<String> {
         let mut notes = Vec::new();
         if let Some(time) = self.rust_built {
-            notes.push(format!("built Rust library `{}` in {:.1} s", self.package, time.as_secs_f64()));
+            notes.push(format!(
+                "built Rust library `{}` in {:.1} s",
+                self.package,
+                time.as_secs_f64()
+            ));
         }
         if let Some((files, time)) = self.built {
             let plural = if files == 1 { "" } else { "s" };
@@ -446,7 +506,10 @@ impl NativeLib {
             ));
         }
         if self.shared {
-            notes.push(format!("took native library `{}` from the machine-wide cache", self.package));
+            notes.push(format!(
+                "took native library `{}` from the machine-wide cache",
+                self.package
+            ));
         }
         (!notes.is_empty()).then(|| notes.join("\n"))
     }
@@ -473,13 +536,19 @@ fn foreign_flag(flag: &str, cxx: bool) -> bool {
 /// Make a static library of `objects` at `archive`. A long list of objects goes to the
 /// archiver in a response file, `@objects.rsp` next to the archive, where the command line
 /// is short: 32K characters for a Windows program, 8K for a batch file such as `emar.bat`.
-fn archive_command(archive: &Path, objects: &[PathBuf], env: &NativeEnv) -> Result<Command, String> {
+fn archive_command(
+    archive: &Path,
+    objects: &[PathBuf],
+    env: &NativeEnv,
+) -> Result<Command, String> {
     // the length of a command line is this machine's, whatever is built for
     let wasm = env.target.is_wasm();
-    let mut object_args: Vec<std::ffi::OsString> = objects.iter().map(|o| o.as_os_str().to_owned()).collect();
+    let mut object_args: Vec<std::ffi::OsString> =
+        objects.iter().map(|o| o.as_os_str().to_owned()).collect();
     if needs_response_file(cfg!(windows) || wasm, objects) {
         let rsp = archive.with_file_name("objects.rsp");
-        std::fs::write(&rsp, response_file(objects)).map_err(|e| format!("cannot write {}: {e}", rsp.display()))?;
+        std::fs::write(&rsp, response_file(objects))
+            .map_err(|e| format!("cannot write {}: {e}", rsp.display()))?;
         let mut arg = std::ffi::OsString::from("@");
         arg.push(&rsp);
         object_args = vec![arg];
@@ -525,12 +594,8 @@ fn pkg_config_program() -> String {
 /// The `PKG_CONFIG_PATH` for a package: the directories of its `pkg_config_path` that
 /// exist, then what the environment says.
 fn pkg_config_search(dir: &Path, cfg: &Native) -> Option<std::ffi::OsString> {
-    let mut dirs: Vec<PathBuf> = cfg
-        .pkg_config_path
-        .iter()
-        .map(|d| dir.join(d))
-        .filter(|d| d.is_dir())
-        .collect();
+    let mut dirs: Vec<PathBuf> =
+        cfg.pkg_config_path.iter().map(|d| dir.join(d)).filter(|d| d.is_dir()).collect();
     if dirs.is_empty() {
         return None;
     }
@@ -546,7 +611,9 @@ fn pkg_config_search(dir: &Path, cfg: &Native) -> Option<std::ffi::OsString> {
 fn pkg_config(package: &str, dir: &Path, cfg: &Native, what: &str) -> Result<Vec<String>, String> {
     let modules = &cfg.pkg_config;
     if let Some(bad) = modules.iter().find(|m| m.is_empty() || m.starts_with('-')) {
-        return Err(format!("`{bad}` in `pkg_config` of package `{package}` is not a library name"));
+        return Err(format!(
+            "`{bad}` in `pkg_config` of package `{package}` is not a library name"
+        ));
     }
     let program = pkg_config_program();
     let search = pkg_config_search(dir, cfg);
@@ -590,7 +657,8 @@ fn pkg_config(package: &str, dir: &Path, cfg: &Native, what: &str) -> Result<Vec
     if !out.status.success() {
         let hint = match &cfg.pkg_config_hint {
             Some(hint) => hint.clone(),
-            None => "install their development packages (the ones that provide the `.pc` files)".to_string(),
+            None => "install their development packages (the ones that provide the `.pc` files)"
+                .to_string(),
         };
         return Err(format!(
             "package `{package}` needs the system libraries {wanted}, which `{program}` could \
@@ -656,9 +724,15 @@ fn shell_words(text: &str) -> Vec<String> {
 /// the archives go; when it is `None`, `root/.ebe/build/native` is used. A build with other
 /// features gives its own directory so that switching back reuses the earlier archives.
 pub fn ensure_all(
-    root: &Path, build_dir: Option<&Path>, inputs: Vec<NativePackage>, env: &NativeEnv, on: Watcher<'_>,
+    root: &Path,
+    build_dir: Option<&Path>,
+    inputs: Vec<NativePackage>,
+    env: &NativeEnv,
+    on: Watcher<'_>,
 ) -> Result<Vec<NativeLib>, String> {
-    let build_dir = build_dir.map(Path::to_path_buf).unwrap_or_else(|| root.join(".ebe").join("build").join("native"));
+    let build_dir = build_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.join(".ebe").join("build").join("native"));
     let mut packages: Vec<_> = inputs
         .into_iter()
         .enumerate()
@@ -762,7 +836,8 @@ struct ArchiveInputs {
 fn write_inputs(family: &Path, inputs: &ArchiveInputs) -> Result<(), String> {
     let bytes = postcard::to_stdvec(inputs).map_err(|e| e.to_string())?;
     let partial = family.join(format!("inputs.{}", std::process::id()));
-    std::fs::write(&partial, bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+    std::fs::write(&partial, bytes)
+        .map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
     std::fs::rename(&partial, family.join("inputs")).map_err(|e| e.to_string())
 }
 
@@ -771,7 +846,10 @@ fn write_inputs(family: &Path, inputs: &ArchiveInputs) -> Result<(), String> {
 /// its vendor packages, gets new stamps for the same bytes and keeps its archive. Only looked
 /// at when the stamps differ, and when an archive is made. The headers of a platform SDK
 /// stand for each other through its settings file, as in the fingerprint.
-pub(crate) fn content_fingerprint<'a>(config: &Hash, files: impl IntoIterator<Item = &'a PathBuf>) -> Hash {
+pub(crate) fn content_fingerprint<'a>(
+    config: &Hash,
+    files: impl IntoIterator<Item = &'a PathBuf>,
+) -> Hash {
     let mut fp = Fingerprint::new("native content");
     fp.hash(config);
     let files: BTreeSet<&PathBuf> = files.into_iter().collect();
@@ -803,13 +881,19 @@ fn read_inputs(path: &Path) -> Option<std::sync::Arc<ArchiveInputs>> {
     type Read = HashMap<PathBuf, (FileStamp, std::sync::Arc<ArchiveInputs>)>;
     static READ: Mutex<Option<Read>> = Mutex::new(None);
     let stamp = file_stamp(path).ok()?;
-    if let Some((seen, inputs)) = READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(path)
+    if let Some((seen, inputs)) =
+        READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(path)
         && *seen == stamp
     {
         return Some(inputs.clone());
     }
-    let inputs = std::sync::Arc::new(postcard::from_bytes::<ArchiveInputs>(&std::fs::read(path).ok()?).ok()?);
-    READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path.to_path_buf(), (stamp, inputs.clone()));
+    let inputs = std::sync::Arc::new(
+        postcard::from_bytes::<ArchiveInputs>(&std::fs::read(path).ok()?).ok()?,
+    );
+    READ.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .insert(path.to_path_buf(), (stamp, inputs.clone()));
     Some(inputs)
 }
 
@@ -839,8 +923,9 @@ fn archive_fingerprint_with(
                 if let Some(s) = known.and_then(|map| map.get(path)) {
                     feed_stamp(&mut fp, path, s);
                 } else {
-                    stamp(&mut fp, path)
-                        .map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?;
+                    stamp(&mut fp, path).map_err(|error| {
+                        format!("cannot stat native input {}: {error}", path.display())
+                    })?;
                 }
             }
         }
@@ -854,8 +939,9 @@ fn archive_fingerprint_with(
             if let Some(s) = known.and_then(|map| map.get(path)) {
                 feed_stamp(&mut fp, path, s);
             } else {
-                stamp(&mut fp, path)
-                    .map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?;
+                stamp(&mut fp, path).map_err(|error| {
+                    format!("cannot stat native input {}: {error}", path.display())
+                })?;
             }
         }
     }
@@ -875,13 +961,17 @@ fn sdk_of(path: &Path) -> Option<&Path> {
 /// A relative path is relative to `cwd`, where the compiler ran.
 fn read_depfile(path: &Path, cwd: &Path) -> Result<BTreeSet<PathBuf>, String> {
     let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let rule = data.strip_prefix(b"ebe-native:").ok_or_else(|| format!("invalid dependency rule in {}", path.display()))?;
+    let rule = data
+        .strip_prefix(b"ebe-native:")
+        .ok_or_else(|| format!("invalid dependency rule in {}", path.display()))?;
     let mut paths = BTreeSet::new();
     let mut name = Vec::new();
     let mut bytes = rule.iter().copied().peekable();
     while let Some(byte) = bytes.next() {
         match (byte, bytes.peek().copied()) {
-            (b'\\', Some(b'\n')) => { bytes.next(); }
+            (b'\\', Some(b'\n')) => {
+                bytes.next();
+            }
             // Windows compilers end their lines with CRLF
             (b'\\', Some(b'\r')) => {
                 bytes.next();
@@ -889,7 +979,9 @@ fn read_depfile(path: &Path, cwd: &Path) -> Result<BTreeSet<PathBuf>, String> {
                     bytes.next();
                 }
             }
-            (b'\\', Some(next)) if next.is_ascii_whitespace() || matches!(next, b'#' | b'\\' | b':') => {
+            (b'\\', Some(next))
+                if next.is_ascii_whitespace() || matches!(next, b'#' | b'\\' | b':') =>
+            {
                 name.push(bytes.next().unwrap());
                 continue;
             }
@@ -934,7 +1026,8 @@ fn depfile_path(bytes: Vec<u8>) -> PathBuf {
 fn is_native_input(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
     const EXTS: [&str; 15] = [
-        "c", "cc", "cpp", "cxx", "m", "mm", "h", "hh", "hpp", "hxx", "inl", "inc", "def", "s", "tcc",
+        "c", "cc", "cpp", "cxx", "m", "mm", "h", "hh", "hpp", "hxx", "inl", "inc", "def", "s",
+        "tcc",
     ];
     EXTS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
@@ -974,9 +1067,12 @@ fn resolve_compiler(cc: &str) -> Option<PathBuf> {
     }
     let path_env = std::env::var_os("PATH");
     type Key = (String, Option<std::ffi::OsString>);
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<Key, Option<PathBuf>>>> = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<Key, Option<PathBuf>>>> =
+        std::sync::OnceLock::new();
     let key: Key = (cc.to_string(), path_env.clone());
-    if let Some(cached) = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(cached) =
+        CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+    {
         return cached.clone();
     }
     let found = path_env.and_then(|path| {
@@ -985,7 +1081,11 @@ fn resolve_compiler(cc: &str) -> Option<PathBuf> {
         std::env::split_paths(&path)
             .find_map(|dir| names.iter().map(|n| dir.join(n)).find(|file| file.is_file()))
     });
-    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, found.clone());
     found
 }
 
@@ -1002,7 +1102,11 @@ fn family_dir(build_dir: &Path, package: &str, dir: &Path, env: &NativeEnv) -> P
     if !env.target.is_host() {
         identity.str(env.target.name());
     }
-    build_dir.join(format!("{}-deps-{}", file_name_safe(package), &ebe_cache::hex(&identity.finish())[..16]))
+    build_dir.join(format!(
+        "{}-deps-{}",
+        file_name_safe(package),
+        &ebe_cache::hex(&identity.finish())[..16]
+    ))
 }
 
 /// Wait for and hold the lock of a family of archives. Every build of `ebe` has a daemon of
@@ -1010,7 +1114,8 @@ fn family_dir(build_dir: &Path, package: &str, dir: &Path, env: &NativeEnv) -> P
 /// processes can want the same archive at once: the first builds it, the others wait and
 /// reuse it.
 fn lock_family(family: &Path, package: &str, on: Watcher<'_>) -> Result<File, String> {
-    std::fs::create_dir_all(family).map_err(|e| format!("cannot create {}: {e}", family.display()))?;
+    std::fs::create_dir_all(family)
+        .map_err(|e| format!("cannot create {}: {e}", family.display()))?;
     let path = family.join(".lock");
     let file = OpenOptions::new()
         .create(true)
@@ -1084,24 +1189,44 @@ struct Build {
 /// and they do not depend on the directory the linker runs in (the project's).
 fn web_file(package: &str, dir: &Path, family: &Path, file: &str) -> Result<PathBuf, String> {
     let source = dir.join(file);
-    let bytes = std::fs::read(&source)
-        .map_err(|e| format!("cannot read the JavaScript file `{file}` of package `{package}` ({}): {e}", source.display()))?;
+    let bytes = std::fs::read(&source).map_err(|e| {
+        format!(
+            "cannot read the JavaScript file `{file}` of package `{package}` ({}): {e}",
+            source.display()
+        )
+    })?;
     // the linker tells a library from a module by the extension, which is kept
-    let stem = file_name_safe(&source.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let extension = source.extension().map(|e| file_name_safe(&e.to_string_lossy())).unwrap_or_else(|| "js".to_string());
+    let stem = file_name_safe(
+        &source.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    );
+    let extension = source
+        .extension()
+        .map(|e| file_name_safe(&e.to_string_lossy()))
+        .unwrap_or_else(|| "js".to_string());
     let web = family.join("js");
-    let copy = web.join(format!("{}-{stem}.{extension}", &ebe_cache::hex(&ebe_cache::hash(&bytes))[..16]));
+    let copy =
+        web.join(format!("{}-{stem}.{extension}", &ebe_cache::hex(&ebe_cache::hash(&bytes))[..16]));
     if !copy.is_file() {
-        std::fs::create_dir_all(&web).map_err(|e| format!("cannot create {}: {e}", web.display()))?;
+        std::fs::create_dir_all(&web)
+            .map_err(|e| format!("cannot create {}: {e}", web.display()))?;
         let partial = web.join(format!("{stem}.{}.tmp", std::process::id()));
-        std::fs::write(&partial, &bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-        std::fs::rename(&partial, &copy).map_err(|e| format!("cannot write {}: {e}", copy.display()))?;
+        std::fs::write(&partial, &bytes)
+            .map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+        std::fs::rename(&partial, &copy)
+            .map_err(|e| format!("cannot write {}: {e}", copy.display()))?;
     }
     Ok(copy)
 }
 
 /// Check the package's archive and, when it cannot be reused, get ready to build it.
-fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &NativeEnv, on: Watcher<'_>) -> Result<Step, String> {
+fn prepare(
+    package: &str,
+    dir: &Path,
+    mut cfg: Native,
+    family: PathBuf,
+    env: &NativeEnv,
+    on: Watcher<'_>,
+) -> Result<Step, String> {
     for source in cfg.source_cflags.keys() {
         if !cfg.sources.contains(source) {
             return Err(format!(
@@ -1115,8 +1240,15 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
     if env.target.is_ios() && !cfg.xcframeworks.is_empty() {
         let mut carried = false;
         for file in &cfg.xcframeworks {
-            let framework = xcframework(package, dir, file, env.target.is_simulator(), cfg.xcframeworks_hint.as_deref())?;
-            let around = framework.dir.parent().unwrap_or(&framework.dir).to_string_lossy().into_owned();
+            let framework = xcframework(
+                package,
+                dir,
+                file,
+                env.target.is_simulator(),
+                cfg.xcframeworks_hint.as_deref(),
+            )?;
+            let around =
+                framework.dir.parent().unwrap_or(&framework.dir).to_string_lossy().into_owned();
             let search = format!("-F{around}");
             if !cfg.cflags.contains(&search) {
                 cfg.cflags.push(search.clone());
@@ -1140,7 +1272,8 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
         package: package.to_string(),
         libs: cfg.libs.clone(),
         frameworks: cfg.frameworks.clone(),
-        starts_app: (env.target.is_ios() && cfg.entry.is_some()) || (env.target.is_android() && cfg.activity.is_some()),
+        starts_app: (env.target.is_ios() && cfg.entry.is_some())
+            || (env.target.is_android() && cfg.activity.is_some()),
         ..NativeLib::default()
     };
     if !cfg.pkg_config.is_empty() {
@@ -1164,7 +1297,8 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
         for (flag, files) in [("--js-library", &cfg.js_libraries), ("--pre-js", &cfg.pre_js)] {
             for file in files {
                 lib.link_flags.push(flag.to_string());
-                lib.link_flags.push(web_file(package, dir, &family, file)?.to_string_lossy().into_owned());
+                lib.link_flags
+                    .push(web_file(package, dir, &family, file)?.to_string_lossy().into_owned());
             }
         }
     }
@@ -1173,7 +1307,9 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
     let mut lock = None;
     if let Some(cargo) = &cfg.cargo {
         if env.target.is_wasm() {
-            return Err(format!("package `{package}` builds a Rust library with `[native.cargo]`, which has no browser build"));
+            return Err(format!(
+                "package `{package}` builds a Rust library with `[native.cargo]`, which has no browser build"
+            ));
         }
         let held = lock_family(&family, package, on)?;
         if cfg.sources.is_empty() {
@@ -1203,8 +1339,11 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
         let path = dir.join(source);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
         if source_kind(ext, env.target).is_none() {
-            let kinds = if env.target.is_apple() { "`.c`, `.cpp` or `.m`" } else { "`.c` or `.cpp`" };
-            return Err(format!("native source `{source}` of package `{package}` is not a {kinds} file"));
+            let kinds =
+                if env.target.is_apple() { "`.c`, `.cpp` or `.m`" } else { "`.c` or `.cpp`" };
+            return Err(format!(
+                "native source `{source}` of package `{package}` is not a {kinds} file"
+            ));
         }
         if !path.is_file() {
             return Err(format!("native source `{source}` of package `{package}` does not exist"));
@@ -1231,8 +1370,16 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
         }
     }
     for var in [
-        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
-        "INCLUDE", "LIB", "VCToolsVersion", "WindowsSdkVersion",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "INCLUDE",
+        "LIB",
+        "VCToolsVersion",
+        "WindowsSdkVersion",
     ] {
         fp.str(var);
         if let Some(value) = std::env::var_os(var) {
@@ -1304,7 +1451,8 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
     if let Some(previous) = previous {
         let archive = archive_path(&family, package, &previous.key);
         if archive_stamp(&archive) == Some(previous.archive)
-            && let Ok(now) = archive_fingerprint_with(&base, &previous.headers, Some(&tracked_stamps))
+            && let Ok(now) =
+                archive_fingerprint_with(&base, &previous.headers, Some(&tracked_stamps))
         {
             if now == previous.fingerprint {
                 lib.archive = Some(archive);
@@ -1313,7 +1461,9 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
             }
             // the same bytes in files written again: remember their stamps and keep the
             // archive, under its name, so that nothing links anew either
-            if content_fingerprint(&config, tracked.iter().chain(&previous.headers)) == previous.content {
+            if content_fingerprint(&config, tracked.iter().chain(&previous.headers))
+                == previous.content
+            {
                 write_inputs(
                     &family,
                     &ArchiveInputs {
@@ -1337,15 +1487,31 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
     let prekey = store.map(|_| shared::native_prekey(&config, dir, &tracked));
     if let (Some(store), Some(prekey)) = (store, prekey.as_ref()) {
         let found = |lib: &mut NativeLib| -> Result<bool, String> {
-            let Some((entry, headers)) = shared::find_native(store, prekey, dir) else { return Ok(false) };
-            let Ok(fingerprint) = archive_fingerprint_with(&base, &headers, Some(&tracked_stamps)) else { return Ok(false) };
+            let Some((entry, headers)) = shared::find_native(store, prekey, dir) else {
+                return Ok(false);
+            };
+            let Ok(fingerprint) = archive_fingerprint_with(&base, &headers, Some(&tracked_stamps))
+            else {
+                return Ok(false);
+            };
             let archive = archive_path(&family, package, &fingerprint);
             if !store.fetch_file(shared::NATIVE, &entry.key, ARCHIVE_EXT, &archive) {
                 return Ok(false);
             }
-            let stamp = archive_stamp(&archive).ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
+            let stamp = archive_stamp(&archive)
+                .ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
             let content = content_fingerprint(&config, tracked.iter().chain(&headers));
-            write_inputs(&family, &ArchiveInputs { fingerprint, content, key: fingerprint, headers, archive: stamp, shared: Some(entry.key) })?;
+            write_inputs(
+                &family,
+                &ArchiveInputs {
+                    fingerprint,
+                    content,
+                    key: fingerprint,
+                    headers,
+                    archive: stamp,
+                    shared: Some(entry.key),
+                },
+            )?;
             remove_other_archives(&family, &archive);
             lib.archive = Some(archive);
             lib.shared = true;
@@ -1362,7 +1528,8 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
 
     let out_dir = family.join("pending");
     let _ = std::fs::remove_dir_all(&out_dir);
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let scratch = Scratch(out_dir);
     let objects: Vec<PathBuf> = sources
         .iter()
@@ -1428,12 +1595,15 @@ fn compile(builds: &[&Build], env: &NativeEnv, on: Watcher<'_>) -> Result<(), St
                     let job = next.fetch_add(1, Ordering::SeqCst);
                     let Some(&(b, i)) = jobs.get(job) else { break };
                     let build = builds[b];
-                    let source = Event::Compiling { package: &build.package, source: &build.cfg.sources[i] };
+                    let source =
+                        Event::Compiling { package: &build.package, source: &build.cfg.sources[i] };
                     on(source);
                     let mut cmd = build.command(i, env);
                     let error = match cmd.output() {
                         Ok(out) if out.status.success() => None,
-                        Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim_end().to_string()),
+                        Ok(out) => {
+                            Some(String::from_utf8_lossy(&out.stderr).trim_end().to_string())
+                        }
                         Err(e) => Some(format!("could not run the C compiler `{}`: {e}", build.cc)),
                     };
                     on(Event::Compiled { package: &build.package, source: &build.cfg.sources[i] });
@@ -1450,8 +1620,7 @@ fn compile(builds: &[&Build], env: &NativeEnv, on: Watcher<'_>) -> Result<(), St
     match failures.first() {
         Some((b, i, error)) => Err(format!(
             "compiling native source `{}` of package `{}` failed:\n{error}",
-            builds[*b].cfg.sources[*i],
-            builds[*b].package
+            builds[*b].cfg.sources[*i], builds[*b].package
         )),
         None => Ok(()),
     }
@@ -1499,8 +1668,26 @@ impl Build {
     /// Archive the compiled objects and record what the archive was built from. `started`
     /// is when the compilers started: the packages were compiled side by side, so that is
     /// the time each of them took.
-    fn finish(self, started: Instant, env: &NativeEnv, on: Watcher<'_>) -> Result<NativeLib, String> {
-        let Build { mut lib, package, dir, objects, depfiles, base, config, tracked, family, scratch, prekey, .. } = self;
+    fn finish(
+        self,
+        started: Instant,
+        env: &NativeEnv,
+        on: Watcher<'_>,
+    ) -> Result<NativeLib, String> {
+        let Build {
+            mut lib,
+            package,
+            dir,
+            objects,
+            depfiles,
+            base,
+            config,
+            tracked,
+            family,
+            scratch,
+            prekey,
+            ..
+        } = self;
         on(Event::Archiving { package: &package });
         let mut headers = BTreeSet::new();
         for depfile in &depfiles {
@@ -1511,9 +1698,9 @@ impl Build {
         let archive = archive_path(&family, &package, &fingerprint);
         let partial = scratch.0.join(format!("lib{}.{ARCHIVE_EXT}", file_name_safe(&package)));
         let mut archiver = archive_command(&partial, &objects, env)?;
-        let out = archiver
-            .output()
-            .map_err(|e| format!("could not run `{}`: {e}", archiver.get_program().to_string_lossy()))?;
+        let out = archiver.output().map_err(|e| {
+            format!("could not run `{}`: {e}", archiver.get_program().to_string_lossy())
+        })?;
         if !out.status.success() {
             return Err(format!(
                 "archiving the native library of package `{package}` failed:\n{}",
@@ -1522,7 +1709,8 @@ impl Build {
         }
         // The fingerprinted archive is complete before its metadata makes it eligible for reuse.
         std::fs::rename(&partial, &archive).map_err(|e| e.to_string())?;
-        let stamp = archive_stamp(&archive).ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
+        let stamp = archive_stamp(&archive)
+            .ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
         let content = content_fingerprint(&config, tracked.iter().chain(&headers));
         let mut shared_key = None;
         if let (Some(store), Some(prekey)) = (ebe_cache::shared::global(), prekey.as_ref()) {
@@ -1530,7 +1718,17 @@ impl Build {
             shared_key = Some(shared::native_key(prekey, &checks));
             shared::keep_native(store, prekey, &dir, &archive, &headers, checks, ARCHIVE_EXT);
         }
-        write_inputs(&family, &ArchiveInputs { fingerprint, content, key: fingerprint, headers, archive: stamp, shared: shared_key })?;
+        write_inputs(
+            &family,
+            &ArchiveInputs {
+                fingerprint,
+                content,
+                key: fingerprint,
+                headers,
+                archive: stamp,
+                shared: shared_key,
+            },
+        )?;
         remove_other_archives(&family, &archive);
         lib.archive = Some(archive);
         lib.content_key = shared_key;
@@ -1614,7 +1812,10 @@ mod tests {
         let package = || NativePackage {
             package: "pkg".to_string(),
             dir: dir.clone(),
-            cfg: Native { sources: vec!["one.c".to_string(), "two.c".to_string()], ..Native::default() },
+            cfg: Native {
+                sources: vec!["one.c".to_string(), "two.c".to_string()],
+                ..Native::default()
+            },
         };
         let told: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let on = |event: Event<'_>| told.lock().unwrap().push(format!("{event:?}"));
@@ -1715,21 +1916,47 @@ mod tests {
         assert_eq!(sources("ios-sim"), ["all.c", "apple.m", "ios.m"]);
         assert_eq!(sources("android"), ["all.c", "android.c"]);
         assert_eq!(sources("wasm32-emscripten"), ["all.c", "web.c"]);
-        let mac = native.for_target(Target { arch: ebe_target::Arch::Aarch64, os: Os::Macos, env: ebe_target::Env::None });
+        let mac = native.for_target(Target {
+            arch: ebe_target::Arch::Aarch64,
+            os: Os::Macos,
+            env: ebe_target::Env::None,
+        });
         assert_eq!(mac.sources, ["all.c", "desktop.c", "apple.m", "macos.m"]);
         assert_eq!(mac.frameworks, ["Foundation"]);
-        assert!(mac.java.is_empty() && mac.activity.is_none() && mac.entry.is_none() && mac.plist.is_none());
+        assert!(
+            mac.java.is_empty()
+                && mac.activity.is_none()
+                && mac.entry.is_none()
+                && mac.plist.is_none()
+        );
         assert!(mac.xcframeworks.is_empty() && mac.gradle.is_none());
-        let linux = native.for_target(Target { arch: ebe_target::Arch::X86_64, os: Os::Linux, env: ebe_target::Env::Gnu });
+        let linux = native.for_target(Target {
+            arch: ebe_target::Arch::X86_64,
+            os: Os::Linux,
+            env: ebe_target::Env::Gnu,
+        });
         assert_eq!(linux.sources, ["all.c", "desktop.c", "linux.c"]);
         let ios = native.for_target(Target::parse("ios").unwrap());
         assert_eq!(ios.frameworks, ["Foundation", "UIKit"]);
         assert!(ios.apple.is_none() && ios.ios.is_none());
-        assert_eq!((ios.xcframeworks, ios.xcframeworks_hint.as_deref(), ios.gradle), (vec!["ios/Ads.xcframework".to_string()], Some("fetch it"), None));
+        assert_eq!(
+            (ios.xcframeworks, ios.xcframeworks_hint.as_deref(), ios.gradle),
+            (vec!["ios/Ads.xcframework".to_string()], Some("fetch it"), None)
+        );
         let android = native.for_target(Target::parse("android").unwrap());
-        assert_eq!((android.libs, android.java, android.activity.as_deref()), (vec!["log".to_string()], vec!["java".to_string()], Some("org.example.Main")));
+        assert_eq!(
+            (android.libs, android.java, android.activity.as_deref()),
+            (vec!["log".to_string()], vec!["java".to_string()], Some("org.example.Main"))
+        );
         let gradle = android.gradle.unwrap();
-        assert_eq!((gradle.java, gradle.dependencies, gradle.repositories), (vec!["gradle-java".to_string()], vec!["org.example:ads:1.0".to_string()], vec!["maven".to_string()]));
+        assert_eq!(
+            (gradle.java, gradle.dependencies, gradle.repositories),
+            (
+                vec!["gradle-java".to_string()],
+                vec!["org.example:ads:1.0".to_string()],
+                vec!["maven".to_string()]
+            )
+        );
         assert!(android.xcframeworks.is_empty());
     }
 
@@ -1739,7 +1966,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let device = dir.join("Ads.xcframework/ios-arm64/Ads.framework");
         let simulator = dir.join("Ads.xcframework/ios-arm64_x86_64-simulator/Ads.framework");
-        for framework in [&device, &simulator, &dir.join("Ads.xcframework/ios-arm64_x86_64-maccatalyst/Ads.framework")] {
+        for framework in [
+            &device,
+            &simulator,
+            &dir.join("Ads.xcframework/ios-arm64_x86_64-maccatalyst/Ads.framework"),
+        ] {
             std::fs::create_dir_all(framework).unwrap();
         }
         // an archive for the device, a library that is loaded for the simulator
@@ -1757,14 +1988,24 @@ mod tests {
         assert_eq!(found, Framework { name: "Ads".into(), dir: device, dynamic: false });
         let found = xcframework("ads", &dir, "Ads.xcframework", true, None).unwrap();
         assert_eq!(found, Framework { name: "Ads".into(), dir: simulator, dynamic: true });
-        let missing = xcframework("ads", &dir, "Other.xcframework", true, Some("run `just fetch`")).unwrap_err();
-        assert!(missing.contains("`Other.xcframework`") && missing.ends_with("run `just fetch`"), "{missing}");
+        let missing = xcframework("ads", &dir, "Other.xcframework", true, Some("run `just fetch`"))
+            .unwrap_err();
+        assert!(
+            missing.contains("`Other.xcframework`") && missing.ends_with("run `just fetch`"),
+            "{missing}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn long_object_lists_go_in_a_response_file_where_command_lines_are_short() {
-        let objects: Vec<PathBuf> = (0..600).map(|i| PathBuf::from(format!("/project/.ebe/build/native/sdl3-deps-0123456789abcdef/pending/{i}-SDL_video.o"))).collect();
+        let objects: Vec<PathBuf> = (0..600)
+            .map(|i| {
+                PathBuf::from(format!(
+                    "/project/.ebe/build/native/sdl3-deps-0123456789abcdef/pending/{i}-SDL_video.o"
+                ))
+            })
+            .collect();
         assert!(needs_response_file(true, &objects));
         assert!(!needs_response_file(false, &objects));
         assert!(!needs_response_file(true, &objects[..3]));

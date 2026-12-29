@@ -1,0 +1,94 @@
+use core::math3d::Vec2;
+use game::{Map, Mode, Outcome, RATE, Sim, TIME_LIMIT, yard};
+
+#[test]
+fn two_bots_find_each_other_and_one_wins() {
+    let mut sim = Sim::new(yard(), 3);
+    let blue = sim.spawn(0, sim.map.starts[0][0]);
+    let red = sim.spawn(1, sim.map.starts[1][0]);
+    let mut brains: Vec<Brain> = Vec::new();
+    brains.push(Brain::new(blue, 11));
+    brains.push(Brain::new(red, 12));
+    let mut ticks = 0;
+    while ticks < 3600 && sim.is_alive(blue) && sim.is_alive(red) {
+        for brain in brains.iter_mut() {
+            let intent = brain.think(&mut sim);
+            sim.set_intent(brain.me, intent);
+        }
+        sim.step();
+        ticks += 1;
+    }
+    assert(!sim.is_alive(blue) || !sim.is_alive(red), "both alive after a minute: {} and {}", sim.health(blue), sim.health(red));
+}
+
+#[test]
+fn a_bot_walks_round_the_walls_to_the_other_side() {
+    // a wall across the floor, open at its lower end
+    let open = "............";
+    let wall = ".....##.....";
+    let mut sim = Sim::new(Map::from_rows([wall, wall, wall, wall, wall, wall, open, open].as_slice()).unwrap(), 1);
+    let me = sim.spawn(0, Vec2::new(2.5, 1.5));
+    let other = sim.spawn(1, Vec2::new(9.5, 1.5));
+    let mut brain = Brain::new(me, 5);
+    let mut ticks = 0;
+    while ticks < 3600 && !sim.sees(me, other) {
+        let intent = brain.think(&mut sim);
+        sim.set_intent(me, intent);
+        sim.step();
+        ticks += 1;
+    }
+    assert(sim.sees(me, other), "still behind the wall at {} {}", sim.place(me).unwrap().at.x, sim.place(me).unwrap().at.y);
+}
+
+// a whole match of bots on the yard, and how it ended
+fn play(mode: Mode, seed: u64) -> (Option<Outcome>, i32) {
+    let mut sim = Sim::new(yard(), seed);
+    sim.mode = mode;
+    let mut brains: Vec<Brain> = Vec::new();
+    for i in 0..8 {
+        let (team, at) = match mode {
+            Mode::Deathmatch => (i as u8, sim.map.spawns[i * sim.map.spawns.len() / 8]),
+            Mode::Elimination | Mode::TeamDeathmatch | Mode::Mission => ((i % 2) as u8, sim.map.starts[i % 2][i / 2]),
+        };
+        let me = sim.spawn(team, at);
+        brains.push(Brain::new(me, seed + 1 + i as u64));
+    }
+    while !sim.is_over() && sim.tick < ((TIME_LIMIT * RATE) as u64) + 1 {
+        for brain in brains.iter_mut() {
+            let intent = brain.think(&mut sim);
+            sim.set_intent(brain.me, intent);
+        }
+        sim.step();
+    }
+    let mut most = 0;
+    for brain in brains.iter() {
+        most = most.max(sim.tally(brain.me).kills);
+    }
+    let score = match mode {
+        Mode::TeamDeathmatch => sim.team_kills[0].max(sim.team_kills[1]),
+        Mode::Deathmatch | Mode::Elimination | Mode::Mission => most,
+    };
+    (sim.outcome(), score)
+}
+
+#[test]
+fn bots_play_a_deathmatch_to_a_winner() {
+    let (outcome, score) = play(Mode::Deathmatch, 2);
+    let won = match outcome {
+        Some(Outcome::Soldier(_)) => true,
+        _ => false,
+    };
+    assert(won, "no winner; the best has {} kills", score);
+    assert(score >= 5, "the best has only {} kills", score);
+}
+
+#[test]
+fn bots_play_a_team_deathmatch_to_a_winner() {
+    let (outcome, score) = play(Mode::TeamDeathmatch, 2);
+    let won = match outcome {
+        Some(Outcome::Team(_)) => true,
+        _ => false,
+    };
+    assert(won, "no winner; the better team has {} kills", score);
+    assert(score >= 10, "the better team has only {} kills", score);
+}

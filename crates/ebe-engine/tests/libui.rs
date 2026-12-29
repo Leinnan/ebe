@@ -26,7 +26,10 @@ fn manifest(name: &str) -> String {
 fn example() -> Workspace {
     let main = include_str!("../../../vendor/libui/examples/ledger/main.ebe");
     let ledger = include_str!("../../../vendor/libui/examples/ledger/ledger.ebe");
-    Workspace::with_manifest(&manifest("ledger"), &[("src/main.ebe", main), ("src/ledger.ebe", ledger)])
+    Workspace::with_manifest(
+        &manifest("ledger"),
+        &[("src/main.ebe", main), ("src/ledger.ebe", ledger)],
+    )
 }
 
 /// The bindings and the example type-check. This needs no C compiler and no display.
@@ -39,7 +42,9 @@ fn the_package_and_the_example_check_cleanly() {
     let problems: Vec<String> = diagnostics
         .iter()
         .flat_map(|(path, diags)| {
-            diags.iter().map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
+            diags
+                .iter()
+                .map(move |d| format!("{}: {:?}: {}", path.display(), d.severity, d.message))
         })
         .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -51,7 +56,8 @@ fn ui_functions(text: &str, marker: &str) -> BTreeSet<String> {
     for line in text.lines().filter(|l| l.trim_start().starts_with(marker)) {
         let Some(open) = line.find('(') else { continue };
         let head = &line[..open];
-        let start = head.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |i| i + 1);
+        let start =
+            head.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |i| i + 1);
         if head[start..].starts_with("ui") {
             names.insert(head[start..].to_string());
         }
@@ -93,7 +99,11 @@ fn the_manifest_lists_the_sources_upstream_builds() {
     let native = ws.manifest.native.as_ref().unwrap();
     let root = repo("vendor/libui");
     let mut listed = BTreeSet::new();
-    for section in [Some(native), native.macos.as_deref(), native.linux.as_deref(), native.windows.as_deref()].into_iter().flatten() {
+    for section in
+        [Some(native), native.macos.as_deref(), native.linux.as_deref(), native.windows.as_deref()]
+            .into_iter()
+            .flatten()
+    {
         for source in &section.sources {
             assert!(root.join(source).is_file(), "{source} does not exist");
             listed.insert(source.clone());
@@ -104,7 +114,10 @@ fn the_manifest_lists_the_sources_upstream_builds() {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();
             // upstream keeps old versions of its table code next to the sources it builds;
             // `undocumented.m` is compiled through `native/undocumented_macos.m`
-            if !name.ends_with(&format!(".{extension}")) || name.starts_with("OLD_") || name == "undocumented.m" {
+            if !name.ends_with(&format!(".{extension}"))
+                || name.starts_with("OLD_")
+                || name == "undocumented.m"
+            {
                 continue;
             }
             let source = format!("native/libui/{dir}/{name}");
@@ -131,7 +144,11 @@ fn the_example_builds_and_links() {
         panic!("build failed:\n{}", render(&ws.root, &result));
     };
     assert!(exe.is_file());
-    assert!(result.notes.iter().any(|n| n.contains("compiled native library `libui`")), "{:?}", result.notes);
+    assert!(
+        result.notes.iter().any(|n| n.contains("compiled native library `libui`")),
+        "{:?}",
+        result.notes
+    );
 }
 
 /// A program that opens a window, uses most of the package, presses its own button through

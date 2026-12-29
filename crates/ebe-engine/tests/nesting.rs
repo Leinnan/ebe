@@ -17,7 +17,14 @@ fn build_with_stack(stack: usize, main: String) -> (bool, String) {
                 let out = std::process::Command::new(exe).output().unwrap();
                 String::from_utf8_lossy(&out.stdout).trim() == "1"
             });
-            (ok, format!("{}{}", render(&ws.root, &result), result.error.clone().unwrap_or_default()))
+            (
+                ok,
+                format!(
+                    "{}{}",
+                    render(&ws.root, &result),
+                    result.error.clone().unwrap_or_default()
+                ),
+            )
         })
         .unwrap()
         .join()
@@ -33,11 +40,19 @@ fn sums(n: usize) -> String {
 }
 
 fn blocks(n: usize) -> String {
-    format!("fn main() {{ let x = {}1{}; println(\"{{}}\", x); }}\n", "{ ".repeat(n), " }".repeat(n))
+    format!(
+        "fn main() {{ let x = {}1{}; println(\"{{}}\", x); }}\n",
+        "{ ".repeat(n),
+        " }".repeat(n)
+    )
 }
 
 fn ifs(n: usize) -> String {
-    format!("fn main() {{ let x = {}1{}; println(\"{{}}\", x); }}\n", "if true { ".repeat(n), " } else { 0 }".repeat(n))
+    format!(
+        "fn main() {{ let x = {}1{}; println(\"{{}}\", x); }}\n",
+        "if true { ".repeat(n),
+        " } else { 0 }".repeat(n)
+    )
 }
 
 /// Even on a thread with 2 MiB of stack, the least any thread that compiles has (the default
@@ -45,7 +60,9 @@ fn ifs(n: usize) -> String {
 #[test]
 fn code_at_the_limit_builds() {
     let stack = 2 << 20;
-    for (what, main) in [("parens", parens(500)), ("sums", sums(500)), ("blocks", blocks(160)), ("ifs", ifs(120))] {
+    for (what, main) in
+        [("parens", parens(500)), ("sums", sums(500)), ("blocks", blocks(160)), ("ifs", ifs(120))]
+    {
         let (ok, text) = build_with_stack(stack, main);
         assert!(ok, "{what}: {text}");
     }

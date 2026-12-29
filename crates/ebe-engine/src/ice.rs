@@ -56,7 +56,9 @@ pub fn install_hook() {
         panic::set_hook(Box::new(move |info| {
             let ice = Ice {
                 message: payload_text(info.payload()),
-                location: info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())),
+                location: info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())),
                 context: CONTEXT.try_with(|c| c.borrow().last().cloned()).ok().flatten(),
             };
             let _ = LAST.try_with(|last| *last.borrow_mut() = Some(ice));
@@ -167,7 +169,9 @@ mod tests {
         assert_eq!(ice.message, "no type for 7");
         assert_eq!(ice.context.as_deref(), Some("checking src/main.ebe"));
         assert!(ice.location.as_deref().is_some_and(|l| l.contains("ice.rs")), "{ice:?}");
-        assert!(ice.to_string().starts_with("internal compiler error while checking src/main.ebe: no type for 7 (at "));
+        assert!(ice.to_string().starts_with(
+            "internal compiler error while checking src/main.ebe: no type for 7 (at "
+        ));
         // the context is gone with the guard
         assert_eq!(CONTEXT.with(|c| c.borrow().len()), 0);
         assert_eq!(catch(|| 3), Ok(3));
@@ -190,7 +194,8 @@ mod tests {
     #[test]
     fn an_error_from_another_thread_keeps_what_it_says() {
         install_hook();
-        let ice = Ice { message: "m".into(), location: Some("l".into()), context: Some("c".into()) };
+        let ice =
+            Ice { message: "m".into(), location: Some("l".into()), context: Some("c".into()) };
         let again = catch(|| rethrow(ice.clone())).unwrap_err();
         assert_eq!(again, ice);
     }

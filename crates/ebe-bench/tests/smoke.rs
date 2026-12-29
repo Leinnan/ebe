@@ -54,7 +54,11 @@ fn run_ebe(engine: &Engine) -> String {
 fn run_rust(tools: &Tools, dir: &Path) -> String {
     let dev = variant("cargo-dev-nodebug").unwrap();
     let out = tools.command(dev, dir).output().expect("cargo runs");
-    assert!(out.status.success(), "the Rust port does not build:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "the Rust port does not build:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     output_of(&tools.executable(dev, dir, "").unwrap()).unwrap()
 }
 
@@ -79,7 +83,12 @@ fn check(project: &Project) {
     project.ebe.edit_api(3).unwrap();
     project.rust.edit_api(3).unwrap();
     assert_eq!(run_ebe(&engine), edited, "{}: the Ebe port after the API edit", project.name);
-    assert_eq!(run_rust(&tools, rust), edited, "{}: the Rust port after the API edit", project.name);
+    assert_eq!(
+        run_rust(&tools, rust),
+        edited,
+        "{}: the Rust port after the API edit",
+        project.name
+    );
 
     project.ebe.restore().unwrap();
     assert_eq!(run_ebe(&engine), original, "{}: restored", project.name);
@@ -87,7 +96,8 @@ fn check(project: &Project) {
 
 fn check_committed(name: &str) {
     let scratch = Scratch::new();
-    project::copy_tree(&repository().join("benchmarks").join("projects").join(name), &scratch.0).unwrap();
+    project::copy_tree(&repository().join("benchmarks").join("projects").join(name), &scratch.0)
+        .unwrap();
     check(&Project::open(name, &scratch.0, false).unwrap());
 }
 
@@ -128,6 +138,31 @@ fn interp() {
 #[test]
 fn workspace() {
     check_committed("workspace");
+}
+
+/// The allocator programs print the same with every allocator.
+#[test]
+fn allocator_programs() {
+    let scratch = Scratch::new();
+    project::copy_tree(&repository().join("benchmarks").join("alloc"), &scratch.0).unwrap();
+    let engine = Engine::open(&scratch.0).unwrap();
+    let result = engine.build();
+    let program = result.output.expect("the allocator programs build");
+    for (name, _) in ebe_bench::alloc::PROGRAMS {
+        let printed = ebe_bench::alloc::ALLOCATORS.map(|allocator| {
+            let out = std::process::Command::new(&program)
+                .arg(name)
+                .env("EBE_ALLOC", allocator)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{name} with {allocator}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        });
+        assert!(
+            !printed[0].is_empty() && printed[0] == printed[1] && printed[0] == printed[2],
+            "{name}: {printed:?}"
+        );
+    }
 }
 
 // The generated shapes at a fraction of their benchmark size: the templates are the same.

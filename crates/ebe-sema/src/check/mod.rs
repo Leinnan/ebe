@@ -11,11 +11,12 @@ use crate::hir::*;
 use crate::infer::{InferTable, VarKind};
 use crate::item_tree::{DefAst, SelfKind, VariantKind, def_asts, lit_value, lower_type, span};
 use crate::scope::{
-    AdtKind, Bound, Env, FnSig, LangTrait, Marker, PackageScope, Res, Resolver, TyCx,
+    AdtKind, Bound, Env, FnSig, Hidden, LangTrait, Marker, PackageScope, Res, Resolver, TyCx,
 };
 use crate::traits::{self, Method};
 use crate::ty::{
-    ClosureKind, Code, DefId, DiagData, Diagnostic, FileId, FloatTy, IntTy, Lit, Proj, Severity, Span, TraitRef, Ty,
+    ClosureKind, Code, DefId, DiagData, Diagnostic, DynTy, FileId, FloatTy, IntTy, Lit, Proj,
+    Severity, Span, TraitRef, Ty,
 };
 
 /// What a name in the source refers to; drives hover, go-to-definition and semantic tokens.
@@ -24,7 +25,11 @@ pub enum Symbol {
     Def(DefId),
     Variant(DefId, u32),
     Field(DefId, Option<u32>, u32),
-    Local { decl: Span, mutable: bool, param: bool },
+    Local {
+        decl: Span,
+        mutable: bool,
+        param: bool,
+    },
     Package(String),
     Builtin(String),
     TypeParam,
@@ -80,19 +85,98 @@ impl LoopFrame {
 const MAX_AUTO_DEREF: usize = 8;
 
 pub const BUILTIN_FNS: &[&str] = &[
-    "println", "print", "eprintln", "eprint", "format", "panic", "assert", "const_assert", "size_of", "align_of", "debug_assertions", "development_build",
-    "needs_drop", "is_copy", "type_id", "type_name",
-    "null", "slice_from_raw", "str_from_raw", "hash_of", "forget", "fmt_into", "format_into",
-    "assert_eq", "assert_ne", "slice_from_raw_mut", "type_info", "schema_info", "openapi_json", "api_info", "drop_in_place", "atomic_load",
-    "atomic_store", "atomic_swap", "atomic_cas", "atomic_add", "atomic_sub", "atomic_and",
-    "atomic_or", "atomic_xor", "caller_location", "frame_address", "unreachable", "todo", "debug_into",
-    "int_add_overflows", "int_sub_overflows", "int_mul_overflows", "int_mul_high",
-    "int_leading_zeros", "int_trailing_zeros", "int_count_ones", "int_rotate_left",
-    "int_rotate_right", "int_swap_bytes", "include_str", "include_bytes", "app_name", "app_id",
-    "app_version", "app_icon_png", "app_organization", "simd_add", "simd_sub", "simd_mul", "simd_div", "simd_min",
-    "simd_max", "simd_and", "simd_or", "simd_xor", "simd_neg", "simd_abs", "simd_sqrt", "simd_floor",
-    "simd_ceil", "simd_trunc", "simd_round_even", "simd_mul_add", "simd_eq", "simd_ne", "simd_lt",
-    "simd_le", "simd_gt", "simd_ge", "simd_select", "simd_splat", "simd_cast", "simd_bits",
+    "println",
+    "print",
+    "eprintln",
+    "eprint",
+    "format",
+    "panic",
+    "assert",
+    "const_assert",
+    "size_of",
+    "align_of",
+    "debug_assertions",
+    "development_build",
+    "needs_drop",
+    "is_copy",
+    "type_id",
+    "type_name",
+    "null",
+    "slice_from_raw",
+    "str_from_raw",
+    "hash_of",
+    "forget",
+    "fmt_into",
+    "format_into",
+    "assert_eq",
+    "assert_ne",
+    "slice_from_raw_mut",
+    "type_info",
+    "schema_info",
+    "openapi_json",
+    "api_info",
+    "drop_in_place",
+    "atomic_load",
+    "atomic_store",
+    "atomic_swap",
+    "atomic_cas",
+    "atomic_add",
+    "atomic_sub",
+    "atomic_and",
+    "atomic_or",
+    "atomic_xor",
+    "caller_location",
+    "frame_address",
+    "unreachable",
+    "todo",
+    "debug_into",
+    "int_wrapping_add",
+    "int_wrapping_sub",
+    "int_wrapping_mul",
+    "int_add_overflows",
+    "int_sub_overflows",
+    "int_mul_overflows",
+    "int_mul_high",
+    "int_leading_zeros",
+    "int_trailing_zeros",
+    "int_count_ones",
+    "int_rotate_left",
+    "int_rotate_right",
+    "int_swap_bytes",
+    "include_str",
+    "include_bytes",
+    "app_name",
+    "app_id",
+    "app_version",
+    "app_icon_png",
+    "app_organization",
+    "simd_add",
+    "simd_sub",
+    "simd_mul",
+    "simd_div",
+    "simd_min",
+    "simd_max",
+    "simd_and",
+    "simd_or",
+    "simd_xor",
+    "simd_neg",
+    "simd_abs",
+    "simd_sqrt",
+    "simd_floor",
+    "simd_ceil",
+    "simd_trunc",
+    "simd_round_even",
+    "simd_mul_add",
+    "simd_eq",
+    "simd_ne",
+    "simd_lt",
+    "simd_le",
+    "simd_gt",
+    "simd_ge",
+    "simd_select",
+    "simd_splat",
+    "simd_cast",
+    "simd_bits",
 ];
 
 /// A file named by `include_str` or `include_bytes`, as the one who checks a file finds it.
@@ -117,13 +201,50 @@ pub fn no_includes(_: &str) -> Result<IncludeFile, String> {
 }
 
 /// Type-check one file for CLI builds and diagnostics (omits IDE reference/type tables).
-pub fn check_file(file: FileId, source: &ast::SourceFile, env: &Env, include: IncludeReader) -> FileCheck {
+pub fn check_file(
+    file: FileId,
+    source: &ast::SourceFile,
+    env: &Env,
+    include: IncludeReader,
+) -> FileCheck {
     check_file_with(file, source, env, include, false)
 }
 
 /// Type-check one file including IDE reference and expression-type tables.
-pub fn check_file_for_ide(file: FileId, source: &ast::SourceFile, env: &Env, include: IncludeReader) -> FileCheck {
+pub fn check_file_for_ide(
+    file: FileId,
+    source: &ast::SourceFile,
+    env: &Env,
+    include: IncludeReader,
+) -> FileCheck {
     check_file_with(file, source, env, include, true)
+}
+
+/// The types that the functions of a file that return `impl Trait` put behind them, `None`
+/// for one a body does not settle. Nothing else is checked, and nothing is reported.
+pub fn hidden_types(
+    file: FileId,
+    source: &ast::SourceFile,
+    env: &Env,
+    include: IncludeReader,
+) -> Vec<(DefId, Vec<Option<Ty>>)> {
+    let mut out = Vec::new();
+    let Some(scope) = env.scope_for_file(file) else { return out };
+    let keys = scope.def_keys.get(&file);
+    for (position, def_ast) in def_asts(source, &scope.features).into_iter().enumerate() {
+        let Some(&index) = keys.and_then(|keys| keys.get(position)) else { continue };
+        let id = DefId { file, index };
+        let DefAst::Fn(f) = def_ast else { continue };
+        let Some(sig) = env.fn_sig(id).filter(|sig| !sig.opaques.is_empty()) else { continue };
+        let Some(body) = f.body() else { continue };
+        // `collect_ide` leaves the types as they are written
+        let (bodies, ..) =
+            Checker::new(env, scope, file, sig, include, true, false).check_fn(&f, &body);
+        if let Some(body) = bodies.into_iter().next() {
+            out.push((id, body.hidden));
+        }
+    }
+    out
 }
 
 fn check_file_with(
@@ -149,12 +270,22 @@ fn check_file_with(
         let (bodies, diags, refs) = match def_ast {
             DefAst::Fn(f) => {
                 let (Some(sig), Some(body)) = (env.fn_sig(id), f.body()) else { continue };
-                Checker::new(env, scope, file, sig, include, collect_ide, check_test_isolation).check_fn(&f, &body)
+                Checker::new(env, scope, file, sig, include, collect_ide, check_test_isolation)
+                    .check_fn(&f, &body)
             }
             // the value a static starts as is the body of a function that returns it
             DefAst::Static(s) => {
                 let (Some(sig), Some(value)) = (env.static_sig(id), s.value()) else { continue };
-                Checker::new(env, scope, file, &sig.init, include, collect_ide, check_test_isolation).check_static(&value, sig, sp(s.syntax()))
+                Checker::new(
+                    env,
+                    scope,
+                    file,
+                    &sig.init,
+                    include,
+                    collect_ide,
+                    check_test_isolation,
+                )
+                .check_static(&value, sig, sp(s.syntax()))
             }
             DefAst::Const(c) => {
                 let (Some(sig), Some(value)) = (env.const_sig(id), c.value()) else { continue };
@@ -162,20 +293,25 @@ fn check_file_with(
                     continue;
                 }
                 let Some(init) = sig.init.as_deref() else { continue };
-                Checker::new(env, scope, file, init, include, collect_ide, check_test_isolation).check_const(&value, &sig.ty, sp(c.syntax()))
+                Checker::new(env, scope, file, init, include, collect_ide, check_test_isolation)
+                    .check_const(&value, &sig.ty, sp(c.syntax()))
             }
             _ => continue,
         };
         if collect_ide {
             for body in &bodies {
-                out.types.extend(body.exprs
-                    .iter()
-                    .filter(|e| e.span != (0, 0) && !e.ty.has_error() && !e.ty.has_infer())
-                    .map(|e| (e.span, e.ty.clone())));
-                out.local_types.extend(body.locals
-                    .iter()
-                    .filter(|l| l.span != (0, 0) && !l.ty.has_error() && !l.ty.has_infer())
-                    .map(|l| (l.span, l.ty.clone())));
+                out.types.extend(
+                    body.exprs
+                        .iter()
+                        .filter(|e| e.span != (0, 0) && !e.ty.has_error() && !e.ty.has_infer())
+                        .map(|e| (e.span, e.ty.clone())),
+                );
+                out.local_types.extend(
+                    body.locals
+                        .iter()
+                        .filter(|l| l.span != (0, 0) && !l.ty.has_error() && !l.ty.has_infer())
+                        .map(|l| (l.span, l.ty.clone())),
+                );
             }
         }
         out.bodies.extend(bodies);
@@ -242,9 +378,18 @@ fn check_impls(file: FileId, env: &Env, diags: &mut Vec<Diagnostic>) {
                 let sup_name = env.trait_def(sup.trait_id).map_or("?", |t| t.name.as_str());
                 let origin = format!(", which every type that implements `{}` has to be", tr.name);
                 let message = match env.marker(sup.trait_id) {
-                    Some(marker) => traits::blocked(env, &assumed, marker, &imp.self_ty).map(|found| {
-                        traits::explain_blocked(env, &imp.generics, &imp.self_ty, marker, &found, &origin)
-                    }),
+                    Some(marker) => {
+                        traits::blocked(env, &assumed, marker, &imp.self_ty).map(|found| {
+                            traits::explain_blocked(
+                                env,
+                                &imp.generics,
+                                &imp.self_ty,
+                                marker,
+                                &found,
+                                &origin,
+                            )
+                        })
+                    }
                     None => None,
                 };
                 diags.push(Diagnostic::error(
@@ -312,7 +457,11 @@ fn check_impls(file: FileId, env: &Env, diags: &mut Vec<Diagnostic>) {
                 && declared.self_kind == sig.self_kind
                 && declared.unchecked == sig.unchecked
                 && declared.params.len() == sig.params.len()
-                && declared.params.iter().zip(&sig.params).all(|(d, s)| norm(&d.1.subst(&args)) == norm(&s.1))
+                && declared
+                    .params
+                    .iter()
+                    .zip(&sig.params)
+                    .all(|(d, s)| norm(&d.1.subst(&args)) == norm(&s.1))
                 && norm(&declared.ret.subst(&args)) == norm(&sig.ret);
             // an impl that leaves an associated type out is reported for that
             let broken = imp.assoc_types.iter().any(Ty::has_error)
@@ -345,6 +494,7 @@ pub(super) struct PendingRef {
 }
 
 /// Lazy description of why a trait bound was required, formatted only when the bound fails.
+#[derive(Clone)]
 pub(super) enum BoundOrigin {
     Empty,
     Text(String),
@@ -360,7 +510,11 @@ impl BoundOrigin {
                 if let Some(sig) = env.fn_sig(*id)
                     && let Some(bound) = sig.bounds.get(*bound_index as usize)
                 {
-                    format!(", which `{}` asks of `{}`", sig.name, env.display(&bound.ty, &sig.generics))
+                    format!(
+                        ", which `{}` asks of `{}`",
+                        sig.name,
+                        env.display(&bound.ty, &sig.generics)
+                    )
                 } else {
                     String::new()
                 }
@@ -376,7 +530,12 @@ pub(super) enum Obligation {
     IntOrBool(Ty, Span),
     Neg(Ty, Span),
     /// `unchecked` says whether the cast is written in unchecked code.
-    Cast { from: Ty, to: Ty, span: Span, unchecked: bool },
+    Cast {
+        from: Ty,
+        to: Ty,
+        span: Span,
+        unchecked: bool,
+    },
     IterCopy(Ty, Span),
     /// `[value; N]` duplicates `value` byte for byte.
     RepeatCopy(Ty, Span),
@@ -400,7 +559,11 @@ pub(super) enum Obligation {
     /// another type.
     Simd(SimdOp, Ty, Ty, Span),
     /// A type argument has to implement a trait; `origin` says who asks.
-    Bound { bound: Bound, span: Span, origin: BoundOrigin },
+    Bound {
+        bound: Bound,
+        span: Span,
+        origin: BoundOrigin,
+    },
     LitRange(i128, Ty, Span),
     /// A float literal without a suffix that is too large for an `f32`, should it be one.
     FloatRange(Ty, Span),
@@ -487,13 +650,24 @@ pub(super) struct Checker<'a> {
     /// Result type of the function or closure being checked: what `return` and `?` leave
     /// with.
     ret_ty: Ty,
+    /// Where the result is written.
+    ret_span: Span,
+    /// For a function that returns `impl Trait`.
+    hiding: Option<opaque::Hiding>,
     /// The closures around the code being checked, innermost last.
     closures: Vec<ClosureCx>,
+    /// While an argument is checked against a parameter whose closure may be called more
+    /// than once: what to say of that parameter.
+    argument_of: Option<String>,
     /// Finished closures, each to become a function of its own.
     lifted: Vec<Lifted>,
     /// Calls and mentions of a method as its trait declares it. Which impl's method each
     /// one is can be told once every type is known.
     trait_calls: Vec<ExprId>,
+    /// What has to hold of types that are still open in their parts.
+    goals: Vec<goals::Goal>,
+    /// What to add to "does not implement" for an operator on a reference, by its call.
+    operator_hints: HashMap<ExprId, String>,
     /// What the function may take for granted about its type parameters.
     assumed: Vec<Bound>,
     /// The associated types of the trait or impl around, by the name they go by here.
@@ -550,6 +724,8 @@ pub(super) struct Lifted {
     captures: Vec<LocalId>,
     ret: Ty,
     span: Span,
+    once: bool,
+    asked: Option<String>,
 }
 
 impl<'a> Checker<'a> {
@@ -573,22 +749,30 @@ impl<'a> Checker<'a> {
         let assumed = traits::elaborate(env, &bounds);
         // the associated types that can be named as they are: what the impl says they are,
         // or in a trait, whatever the impl for `Self` will say
-        let names = |trait_id: DefId| env.trait_def(trait_id).map(|t| t.assoc_types.as_slice()).unwrap_or(&[]);
-        let self_assoc: Vec<(String, Ty)> = match (sig.trait_impl.and_then(|i| env.impl_def(i)), sig.trait_decl) {
-            (Some(imp), _) => {
-                names(imp.trait_ref.trait_id).iter().cloned().zip(imp.assoc_types.iter().cloned()).collect()
-            }
-            (None, Some(trait_id)) => names(trait_id)
-                .iter()
-                .enumerate()
-                .map(|(i, name)| {
-                    let trait_ref = TraitRef { trait_id, args: (1..sig.impl_arity).map(Ty::Param).collect() };
-                    let proj = Proj { self_ty: Ty::Param(0), trait_ref, assoc: i as u32 };
-                    (name.clone(), Ty::Proj(Box::new(proj)))
-                })
-                .collect(),
-            (None, None) => Vec::new(),
+        let names = |trait_id: DefId| {
+            env.trait_def(trait_id).map(|t| t.assoc_types.as_slice()).unwrap_or(&[])
         };
+        let self_assoc: Vec<(String, Ty)> =
+            match (sig.trait_impl.and_then(|i| env.impl_def(i)), sig.trait_decl) {
+                (Some(imp), _) => names(imp.trait_ref.trait_id)
+                    .iter()
+                    .cloned()
+                    .zip(imp.assoc_types.iter().cloned())
+                    .collect(),
+                (None, Some(trait_id)) => names(trait_id)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let trait_ref = TraitRef {
+                            trait_id,
+                            args: (1..sig.impl_arity).map(Ty::Param).collect(),
+                        };
+                        let proj = Proj { self_ty: Ty::Param(0), trait_ref, assoc: i as u32 };
+                        (name.clone(), Ty::Proj(Box::new(proj)))
+                    })
+                    .collect(),
+                (None, None) => Vec::new(),
+            };
         Checker {
             env,
             include,
@@ -622,8 +806,13 @@ impl<'a> Checker<'a> {
             shorthands: HashSet::new(),
             ret_ty: sig.ret.clone(),
             closures: Vec::new(),
+            argument_of: None,
+            ret_span: (0, 0),
+            hiding: None,
             lifted: Vec::new(),
             trait_calls: Vec::new(),
+            goals: Vec::new(),
+            operator_hints: HashMap::new(),
             assumed,
             self_assoc,
             saw_proj: sig.has_proj,
@@ -638,12 +827,14 @@ impl<'a> Checker<'a> {
             check_test_isolation,
         }
     }
-
 }
 
 mod call;
 mod closure;
 mod expr;
 mod finish;
+mod goals;
 mod helpers;
+mod opaque;
 mod pat;
+mod trait_const;

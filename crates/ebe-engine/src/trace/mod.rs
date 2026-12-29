@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 
 use ebe_inspect_model::{
     CoverageOverlay, DynamicCallEdge, FlameNode, FunctionStat, RecordingInfo, SequenceStep,
-    TimelineCall, TraceFrame, TracePage, TraceRegion, TraceReport, TraceThreadInfo, TraceTimeline, WorkspaceGraph,
+    TimelineCall, TraceFrame, TracePage, TraceRegion, TraceReport, TraceThreadInfo, TraceTimeline,
+    WorkspaceGraph,
 };
 use serde::{Deserialize, Serialize};
 
@@ -57,8 +58,11 @@ pub struct TracedFn {
 /// root): a pattern is a glob over `package::name`, or over `name` alone, where `*` matches
 /// any run of characters.
 pub fn excluded(patterns: &[String], package: &str, name: &str) -> bool {
-    let qualified = if package.is_empty() { name.to_string() } else { format!("{package}::{name}") };
-    patterns.iter().any(|p| glob(p.as_bytes(), qualified.as_bytes()) || glob(p.as_bytes(), name.as_bytes()))
+    let qualified =
+        if package.is_empty() { name.to_string() } else { format!("{package}::{name}") };
+    patterns
+        .iter()
+        .any(|p| glob(p.as_bytes(), qualified.as_bytes()) || glob(p.as_bytes(), name.as_bytes()))
 }
 
 fn glob(pattern: &[u8], text: &[u8]) -> bool {
@@ -98,8 +102,10 @@ pub fn find_map(trace_path: &Path, map_path: Option<&Path>) -> Option<PathBuf> {
 
 pub fn read_map(trace_path: &Path, map_path: Option<&Path>) -> Result<TraceMap, String> {
     let Some(path) = find_map(trace_path, map_path) else { return Ok(TraceMap::default()) };
-    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read trace map `{}`: {e}", path.display()))?;
-    let map: TraceMap = serde_json::from_slice(&bytes).map_err(|e| format!("invalid trace map `{}`: {e}", path.display()))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("cannot read trace map `{}`: {e}", path.display()))?;
+    let map: TraceMap = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid trace map `{}`: {e}", path.display()))?;
     let mut ids: Vec<u64> = map.functions.iter().map(|f| f.id).collect();
     ids.sort_unstable();
     if ids.windows(2).any(|w| w[0] == w[1]) {
@@ -265,11 +271,23 @@ impl Loader {
         }
         let index = self.fns.len() as u32;
         let info = match self.map.remove(&id) {
-            Some(f) => FnInfo { symbol: f.symbol, name: f.name, package: f.package, file: f.file, line: f.line },
+            Some(f) => FnInfo {
+                symbol: f.symbol,
+                name: f.name,
+                package: f.package,
+                file: f.file,
+                line: f.line,
+            },
             None => {
                 self.unknown += 1;
                 let symbol = format!("fn#{id:x}");
-                FnInfo { name: symbol.clone(), symbol, package: String::new(), file: String::new(), line: 0 }
+                FnInfo {
+                    name: symbol.clone(),
+                    symbol,
+                    package: String::new(),
+                    file: String::new(),
+                    line: 0,
+                }
             }
         };
         self.fns.push(info);
@@ -325,7 +343,11 @@ impl Loader {
             && let Some(caller) = thread.stack.last().map(|frame| frame.func)
         {
             let open = thread.nested.entry((caller, func)).or_insert_with(|| {
-                thread.stack.windows(2).filter(|pair| pair[0].func == caller && pair[1].func == func).count() as u32
+                thread
+                    .stack
+                    .windows(2)
+                    .filter(|pair| pair[0].func == caller && pair[1].func == func)
+                    .count() as u32
             });
             *open += 1;
         }
@@ -435,9 +457,14 @@ impl SlotCache {
 impl Trace {
     /// Read the recording at `trace_path` with its map (see [find_map]). `progress` is told the
     /// bytes read and the size of the file as it goes.
-    pub fn open(trace_path: &Path, map_path: Option<&Path>, mut progress: impl FnMut(u64, u64)) -> Result<Trace, String> {
+    pub fn open(
+        trace_path: &Path,
+        map_path: Option<&Path>,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<Trace, String> {
         let map = read_map(trace_path, map_path)?;
-        let file = std::fs::File::open(trace_path).map_err(|e| format!("cannot read trace `{}`: {e}", trace_path.display()))?;
+        let file = std::fs::File::open(trace_path)
+            .map_err(|e| format!("cannot read trace `{}`: {e}", trace_path.display()))?;
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         let mut reader = Reader::new(BufReader::with_capacity(1 << 20, file));
         let mut loader = Loader {
@@ -498,7 +525,8 @@ impl Trace {
                     let header = loader.segments[segment];
                     let t = loader.thread(segment, tid);
                     let first_ns = header.ticks_to_ns(first_tick);
-                    let stack: Box<[(u32, u64)]> = loader.threads[t].stack.iter().map(|f| (f.func, f.start)).collect();
+                    let stack: Box<[(u32, u64)]> =
+                        loader.threads[t].stack.iter().map(|f| (f.func, f.start)).collect();
                     let len = payload.len() as u32;
                     let mut events = Events::new(payload, first_tick);
                     let mut last_ns = first_ns;
@@ -521,7 +549,15 @@ impl Trace {
                     thread.events += count as u64;
                     thread.start_ns = thread.start_ns.min(first_ns);
                     thread.end_ns = thread.end_ns.max(last_ns);
-                    thread.blocks.push(BlockRef { offset, len, first_tick, count, first_ns, last_ns, stack });
+                    thread.blocks.push(BlockRef {
+                        offset,
+                        len,
+                        first_tick,
+                        count,
+                        first_ns,
+                        last_ns,
+                        stack,
+                    });
                 }
             }
             let at = reader.offset();
@@ -553,7 +589,10 @@ impl Trace {
             warnings.push(format!("{} events were dropped because the program recorded faster than the trace could be written", recording.dropped));
         }
         if recording.unmatched > 0 {
-            warnings.push(format!("{} returns had no matching call and were left out", recording.unmatched));
+            warnings.push(format!(
+                "{} returns had no matching call and were left out",
+                recording.unmatched
+            ));
         }
         if structure_lost {
             warnings.push("Some frame or region markers could not be recorded".into());
@@ -562,10 +601,16 @@ impl Trace {
             warnings.push("Heap measurements are unavailable for some completed frames".into());
         }
         if loader.unknown > 0 {
-            warnings.push(format!("{} functions in the trace lack metadata. Supply the map from the recorded build", loader.unknown));
+            warnings.push(format!(
+                "{} functions in the trace lack metadata. Supply the map from the recorded build",
+                loader.unknown
+            ));
         }
         if loader.closed_open > 0 {
-            warnings.push(format!("{} calls had not returned when the recording ended; they are shown ending with it", loader.closed_open));
+            warnings.push(format!(
+                "{} calls had not returned when the recording ended; they are shown ending with it",
+                loader.closed_open
+            ));
         }
         if loader.events == 0 && !loader.segments.is_empty() && structure_bounds.is_none() {
             warnings.push("No complete calls were captured".into());
@@ -575,7 +620,9 @@ impl Trace {
         loader.candidates.sort_by_key(|c| c.0);
         let mut sequence: Vec<SequenceStep> = Vec::new();
         let mut omitted = loader.omitted;
-        let pkg = |fns: &[FnInfo], f: u32| if f == NO_NODE { "<entry>".to_string() } else { fns[f as usize].package.clone() };
+        let pkg = |fns: &[FnInfo], f: u32| {
+            if f == NO_NODE { "<entry>".to_string() } else { fns[f as usize].package.clone() }
+        };
         for &(_, from, to, dur) in &loader.candidates {
             let from_package = pkg(&loader.fns, from);
             let to_package = pkg(&loader.fns, to);
@@ -614,7 +661,9 @@ impl Trace {
             }
         }
         let nodes = loader.nodes;
-        let by_incl = |list: &mut Vec<u32>| list.sort_by(|&a, &b| nodes[b as usize].incl.cmp(&nodes[a as usize].incl));
+        let by_incl = |list: &mut Vec<u32>| {
+            list.sort_by(|&a, &b| nodes[b as usize].incl.cmp(&nodes[a as usize].incl))
+        };
         by_incl(&mut roots);
         for list in &mut children {
             by_incl(list);
@@ -627,10 +676,20 @@ impl Trace {
                 thread.start_ns = thread.end_ns;
             }
         }
-        let base_ns = threads.iter().filter(|t| t.events > 0).map(|t| t.start_ns)
-            .chain(structure_bounds.map(|b| b.0)).min().unwrap_or(0);
-        let end_ns = threads.iter().map(|t| t.end_ns)
-            .chain(structure_bounds.map(|b| b.1)).max().unwrap_or(base_ns).max(base_ns);
+        let base_ns = threads
+            .iter()
+            .filter(|t| t.events > 0)
+            .map(|t| t.start_ns)
+            .chain(structure_bounds.map(|b| b.0))
+            .min()
+            .unwrap_or(0);
+        let end_ns = threads
+            .iter()
+            .map(|t| t.end_ns)
+            .chain(structure_bounds.map(|b| b.1))
+            .max()
+            .unwrap_or(base_ns)
+            .max(base_ns);
         structure.normalize(base_ns);
         Ok(Trace {
             path: trace_path.to_path_buf(),
@@ -669,11 +728,21 @@ impl Trace {
         self.structure.regions()
     }
 
-    pub fn frame_page(&self, segment: u32, stream: u64, region: Option<u64>, query: TracePageQuery) -> Result<TracePage<&TraceFrame>, String> {
+    pub fn frame_page(
+        &self,
+        segment: u32,
+        stream: u64,
+        region: Option<u64>,
+        query: TracePageQuery,
+    ) -> Result<TracePage<&TraceFrame>, String> {
         self.structure.frame_page(segment, stream, region, query)
     }
 
-    pub fn region_page(&self, segment: u32, query: TracePageQuery) -> Result<TracePage<&TraceRegion>, String> {
+    pub fn region_page(
+        &self,
+        segment: u32,
+        query: TracePageQuery,
+    ) -> Result<TracePage<&TraceRegion>, String> {
         self.structure.region_page(segment, query)
     }
 
@@ -690,7 +759,8 @@ impl Trace {
         let min = ((total as f64) * min_fraction) as u64;
         // which nodes to show: the biggest first, until the budget is spent
         let mut included: IdMap<u32, ()> = IdMap::default();
-        let mut heap: BinaryHeap<(u64, u32)> = top.iter().map(|&n| (self.nodes[n as usize].incl, n)).collect();
+        let mut heap: BinaryHeap<(u64, u32)> =
+            top.iter().map(|&n| (self.nodes[n as usize].incl, n)).collect();
         while let Some((incl, n)) = heap.pop() {
             if included.len() >= budget.max(1) {
                 break;
@@ -710,7 +780,8 @@ impl Trace {
         let node = &self.nodes[n as usize];
         let info = &self.fns[node.func as usize];
         let mut children = Vec::new();
-        let (mut rest_calls, mut rest_incl, mut rest_excl, mut rest_count) = (0u64, 0u64, 0u64, 0usize);
+        let (mut rest_calls, mut rest_incl, mut rest_excl, mut rest_count) =
+            (0u64, 0u64, 0u64, 0usize);
         for &c in &self.children[n as usize] {
             if included.contains_key(&c) {
                 children.push(self.flame_node(c, included));
@@ -815,7 +886,9 @@ impl Trace {
                 total_ns,
             })
             .collect();
-        edges.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.from.cmp(&b.from)).then_with(|| a.to.cmp(&b.to)));
+        edges.sort_by(|a, b| {
+            b.calls.cmp(&a.calls).then_with(|| a.from.cmp(&b.from)).then_with(|| a.to.cmp(&b.to))
+        });
         edges.truncate(1000);
         TraceReport {
             total_ns: self.end_ns - self.base_ns,
@@ -835,7 +908,13 @@ impl Trace {
 
     /// The calls of thread `thread` between `start_ns` and `end_ns` (from the start of the
     /// trace) that are at least one of `pixels` wide.
-    pub fn timeline(&self, thread: u32, start_ns: u64, end_ns: u64, pixels: u32) -> Result<TraceTimeline, String> {
+    pub fn timeline(
+        &self,
+        thread: u32,
+        start_ns: u64,
+        end_ns: u64,
+        pixels: u32,
+    ) -> Result<TraceTimeline, String> {
         let t = self.threads.get(thread as usize).ok_or_else(|| format!("no thread {thread}"))?;
         let end_ns = end_ns.max(start_ns + 1);
         let (from, to) = (self.base_ns + start_ns, self.base_ns + end_ns);
@@ -844,27 +923,38 @@ impl Trace {
         let last = t.blocks.partition_point(|b| b.first_ns <= to);
         let blocks = if first < last { &t.blocks[first..last] } else { &[][..] };
         let in_window: u64 = blocks.iter().map(|b| b.count as u64).sum();
-        let mut out = TraceTimeline { thread, start_ns, end_ns, calls: Vec::new(), min_ns: per_px, truncated: false };
-        let push = |out: &mut TraceTimeline, start: u64, end: u64, depth: usize, func: u32, open: bool| {
-            if end < from || start > to || end - start < per_px {
-                return;
-            }
-            out.calls.push(TimelineCall {
-                start_ns: start.saturating_sub(self.base_ns),
-                dur_ns: end - start,
-                depth: depth.min(u16::MAX as usize) as u16,
-                func,
-                open,
-            });
+        let mut out = TraceTimeline {
+            thread,
+            start_ns,
+            end_ns,
+            calls: Vec::new(),
+            min_ns: per_px,
+            truncated: false,
         };
+        let push =
+            |out: &mut TraceTimeline, start: u64, end: u64, depth: usize, func: u32, open: bool| {
+                if end < from || start > to || end - start < per_px {
+                    return;
+                }
+                out.calls.push(TimelineCall {
+                    start_ns: start.saturating_sub(self.base_ns),
+                    dur_ns: end - start,
+                    depth: depth.min(u16::MAX as usize) as u16,
+                    func,
+                    open,
+                });
+            };
         if in_window <= WINDOW_EVENTS {
             let header = self.segments[t.segment];
-            let mut file = std::fs::File::open(&self.path).map_err(|e| format!("cannot read trace `{}`: {e}", self.path.display()))?;
+            let mut file = std::fs::File::open(&self.path)
+                .map_err(|e| format!("cannot read trace `{}`: {e}", self.path.display()))?;
             let mut stack: Vec<(u32, u64)> = Vec::new();
             let mut payload = Vec::new();
             for (i, block) in blocks.iter().enumerate() {
                 // a gap, or the first block: start from the calls open at the block
-                let continues = i > 0 && stack.len() == block.stack.len() && stack.last().map(|s| s.1) == block.stack.last().map(|s| s.1);
+                let continues = i > 0
+                    && stack.len() == block.stack.len()
+                    && stack.last().map(|s| s.1) == block.stack.last().map(|s| s.1);
                 if !continues {
                     let at = blocks.get(i.wrapping_sub(1)).map_or(block.first_ns, |b| b.last_ns);
                     while let Some((func, start)) = stack.pop() {
@@ -873,7 +963,9 @@ impl Trace {
                     stack.extend_from_slice(&block.stack);
                 }
                 payload.resize(block.len as usize, 0);
-                file.seek(SeekFrom::Start(block.offset)).and_then(|_| file.read_exact(&mut payload)).map_err(|e| format!("cannot read the trace: {e}"))?;
+                file.seek(SeekFrom::Start(block.offset))
+                    .and_then(|_| file.read_exact(&mut payload))
+                    .map_err(|e| format!("cannot read the trace: {e}"))?;
                 let mut events = Events::new(&payload, block.first_tick);
                 while let Some((tick, event)) = events.next_event()? {
                     let ns = header.ticks_to_ns(tick);
@@ -926,7 +1018,11 @@ impl Trace {
 /// LCOV `lcov.info` file) and project them onto `WorkspaceGraph` symbols & lines. `root` is
 /// the project's directory, where the files the map names are read to tell the lines with
 /// code from those without, as the LCOV file was written.
-pub fn load_coverage_overlay(path: &Path, graph: &WorkspaceGraph, root: &Path) -> Result<CoverageOverlay, String> {
+pub fn load_coverage_overlay(
+    path: &Path,
+    graph: &WorkspaceGraph,
+    root: &Path,
+) -> Result<CoverageOverlay, String> {
     let mut file_lines: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
 
     if path.is_file() {
@@ -938,13 +1034,22 @@ pub fn load_coverage_overlay(path: &Path, graph: &WorkspaceGraph, root: &Path) -
             if let Some(sf) = line.strip_prefix("SF:") {
                 // Match against logical file suffixes in `graph.files`.
                 let normalized = sf.replace('\\', "/");
-                cur_file = graph.files.iter().filter(|f| {
-                    normalized == f.path || normalized.strip_suffix(&f.path).is_some_and(|prefix| prefix.ends_with('/'))
-                }).max_by_key(|file| file.path.len()).map(|file| file.path.clone());
+                cur_file = graph
+                    .files
+                    .iter()
+                    .filter(|f| {
+                        normalized == f.path
+                            || normalized
+                                .strip_suffix(&f.path)
+                                .is_some_and(|prefix| prefix.ends_with('/'))
+                    })
+                    .max_by_key(|file| file.path.len())
+                    .map(|file| file.path.clone());
             } else if let Some(da) = line.strip_prefix("DA:")
                 && let Some(file) = &cur_file
                 && let Some((l_s, h_s)) = da.split_once(',')
-                && let (Ok(l), Some(Ok(h))) = (l_s.parse::<u32>(), h_s.split(',').next().map(str::parse::<u64>))
+                && let (Ok(l), Some(Ok(h))) =
+                    (l_s.parse::<u32>(), h_s.split(',').next().map(str::parse::<u64>))
             {
                 *file_lines.entry(file.clone()).or_default().entry(l).or_default() += h;
             } else if line == "end_of_record" {
@@ -961,12 +1066,18 @@ pub fn load_coverage_overlay(path: &Path, graph: &WorkspaceGraph, root: &Path) -
         for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
             let p = entry.map_err(|e| e.to_string())?.path();
             if p.extension().is_some_and(|e| e == "cov") {
-                counted.push(std::fs::read_to_string(&p).map_err(|error| format!("cannot read {}: {error}", p.display()))?);
+                counted.push(
+                    std::fs::read_to_string(&p)
+                        .map_err(|error| format!("cannot read {}: {error}", p.display()))?,
+                );
             }
         }
         let mut collected = crate::coverage::collect(&map, &counted);
         crate::coverage::keep_code_lines(&map, &mut collected, |file| {
-            std::fs::read_to_string(file.split('/').fold(root.to_path_buf(), |path, part| path.join(part))).ok()
+            std::fs::read_to_string(
+                file.split('/').fold(root.to_path_buf(), |path, part| path.join(part)),
+            )
+            .ok()
         });
         for fc in collected {
             if graph.files.iter().any(|file| file.path == fc.file) {
@@ -980,17 +1091,15 @@ pub fn load_coverage_overlay(path: &Path, graph: &WorkspaceGraph, root: &Path) -
     let mut symbol_hits = BTreeMap::new();
     for sym in &graph.symbols {
         if let Some(lines) = file_lines.get(&sym.file)
-            && let Some(hits) = lines.range(sym.start_line..=sym.end_line).map(|(_, &hits)| hits).max()
+            && let Some(hits) =
+                lines.range(sym.start_line..=sym.end_line).map(|(_, &hits)| hits).max()
         {
             symbol_hits.insert(sym.id.clone(), hits);
         }
     }
     let total_lines: usize = file_lines.values().map(BTreeMap::len).sum();
-    let covered_lines: usize = file_lines
-        .values()
-        .flat_map(|m| m.values())
-        .filter(|&&h| h > 0)
-        .count();
+    let covered_lines: usize =
+        file_lines.values().flat_map(|m| m.values()).filter(|&&h| h > 0).count();
 
     Ok(CoverageOverlay { symbol_hits, file_lines, covered_lines, total_lines })
 }
@@ -1017,9 +1126,30 @@ mod tests {
     fn map() -> TraceMap {
         TraceMap {
             functions: vec![
-                TracedFn { id: 1, symbol: "root::main".into(), name: "main".into(), package: "".into(), file: "src/main.ebe".into(), line: 1 },
-                TracedFn { id: 2, symbol: "store::add".into(), name: "add".into(), package: "store".into(), file: "src/store/store.ebe".into(), line: 10 },
-                TracedFn { id: 3, symbol: "store::leaf".into(), name: "leaf".into(), package: "store".into(), file: "src/store/store.ebe".into(), line: 20 },
+                TracedFn {
+                    id: 1,
+                    symbol: "root::main".into(),
+                    name: "main".into(),
+                    package: "".into(),
+                    file: "src/main.ebe".into(),
+                    line: 1,
+                },
+                TracedFn {
+                    id: 2,
+                    symbol: "store::add".into(),
+                    name: "add".into(),
+                    package: "store".into(),
+                    file: "src/store/store.ebe".into(),
+                    line: 10,
+                },
+                TracedFn {
+                    id: 3,
+                    symbol: "store::leaf".into(),
+                    name: "leaf".into(),
+                    package: "store".into(),
+                    file: "src/store/store.ebe".into(),
+                    line: 20,
+                },
             ],
             excluded: Vec::new(),
         }
@@ -1047,8 +1177,19 @@ mod tests {
         let path = write(&dir, "t.ebetrace", |w| {
             w.segment(&header()).unwrap();
             w.thread(100, "").unwrap();
-            w.events(100, &[(1000, Event::Enter(1)), (1100, Event::Enter(2)), (1600, Event::Exit)]).unwrap();
-            w.events(100, &[(1700, Event::Enter(2)), (1800, Event::Enter(2)), (1850, Event::Exit), (1900, Event::Exit), (2000, Event::Exit)]).unwrap();
+            w.events(100, &[(1000, Event::Enter(1)), (1100, Event::Enter(2)), (1600, Event::Exit)])
+                .unwrap();
+            w.events(
+                100,
+                &[
+                    (1700, Event::Enter(2)),
+                    (1800, Event::Enter(2)),
+                    (1850, Event::Exit),
+                    (1900, Event::Exit),
+                    (2000, Event::Exit),
+                ],
+            )
+            .unwrap();
             w.end(&EndInfo::default()).unwrap();
         });
         let trace = Trace::open(&path, None, |_, _| {}).unwrap();
@@ -1065,13 +1206,23 @@ mod tests {
         assert_eq!(add.children[0].inclusive_ns, 50);
         let add_stat = report.functions.iter().find(|f| f.name == "add").unwrap();
         // the recursive call is counted once in the inclusive time
-        assert_eq!((add_stat.calls, add_stat.inclusive_ns, add_stat.self_ns, add_stat.max_ns), (3, 700, 700, 500));
+        assert_eq!(
+            (add_stat.calls, add_stat.inclusive_ns, add_stat.self_ns, add_stat.max_ns),
+            (3, 700, 700, 500)
+        );
         assert_eq!(report.thread_info[0].name, "thread 1");
         // both calls of `add` from `main` are one step
         assert_eq!(report.sequence.len(), 2);
         assert_eq!(report.sequence[0].from_package, "<entry>");
-        assert_eq!((report.sequence[1].to_package.as_str(), report.sequence[1].count), ("store", 2));
-        let edge = report.dynamic_edges.iter().find(|e| e.from == "root::main" && e.to == "store::add").unwrap();
+        assert_eq!(
+            (report.sequence[1].to_package.as_str(), report.sequence[1].count),
+            ("store", 2)
+        );
+        let edge = report
+            .dynamic_edges
+            .iter()
+            .find(|e| e.from == "root::main" && e.to == "store::add")
+            .unwrap();
         assert_eq!(edge.calls, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1084,16 +1235,30 @@ mod tests {
             w.segment(&header()).unwrap();
             w.thread(100, "").unwrap();
             // main > add > add > add, then main > add > leaf > add > leaf, then add > add again
-            w.events(100, &[
-                (0, Event::Enter(1)),
-                (100, Event::Enter(2)), (200, Event::Enter(2)), (300, Event::Enter(2)),
-                (400, Event::Exit), (500, Event::Exit), (600, Event::Exit),
-                (1000, Event::Enter(2)), (1100, Event::Enter(3)), (1200, Event::Enter(2)), (1300, Event::Enter(3)),
-                (1400, Event::Exit), (1500, Event::Exit), (1600, Event::Exit),
-                (1700, Event::Enter(2)), (1750, Event::Exit),
-                (1800, Event::Exit),
-                (2000, Event::Exit),
-            ]).unwrap();
+            w.events(
+                100,
+                &[
+                    (0, Event::Enter(1)),
+                    (100, Event::Enter(2)),
+                    (200, Event::Enter(2)),
+                    (300, Event::Enter(2)),
+                    (400, Event::Exit),
+                    (500, Event::Exit),
+                    (600, Event::Exit),
+                    (1000, Event::Enter(2)),
+                    (1100, Event::Enter(3)),
+                    (1200, Event::Enter(2)),
+                    (1300, Event::Enter(3)),
+                    (1400, Event::Exit),
+                    (1500, Event::Exit),
+                    (1600, Event::Exit),
+                    (1700, Event::Enter(2)),
+                    (1750, Event::Exit),
+                    (1800, Event::Exit),
+                    (2000, Event::Exit),
+                ],
+            )
+            .unwrap();
             w.end(&EndInfo::default()).unwrap();
         });
         let report = Trace::open(&path, None, |_, _| {}).unwrap().report(100);
@@ -1128,7 +1293,11 @@ mod tests {
         let report = trace.report(100);
         assert!(report.recording.unfinished);
         assert_eq!(report.recording.dropped, 4096);
-        assert!(report.warnings.iter().any(|w| w.contains("did not finish")), "{:?}", report.warnings);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("did not finish")),
+            "{:?}",
+            report.warnings
+        );
         // the calls open at the gap end there; the call after it is a root
         assert_eq!(report.flame.len(), 2);
         let first = report.flame.iter().find(|n| n.symbol_id == "fn#1").unwrap();

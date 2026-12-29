@@ -14,9 +14,43 @@ use serde_json::Value;
 
 /// Words Ebe reserves, which a C name may not use as it is.
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "struct", "enum", "impl", "const", "static", "async", "await", "use", "pub", "extern",
-    "unchecked", "if", "else", "match", "while", "loop", "for", "in", "return", "break", "continue", "defer", "as",
-    "true", "false", "trait", "dyn", "where", "self", "Self", "str", "type", "send", "sync",
+    "fn",
+    "let",
+    "mut",
+    "struct",
+    "enum",
+    "impl",
+    "const",
+    "static",
+    "async",
+    "await",
+    "use",
+    "pub",
+    "extern",
+    "unchecked",
+    "if",
+    "else",
+    "match",
+    "while",
+    "loop",
+    "for",
+    "in",
+    "return",
+    "break",
+    "continue",
+    "defer",
+    "as",
+    "true",
+    "false",
+    "trait",
+    "dyn",
+    "where",
+    "self",
+    "Self",
+    "str",
+    "type",
+    "send",
+    "sync",
 ];
 
 /// Typedefs that only rename a struct: the struct's own name stands for them.
@@ -29,7 +63,8 @@ const RENAMES: &[(&str, &str)] = &[
 
 /// Structs whose insides C keeps to itself, and rlgl's batch structs, whose fields depend on
 /// the graphics API raylib is built for: they are only passed by pointer.
-const OPAQUE: &[&str] = &["rAudioBuffer", "rAudioProcessor", "rlVertexBuffer", "rlDrawCall", "rlRenderBatch"];
+const OPAQUE: &[&str] =
+    &["rAudioBuffer", "rAudioProcessor", "rlVertexBuffer", "rlDrawCall", "rlRenderBatch"];
 
 /// Enumerations whose values are bit flags passed as `unsigned int`.
 const UNSIGNED_ENUMS: &[&str] = &["ConfigFlags", "Gesture"];
@@ -107,7 +142,8 @@ impl Cx {
     fn ty(&self, c: &str) -> Result<Ty, Unsaid> {
         let c = c.trim();
         if let Some(open) = c.find('[') {
-            let n: usize = c[open + 1..c.len() - 1].trim().parse().map_err(|_| format!("array `{c}`"))?;
+            let n: usize =
+                c[open + 1..c.len() - 1].trim().parse().map_err(|_| format!("array `{c}`"))?;
             return Ok(Ty::Array(Box::new(self.ty(&c[..open])?), n));
         }
         if let Some(inner) = c.strip_suffix('*') {
@@ -126,7 +162,9 @@ impl Cx {
             "unsigned long long" => Ty::Prim("u64", 8),
             "float" => Ty::Prim("f32", 4),
             "double" => Ty::Prim("f64", 8),
-            "long" | "unsigned long" => return Err("a C `long`, whose size differs between systems".to_string()),
+            "long" | "unsigned long" => {
+                return Err("a C `long`, whose size differs between systems".to_string());
+            }
             "va_list" => return Err("a `va_list`".to_string()),
             name => {
                 if let Some((_, to)) = RENAMES.iter().find(|(from, _)| *from == name) {
@@ -137,7 +175,8 @@ impl Cx {
                 }
                 if let Some((ret, params)) = self.callbacks.get(name) {
                     let ret = self.ty(ret)?;
-                    let params = params.iter().map(|p| self.ty(p)).collect::<Result<Vec<_>, _>>()?;
+                    let params =
+                        params.iter().map(|p| self.ty(p)).collect::<Result<Vec<_>, _>>()?;
                     if params.iter().chain([&ret]).any(|t| matches!(t, Ty::Struct(_))) {
                         return Err(format!("`{name}`, a callback that passes a struct by value"));
                     }
@@ -181,7 +220,8 @@ fn snake(name: &str) -> String {
     let mut out = String::new();
     for (i, &c) in chars.iter().enumerate() {
         if c.is_uppercase() {
-            let prev_lower = i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit());
+            let prev_lower =
+                i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit());
             let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
             let prev_upper = i > 0 && chars[i - 1].is_uppercase();
             if i > 0 && (prev_lower || (prev_upper && next_lower)) && !out.ends_with('_') {
@@ -213,7 +253,8 @@ const HEADER: &str = "// Generated from native/api/raylib_api.json and native/ap
 
 /// The bindings for raylib (`raylib`) and rlgl (`rlgl`), from their json descriptions.
 pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
-    let apis: Vec<Value> = [raylib, rlgl].iter().map(|text| serde_json::from_str(text).unwrap()).collect();
+    let apis: Vec<Value> =
+        [raylib, rlgl].iter().map(|text| serde_json::from_str(text).unwrap()).collect();
     let mut cx = Cx {
         structs: BTreeSet::new(),
         aliases: BTreeMap::new(),
@@ -232,9 +273,15 @@ pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
             }
         }
         for c in api["callbacks"].as_array().into_iter().flatten() {
-            let params = c["params"].as_array().into_iter().flatten().map(|p| p["type"].as_str().unwrap().to_string());
-            cx.callbacks
-                .insert(c["name"].as_str().unwrap().to_string(), (c["returnType"].as_str().unwrap().to_string(), params.collect()));
+            let params = c["params"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| p["type"].as_str().unwrap().to_string());
+            cx.callbacks.insert(
+                c["name"].as_str().unwrap().to_string(),
+                (c["returnType"].as_str().unwrap().to_string(), params.collect()),
+            );
         }
         for e in api["enums"].as_array().unwrap() {
             cx.enums.insert(e["name"].as_str().unwrap().to_string());
@@ -266,7 +313,9 @@ pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
     let vector4 = struct_list.iter().position(|s| s["name"] == "Vector4").unwrap();
     let mut quaternion = struct_list[vector4].clone();
     quaternion["name"] = Value::from("Quaternion");
-    quaternion["description"] = Value::from("Quaternion, a rotation: x, y and z times the sine of half the angle, w its cosine");
+    quaternion["description"] = Value::from(
+        "Quaternion, a rotation: x, y and z times the sine of half the angle, w its cosine",
+    );
     struct_list.insert(vector4 + 1, &*Box::leak(Box::new(quaternion)));
     for s in struct_list {
         let name = s["name"].as_str().unwrap();
@@ -278,7 +327,9 @@ pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
         let _ = writeln!(structs, "#[copy]\n#[reflect]\npub struct {name} {{");
         for f in s["fields"].as_array().unwrap() {
             let cname = f["name"].as_str().unwrap();
-            let ty = cx.ty(f["type"].as_str().unwrap()).unwrap_or_else(|why| panic!("{name}.{cname}: {why}"));
+            let ty = cx
+                .ty(f["type"].as_str().unwrap())
+                .unwrap_or_else(|why| panic!("{name}.{cname}: {why}"));
             let (size, a) = cx.size_align(&ty);
             offset = round_up(offset, a);
             align = align.max(a);
@@ -319,9 +370,19 @@ pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
                     continue;
                 }
                 match cx.ty(ctype) {
-                    Ok(Ty::Opaque) => why = Some(format!("takes a `{ctype}` by value, whose layout is not given")),
-                    Ok(Ty::Array(inner, _)) => params.push(format!("{}: *{}", snake(p["name"].as_str().unwrap()), inner.render())),
-                    Ok(ty) => params.push(format!("{}: {}", snake(p["name"].as_str().unwrap()), ty.render())),
+                    Ok(Ty::Opaque) => {
+                        why = Some(format!("takes a `{ctype}` by value, whose layout is not given"))
+                    }
+                    Ok(Ty::Array(inner, _)) => params.push(format!(
+                        "{}: *{}",
+                        snake(p["name"].as_str().unwrap()),
+                        inner.render()
+                    )),
+                    Ok(ty) => params.push(format!(
+                        "{}: {}",
+                        snake(p["name"].as_str().unwrap()),
+                        ty.render()
+                    )),
                     Err(unsaid) => why = Some(format!("takes {unsaid}")),
                 }
             }
@@ -378,14 +439,16 @@ pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
             let ename = e["name"].as_str().unwrap();
             let ty = if UNSIGNED_ENUMS.contains(&ename) { "u32" } else { "i32" };
             enums.push('\n');
-            let _ = writeln!(enums, "// {ename}: {}", e["description"].as_str().unwrap_or("").trim());
+            let _ =
+                writeln!(enums, "// {ename}: {}", e["description"].as_str().unwrap_or("").trim());
             for v in e["values"].as_array().unwrap() {
                 let vname = v["name"].as_str().unwrap();
                 if !names.insert(vname.to_string()) {
                     continue;
                 }
                 doc(&mut enums, "", v["description"].as_str());
-                let _ = writeln!(enums, "pub const {vname}: {ty} = {};", v["value"].as_i64().unwrap());
+                let _ =
+                    writeln!(enums, "pub const {vname}: {ty} = {};", v["value"].as_i64().unwrap());
             }
         }
     }
@@ -394,11 +457,13 @@ pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
     for d in apis[0]["defines"].as_array().unwrap() {
         let dname = d["name"].as_str().unwrap();
         let Some(target) = d["value"].as_str() else { continue };
-        if d["type"].as_str() != Some("UNKNOWN") || names.contains(dname) || !names.contains(target) {
+        if d["type"].as_str() != Some("UNKNOWN") || names.contains(dname) || !names.contains(target)
+        {
             continue;
         }
         names.insert(dname.to_string());
-        let _ = writeln!(aliases, "/// The same as `{target}`.\npub const {dname}: i32 = {target};");
+        let _ =
+            writeln!(aliases, "/// The same as `{target}`.\npub const {dname}: i32 = {target};");
     }
     if !aliases.is_empty() {
         enums.push_str("\n// other names raylib gives some of these\n");
@@ -413,7 +478,10 @@ pub fn generate(raylib: &str, rlgl: &str) -> Bindings {
             }
             let value = match d["type"].as_str().unwrap() {
                 "INT" => d["value"].as_i64().map(|v| v.to_string()),
-                "HEX" => d["value"].as_str().and_then(|v| i64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).map(|v| v.to_string()),
+                "HEX" => d["value"]
+                    .as_str()
+                    .and_then(|v| i64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                    .map(|v| v.to_string()),
                 _ => None,
             };
             let Some(value) = value else { continue };

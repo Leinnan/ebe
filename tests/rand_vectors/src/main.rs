@@ -44,7 +44,7 @@ fn main() {
     out.line("    let mut h: u64 = 0xCBF29CE484222325;");
     out.line("    let mut i = 0;");
     out.line("    while i < count {");
-    out.line("        h = (h ^ rng.next_u64()) * 0x100000001B3;");
+    out.line("        h = (h ^ rng.next_u64()).wrapping_mul(0x100000001B3);");
     out.line("        i += 1;");
     out.line("    }");
     out.line("    h");

@@ -88,23 +88,92 @@ fn readable(caps: &Caps, format: Format) -> bool {
 /// are generated for a file with one level of uncompressed texels. Six faces become a cube
 /// texture, and layers become an array texture.
 pub fn texture_from_ktx2(gpu: &Gpu, label: str, bytes: [u8], srgb: bool) -> Result<Texture, String> {
+    texture_from_ktx2_capped(gpu, label, bytes, srgb, 0)
+}
+
+// The same without the mip levels whose longer side is over `max_size` (0: no limit).
+fn texture_from_ktx2_capped(gpu: &Gpu, label: str, bytes: [u8], srgb: bool, max_size: u32) -> Result<Texture, String> {
     let timer = LoadTimer::start();
     let file = Ktx2::parse(bytes)?;
-    if file.depth > 1 {
-        return Err(format("{}: a KTX2 texture of {} slices is not read", label, file.depth));
+    if !file.is_basis() {
+        let texels = unpack(label, &file, srgb, max_size)?;
+        let texture = upload(gpu, label, texels)?;
+        timer.done("upload ktx2", label);
+        return Ok(texture);
     }
     let caps = gpu.caps();
-    let (target, format) = if file.is_basis() {
-        ktx2_target(&caps, file.width, file.height, srgb)
-    } else {
-        let Some(stored) = format_of_vk(file.vk_format, srgb) else { return Err(format("{}: KTX2 of Vulkan format {} is not read", label, file.vk_format)) };
-        if !readable(&caps, stored) {
-            return Err(format("{}: this GPU does not read textures of Vulkan format {}", label, file.vk_format));
+    let (target, format) = ktx2_target(&caps, file.width, file.height, srgb);
+    let skip = levels_over(&file, format, max_size);
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for level in skip..file.levels {
+        for layer in 0..file.layers {
+            for face in 0..file.faces {
+                images.push(file.transcode(level, layer, face, target)?);
+            }
         }
-        (Target::Rgba32, stored)
-    };
-    let layers = file.layers * file.faces;
-    let kind = if file.faces == 6 && file.layers == 1 {
+    }
+    let texture = upload(gpu, label, Texels { width: (file.width >> skip).max(1), height: (file.height >> skip).max(1), depth: file.depth, layers: file.layers, faces: file.faces, levels: file.levels - skip, vk_format: file.vk_format, format, images })?;
+    timer.done("upload ktx2", label);
+    Ok(texture)
+}
+
+// The images of a KTX2 file as a texture holds them, in the order of the levels, then the
+// layers, then the faces. Making them needs no GPU, so a loading thread can.
+struct Texels {
+    width: u32,
+    height: u32,
+    depth: u32,
+    layers: u32,
+    faces: u32,
+    levels: u32,
+    // the file's Vulkan format, for messages
+    vk_format: u32,
+    format: Format,
+    images: Vec<Vec<u8>>,
+}
+
+// How many of the file's largest mip levels a limit of `max_size` leaves out. The smallest
+// level stays, and so does a level after which a side is no whole number of the format's
+// blocks, because a compressed texture cannot start there.
+fn levels_over(file: &Ktx2, format: Format, max_size: u32) -> u32 {
+    let (across, down, _) = format.block();
+    let mut skip = 0;
+    while max_size > 0 && skip + 1 < file.levels && (file.width >> skip).max(file.height >> skip) > max_size {
+        let width = (file.width >> (skip + 1)).max(1);
+        let height = (file.height >> (skip + 1)).max(1);
+        if width % across != 0 || height % down != 0 {
+            break;
+        }
+        skip += 1;
+    }
+    skip
+}
+
+// The texels of a file whose data is stored in the format of its texture, and not Basis.
+fn unpack(label: str, file: &Ktx2, srgb: bool, max_size: u32) -> Result<Texels, String> {
+    let Some(format) = format_of_vk(file.vk_format, srgb) else { return Err(format("{}: KTX2 of Vulkan format {} is not read", label, file.vk_format)) };
+    let skip = levels_over(file, format, max_size);
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for level in skip..file.levels {
+        for layer in 0..file.layers {
+            for face in 0..file.faces {
+                images.push(file.image(level, layer, face)?);
+            }
+        }
+    }
+    Ok(Texels { width: (file.width >> skip).max(1), height: (file.height >> skip).max(1), depth: file.depth, layers: file.layers, faces: file.faces, levels: file.levels - skip, vk_format: file.vk_format, format, images })
+}
+
+fn upload(gpu: &Gpu, label: str, texels: Texels) -> Result<Texture, String> {
+    let Texels { width, height, depth, layers: file_layers, faces, levels, vk_format, format: stored, images } = texels;
+    if depth > 1 {
+        return Err(format("{}: a KTX2 texture of {} slices is not read", label, depth));
+    }
+    if !readable(&gpu.caps(), stored) {
+        return Err(format("{}: this GPU does not read textures of Vulkan format {}", label, vk_format));
+    }
+    let layers = file_layers * faces;
+    let kind = if faces == 6 && file_layers == 1 {
         TextureKind::Cube
     } else if layers > 1 {
         TextureKind::Array
@@ -112,21 +181,17 @@ pub fn texture_from_ktx2(gpu: &Gpu, label: str, bytes: [u8], srgb: bool) -> Resu
         TextureKind::D2
     };
     // plain texels of one level of one picture get the rest made by drawing
-    let make_mips = file.levels == 1 && layers == 1 && (format == Format::Rgba8 || format == Format::Rgba8Srgb);
-    let mips = if make_mips { gpu::mip_count(file.width, file.height) } else { file.levels };
-    let texture = gpu.texture(&TextureDesc { label, kind, layers, mips, target: make_mips, ..TextureDesc::new(file.width, file.height, format) });
-    for level in 0..file.levels {
-        for layer in 0..file.layers {
-            for face in 0..file.faces {
-                let texels = if file.is_basis() { file.transcode(level, layer, face, target)? } else { file.image(level, layer, face)? };
-                gpu.write_texture(&texture, layer * file.faces + face, level, texels.as_slice());
-            }
-        }
+    let make_mips = levels == 1 && layers == 1 && (stored == Format::Rgba8 || stored == Format::Rgba8Srgb);
+    let mips = if make_mips { gpu::mip_count(width, height) } else { levels };
+    let texture = gpu.texture(&TextureDesc { label, kind, layers, mips, target: make_mips, ..TextureDesc::new(width, height, stored) });
+    for (i, image) in images.iter().enumerate() {
+        let i = i as u32;
+        let level = i / layers;
+        gpu.write_texture(&texture, i % layers, level, image.as_slice());
     }
     if make_mips {
         gpu.generate_mips(&texture);
     }
-    timer.done("upload ktx2", label);
     Ok(texture)
 }
 

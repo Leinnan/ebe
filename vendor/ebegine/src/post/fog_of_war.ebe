@@ -1,0 +1,245 @@
+//! Fog of war ([FogOfWar]): a top-down game darkens the ground that its player cannot see.
+//! The game passes outlines on the ground, such as the one that
+//! `nav::NavGrid::visibility_polygon` returns, and everything outside them is darkened.
+//!
+//! The ground is the world's `x` and `z`. A point (`x`, `y`) of an outline is (`x`, 0, `y`) in
+//! the world. The outlines are filled into a small mask on the CPU. A fullscreen pass finds where
+//! each pixel is from the view's depth and reads the mask there, so what stands on the ground is
+//! darkened with the ground below it. The sky is not darkened.
+//!
+//! ```ebe no_run
+//! # use core::math3d::{Vec2, Vec3};
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 12.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let outline: Vec<Vec2> = Vec::new();
+//! // the floor from (0, 0) to (48, 32), with four texels of the mask a metre
+//! let mut fog = FogOfWar::new(app.gpu(), &mut library, Vec2::ZERO, Vec2::new(48.0, 32.0), 4.0)?;
+//! // each frame: what is seen, then the fog over the drawn view
+//! let mut outlines: Vec<Vec<Vec2>> = Vec::new();
+//! outlines.push(outline);
+//! fog.reveal(app.gpu(), outlines.as_slice(), 0.5);
+//! let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! fog.apply(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene, &view, &FogSettings::new());
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &scene.color, frame.view(), &PostSettings::new(), 0.0);
+//! ```
+
+use core::math3d::{Mat4, Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Encoder, Format, Gpu, Texture, TextureDesc};
+use ebegine::render::{Error, FrameGraph, SceneTargets, View, ViewId};
+use ebegine::shader::Library;
+
+/// How [FogOfWar::apply] darkens.
+#[copy]
+pub struct FogSettings {
+    /// The color that unseen ground is blended with, in linear light.
+    pub color: Vec4,
+    /// The blend factor: 0 leaves the image unchanged, and 1 replaces it with `color`.
+    pub darkness: f32,
+}
+
+impl FogSettings {
+    /// Black with a darkness of 0.75.
+    pub fn new() -> FogSettings {
+        FogSettings { color: Vec4::new(0.0, 0.0, 0.0, 1.0), darkness: 0.75 }
+    }
+}
+
+// the parameters of the pass, as the shader declares them
+#[copy]
+struct FogValues {
+    pub world_from_clip: Mat4,
+    // the mask's corner on the ground, and its size
+    pub rect: Vec4,
+    pub color: Vec4,
+    // the depth of the sky, then nothing
+    pub sky: Vec4,
+}
+
+/// Darkens what lies outside outlines on the ground. The package documentation describes the
+/// effect.
+pub struct FogOfWar {
+    origin: Vec2,
+    size: Vec2,
+    columns: usize,
+    rows: usize,
+    /// One byte per texel, 255 where the ground is seen.
+    mask: Vec<u8>,
+    scratch: Vec<u8>,
+    texture: Texture,
+    pass: FullscreenPass,
+}
+
+impl FogOfWar {
+    /// Creates the effect for the ground from `origin` to `origin + size`, with `texels` texels of
+    /// its mask to a world unit. Ground outside that rectangle is never seen. The mask is at most
+    /// 2048 texels wide and high.
+    pub fn new(gpu: &Gpu, library: &mut Library, origin: Vec2, size: Vec2, texels: f32) -> Result<FogOfWar, Error> {
+        if !library.has("post_fog_of_war") {
+            library.add("post_fog_of_war", FOG_OF_WAR_WGSL);
+        }
+        let pass = FullscreenPass::new(gpu, library, "post_fog_of_war", "fs_fog_of_war", [Input::Picture, Input::Depth].as_slice(), 112)?;
+        let columns = ((size.x * texels).ceil() as i32).clamp(1, 2048) as usize;
+        let rows = ((size.y * texels).ceil() as i32).clamp(1, 2048) as usize;
+        let mask = vec_of(columns * rows);
+        let texture = gpu.texture(&TextureDesc::new(columns as u32, rows as u32, Format::R8));
+        gpu.write_texture(&texture, 0, 0, mask.as_slice());
+        Ok(FogOfWar { origin, size, columns, rows, mask, scratch: vec_of(columns * rows), texture, pass })
+    }
+
+    /// Sets the ground that is seen: the inside of each of `outlines`, and whatever is within
+    /// `margin` world units of that. A margin lights the faces of the walls that end the view.
+    /// An outline of fewer than three points adds nothing.
+    pub fn reveal(&mut self, gpu: &Gpu, outlines: [Vec<Vec2>], margin: f32) {
+        for texel in self.mask.iter_mut() {
+            *texel = 0;
+        }
+        let texel = Vec2::new(self.size.x / self.columns as f32, self.size.y / self.rows as f32);
+        for outline in outlines.iter() {
+            fill_outline(self.mask.as_mut_slice(), self.columns, self.origin, texel, outline.as_slice());
+        }
+        let across = (margin / texel.x).round() as i32;
+        let down = (margin / texel.y).round() as i32;
+        widen(self.mask.as_slice(), self.scratch.as_mut_slice(), self.columns, across.max(0) as usize, 1);
+        widen(self.scratch.as_slice(), self.mask.as_mut_slice(), self.columns, down.max(0) as usize, self.columns);
+        gpu.write_texture(&self.texture, 0, 0, self.mask.as_slice());
+    }
+
+    /// Whether the ground at `point` is seen, as the last [FogOfWar::reveal] set it.
+    pub fn is_seen(&self, point: Vec2) -> bool {
+        let at = point - self.origin;
+        if at.x < 0.0 || at.y < 0.0 || at.x >= self.size.x || at.y >= self.size.y {
+            return false;
+        }
+        let x = ((at.x / self.size.x * self.columns as f32) as usize).min(self.columns - 1);
+        let y = ((at.y / self.size.y * self.rows as f32) as usize).min(self.rows - 1);
+        self.mask[y * self.columns + x] != 0
+    }
+
+    /// Darkens the color of `scene`, the view `id` drawn from `view`, in one pass on `encoder`.
+    /// Call it between drawing the view and tone mapping.
+    ///
+    /// Returns whether it did. It cannot when the view's depth has more than one sample per texel.
+    pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, scene: &SceneTargets, view: &View, settings: &FogSettings) -> bool {
+        if scene.depth.samples() > 1 || settings.darkness <= 0.0 {
+            return false;
+        }
+        let color = settings.color;
+        let values = FogValues {
+            world_from_clip: view.clip_from_world.inverse(),
+            rect: Vec4::new(self.origin.x, self.origin.y, self.size.x, self.size.y),
+            color: Vec4::new(color.x, color.y, color.z, settings.darkness.min(1.0)),
+            sky: Vec4::new(if scene.reversed { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0),
+        };
+        let name = if id.index() == 0 { String::from("fog of war") } else { format("fog of war {}", id.index()) };
+        self.pass.draw(gpu, encoder, graph, name.as_str(), &scene.color, Laid::Alpha, gpu::bytes_of([values].as_slice()), [&self.texture, &scene.depth].as_slice()).is_ok()
+    }
+}
+
+fn vec_of(length: usize) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(length);
+    for _ in 0..length {
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// Sets the texels of `mask`, `columns` wide, whose middle is inside `outline` to 255, by the
+/// even-odd rule. The texel (0, 0) starts at `origin`, and each is `texel` in size.
+pub fn fill_outline(mask: [mut u8], columns: usize, origin: Vec2, texel: Vec2, outline: [Vec2]) {
+    if outline.len() < 3 || columns == 0 {
+        return;
+    }
+    let rows = mask.len() / columns;
+    // where the outline crosses a row of texel middles
+    let mut crossings: Vec<f32> = Vec::new();
+    for row in 0..rows {
+        let y = origin.y + (row as f32 + 0.5) * texel.y;
+        crossings.clear();
+        let mut last = outline[outline.len() - 1];
+        for next in outline.iter() {
+            if (next.y > y) != (last.y > y) {
+                let x = next.x + (y - next.y) / (last.y - next.y) * (last.x - next.x);
+                crossings.push((x - origin.x) / texel.x - 0.5);
+            }
+            last = *next;
+        }
+        crossings.as_mut_slice().sort();
+        let mut pair = 0;
+        while pair + 1 < crossings.len() {
+            let first = (crossings[pair].ceil() as i32).max(0);
+            let end = (crossings[pair + 1].floor() as i32).min(columns as i32 - 1);
+            for x in first..end + 1 {
+                mask[row * columns + x as usize] = 255;
+            }
+            pair += 2;
+        }
+    }
+}
+
+// copies `from` into `to` with each texel the greatest of those within `reach` of it along one
+// axis, whose neighbors are `step` apart: 1 along a row, the width down a column
+fn widen(from: [u8], to: [mut u8], columns: usize, reach: usize, step: usize) {
+    let lines = if step == 1 { from.len() / columns } else { columns };
+    let length = if step == 1 { columns } else { from.len() / columns };
+    for line in 0..lines {
+        let start = if step == 1 { line * columns } else { line };
+        for i in 0..length {
+            let low = if i >= reach { i - reach } else { 0 };
+            let high = (i + reach).min(length - 1);
+            let mut most: u8 = 0;
+            for k in low..high + 1 {
+                most = most.max(from[start + k * step]);
+            }
+            to[start + i * step] = most;
+        }
+    }
+}
+
+/// The module `post_fog_of_war`, which contains the pass of [FogOfWar].
+pub const FOG_OF_WAR_WGSL: str = "
+#import fullscreen
+
+struct Fog {
+    world_from_clip: mat4x4f,
+    // the mask's corner on the ground, and its size
+    rect: vec4f,
+    // the color of unseen ground, and the blend factor
+    color: vec4f,
+    // the depth of the sky
+    sky: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> fog: Fog;
+@group(0) @binding(1) var seen: texture_2d<f32>;
+@group(0) @binding(2) var seen_sampler: sampler;
+@group(0) @binding(3) var depth: texture_depth_2d;
+
+@fragment fn fs_fog_of_war(in: FullscreenIn) -> @location(0) vec4f {
+    let d = textureLoad(depth, vec2i(in.position.xy), 0);
+    let ndc = vec2f(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    // the view's matrix expects 0 at the near plane, and reversed depth has 1 there
+    let z = select(d, 1.0 - d, fog.sky.x == 0.0);
+    let p = fog.world_from_clip * vec4f(ndc, z, 1.0);
+    let at = (p.xz / p.w - fog.rect.xy) / fog.rect.zw;
+    var lit = textureSampleLevel(seen, seen_sampler, at, 0.0).r;
+    if (any(at < vec2f(0.0)) || any(at > vec2f(1.0))) {
+        lit = 0.0;
+    }
+    var dark = fog.color.a * (1.0 - lit);
+    if (abs(d - fog.sky.x) < 0.000001) {
+        dark = 0.0;
+    }
+    return vec4f(fog.color.rgb, dark);
+}
+";

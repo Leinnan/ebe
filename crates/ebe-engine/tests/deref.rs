@@ -10,7 +10,8 @@ fn has(diags: &str, needle: &str) {
 
 #[test]
 fn boxes_change_through_a_box_that_can_change() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Point { x: i32, y: i32 }
 impl Point { fn bump(&mut self) { self.x += 1; } }
 
@@ -26,9 +27,13 @@ fn main() {
     *b = Point { x: 0, y: 0 };
     peek(&b);
 }
-"#);
+"#,
+    );
     has(&diags, "src/main.ebe:6: Error: cannot assign to data behind a `&` reference; use `&mut`");
-    has(&diags, "src/main.ebe:7: Error: cannot borrow as mutable data behind a `&` reference; use `&mut`");
+    has(
+        &diags,
+        "src/main.ebe:7: Error: cannot borrow as mutable data behind a `&` reference; use `&mut`",
+    );
     has(&diags, "src/main.ebe:12: Error: cannot assign to `b`: it is not declared `mut`");
     has(&diags, "src/main.ebe:13: Error: cannot borrow as mutable `b`: it is not declared `mut`");
     has(&diags, "src/main.ebe:14: Error: cannot assign to `b`: it is not declared `mut`");
@@ -37,7 +42,8 @@ fn main() {
 
 #[test]
 fn a_type_can_give_its_value_to_read_only() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Point { x: i32 }
 impl Point { fn bump(&mut self) { self.x += 1; } }
 
@@ -53,7 +59,8 @@ fn main() {
     s.x = 2;
     s.bump();
 }
-"#);
+"#,
+    );
     has(&diags, "src/main.ebe:14: Error: `Shared` does not implement `DerefMut`");
     has(&diags, "src/main.ebe:15: Error: `Shared` does not implement `DerefMut`");
     assert_eq!(diags.matches("Error:").count(), 2, "{diags}");
@@ -61,7 +68,8 @@ fn main() {
 
 #[test]
 fn what_an_associated_type_may_be() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 trait Shape { fn area(&self) -> f64; }
 trait Holder { type Held; fn held(&self) -> &Self::Held; }
 struct Any { shape: Box<dyn Shape> }
@@ -80,19 +88,24 @@ fn copy_out<P: Deref>(p: &P) {
 }
 
 fn main() {}
-"#);
+"#,
+    );
     has(
         &diags,
         "src/main.ebe:6: Error: `Held` cannot be a type without a size of its own: trait `Holder` does \
          not declare it `?Sized`",
     );
     has(&diags, "src/main.ebe:13: Error: the only thing a trait can say of an associated type");
-    has(&diags, "src/main.ebe:16: Error: `value` would be a value of type `P::Target`, which may be a `dyn` type");
+    has(
+        &diags,
+        "src/main.ebe:16: Error: `value` would be a value of type `P::Target`, which may be a `dyn` type",
+    );
 }
 
 #[test]
 fn a_type_that_gives_access_to_itself_has_no_end() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 struct Ring { n: i32 }
 impl Deref for Ring {
     type Target = Ring;
@@ -103,7 +116,8 @@ fn main() {
     r.missing();
     println("{}", r.absent);
 }
-"#);
+"#,
+    );
     has(&diags, "src/main.ebe:9: Error:");
     has(&diags, "src/main.ebe:10: Error:");
 }

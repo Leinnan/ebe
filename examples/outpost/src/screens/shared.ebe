@@ -1,0 +1,152 @@
+//! What every screen has to hand: the interface, the sounds, the settings and progress.
+
+use chrome::{Chrome, Device};
+use chrome::INK;
+use ebegine::app::{Frame, Platform};
+use ebegine::audio::Bus;
+use ebegine::game::{GameCtx, GameTime};
+use gfx_core::Rect;
+use view::Detail;
+
+pub fn on_phone(ctx: &GameCtx) -> bool {
+    match ctx.app.platform() {
+        Platform::Ios | Platform::Android => true,
+        Platform::Desktop | Platform::Web => false,
+    }
+}
+
+pub struct Shared {
+    pub chrome: Chrome,
+    pub audio: Audio,
+    pub settings: Settings,
+    pub progress: Progress,
+    /// Which match comes next; each takes another seed from it.
+    pub seed: u64,
+    /// A bot plays the player, and nothing is saved.
+    pub autopilot: bool,
+    /// Touch controls whatever the settings say, to try them without a touch screen.
+    pub force_touch: bool,
+    /// How many screens lie over the match, which then takes no input.
+    pub covered: i32,
+    /// The name of the screen that was drawn last.
+    pub shown: String,
+    /// Matches begun.
+    pub rounds: u32,
+    /// Errors of drawing.
+    pub errors: usize,
+    /// The fight that goes on behind the menus.
+    pub scenery: Option<Box<Scenery>>,
+}
+
+fn asset(ctx: &GameCtx, path: str) -> Result<Vec<u8>, String> {
+    ctx.assets.source().bytes(path).map_err(|e| String::from(e.message()))
+}
+
+impl Shared {
+    pub fn new(ctx: &mut GameCtx, seed: u64, autopilot: bool) -> Result<Shared, String> {
+        let body = asset(ctx, "assets/fonts/BarlowSemiCondensed-Medium.ttf")?;
+        let heading = asset(ctx, "assets/fonts/ChakraPetch-Bold.ttf")?;
+        let shapes = asset(ctx, "assets/shaders/chrome.wgsl")?;
+        let Ok(shapes) = String::from_utf8(shapes.as_slice()) else { return Err(String::from("the interface's shader is not text")) };
+        let mut chrome = Chrome::new(ctx.app.gpu(), ctx.app.format(), body, heading, shapes.as_str())?;
+        // a phone has been touched before it says so
+        if on_phone(ctx) {
+            chrome.device = Device::Touch;
+        }
+        let audio = Audio::load(ctx);
+        let settings = load_settings(&mut ctx.store);
+        let progress = load_progress(&mut ctx.store);
+        let mut shared = Shared { chrome, audio, settings, progress, seed, autopilot, force_touch: false, covered: 0, shown: String::new(), rounds: 0, errors: 0, scenery: None };
+        shared.apply_settings(ctx);
+        Ok(shared)
+    }
+
+    /// Makes the sound and the window as the settings have them.
+    pub fn apply_settings(&mut self, ctx: &mut GameCtx) {
+        if let Some(mixer) = &mut ctx.mixer {
+            mixer.set_bus_volume(Bus::Music, self.settings.music as f32 / VOLUME_STEPS as f32);
+            mixer.set_bus_volume(Bus::Effects, self.settings.effects as f32 / VOLUME_STEPS as f32);
+        }
+        // a game on a phone has the whole display, without the system's bars over it
+        let full = self.settings.fullscreen || on_phone(ctx);
+        if !self.autopilot && ctx.app.is_fullscreen() != full {
+            ctx.app.set_fullscreen(full);
+        }
+    }
+
+    /// How a match is to be drawn: as the settings say, or as suits the platform.
+    pub fn detail(&self, ctx: &GameCtx) -> Detail {
+        match self.settings.quality {
+            Quality::High => Detail::High,
+            Quality::Medium => Detail::Medium,
+            Quality::Low => Detail::Low,
+            Quality::Auto => match ctx.app.platform() {
+                Platform::Desktop => Detail::High,
+                Platform::Ios | Platform::Android | Platform::Web => Detail::Medium,
+            },
+        }
+    }
+
+    /// Starts the interface for a frame of `frame`'s size, unless a screen below has.
+    pub fn begin_ui(&mut self, ctx: &mut GameCtx, frame: &Frame, dt: f32) {
+        self.chrome.begin(ctx.app.gpu(), &ctx.input, ctx.pad_snapshots.as_slice(), frame.width(), frame.height(), dt);
+    }
+
+    /// Puts the interface that the screens have drawn into the frame.
+    pub fn present(&mut self, ctx: &mut GameCtx, frame: &Frame) {
+        self.chrome.present(ctx.app.gpu(), frame.encoder(), frame.view());
+    }
+
+    /// The part of the screen that no notch or system bar covers, in the interface's units.
+    pub fn safe(&self, ctx: &GameCtx) -> Rect {
+        let (x, y, width, height) = ctx.app.safe_area();
+        let unit = 1.0 / self.chrome.ui.scale();
+        Rect::new(x as f32 * unit, y as f32 * unit, width as f32 * unit, height as f32 * unit)
+    }
+
+    /// Moves the fight behind the menus on by a tick.
+    pub fn update_scenery(&mut self) {
+        if let Some(scenery) = &mut self.scenery {
+            scenery.step();
+        }
+    }
+
+    /// Begins a menu's frame: the fight behind it, shaded from the left, where the menu goes.
+    pub fn menu_frame(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        self.begin_ui(ctx, frame, time.real_dt);
+        let detail = self.detail(ctx);
+        if self.scenery.is_none() {
+            match Scenery::new(ctx, self.seed) {
+                Ok(scenery) => self.scenery = Some(Box::new(scenery)),
+                Err(why) => {
+                    eprintln("outpost: {}", why);
+                    self.errors += 1;
+                }
+            }
+        }
+        if let Some(scenery) = &mut self.scenery {
+            self.errors += scenery.draw(ctx, frame, detail, time.elapsed as f32);
+            self.chrome.paint();
+        }
+        let screen = self.chrome.screen();
+        self.chrome.rect(screen, INK.with_alpha(0.28));
+        self.chrome.shade_across(Rect::new(0.0, 0.0, 760.0, screen.height), INK.with_alpha(0.92), INK.with_alpha(0.0));
+        self.chrome.shade_down(Rect::new(0.0, screen.height - 150.0, screen.width, 150.0), INK.with_alpha(0.0), INK.with_alpha(0.85));
+        self.chrome.shade_down(Rect::new(0.0, 0.0, screen.width, 110.0), INK.with_alpha(0.7), INK.with_alpha(0.0));
+    }
+
+    /// The hints of a menu along the bottom of the screen.
+    pub fn menu_hints(&mut self, ctx: &GameCtx, adjusts: bool, back: bool) {
+        let mut hints: Vec<(str, str, str)> = Vec::new();
+        hints.push(("Arrows", "Stick", "Select"));
+        if adjusts {
+            hints.push(("Left Right", "D-pad", "Change"));
+        }
+        hints.push(("Enter", "A", "Confirm"));
+        if back {
+            hints.push(("Esc", "B", "Back"));
+        }
+        let area = self.safe(ctx);
+        self.chrome.hints(area, hints.as_slice());
+    }
+}

@@ -314,6 +314,29 @@ reported with the `line` and `column` where reading stopped. Examples are a key 
 given twice, a table added to an inline table, a date that is not in the calendar, and an
 integer beyond 64 bits.
 
+A `toml::Error` for a value that does not fit its type also has the `line` and `column`. The
+message starts with the key path:
+
+```text
+server.ports[1]: the number does not fit in a `u16` at line 3, column 13
+```
+
+The column counts characters from 1. The place depends on the fault:
+
+| Fault | Place |
+|---|---|
+| A wrong type, a number out of range, or a name that no variant has | The value. For a variant written as `{ Name = .. }`, the key. |
+| A key that `deny_unknown_fields` refuses, or that does not fit the key type of a `Map` | The key. |
+| A missing field or enum tag | The table that lacks it. |
+
+The place of a table is its `[header]`, the `{` of an inline table, or the part of a dotted
+key that made it. The root table has no header, so its place is line 1, column 1.
+
+`toml::from_value` reads a `toml::Value`, which keeps no positions. Its errors have line and
+column 0, so read from the text to get positions. Keeping no positions means that reading a
+document that fits costs nothing for them. A failure reads the text a second time to find the
+place.
+
 | Ebe type | In TOML |
 |---|---|
 | struct | A table. |
@@ -356,8 +379,9 @@ Comments are not kept. A program that rewrites a file it has read writes it in t
 of its `Style`.
 
 `toml::read_into` changes an existing value, struct field by field, and returns the keys
-that did not fit. `toml::to_value` and `toml::from_value` convert between a value and a
-`toml::Value`, and `toml::parse_value("[1, 2]")` reads a single value.
+that did not fit, each with its line and column. `toml::to_value` and `toml::from_value`
+convert between a value and a `toml::Value`, and `toml::parse_value("[1, 2]")` reads a single
+value.
 
 ## CSV
 

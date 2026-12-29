@@ -4,8 +4,8 @@
 use std::io::{BufRead, Write};
 
 use ebe_inspect_model::{
-    ErrorFlowGraph, FunctionFlow, InspectScope, LayoutQuery, LayoutSort, SemanticDiff, SliceDirection,
-    SliceResult, TypeLayout, WorkspaceGraph,
+    ErrorFlowGraph, FunctionFlow, InspectScope, LayoutQuery, LayoutSort, SemanticDiff,
+    SliceDirection, SliceResult, TypeLayout, WorkspaceGraph,
 };
 use serde_json::{Value, json};
 
@@ -15,7 +15,12 @@ use crate::query;
 pub trait InspectBackend {
     fn graph(&mut self, scope: InspectScope) -> Result<WorkspaceGraph, String>;
     fn flow(&mut self, symbol: &str) -> Result<FunctionFlow, String>;
-    fn slice(&mut self, file: &str, offset: u32, direction: SliceDirection) -> Result<SliceResult, String>;
+    fn slice(
+        &mut self,
+        file: &str,
+        offset: u32,
+        direction: SliceDirection,
+    ) -> Result<SliceResult, String>;
     fn error_flow(&mut self, scope: InspectScope) -> Result<ErrorFlowGraph, String>;
     fn diff(&mut self, base_ref: &str, scope: InspectScope) -> Result<SemanticDiff, String>;
     fn layout(&mut self, query: &LayoutQuery) -> Result<Vec<TypeLayout>, String>;
@@ -73,7 +78,10 @@ pub fn handle_jsonrpc<B: InspectBackend>(backend: &mut B, req: &Value) -> Option
         Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32600, "message": message } }))
     };
     if req.is_array() {
-        return invalid(Value::Null, "invalid request: batches are not supported, send one request a line");
+        return invalid(
+            Value::Null,
+            "invalid request: batches are not supported, send one request a line",
+        );
     }
     if !req.is_object() {
         return invalid(Value::Null, "invalid request: a request is a JSON object");
@@ -223,7 +231,10 @@ fn text_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
 fn number_arg(args: &Value, key: &str) -> Result<Option<u32>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some)
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
             .ok_or_else(|| format!("{key} must be a nonnegative integer")),
     }
 }
@@ -275,7 +286,9 @@ fn layout_row(layout: &TypeLayout) -> Value {
 fn count(args: &Value, key: &str, default: usize) -> Result<usize, String> {
     match args.get(key) {
         None => Ok(default),
-        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| format!("{key} must be a nonnegative integer")),
     }
 }
@@ -295,11 +308,16 @@ pub fn offset_of(text: &str, line: u32, column: u32) -> Result<u32, String> {
     }
     let rest = &text[start..];
     let rest = &rest[..rest.find('\n').unwrap_or(rest.len())];
-    let within = rest.char_indices().nth(column.max(1) as usize - 1).map_or(rest.len(), |(at, _)| at);
+    let within =
+        rest.char_indices().nth(column.max(1) as usize - 1).map_or(rest.len(), |(at, _)| at);
     u32::try_from(start + within).map_err(|_| "the file is too large".to_string())
 }
 
-fn call_tool<B: InspectBackend>(backend: &mut B, name: &str, args: &Value) -> Result<Value, String> {
+fn call_tool<B: InspectBackend>(
+    backend: &mut B,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
     match name {
         "inspect_architecture" => {
             let limit = count(args, "limit", DEFAULT_LIMIT)?;
@@ -319,7 +337,8 @@ fn call_tool<B: InspectBackend>(backend: &mut B, name: &str, args: &Value) -> Re
                 "violations": g.violations,
             });
             bound_lists(&mut out, limit);
-            out["analysis"] = query::analysis_json(&g.analysis.diagnostics).unwrap_or_else(|| json!({ "complete": true }));
+            out["analysis"] = query::analysis_json(&g.analysis.diagnostics)
+                .unwrap_or_else(|| json!({ "complete": true }));
             Ok(out)
         }
         "inspect_callers" | "inspect_callees" => {
@@ -328,10 +347,15 @@ fn call_tool<B: InspectBackend>(backend: &mut B, name: &str, args: &Value) -> Re
             let depth = count(args, "depth", 2)?;
             let page = Page::of(args, DEFAULT_LIMIT)?;
             let g = backend.graph(parse_scope(args)?)?;
-            let found = if callers { query::callers(&g, sym, depth)? } else { query::callees(&g, sym, depth)? };
+            let found = if callers {
+                query::callers(&g, sym, depth)?
+            } else {
+                query::callees(&g, sym, depth)?
+            };
             let mut out = query::call_search_json(&found, callers, &g);
             out["depth"] = json!(depth);
-            out[if callers { "callers" } else { "callees" }] = page.take(&found.neighbors, &mut out);
+            out[if callers { "callers" } else { "callees" }] =
+                page.take(&found.neighbors, &mut out);
             Ok(out)
         }
         "inspect_path" => {
@@ -356,7 +380,9 @@ fn call_tool<B: InspectBackend>(backend: &mut B, name: &str, args: &Value) -> Re
             let limit = count(args, "limit", DEFAULT_LIMIT)?;
             let mut verdict = match backend.graph(scope) {
                 Ok(graph) => query::check_json(&graph),
-                Err(error) => json!({ "ok": false, "status": "incomplete", "scope": scope, "error": error, "violations": [] }),
+                Err(error) => {
+                    json!({ "ok": false, "status": "incomplete", "scope": scope, "error": error, "violations": [] })
+                }
             };
             bound_lists(&mut verdict, limit);
             Ok(verdict)
@@ -384,7 +410,11 @@ fn call_tool<B: InspectBackend>(backend: &mut B, name: &str, args: &Value) -> Re
                     let column = number_arg(args, "column")?.unwrap_or(1);
                     offset_of(&backend.source(file)?, line, column)?
                 }
-                (None, None) => return Err("give `line` and `column` (both from 1), or a UTF-8 byte `offset`".into()),
+                (None, None) => {
+                    return Err(
+                        "give `line` and `column` (both from 1), or a UTF-8 byte `offset`".into()
+                    );
+                }
             };
             Ok(json!(backend.slice(file, offset, parse_direction(args)?)?))
         }
@@ -394,10 +424,19 @@ fn call_tool<B: InspectBackend>(backend: &mut B, name: &str, args: &Value) -> Re
             let mut out = json!({ "fallible_functions": ef.fallible_functions });
             let edges = page.take(&ef.edges, &mut out);
             // the functions the listed edges are between
-            let shown: std::collections::HashSet<&str> = ef.edges.iter().skip(page.offset).take(page.limit)
+            let shown: std::collections::HashSet<&str> = ef
+                .edges
+                .iter()
+                .skip(page.offset)
+                .take(page.limit)
                 .flat_map(|edge| [edge.from.as_str(), edge.to.as_str()])
                 .collect();
-            out["nodes"] = json!(ef.nodes.iter().filter(|node| shown.contains(node.symbol_id.as_str())).collect::<Vec<_>>());
+            out["nodes"] = json!(
+                ef.nodes
+                    .iter()
+                    .filter(|node| shown.contains(node.symbol_id.as_str()))
+                    .collect::<Vec<_>>()
+            );
             out["edges"] = edges;
             if let Some(analysis) = query::analysis_json(&ef.diagnostics) {
                 out["analysis"] = analysis;
@@ -425,11 +464,14 @@ const MAX_BYTES: &str = "The most bytes of text the result may have (default 100
 const EDGES: &str = "Followed: direct calls; calls of a trait's method for a type parameter or a `dyn` value, to every impl (`via_dispatch`: the callee is one candidate of several); destructors of dropped values (`implicit_drop`); functions used as values (`fn_value`: passed or stored, not called there); statics a function uses and what their initializers call (`static_use`). Not followed: calls through closures and function pointers (counted in `indirect_sites`), drops of values whose type is a type parameter or `dyn`, and the bodies of functions with compile errors (`analysis.complete: false`).";
 
 pub fn tool_schemas() -> Vec<Value> {
-    let scope = || json!({ "type": "string", "enum": ["project", "deps", "all"], "description": SCOPE });
+    let scope =
+        || json!({ "type": "string", "enum": ["project", "deps", "all"], "description": SCOPE });
     let symbol = || json!({ "type": "string", "description": SYMBOL });
-    let limit = |default: usize| json!({ "type": "integer", "default": default, "description": LIMIT });
+    let limit =
+        |default: usize| json!({ "type": "integer", "default": default, "description": LIMIT });
     let offset = || json!({ "type": "integer", "default": 0, "description": OFFSET });
-    let max_bytes = || json!({ "type": "integer", "default": DEFAULT_MAX_BYTES, "description": MAX_BYTES });
+    let max_bytes =
+        || json!({ "type": "integer", "default": DEFAULT_MAX_BYTES, "description": MAX_BYTES });
     vec![
         json!({
             "name": "inspect_architecture",
@@ -583,7 +625,11 @@ mod tests {
             Ok(ErrorFlowGraph::default())
         }
         fn diff(&mut self, base: &str, _: InspectScope) -> Result<SemanticDiff, String> {
-            Ok(SemanticDiff { base_ref: base.into(), head_ref: "HEAD".into(), ..SemanticDiff::default() })
+            Ok(SemanticDiff {
+                base_ref: base.into(),
+                head_ref: "HEAD".into(),
+                ..SemanticDiff::default()
+            })
         }
         fn source(&mut self, _: &str) -> Result<String, String> {
             Ok("fn main() {\n    let żółw = 1;\n}\n".into())
@@ -598,7 +644,10 @@ mod tests {
             };
             match (&query.ty, query.limit) {
                 (Some(name), _) => Ok(vec![named(name, 48)]),
-                (None, limit) => Ok([named("Big", 64), named("Small", 8)].into_iter().take(limit.unwrap_or(9)).collect()),
+                (None, limit) => Ok([named("Big", 64), named("Small", 8)]
+                    .into_iter()
+                    .take(limit.unwrap_or(9))
+                    .collect()),
             }
         }
     }
@@ -606,16 +655,24 @@ mod tests {
     #[test]
     fn mcp_initialize_list_and_call() {
         let mut backend = Dummy;
-        let init = handle_jsonrpc(&mut backend, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
+        let init =
+            handle_jsonrpc(&mut backend, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}))
+                .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "ebe-inspect");
 
-        let list = handle_jsonrpc(&mut backend, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let list =
+            handle_jsonrpc(&mut backend, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+                .unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
 
-        let call = handle_jsonrpc(&mut backend, &json!({
-            "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"inspect_architecture","arguments":{"scope":"project"}}
-        })).unwrap();
+        let call = handle_jsonrpc(
+            &mut backend,
+            &json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"inspect_architecture","arguments":{"scope":"project"}}
+            }),
+        )
+        .unwrap();
         assert_eq!(call["result"]["isError"], false);
         assert!(call["result"]["content"][0]["text"].as_str().unwrap().contains("\"demo\""));
     }
@@ -624,24 +681,37 @@ mod tests {
     fn a_layout_is_given_in_full_for_a_type_and_as_rows_for_a_list() {
         let mut backend = Dummy;
         let mut call = |arguments: Value| {
-            let reply = handle_jsonrpc(&mut backend, &json!({
-                "jsonrpc":"2.0","id":1,"method":"tools/call",
-                "params":{"name":"inspect_layout","arguments":arguments}
-            })).unwrap();
+            let reply = handle_jsonrpc(
+                &mut backend,
+                &json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"inspect_layout","arguments":arguments}
+                }),
+            )
+            .unwrap();
             let text = reply["result"]["content"][0]["text"].as_str().unwrap().to_string();
             (reply["result"]["isError"].as_bool().unwrap(), text)
         };
         let (failed, text) = call(json!({"type": "Particle"}));
         let full: Value = serde_json::from_str(&text).unwrap();
         assert!(!failed);
-        assert_eq!((&full[0]["name"], &full[0]["size"], &full[0]["status"]["state"]), (&json!("Particle"), &json!(48), &json!("known")));
+        assert_eq!(
+            (&full[0]["name"], &full[0]["size"], &full[0]["status"]["state"]),
+            (&json!("Particle"), &json!(48), &json!("known"))
+        );
         let (_, text) = call(json!({"sort": "padding", "limit": 1}));
         let list: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(list, json!({
-            "sorted_by": "padding",
-            "types": [{"type": "root::Big", "kind": "struct", "summary": "size 64, align 8", "size": 64, "align": 8, "padding": 0, "avoidable": 0}],
-        }));
-        assert_eq!(call(json!({"sort": "weight"})), (true, "sort must be size, padding, avoidable, or name".to_string()));
+        assert_eq!(
+            list,
+            json!({
+                "sorted_by": "padding",
+                "types": [{"type": "root::Big", "kind": "struct", "summary": "size 64, align 8", "size": 64, "align": 8, "padding": 0, "avoidable": 0}],
+            })
+        );
+        assert_eq!(
+            call(json!({"sort": "weight"})),
+            (true, "sort must be size, padding, avoidable, or name".to_string())
+        );
         assert_eq!(call(json!({"type": 3})), (true, "type must be a string".to_string()));
     }
 
@@ -667,18 +737,27 @@ mod tests {
     impl InspectBackend for Chain {
         fn graph(&mut self, _: InspectScope) -> Result<WorkspaceGraph, String> {
             let ids = self.ids();
-            let mut symbols: Vec<(&str, SymbolKind)> = ids.iter().map(|id| (id.as_str(), SymbolKind::Fn)).collect();
+            let mut symbols: Vec<(&str, SymbolKind)> =
+                ids.iter().map(|id| (id.as_str(), SymbolKind::Fn)).collect();
             symbols.push(("p::Shape", SymbolKind::Trait));
             symbols.push(("p::One::Shape::area", SymbolKind::Method));
             symbols.push(("p::Two::Shape::area", SymbolKind::Method));
-            let edges: Vec<(&str, &str, CallKind)> = ids[1..].iter().map(|id| (ids[0].as_str(), id.as_str(), CallKind::Direct)).collect();
+            let edges: Vec<(&str, &str, CallKind)> = ids[1..]
+                .iter()
+                .map(|id| (ids[0].as_str(), id.as_str(), CallKind::Direct))
+                .collect();
             Ok(query::tests::graph_of(&symbols, &edges))
         }
         fn flow(&mut self, symbol: &str) -> Result<FunctionFlow, String> {
             self.flow_of = Some(symbol.to_string());
             Err(format!("asked for `{symbol}`"))
         }
-        fn slice(&mut self, _: &str, offset: u32, _: SliceDirection) -> Result<SliceResult, String> {
+        fn slice(
+            &mut self,
+            _: &str,
+            offset: u32,
+            _: SliceDirection,
+        ) -> Result<SliceResult, String> {
             self.sliced_at = Some(offset);
             Err("no local variable there".into())
         }
@@ -724,11 +803,18 @@ mod tests {
 
     /// What a tool answers: whether it failed, and its text.
     fn call(backend: &mut impl InspectBackend, tool: &str, arguments: Value) -> (bool, String) {
-        let reply = handle_jsonrpc(backend, &json!({
-            "jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":tool,"arguments":arguments}
-        })).unwrap();
-        (reply["result"]["isError"].as_bool().unwrap(), reply["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        let reply = handle_jsonrpc(
+            backend,
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":tool,"arguments":arguments}
+            }),
+        )
+        .unwrap();
+        (
+            reply["result"]["isError"].as_bool().unwrap(),
+            reply["result"]["content"][0]["text"].as_str().unwrap().to_string(),
+        )
     }
 
     fn answer(backend: &mut impl InspectBackend, tool: &str, arguments: Value) -> Value {
@@ -743,8 +829,15 @@ mod tests {
         let input = "this is not json\n\n[{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}]\n{\"jsonrpc\":\"2.0\",\"id\":6}\n\"text\"\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
         let mut output = Vec::new();
         serve_stdio(&mut Dummy, input.as_bytes(), &mut output).unwrap();
-        let replies: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        let seen: Vec<(Value, Value)> = replies.iter().map(|reply| (reply["id"].clone(), reply["error"]["code"].clone())).collect();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen: Vec<(Value, Value)> = replies
+            .iter()
+            .map(|reply| (reply["id"].clone(), reply["error"]["code"].clone()))
+            .collect();
         assert_eq!(
             seen,
             [
@@ -756,8 +849,14 @@ mod tests {
             ],
             "{replies:?}"
         );
-        assert!(replies[0]["error"]["message"].as_str().unwrap().starts_with("parse error"), "{replies:?}");
-        assert!(replies[1]["error"]["message"].as_str().unwrap().contains("batches are not supported"), "{replies:?}");
+        assert!(
+            replies[0]["error"]["message"].as_str().unwrap().starts_with("parse error"),
+            "{replies:?}"
+        );
+        assert!(
+            replies[1]["error"]["message"].as_str().unwrap().contains("batches are not supported"),
+            "{replies:?}"
+        );
         assert!(replies.iter().all(|reply| reply["jsonrpc"] == "2.0"));
     }
 
@@ -765,35 +864,72 @@ mod tests {
     fn long_lists_are_cut_and_say_so() {
         let mut backend = Chain::new(501);
 
-        let all = answer(&mut backend, "inspect_callees", json!({"symbol": "f000", "depth": 5, "limit": 1000}));
-        assert_eq!((all["callees"].as_array().unwrap().len(), &all["total"], &all["truncated"]), (500, &json!(500), &json!(false)));
+        let all = answer(
+            &mut backend,
+            "inspect_callees",
+            json!({"symbol": "f000", "depth": 5, "limit": 1000}),
+        );
+        assert_eq!(
+            (all["callees"].as_array().unwrap().len(), &all["total"], &all["truncated"]),
+            (500, &json!(500), &json!(false))
+        );
 
         // the default is a bound too
-        let default = answer(&mut backend, "inspect_callees", json!({"symbol": "f000", "depth": 5}));
+        let default =
+            answer(&mut backend, "inspect_callees", json!({"symbol": "f000", "depth": 5}));
         assert_eq!(default["callees"].as_array().unwrap().len(), DEFAULT_LIMIT);
-        assert_eq!((&default["total"], &default["truncated"], &default["omitted"]), (&json!(500), &json!(true), &json!(300)));
+        assert_eq!(
+            (&default["total"], &default["truncated"], &default["omitted"]),
+            (&json!(500), &json!(true), &json!(300))
+        );
 
-        let page = answer(&mut backend, "inspect_callees", json!({"symbol": "f000", "depth": 5, "limit": 2, "offset": 498}));
-        let listed: Vec<&str> = page["callees"].as_array().unwrap().iter().map(|entry| entry["symbol_id"].as_str().unwrap()).collect();
+        let page = answer(
+            &mut backend,
+            "inspect_callees",
+            json!({"symbol": "f000", "depth": 5, "limit": 2, "offset": 498}),
+        );
+        let listed: Vec<&str> = page["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["symbol_id"].as_str().unwrap())
+            .collect();
         assert_eq!(listed, ["p::f499", "p::f500"]);
-        assert_eq!((&page["total"], &page["offset"], &page["truncated"], &page["omitted"]), (&json!(500), &json!(498), &json!(false), &json!(0)));
+        assert_eq!(
+            (&page["total"], &page["offset"], &page["truncated"], &page["omitted"]),
+            (&json!(500), &json!(498), &json!(false), &json!(0))
+        );
 
         let hot = answer(&mut backend, "inspect_hotspots", json!({"limit": 3}));
-        assert_eq!((hot["hotspots"].as_array().unwrap().len(), &hot["total"], &hot["truncated"]), (3, &json!(503), &json!(true)));
+        assert_eq!(
+            (hot["hotspots"].as_array().unwrap().len(), &hot["total"], &hot["truncated"]),
+            (3, &json!(503), &json!(true))
+        );
         assert_eq!(hot["score"], "cyclomatic * (fan_in + 1) + lines / 4");
 
         let errors = answer(&mut backend, "inspect_error_flow", json!({"limit": 2}));
-        assert_eq!((errors["edges"].as_array().unwrap().len(), &errors["total"], &errors["truncated"]), (2, &json!(500), &json!(true)));
+        assert_eq!(
+            (errors["edges"].as_array().unwrap().len(), &errors["total"], &errors["truncated"]),
+            (2, &json!(500), &json!(true))
+        );
         // the nodes are those of the edges that are listed
         assert_eq!(errors["nodes"].as_array().unwrap().len(), 3);
         assert_eq!(errors["fallible_functions"], 501);
 
         // a result that is still too large is left out, and its size given
-        let (failed, text) = call(&mut backend, "inspect_callees", json!({"symbol": "f000", "limit": 1000, "max_bytes": 2000}));
+        let (failed, text) = call(
+            &mut backend,
+            "inspect_callees",
+            json!({"symbol": "f000", "limit": 1000, "max_bytes": 2000}),
+        );
         let note: Value = serde_json::from_str(&text).unwrap();
         assert!(!failed && text.len() < 2000, "{text}");
         assert_eq!((&note["truncated"], &note["max_bytes"]), (&json!(true), &json!(2000)));
-        assert!(note["bytes"].as_u64().unwrap() > 2000 && note["note"].as_str().unwrap().contains("`limit`"), "{text}");
+        assert!(
+            note["bytes"].as_u64().unwrap() > 2000
+                && note["note"].as_str().unwrap().contains("`limit`"),
+            "{text}"
+        );
 
         assert!(call(&mut backend, "inspect_callees", json!({"symbol": "f000", "limit": -1})).0);
     }
@@ -803,19 +939,34 @@ mod tests {
         let mut backend = Chain::new(3);
         // `flow` asks the compiler for the symbol the graph resolved, by its id
         let (failed, text) = call(&mut backend, "inspect_flow", json!({"symbol": "f001"}));
-        assert_eq!((failed, text.as_str(), backend.flow_of.as_deref()), (true, "asked for `p::f001`", Some("p::f001")));
-        let ambiguous = "ambiguous symbol `area`; candidates: p::One::Shape::area, p::Two::Shape::area";
+        assert_eq!(
+            (failed, text.as_str(), backend.flow_of.as_deref()),
+            (true, "asked for `p::f001`", Some("p::f001"))
+        );
+        let ambiguous =
+            "ambiguous symbol `area`; candidates: p::One::Shape::area, p::Two::Shape::area";
         for tool in ["inspect_flow", "inspect_callers", "inspect_callees"] {
-            assert_eq!(call(&mut backend, tool, json!({"symbol": "area"})), (true, ambiguous.to_string()), "{tool}");
+            assert_eq!(
+                call(&mut backend, tool, json!({"symbol": "area"})),
+                (true, ambiguous.to_string()),
+                "{tool}"
+            );
         }
         assert_eq!(
             call(&mut backend, "inspect_callers", json!({"symbol": "Shape"})),
-            (true, "`p::Shape` is a trait, not a function: it has no callers or callees".to_string())
+            (
+                true,
+                "`p::Shape` is a trait, not a function: it has no callers or callees".to_string()
+            )
         );
 
         // line 2, column 12 is the `w` of `żółw`: 3 characters of 2 bytes before it
         assert_eq!(offset_of("fn main() {\n    let żółw = 1;\n}\n", 2, 12), Ok(12 + 4 + 4 + 6));
-        let _ = call(&mut backend, "inspect_slice", json!({"file": "src/main.ebe", "line": 2, "column": 12}));
+        let _ = call(
+            &mut backend,
+            "inspect_slice",
+            json!({"file": "src/main.ebe", "line": 2, "column": 12}),
+        );
         assert_eq!(backend.sliced_at, Some(26));
         let _ = call(&mut backend, "inspect_slice", json!({"file": "src/main.ebe", "offset": 5}));
         assert_eq!(backend.sliced_at, Some(5));
@@ -827,29 +978,46 @@ mod tests {
 
         // a path that was not found says why in words
         let path = answer(&mut backend, "inspect_path", json!({"from": "f001", "to": "f002"}));
-        assert_eq!((&path["status"], &path["note"]), (&json!("none"), &json!("no call path found from `f001` to `f002`")));
+        assert_eq!(
+            (&path["status"], &path["note"]),
+            (&json!("none"), &json!("no call path found from `f001` to `f002`"))
+        );
         let path = answer(&mut backend, "inspect_path", json!({"from": "f000", "to": "f002"}));
         assert_eq!(path["note"], "p::f000 -> p::f002");
     }
 
     #[test]
     fn tool_descriptions_say_what_is_followed_and_what_bounds_a_result() {
-        let init = handle_jsonrpc(&mut Dummy, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
+        let init =
+            handle_jsonrpc(&mut Dummy, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}))
+                .unwrap();
         assert!(init["result"]["instructions"].as_str().unwrap().contains("max_bytes"), "{init}");
         let tools = tool_schemas();
         let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
         for name in ["inspect_callers", "inspect_callees", "inspect_path"] {
             let text = tool(name)["description"].as_str().unwrap();
-            for word in ["implicit_drop", "fn_value", "static_use", "indirect_sites", "every impl", "compile errors"] {
+            for word in [
+                "implicit_drop",
+                "fn_value",
+                "static_use",
+                "indirect_sites",
+                "every impl",
+                "compile errors",
+            ] {
                 assert!(text.contains(word), "{name} does not mention {word}: {text}");
             }
         }
-        for name in ["inspect_callers", "inspect_callees", "inspect_hotspots", "inspect_error_flow"] {
+        for name in ["inspect_callers", "inspect_callees", "inspect_hotspots", "inspect_error_flow"]
+        {
             let properties = &tool(name)["inputSchema"]["properties"];
             assert!(properties["limit"].is_object() && properties["offset"].is_object(), "{name}");
         }
-        assert!(tools.iter().all(|tool| tool["inputSchema"]["properties"]["max_bytes"].is_object()));
+        assert!(
+            tools.iter().all(|tool| tool["inputSchema"]["properties"]["max_bytes"].is_object())
+        );
         let slice = &tool("inspect_slice")["inputSchema"]["properties"];
-        assert!(slice["line"].is_object() && slice["column"].is_object() && slice["offset"].is_object());
+        assert!(
+            slice["line"].is_object() && slice["column"].is_object() && slice["offset"].is_object()
+        );
     }
 }

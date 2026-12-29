@@ -10,7 +10,8 @@ fn has(diags: &str, needle: &str) {
 
 #[test]
 fn what_a_thread_may_be_given() {
-    let diags = errors(r#"
+    let diags = errors(
+        r#"
 use core::thread;
 
 struct Window { handle: *u8 }
@@ -31,16 +32,23 @@ fn main() {
     thread::spawn(later);
     thread::spawn_with(Window { handle: null() }, |w| { let _w = w; });
 }
-"#);
+"#,
+    );
     has(
         &diags,
         "src/main.ebe:10: Error: `Window` is not `Send`, which a `send` closure asks of `window`, a \
          variable it captures: its field `handle` holds a `*u8`",
     );
-    has(&diags, "src/main.ebe:13: Error: `&Cell` is not `Send`, which a `send` closure asks of `shared`");
-    has(&diags, "src/main.ebe:16: Error: `&mut i32` is not `Send`, which a `send` closure asks of `slot`");
+    has(
+        &diags,
+        "src/main.ebe:13: Error: `&Cell` is not `Send`, which a `send` closure asks of `shared`",
+    );
+    has(
+        &diags,
+        "src/main.ebe:16: Error: `&mut i32` is not `Send`, which a `send` closure asks of `slot`",
+    );
     has(&diags, "src/main.ebe:17: Error: `*u8` is not `Send`, which `spawn` asks of `R`");
-    has(&diags, "src/main.ebe:19: Error: mismatched types: expected `send || -> ");
+    has(&diags, "src/main.ebe:19: Error: mismatched types: expected `send once || -> ");
     has(&diags, "src/main.ebe:20: Error: `Window` is not `Send`, which `spawn_with` asks of `T`");
     assert_eq!(diags.matches("Error:").count(), 6, "{diags}");
 }

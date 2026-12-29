@@ -8,7 +8,7 @@ use ebe_mir::{ConstValue, Instance};
 use ebe_sema::scope::{AdtKind, Env};
 use ebe_sema::ty::Ty;
 
-use crate::layout::{Layouts, ptr_size, TAG_SIZE};
+use crate::layout::{Layouts, TAG_SIZE, ptr_size};
 
 /// What an address inside a constant points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +64,9 @@ fn put(out: &mut Blob, at: u64, size: u64, value: u128) {
 /// are aligned like pointers.
 fn point(out: &mut Blob, at: u64, target: Target) -> Result<(), String> {
     if !at.is_multiple_of(ptr_size()) {
-        return Err(format!("internal error: an address at offset {at} of a constant is not aligned"));
+        return Err(format!(
+            "internal error: an address at offset {at} of a constant is not aligned"
+        ));
     }
     out.align = out.align.max(ptr_size());
     out.relocs.push((at, target));
@@ -86,7 +88,13 @@ impl Writer<'_, '_> {
         Ok(blob)
     }
 
-    fn write(&mut self, out: &mut Blob, at: u64, ty: &Ty, value: &ConstValue) -> Result<(), String> {
+    fn write(
+        &mut self,
+        out: &mut Blob,
+        at: u64,
+        ty: &Ty,
+        value: &ConstValue,
+    ) -> Result<(), String> {
         let env = self.env;
         match (ty, value) {
             // the bytes are zero to begin with
@@ -112,7 +120,9 @@ impl Writer<'_, '_> {
             }
             (Ty::Bool, ConstValue::Bool(v)) => put(out, at, 1, *v as u128),
             (Ty::Char, ConstValue::Int(v)) => put(out, at, 4, *v as u128),
-            (Ty::Float(ebe_sema::ty::FloatTy::F64), ConstValue::Float(bits)) => put(out, at, 8, *bits as u128),
+            (Ty::Float(ebe_sema::ty::FloatTy::F64), ConstValue::Float(bits)) => {
+                put(out, at, 8, *bits as u128)
+            }
             (Ty::Float(ebe_sema::ty::FloatTy::F32), ConstValue::Float(bits)) => {
                 put(out, at, 4, (f64::from_bits(*bits) as f32).to_bits() as u128)
             }
@@ -177,6 +187,13 @@ impl Writer<'_, '_> {
             (Ty::Ptr(_) | Ty::FnPtr(..), ConstValue::FnAddr(inst)) => {
                 point(out, at, Target::Fn(inst.clone()))?;
             }
+            (Ty::Ptr(_), ConstValue::Vtable(of, dynamic)) => {
+                point(
+                    out,
+                    at,
+                    Target::Static(Instance::Vtable(of.clone(), dynamic.clone()).symbol(env)),
+                )?;
+            }
             (Ty::Ptr(_), ConstValue::Null) => {}
             _ => return Err(mismatch(env, ty, value)),
         }
@@ -232,7 +249,8 @@ mod tests {
 
     #[test]
     fn slices_put_their_elements_in_a_blob_of_their_own() {
-        let words = ConstValue::Slice(vec![ConstValue::Str("a".into()), ConstValue::Str("bc".into())]);
+        let words =
+            ConstValue::Slice(vec![ConstValue::Str("a".into()), ConstValue::Str("bc".into())]);
         let out = flat(&slice(Ty::Str), &words).unwrap();
         assert_eq!(out.root.relocs, [(0, Target::Blob(0))]);
         assert_eq!(out.root.bytes[8], 2);

@@ -52,16 +52,10 @@ enum Position {
 pub fn diff_docs(old: &OpenApiDoc, new: &OpenApiDoc) -> DiffReport {
     let mut report = DiffReport::default();
 
-    let old_ops: BTreeMap<(HttpMethod, String), &OperationIr> = old
-        .operations
-        .iter()
-        .map(|o| ((o.method, normalize_path_template(&o.path)), o))
-        .collect();
-    let new_ops: BTreeMap<(HttpMethod, String), &OperationIr> = new
-        .operations
-        .iter()
-        .map(|o| ((o.method, normalize_path_template(&o.path)), o))
-        .collect();
+    let old_ops: BTreeMap<(HttpMethod, String), &OperationIr> =
+        old.operations.iter().map(|o| ((o.method, normalize_path_template(&o.path)), o)).collect();
+    let new_ops: BTreeMap<(HttpMethod, String), &OperationIr> =
+        new.operations.iter().map(|o| ((o.method, normalize_path_template(&o.path)), o)).collect();
 
     for ((method, norm_path), old_op) in &old_ops {
         let op_label = format!("{} {}", method.as_upper(), old_op.path);
@@ -83,7 +77,11 @@ pub fn diff_docs(old: &OpenApiDoc, new: &OpenApiDoc) -> DiffReport {
     if old.operations.is_empty() && new.operations.is_empty() {
         for (name, old_s) in &old.schemas {
             let Some(new_s) = new.schemas.get(name) else {
-                report.push(ChangeKind::Breaking, format!("components.schemas.{name}"), "schema was removed");
+                report.push(
+                    ChangeKind::Breaking,
+                    format!("components.schemas.{name}"),
+                    "schema was removed",
+                );
                 continue;
             };
             diff_schema_kind(
@@ -132,7 +130,16 @@ fn diff_operation(
         if !old_p.required && new_p.required {
             report.push(ChangeKind::Breaking, &ppath, "optional parameter became required");
         }
-        diff_schema_type(old_doc, new_doc, &old_p.ty, &new_p.ty, Position::Input, &ppath, report, 0);
+        diff_schema_type(
+            old_doc,
+            new_doc,
+            &old_p.ty,
+            &new_p.ty,
+            Position::Input,
+            &ppath,
+            report,
+            0,
+        );
     }
     for ((loc, name), new_p) in &new_params {
         if !old_params.contains_key(&(*loc, *name)) {
@@ -149,12 +156,29 @@ fn diff_operation(
     match (&old_op.body, &new_op.body) {
         (Some(ob), Some(nb)) => {
             if !ob.required && nb.required {
-                report.push(ChangeKind::Breaking, format!("{base} body"), "request body became required");
+                report.push(
+                    ChangeKind::Breaking,
+                    format!("{base} body"),
+                    "request body became required",
+                );
             }
-            diff_schema_type(old_doc, new_doc, &ob.ty, &nb.ty, Position::Input, &format!("{base} body"), report, 0);
+            diff_schema_type(
+                old_doc,
+                new_doc,
+                &ob.ty,
+                &nb.ty,
+                Position::Input,
+                &format!("{base} body"),
+                report,
+                0,
+            );
         }
         (None, Some(nb)) if nb.required => {
-            report.push(ChangeKind::Breaking, format!("{base} body"), "required request body was added");
+            report.push(
+                ChangeKind::Breaking,
+                format!("{base} body"),
+                "required request body was added",
+            );
         }
         (Some(_), None) => {
             report.push(ChangeKind::Breaking, format!("{base} body"), "request body was removed");
@@ -174,7 +198,16 @@ fn diff_operation(
             report.push(ChangeKind::Breaking, &rpath, "response status was removed");
             continue;
         };
-        diff_schema_type(old_doc, new_doc, &old_r.ty, &new_r.ty, Position::Output, &rpath, report, 0);
+        diff_schema_type(
+            old_doc,
+            new_doc,
+            &old_r.ty,
+            &new_r.ty,
+            Position::Output,
+            &rpath,
+            report,
+            0,
+        );
     }
     for status in new_resps.keys() {
         if !old_resps.contains_key(status) {
@@ -218,7 +251,10 @@ fn diff_schema_type(
     diff_constraints(&old_ty.constraints, &new_ty.constraints, pos, path, report);
 }
 
-fn resolve_kind<'a>(doc: &'a OpenApiDoc, kind: &'a SchemaKindIr) -> (&'a SchemaKindIr, Option<&'a ConstraintIr>) {
+fn resolve_kind<'a>(
+    doc: &'a OpenApiDoc,
+    kind: &'a SchemaKindIr,
+) -> (&'a SchemaKindIr, Option<&'a ConstraintIr>) {
     match kind {
         SchemaKindIr::Ref { name, .. } => match doc.schemas.get(name) {
             Some(s) => match &s.kind {
@@ -258,7 +294,11 @@ fn diff_schema_kind(
                 report.push(
                     ChangeKind::Breaking,
                     path,
-                    format!("scalar type changed from `{}` to `{}`", a.ebe_type_name(), b.ebe_type_name()),
+                    format!(
+                        "scalar type changed from `{}` to `{}`",
+                        a.ebe_type_name(),
+                        b.ebe_type_name()
+                    ),
                 );
             }
         }
@@ -276,17 +316,36 @@ fn diff_schema_kind(
                 && !matches!(oa, AdditionalPropsIr::Deny)
                 && matches!(na, AdditionalPropsIr::Deny)
             {
-                report.push(ChangeKind::Breaking, path, "input object became strict (`additionalProperties: false`)");
+                report.push(
+                    ChangeKind::Breaking,
+                    path,
+                    "input object became strict (`additionalProperties: false`)",
+                );
             }
-            let old_map: BTreeMap<&str, &FieldIr> = of.iter().map(|f| (f.wire_name.as_str(), f)).collect();
-            let new_map: BTreeMap<&str, &FieldIr> = nf.iter().map(|f| (f.wire_name.as_str(), f)).collect();
+            let old_map: BTreeMap<&str, &FieldIr> =
+                of.iter().map(|f| (f.wire_name.as_str(), f)).collect();
+            let new_map: BTreeMap<&str, &FieldIr> =
+                nf.iter().map(|f| (f.wire_name.as_str(), f)).collect();
             for (name, old_f) in &old_map {
                 let fpath = format!("{path}.{name}");
                 let Some(new_f) = new_map.get(name) else {
-                    if pos == Position::Output && matches!(old_f.presence, PresenceIr::Required | PresenceIr::RequiredNullable) {
-                        report.push(ChangeKind::Breaking, &fpath, "required response property was removed");
+                    if pos == Position::Output
+                        && matches!(
+                            old_f.presence,
+                            PresenceIr::Required | PresenceIr::RequiredNullable
+                        )
+                    {
+                        report.push(
+                            ChangeKind::Breaking,
+                            &fpath,
+                            "required response property was removed",
+                        );
                     } else if pos == Position::Input && matches!(na, AdditionalPropsIr::Deny) {
-                        report.push(ChangeKind::Breaking, &fpath, "input property removed on strict object");
+                        report.push(
+                            ChangeKind::Breaking,
+                            &fpath,
+                            "input property removed on strict object",
+                        );
                     }
                     continue;
                 };
@@ -294,24 +353,51 @@ fn diff_schema_kind(
                     && matches!(old_f.presence, PresenceIr::Optional | PresenceIr::Patch)
                     && matches!(new_f.presence, PresenceIr::Required | PresenceIr::RequiredNullable)
                 {
-                    report.push(ChangeKind::Breaking, &fpath, "optional input property became required");
+                    report.push(
+                        ChangeKind::Breaking,
+                        &fpath,
+                        "optional input property became required",
+                    );
                 }
                 if pos == Position::Output
                     && matches!(old_f.presence, PresenceIr::Required)
-                    && matches!(new_f.presence, PresenceIr::Optional | PresenceIr::RequiredNullable | PresenceIr::Patch)
+                    && matches!(
+                        new_f.presence,
+                        PresenceIr::Optional | PresenceIr::RequiredNullable | PresenceIr::Patch
+                    )
                 {
-                    report.push(ChangeKind::Breaking, &fpath, "required output property became optional or nullable");
+                    report.push(
+                        ChangeKind::Breaking,
+                        &fpath,
+                        "required output property became optional or nullable",
+                    );
                 }
-                diff_schema_type(old_doc, new_doc, &old_f.ty, &new_f.ty, pos, &fpath, report, depth + 1);
+                diff_schema_type(
+                    old_doc,
+                    new_doc,
+                    &old_f.ty,
+                    &new_f.ty,
+                    pos,
+                    &fpath,
+                    report,
+                    depth + 1,
+                );
             }
             for (name, new_f) in &new_map {
                 if !old_map.contains_key(name) {
                     let fpath = format!("{path}.{name}");
                     if pos == Position::Input
-                        && matches!(new_f.presence, PresenceIr::Required | PresenceIr::RequiredNullable)
+                        && matches!(
+                            new_f.presence,
+                            PresenceIr::Required | PresenceIr::RequiredNullable
+                        )
                         && new_f.default_json.is_none()
                     {
-                        report.push(ChangeKind::Breaking, fpath, "new required input property was added");
+                        report.push(
+                            ChangeKind::Breaking,
+                            fpath,
+                            "new required input property was added",
+                        );
                     } else {
                         report.push(ChangeKind::Compatible, fpath, "new property was added");
                     }
@@ -325,16 +411,26 @@ fn diff_schema_kind(
             if ot != nt {
                 report.push(ChangeKind::Breaking, path, "enum tagging representation changed");
             }
-            let old_v: BTreeMap<&str, &VariantIr> = ov.iter().map(|v| (v.wire_name.as_str(), v)).collect();
-            let new_v: BTreeMap<&str, &VariantIr> = nv.iter().map(|v| (v.wire_name.as_str(), v)).collect();
+            let old_v: BTreeMap<&str, &VariantIr> =
+                ov.iter().map(|v| (v.wire_name.as_str(), v)).collect();
+            let new_v: BTreeMap<&str, &VariantIr> =
+                nv.iter().map(|v| (v.wire_name.as_str(), v)).collect();
             for name in old_v.keys() {
                 if !new_v.contains_key(name) && pos == Position::Input {
-                    report.push(ChangeKind::Breaking, format!("{path}::{name}"), "input enum variant was removed");
+                    report.push(
+                        ChangeKind::Breaking,
+                        format!("{path}::{name}"),
+                        "input enum variant was removed",
+                    );
                 }
             }
             for name in new_v.keys() {
                 if !old_v.contains_key(name) && pos == Position::Output {
-                    report.push(ChangeKind::Breaking, format!("{path}::{name}"), "output enum variant was added");
+                    report.push(
+                        ChangeKind::Breaking,
+                        format!("{path}::{name}"),
+                        "output enum variant was added",
+                    );
                 }
             }
         }
@@ -365,8 +461,16 @@ fn diff_constraints(
     if let (Some(a), Some(b)) = (old.min, new.min) {
         let av = a.value.as_f64();
         let bv = b.value.as_f64();
-        check_tighter(bv > av || (bv == av && !a.exclusive && b.exclusive), "input `min` constraint tightened", report);
-        check_looser(bv < av || (bv == av && a.exclusive && !b.exclusive), "output `min` constraint loosened", report);
+        check_tighter(
+            bv > av || (bv == av && !a.exclusive && b.exclusive),
+            "input `min` constraint tightened",
+            report,
+        );
+        check_looser(
+            bv < av || (bv == av && a.exclusive && !b.exclusive),
+            "output `min` constraint loosened",
+            report,
+        );
     } else if old.min.is_none() && new.min.is_some() {
         check_tighter(true, "input `min` constraint added", report);
     }
@@ -374,8 +478,16 @@ fn diff_constraints(
     if let (Some(a), Some(b)) = (old.max, new.max) {
         let av = a.value.as_f64();
         let bv = b.value.as_f64();
-        check_tighter(bv < av || (bv == av && !a.exclusive && b.exclusive), "input `max` constraint tightened", report);
-        check_looser(bv > av || (bv == av && a.exclusive && !b.exclusive), "output `max` constraint loosened", report);
+        check_tighter(
+            bv < av || (bv == av && !a.exclusive && b.exclusive),
+            "input `max` constraint tightened",
+            report,
+        );
+        check_looser(
+            bv > av || (bv == av && a.exclusive && !b.exclusive),
+            "output `max` constraint loosened",
+            report,
+        );
     } else if old.max.is_none() && new.max.is_some() {
         check_tighter(true, "input `max` constraint added", report);
     }

@@ -56,12 +56,21 @@ fn main() {
 "#,
     );
     assert_contains(&out, ":2: Error: cannot assign to data behind a `&` reference; use `&mut`");
-    assert_contains(&out, ":4: Error: cannot assign to data behind a `[T]` view; only a `[mut T]` can be written through");
+    assert_contains(
+        &out,
+        ":4: Error: cannot assign to data behind a `[T]` view; only a `[mut T]` can be written through",
+    );
     assert_contains(&out, ":10: Error: cannot assign to `v`: it is not declared `mut`");
     assert_contains(&out, ":14: Error: cannot borrow as mutable `v`: it is not declared `mut`");
-    assert_contains(&out, ":15: Error: cannot assign to data behind a `[T]` view; only a `[mut T]` can be written through");
+    assert_contains(
+        &out,
+        ":15: Error: cannot assign to data behind a `[T]` view; only a `[mut T]` can be written through",
+    );
     assert_contains(&out, ":17: Error: cannot assign to `g`: it is not declared `mut`");
-    assert_contains(&out, ":20: Error: cannot assign to data behind a `[T]` view; only a `[mut T]` can be written through");
+    assert_contains(
+        &out,
+        ":20: Error: cannot assign to data behind a `[T]` view; only a `[mut T]` can be written through",
+    );
     assert_eq!(out.matches("Error").count(), 7, "{out}");
 }
 
@@ -84,8 +93,14 @@ fn main() {
 }
 "#,
     );
-    assert_contains(&out, ":2: Error: cannot borrow as mutable data behind a `&` reference; use `&mut`");
-    assert_contains(&out, ":4: Error: cannot borrow as mutable data behind a `[T]` view; only a `[mut T]` can be written through");
+    assert_contains(
+        &out,
+        ":2: Error: cannot borrow as mutable data behind a `&` reference; use `&mut`",
+    );
+    assert_contains(
+        &out,
+        ":4: Error: cannot borrow as mutable data behind a `[T]` view; only a `[mut T]` can be written through",
+    );
     assert_contains(&out, ":8: Error: cannot borrow as mutable `v`: it is not declared `mut`");
     assert_contains(&out, ":12: Error: cannot borrow as mutable `a`: it is not declared `mut`");
     assert_eq!(out.matches("Error").count(), 4, "{out}");
@@ -133,7 +148,10 @@ fn main() {
     let why = "`Handle` has a destructor and no `impl Clone`";
     assert_contains(&out, &format!(":12: Error: cannot clone a value of type `Handle`: {why}"));
     assert_contains(&out, &format!(":14: Error: cannot clone a value of type `Holder`: {why}"));
-    assert_contains(&out, &format!(":16: Error: cannot clone a value of type `Vec<Handle>`: {why}"));
+    assert_contains(
+        &out,
+        &format!(":16: Error: cannot clone a value of type `Vec<Handle>`: {why}"),
+    );
     assert_eq!(out.matches("Error").count(), 3, "{out}");
 }
 
@@ -236,7 +254,18 @@ fn main() {
 }
 "#,
     );
-    for (line, name) in [(8, "t"), (12, "a"), (14, "b"), (16, "c"), (18, "d"), (20, "e"), (23, "f"), (25, "g"), (27, "h"), (30, "i")] {
+    for (line, name) in [
+        (8, "t"),
+        (12, "a"),
+        (14, "b"),
+        (16, "c"),
+        (18, "d"),
+        (20, "e"),
+        (23, "f"),
+        (25, "g"),
+        (27, "h"),
+        (30, "i"),
+    ] {
         assert_contains(
             &out,
             &format!(

@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use ebe_inspect_model::{
-    AnalysisDiagnostic, CallEdge, CallKind, ChangeKind, ErrorFlowGraph, ErrorFlowKind, FunctionFlow, HotspotEntry,
-    SemanticDiff, SymbolKind, SymbolNode, TraceReport, WorkspaceGraph,
+    AnalysisDiagnostic, CallEdge, CallKind, ChangeKind, ErrorFlowGraph, ErrorFlowKind,
+    FunctionFlow, HotspotEntry, SemanticDiff, SymbolKind, SymbolNode, TraceReport, WorkspaceGraph,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +32,10 @@ pub struct CallNeighbor {
 /// Resolve a query (`id`, `qualified`, suffix `::name`, or bare `name`) against `graph.symbols`.
 /// A query that names several symbols is an error that lists them, also when they share
 /// their qualified name.
-pub fn resolve_symbol<'a>(graph: &'a WorkspaceGraph, query: &str) -> Result<&'a SymbolNode, String> {
+pub fn resolve_symbol<'a>(
+    graph: &'a WorkspaceGraph,
+    query: &str,
+) -> Result<&'a SymbolNode, String> {
     one_of(&candidates(graph, query), query)
 }
 
@@ -48,7 +51,11 @@ fn candidates<'a>(graph: &'a WorkspaceGraph, query: &str) -> Vec<&'a SymbolNode>
         return exact;
     }
     let suffix = format!("::{q}");
-    graph.symbols.iter().filter(|s| s.id.ends_with(&suffix) || s.qualified.ends_with(&suffix) || s.name == q).collect()
+    graph
+        .symbols
+        .iter()
+        .filter(|s| s.id.ends_with(&suffix) || s.qualified.ends_with(&suffix) || s.name == q)
+        .collect()
 }
 
 fn one_of<'a>(matches: &[&'a SymbolNode], query: &str) -> Result<&'a SymbolNode, String> {
@@ -57,14 +64,19 @@ fn one_of<'a>(matches: &[&'a SymbolNode], query: &str) -> Result<&'a SymbolNode,
         0 => Err(format!("no symbol matching `{q}`")),
         1 => Ok(matches[0]),
         _ => {
-            let non_test: Vec<&SymbolNode> = matches.iter().copied().filter(|s| !s.is_test).collect();
+            let non_test: Vec<&SymbolNode> =
+                matches.iter().copied().filter(|s| !s.is_test).collect();
             if non_test.len() == 1 {
                 return Ok(non_test[0]);
             }
             let mut names: Vec<&str> = matches.iter().map(|s| s.id.as_str()).collect();
             names.sort_unstable();
             names.truncate(8);
-            let more = if matches.len() > 8 { format!(", and {} more", matches.len() - 8) } else { String::new() };
+            let more = if matches.len() > 8 {
+                format!(", and {} more", matches.len() - 8)
+            } else {
+                String::new()
+            };
             Err(format!("ambiguous symbol `{q}`; candidates: {}{more}", names.join(", ")))
         }
     }
@@ -94,7 +106,10 @@ fn has_calls(kind: SymbolKind) -> bool {
 /// Resolve a query for `callers`, `callees`, `path` and `flow`: as [resolve_symbol], among
 /// the functions, methods and statics. A query that only names a type, a trait or a
 /// constant is an error that says what it names.
-pub fn resolve_callable<'a>(graph: &'a WorkspaceGraph, query: &str) -> Result<&'a SymbolNode, String> {
+pub fn resolve_callable<'a>(
+    graph: &'a WorkspaceGraph,
+    query: &str,
+) -> Result<&'a SymbolNode, String> {
     let all = candidates(graph, query);
     let callable: Vec<&SymbolNode> = all.iter().copied().filter(|s| has_calls(s.kind)).collect();
     match (callable.is_empty(), all.first()) {
@@ -132,14 +147,20 @@ impl CallSearch {
         if n == 0 {
             return None;
         }
-        let sites = if n == 1 { "1 indirect call site".to_string() } else { format!("{n} indirect call sites") };
+        let sites = if n == 1 {
+            "1 indirect call site".to_string()
+        } else {
+            format!("{n} indirect call sites")
+        };
         Some(if callers {
             format!(
                 "may be incomplete: {sites} (closures, function pointers) in the graph cannot be followed, \
                  and a function passed as a value is called from them"
             )
         } else {
-            format!("may be incomplete: {sites} (closures, function pointers) in these functions cannot be followed")
+            format!(
+                "may be incomplete: {sites} (closures, function pointers) in these functions cannot be followed"
+            )
         })
     }
 }
@@ -195,10 +216,13 @@ fn search<'a>(
             }
         }
     }
-    order.into_iter().map(|id| {
-        let (depth, edge, via) = best[id];
-        (id, edge, depth, via)
-    }).collect()
+    order
+        .into_iter()
+        .map(|id| {
+            let (depth, edge, via) = best[id];
+            (id, edge, depth, via)
+        })
+        .collect()
 }
 
 fn indirect_sites_of(graph: &WorkspaceGraph, from: impl Fn(&str) -> bool) -> usize {
@@ -207,7 +231,11 @@ fn indirect_sites_of(graph: &WorkspaceGraph, from: impl Fn(&str) -> bool) -> usi
 
 /// Transitive callers of `query` up to `max_depth` hops. A call of a trait's method for a
 /// type parameter or a `dyn` value is a call of every impl of the method.
-pub fn callers(graph: &WorkspaceGraph, query: &str, max_depth: usize) -> Result<CallSearch, String> {
+pub fn callers(
+    graph: &WorkspaceGraph,
+    query: &str,
+    max_depth: usize,
+) -> Result<CallSearch, String> {
     let target = resolve_callable(graph, query)?;
     let sym_map: HashMap<&str, &SymbolNode> =
         graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -226,23 +254,31 @@ pub fn callers(graph: &WorkspaceGraph, query: &str, max_depth: usize) -> Result<
         })
         .collect();
     out.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.symbol_id.cmp(&b.symbol_id)));
-    Ok(CallSearch { symbol: target.id.clone(), neighbors: out, indirect_sites: indirect_sites_of(graph, |_| true) })
+    Ok(CallSearch {
+        symbol: target.id.clone(),
+        neighbors: out,
+        indirect_sites: indirect_sites_of(graph, |_| true),
+    })
 }
 
 /// Transitive callees of `query` up to `max_depth` hops. A call of a trait's method for a
 /// type parameter or a `dyn` value leads to the method the trait declares and, in the same
 /// hop, to every impl of it.
-pub fn callees(graph: &WorkspaceGraph, query: &str, max_depth: usize) -> Result<CallSearch, String> {
+pub fn callees(
+    graph: &WorkspaceGraph,
+    query: &str,
+    max_depth: usize,
+) -> Result<CallSearch, String> {
     let target = resolve_callable(graph, query)?;
     let sym_map: HashMap<&str, &SymbolNode> =
         graph.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut out: Vec<CallNeighbor> = search(graph, &target.id, max_depth, true)
         .into_iter()
         .map(|(callee, e, depth, via_dispatch)| {
-            let (qual, file, line) = sym_map.get(callee).map_or(
-                (callee, e.file.as_str(), e.line),
-                |s| (s.qualified.as_str(), s.file.as_str(), s.start_line),
-            );
+            let (qual, file, line) =
+                sym_map.get(callee).map_or((callee, e.file.as_str(), e.line), |s| {
+                    (s.qualified.as_str(), s.file.as_str(), s.start_line)
+                });
             CallNeighbor {
                 symbol_id: callee.to_string(),
                 qualified: qual.to_string(),
@@ -261,7 +297,8 @@ pub fn callees(graph: &WorkspaceGraph, query: &str, max_depth: usize) -> Result<
     let looked_at: HashSet<&str> = std::iter::once(target.id.as_str())
         .chain(out.iter().filter(|n| n.depth < max_depth).map(|n| n.symbol_id.as_str()))
         .collect();
-    let indirect_sites = if max_depth == 0 { 0 } else { indirect_sites_of(graph, |from| looked_at.contains(from)) };
+    let indirect_sites =
+        if max_depth == 0 { 0 } else { indirect_sites_of(graph, |from| looked_at.contains(from)) };
     Ok(CallSearch { symbol: target.id.clone(), neighbors: out, indirect_sites })
 }
 
@@ -269,7 +306,11 @@ pub fn callees(graph: &WorkspaceGraph, query: &str, max_depth: usize) -> Result<
 /// and whether it may be incomplete.
 /// `complete` is false when the list may miss entries: for calls that cannot be followed
 /// (`indirect_sites`), or for errors in the code (`analysis`).
-pub fn call_search_json(found: &CallSearch, callers: bool, graph: &WorkspaceGraph) -> serde_json::Value {
+pub fn call_search_json(
+    found: &CallSearch,
+    callers: bool,
+    graph: &WorkspaceGraph,
+) -> serde_json::Value {
     let analysis = analysis_json(&graph.analysis.diagnostics);
     let mut out = serde_json::json!({
         "symbol": found.symbol,
@@ -290,7 +331,11 @@ pub fn call_search_json(found: &CallSearch, callers: bool, graph: &WorkspaceGrap
 /// with an error has no body in the graph, so the calls it makes are missing.
 pub fn analysis_warning(diagnostics: &[AnalysisDiagnostic]) -> Option<String> {
     let first = diagnostics.first()?;
-    let count = if diagnostics.len() == 1 { "1 error".to_string() } else { format!("{} errors", diagnostics.len()) };
+    let count = if diagnostics.len() == 1 {
+        "1 error".to_string()
+    } else {
+        format!("{} errors", diagnostics.len())
+    };
     let more = if diagnostics.len() == 1 { "" } else { ", the first" };
     Some(format!(
         "analysis incomplete: {count}{more} at {}:{}: {}; the answer leaves out what the code with errors calls and uses",
@@ -314,14 +359,22 @@ pub fn analysis_json(diagnostics: &[AnalysisDiagnostic]) -> Option<serde_json::V
 
 /// The answer of `callers` (or `callees`) as text.
 pub fn format_call_search(found: &CallSearch, depth: usize, callers: bool) -> String {
-    let mut out = format!("{} of {} (depth <= {depth}):\n", if callers { "Callers" } else { "Callees" }, found.symbol);
+    let mut out = format!(
+        "{} of {} (depth <= {depth}):\n",
+        if callers { "Callers" } else { "Callees" },
+        found.symbol
+    );
     if found.neighbors.is_empty() {
         out.push_str("  (none)\n");
     }
     for c in &found.neighbors {
         out.push_str(&format!(
             "  hop {}  {:<36}  {}:{}  ({})\n",
-            c.depth, c.qualified, c.file, c.line, describe_reach(c)
+            c.depth,
+            c.qualified,
+            c.file,
+            c.line,
+            describe_reach(c)
         ));
     }
     if let Some(note) = found.note(callers) {
@@ -355,7 +408,9 @@ fn kind_note(kind: CallKind) -> Option<&'static str> {
     match kind {
         CallKind::ImplicitDrop => Some("its destructor runs when a value is dropped there"),
         CallKind::FnValue => Some("used as a value there, not called"),
-        CallKind::StaticUse => Some("a use of the static, which its initializer makes at the first use"),
+        CallKind::StaticUse => {
+            Some("a use of the static, which its initializer makes at the first use")
+        }
         _ => None,
     }
 }
@@ -499,7 +554,11 @@ pub fn shortest_path(
     }
     let indirect_sites = indirect_sites_of(graph, |from| visited.contains(from));
     Ok(PathAnswer {
-        status: if indirect_sites == 0 && graph.analysis.diagnostics.is_empty() { PathStatus::None } else { PathStatus::Unknown },
+        status: if indirect_sites == 0 && graph.analysis.diagnostics.is_empty() {
+            PathStatus::None
+        } else {
+            PathStatus::Unknown
+        },
         path: None,
         hops: Vec::new(),
         via_dispatch: false,
@@ -604,7 +663,10 @@ pub fn format_violations(graph: &WorkspaceGraph) -> String {
     if !graph.analysis.complete {
         out.push_str("Audit incomplete. Resolve these diagnostics before using the verdict.\n");
         for diagnostic in &graph.analysis.diagnostics {
-            out.push_str(&format!("  {}:{}: {}\n", diagnostic.file, diagnostic.line, diagnostic.message));
+            out.push_str(&format!(
+                "  {}:{}: {}\n",
+                diagnostic.file, diagnostic.line, diagnostic.message
+            ));
         }
     }
     if graph.analysis.active_rules.is_empty() {
@@ -614,7 +676,8 @@ pub fn format_violations(graph: &WorkspaceGraph) -> String {
     }
     out.push_str(&format!(
         "{} package(s), {} observed rule violation(s)\n",
-        graph.metrics.package_count, graph.violations.len()
+        graph.metrics.package_count,
+        graph.violations.len()
     ));
     for v in &graph.violations {
         let loc = match (&v.file, v.line) {
@@ -629,15 +692,16 @@ pub fn format_violations(graph: &WorkspaceGraph) -> String {
 
 pub fn format_diff_pretty(diff: &SemanticDiff) -> String {
     let mut out = format!("Semantic diff: {} -> {}\n", diff.base_ref, diff.head_ref);
-    out.push_str(&format!("  Base commit {}, saved revision {}, scope {:?}\n",
-        diff.base_commit.as_deref().unwrap_or(&diff.base_ref), diff.head_revision, diff.scope));
+    out.push_str(&format!(
+        "  Base commit {}, saved revision {}, scope {:?}\n",
+        diff.base_commit.as_deref().unwrap_or(&diff.base_ref),
+        diff.head_revision,
+        diff.scope
+    ));
     out.push_str(&format!("  Impact follows direct calls, calls through traits to every impl, drops, functions used as values and statics, in both snapshots ({} indirect call sites of closures and function pointers across both snapshots are not followed).\n",
         diff.unresolved_calls));
-    let meaningful: Vec<_> = diff
-        .symbol_changes
-        .iter()
-        .filter(|c| c.change != ChangeKind::CosmeticOnly)
-        .collect();
+    let meaningful: Vec<_> =
+        diff.symbol_changes.iter().filter(|c| c.change != ChangeKind::CosmeticOnly).collect();
     out.push_str(&format!(
         "  {} meaningful symbol change(s), {} cosmetic-only collapsed, {} blast-radius caller(s), {} new violation(s)\n",
         meaningful.len(),
@@ -661,7 +725,12 @@ pub fn format_diff_pretty(diff: &SemanticDiff) -> String {
     if diff.review_clusters.len() > 1 {
         out.push_str("\nReview order:\n");
         for (i, cluster) in diff.review_clusters.iter().enumerate() {
-            out.push_str(&format!("  {}. {} ({})\n", i + 1, cluster.title, cluster.reasons.join(", ")));
+            out.push_str(&format!(
+                "  {}. {} ({})\n",
+                i + 1,
+                cluster.title,
+                cluster.reasons.join(", ")
+            ));
         }
     }
     if !diff.blast_radius.is_empty() {
@@ -698,7 +767,8 @@ pub fn format_flow_pretty(flow: &FunctionFlow) -> String {
         if b.is_diverging {
             flags.push("diverging");
         }
-        let flag_s = if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(",")) };
+        let flag_s =
+            if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(",")) };
         out.push_str(&format!(
             "  bb{} (L{}-L{}){flag_s}: {}\n",
             b.id, b.start_line, b.end_line, b.terminator
@@ -753,7 +823,10 @@ pub fn format_trace_pretty(report: &TraceReport) -> String {
     format_trace_pretty_with_regions(report, std::iter::empty())
 }
 
-pub fn format_trace_pretty_with_regions<'a>(report: &TraceReport, regions: impl Iterator<Item = &'a ebe_inspect_model::TraceRegion>) -> String {
+pub fn format_trace_pretty_with_regions<'a>(
+    report: &TraceReport,
+    regions: impl Iterator<Item = &'a ebe_inspect_model::TraceRegion>,
+) -> String {
     let mut out = format!(
         "Runtime trace: {:.3} ms total, {} events, {} thread(s)\n",
         report.total_ns as f64 / 1_000_000.0,
@@ -779,8 +852,13 @@ pub fn format_trace_pretty_with_regions<'a>(report: &TraceReport, regions: impl 
         out.push_str(&format!("  Warning: {warning}\n"));
     }
     let stats_line = |out: &mut String, name: &str, stats: &ebe_inspect_model::TraceFrameStats| {
-        let duration = stats.median_duration_ns.map_or("—".into(), |ns| format!("{:.3} ms", ns as f64 / 1e6));
-        out.push_str(&format!("    {name}  {} complete / {} frames, median {duration}", stats.complete_frames, stats.frames));
+        let duration = stats
+            .median_duration_ns
+            .map_or("—".into(), |ns| format!("{:.3} ms", ns as f64 / 1e6));
+        out.push_str(&format!(
+            "    {name}  {} complete / {} frames, median {duration}",
+            stats.complete_frames, stats.frames
+        ));
         if let Some(m) = stats.median_memory {
             out.push_str(&format!(
                 ", {} B live, {} B peak, {} B allocated, {} allocations ({} measured)",
@@ -790,7 +868,10 @@ pub fn format_trace_pretty_with_regions<'a>(report: &TraceReport, regions: impl 
         out.push('\n');
     };
     for segment in &report.frame_segments {
-        out.push_str(&format!("\nFrame streams in process {} (segment {})\n", segment.process_id, segment.segment));
+        out.push_str(&format!(
+            "\nFrame streams in process {} (segment {})\n",
+            segment.process_id, segment.segment
+        ));
         for stream in &segment.streams {
             stats_line(&mut out, &stream.name, &stream.stats);
         }
@@ -802,14 +883,20 @@ pub fn format_trace_pretty_with_regions<'a>(report: &TraceReport, regions: impl 
         for region in regions.take(50) {
             out.push_str(&format!(
                 "  {}{}  {:.3} ms{} (segment {})\n",
-                "  ".repeat(region.depth.min(16)), region.name, (region.end_ns - region.start_ns) as f64 / 1e6,
-                if region.complete { "" } else { " (incomplete)" }, region.segment,
+                "  ".repeat(region.depth.min(16)),
+                region.name,
+                (region.end_ns - region.start_ns) as f64 / 1e6,
+                if region.complete { "" } else { " (incomplete)" },
+                region.segment,
             ));
             if region.streams.is_empty() {
                 out.push_str("    No frame samples\n");
             }
             for stats in &region.streams {
-                let name = report.frame_segments.iter().find(|s| s.segment == region.segment)
+                let name = report
+                    .frame_segments
+                    .iter()
+                    .find(|s| s.segment == region.segment)
                     .and_then(|s| s.streams.iter().find(|stream| stream.id == stats.stream_id))
                     .map_or("Frame stream", |stream| stream.name.as_str());
                 stats_line(&mut out, name, stats);
@@ -892,8 +979,28 @@ pub(crate) mod tests {
             name: "t".into(),
             symbols: vec![mk("p::a"), mk("p::b"), mk("p::c")],
             call_edges: vec![
-                CallEdge { from: "p::a".into(), to: "p::b".into(), kind: CallKind::Direct, file: "src/p.ebe".into(), line: 2, span: (0, 0), loop_depth: 0, conditional: false, in_closure: false },
-                CallEdge { from: "p::b".into(), to: "p::c".into(), kind: CallKind::Direct, file: "src/p.ebe".into(), line: 4, span: (0, 0), loop_depth: 0, conditional: false, in_closure: false },
+                CallEdge {
+                    from: "p::a".into(),
+                    to: "p::b".into(),
+                    kind: CallKind::Direct,
+                    file: "src/p.ebe".into(),
+                    line: 2,
+                    span: (0, 0),
+                    loop_depth: 0,
+                    conditional: false,
+                    in_closure: false,
+                },
+                CallEdge {
+                    from: "p::b".into(),
+                    to: "p::c".into(),
+                    kind: CallKind::Direct,
+                    file: "src/p.ebe".into(),
+                    line: 4,
+                    span: (0, 0),
+                    loop_depth: 0,
+                    conditional: false,
+                    in_closure: false,
+                },
             ],
             ..WorkspaceGraph::default()
         }
@@ -926,8 +1033,15 @@ pub(crate) mod tests {
         let mut g = test_graph();
         let base = g.symbols[0].clone();
         let names = [
-            "p::main", "p::generic", "p::object", "p::T::run", "p::One::T::run", "p::Two::T::run", "p::one_leaf",
-            "p::two_leaf", "p::caller",
+            "p::main",
+            "p::generic",
+            "p::object",
+            "p::T::run",
+            "p::One::T::run",
+            "p::Two::T::run",
+            "p::one_leaf",
+            "p::two_leaf",
+            "p::caller",
         ];
         g.symbols = names
             .iter()
@@ -979,8 +1093,18 @@ pub(crate) mod tests {
         );
         assert!(answer.via_dispatch);
         let text = answer.describe("main", "two_leaf");
-        assert!(text.starts_with("p::main -> p::generic -> p::T::run -> p::Two::T::run -> p::two_leaf\n"), "{text}");
-        assert!(text.contains("through trait dispatch: `p::Two::T::run` is one of the impls of `p::T::run`"), "{text}");
+        assert!(
+            text.starts_with(
+                "p::main -> p::generic -> p::T::run -> p::Two::T::run -> p::two_leaf\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "through trait dispatch: `p::Two::T::run` is one of the impls of `p::T::run`"
+            ),
+            "{text}"
+        );
 
         // the impl is reached in the hop that calls the trait's method
         let found = callers(&g, "two_leaf", 9).unwrap();
@@ -1003,7 +1127,13 @@ pub(crate) mod tests {
         assert!(text.contains("generic") && text.contains("(TraitDispatch)"), "{text}");
         assert!(text.contains("(DynDispatch)"), "{text}");
         assert!(text.contains("(Direct, through trait dispatch)"), "{text}");
-        assert!(!callers(&g, "two_leaf", 1).unwrap().neighbors.iter().any(|n| n.symbol_id == "p::generic"));
+        assert!(
+            !callers(&g, "two_leaf", 1)
+                .unwrap()
+                .neighbors
+                .iter()
+                .any(|n| n.symbol_id == "p::generic")
+        );
 
         let found = callees(&g, "generic", 1).unwrap();
         let listed: Vec<&str> = found.neighbors.iter().map(|n| n.symbol_id.as_str()).collect();
@@ -1023,21 +1153,33 @@ pub(crate) mod tests {
         assert_eq!((answer.status, answer.indirect_sites), (PathStatus::Unknown, 1));
         assert!(answer.path.is_none());
         let text = answer.describe("caller", "one_leaf");
-        assert!(text.contains("1 indirect call site(s)") && text.contains("a path may exist"), "{text}");
+        assert!(
+            text.contains("1 indirect call site(s)") && text.contains("a path may exist"),
+            "{text}"
+        );
         assert_eq!(serde_json::to_value(&answer).unwrap()["status"], "unknown");
 
         // no indirect site on the way: there is no path
         let answer = shortest_path(&g, "one_leaf", "two_leaf").unwrap();
         assert_eq!((answer.status, answer.indirect_sites), (PathStatus::None, 0));
-        assert_eq!(answer.describe("one_leaf", "two_leaf"), "no call path found from `one_leaf` to `two_leaf`\n");
+        assert_eq!(
+            answer.describe("one_leaf", "two_leaf"),
+            "no call path found from `one_leaf` to `two_leaf`\n"
+        );
 
         let found = callees(&g, "caller", 2).unwrap();
         assert!(found.neighbors.is_empty());
         assert!(!found.complete());
         let json = call_search_json(&found, false, &g);
-        assert_eq!((json["complete"].as_bool(), json["indirect_sites"].as_u64()), (Some(false), Some(1)));
+        assert_eq!(
+            (json["complete"].as_bool(), json["indirect_sites"].as_u64()),
+            (Some(false), Some(1))
+        );
         assert!(json["note"].as_str().unwrap().contains("may be incomplete"), "{json}");
-        assert!(format_call_search(&found, 2, false).contains("may be incomplete: 1 indirect call site"));
+        assert!(
+            format_call_search(&found, 2, false)
+                .contains("may be incomplete: 1 indirect call site")
+        );
 
         // any function may be passed to the closure call as a value
         let found = callers(&g, "one_leaf", 9).unwrap();
@@ -1045,11 +1187,17 @@ pub(crate) mod tests {
         let json = call_search_json(&found, true, &g);
         assert_eq!(json["complete"], false);
         assert_eq!(json["callers"].as_array().unwrap().len(), 5);
-        assert_eq!((&json["callers"][4]["symbol_id"], &json["callers"][4]["via_dispatch"]), (&json!("p::main"), &json!(true)));
+        assert_eq!(
+            (&json["callers"][4]["symbol_id"], &json["callers"][4]["via_dispatch"]),
+            (&json!("p::main"), &json!(true))
+        );
     }
 
     /// `test_graph` with other symbols: `(id, kind)`, the name being the last part of the id.
-    pub(crate) fn graph_of(symbols: &[(&str, SymbolKind)], edges: &[(&str, &str, CallKind)]) -> WorkspaceGraph {
+    pub(crate) fn graph_of(
+        symbols: &[(&str, SymbolKind)],
+        edges: &[(&str, &str, CallKind)],
+    ) -> WorkspaceGraph {
         let mut g = test_graph();
         let base = g.symbols[0].clone();
         g.symbols = symbols
@@ -1108,8 +1256,14 @@ pub(crate) mod tests {
             );
         }
         // the id, and a qualified name only one symbol has, name one
-        assert_eq!(callers(&g, "p::Circle::Shape::area", 2).unwrap().neighbors[0].symbol_id, "p::main");
-        assert_eq!(resolve_callable(&g, "Circle::Shape::area").unwrap().id, "p::Circle::Shape::area");
+        assert_eq!(
+            callers(&g, "p::Circle::Shape::area", 2).unwrap().neighbors[0].symbol_id,
+            "p::main"
+        );
+        assert_eq!(
+            resolve_callable(&g, "Circle::Shape::area").unwrap().id,
+            "p::Circle::Shape::area"
+        );
         assert_eq!(resolve_callable(&g, "LIMIT").unwrap().id, "p::LIMIT");
 
         let error = callers(&g, "Circle", 2).unwrap_err();
@@ -1121,8 +1275,16 @@ pub(crate) mod tests {
 
     #[test]
     fn drops_function_values_and_statics_are_followed_and_named() {
-        let fns = |ids: &[&'static str]| ids.iter().map(|id| (*id, SymbolKind::Fn)).collect::<Vec<_>>();
-        let mut symbols = fns(&["p::main", "p::uses_guard", "p::Guard::Drop::drop", "p::drop_hook", "p::double", "p::init_limit"]);
+        let fns =
+            |ids: &[&'static str]| ids.iter().map(|id| (*id, SymbolKind::Fn)).collect::<Vec<_>>();
+        let mut symbols = fns(&[
+            "p::main",
+            "p::uses_guard",
+            "p::Guard::Drop::drop",
+            "p::drop_hook",
+            "p::double",
+            "p::init_limit",
+        ]);
         symbols.push(("p::LIMIT", SymbolKind::Static));
         let g = graph_of(
             &symbols,
@@ -1136,7 +1298,12 @@ pub(crate) mod tests {
             ],
         );
         let reach = |symbol: &str| -> Vec<(String, usize, CallKind)> {
-            callers(&g, symbol, 9).unwrap().neighbors.iter().map(|n| (n.symbol_id.clone(), n.depth, n.kind)).collect()
+            callers(&g, symbol, 9)
+                .unwrap()
+                .neighbors
+                .iter()
+                .map(|n| (n.symbol_id.clone(), n.depth, n.kind))
+                .collect()
         };
         assert_eq!(
             reach("drop_hook"),
@@ -1149,10 +1316,16 @@ pub(crate) mod tests {
         assert_eq!(reach("double"), [("p::main".to_string(), 1, CallKind::FnValue)]);
         assert_eq!(
             reach("init_limit"),
-            [("p::LIMIT".to_string(), 1, CallKind::Direct), ("p::main".to_string(), 2, CallKind::StaticUse)]
+            [
+                ("p::LIMIT".to_string(), 1, CallKind::Direct),
+                ("p::main".to_string(), 2, CallKind::StaticUse)
+            ]
         );
         let text = format_call_search(&callers(&g, "drop_hook", 9).unwrap(), 9, true);
-        assert!(text.contains("(ImplicitDrop: its destructor runs when a value is dropped there)"), "{text}");
+        assert!(
+            text.contains("(ImplicitDrop: its destructor runs when a value is dropped there)"),
+            "{text}"
+        );
         let json = call_search_json(&callers(&g, "double", 9).unwrap(), true, &g);
         assert_eq!(json["callers"][0]["kind"], "fn_value");
 
@@ -1178,14 +1351,25 @@ pub(crate) mod tests {
             message: "mismatched types".into(),
         });
         let warning = analysis_warning(&g.analysis.diagnostics).unwrap();
-        assert!(warning.starts_with("analysis incomplete: 1 error at src/main.ebe:10: mismatched types"), "{warning}");
+        assert!(
+            warning
+                .starts_with("analysis incomplete: 1 error at src/main.ebe:10: mismatched types"),
+            "{warning}"
+        );
         let json = call_search_json(&callers(&g, "c", 3).unwrap(), true, &g);
-        assert_eq!((&json["complete"], &json["analysis"]["complete"], &json["analysis"]["errors"]), (&json!(false), &json!(false), &json!(1)));
+        assert_eq!(
+            (&json["complete"], &json["analysis"]["complete"], &json["analysis"]["errors"]),
+            (&json!(false), &json!(false), &json!(1))
+        );
         assert_eq!(json["analysis"]["diagnostics"][0]["line"], 10);
         // a path that was not found may be there: the functions with errors have no calls
         let answer = shortest_path(&g, "c", "a").unwrap();
         assert_eq!(answer.status, PathStatus::Unknown);
-        assert!(answer.describe("c", "a").contains("the code has errors"), "{}", answer.describe("c", "a"));
+        assert!(
+            answer.describe("c", "a").contains("the code has errors"),
+            "{}",
+            answer.describe("c", "a")
+        );
         assert_eq!(shortest_path(&g, "a", "c").unwrap().status, PathStatus::Found);
         assert_eq!(hotspots_json(&g, 0, 1)["analysis"]["complete"], false);
     }
@@ -1193,7 +1377,8 @@ pub(crate) mod tests {
     #[test]
     fn hotspots_are_all_ranked_and_a_cut_list_says_what_it_leaves_out() {
         let ids: Vec<String> = (0..61).map(|at| format!("p::f{at:02}")).collect();
-        let symbols: Vec<(&str, SymbolKind)> = ids.iter().map(|id| (id.as_str(), SymbolKind::Fn)).collect();
+        let symbols: Vec<(&str, SymbolKind)> =
+            ids.iter().map(|id| (id.as_str(), SymbolKind::Fn)).collect();
         let mut g = graph_of(&symbols, &[]);
         g.symbols[60].cyclomatic = 7;
         g.symbols[60].fan_in = 2;
@@ -1214,9 +1399,15 @@ pub(crate) mod tests {
         assert!(text.contains("showing 15 of 61 functions; 46 left out"), "{text}");
 
         let json = hotspots_json(&g, 0, 100);
-        assert_eq!((json["hotspots"].as_array().unwrap().len(), &json["total"], &json["truncated"]), (61, &json!(61), &json!(false)));
+        assert_eq!(
+            (json["hotspots"].as_array().unwrap().len(), &json["total"], &json["truncated"]),
+            (61, &json!(61), &json!(false))
+        );
         let json = hotspots_json(&g, 50, 5);
         assert_eq!(json["hotspots"].as_array().unwrap().len(), 5);
-        assert_eq!((&json["total"], &json["offset"], &json["truncated"], &json["omitted"]), (&json!(61), &json!(50), &json!(true), &json!(6)));
+        assert_eq!(
+            (&json["total"], &json["offset"], &json["truncated"], &json["omitted"]),
+            (&json!(61), &json!(50), &json!(true), &json!(6))
+        );
     }
 }

@@ -1,0 +1,43 @@
+// Tests of `heap_snapshot` while threads allocate.
+
+use core::heap_snapshot;
+
+fn allocate_in_a_loop(rounds: usize) -> usize {
+    let mut total = 0;
+    for i in 0..rounds {
+        let text = format("thread item {}", i);
+        total += text.len();
+    }
+    total
+}
+
+#[test]
+fn snapshots_while_other_threads_allocate() {
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        workers.push(spawn(|| allocate_in_a_loop(2000)));
+    }
+    // one more that takes snapshots of its own
+    let other: JoinHandle<usize> = spawn(|| {
+        let mut sites: usize = 0;
+        for _ in 0..20 {
+            sites += heap_snapshot().sites.len();
+        }
+        sites
+    });
+    for _ in 0..20 {
+        let snapshot = heap_snapshot();
+        let mut bytes = 0;
+        for i in 0..snapshot.sites.len() {
+            bytes += snapshot.sites[i].bytes;
+        }
+        assert_eq(bytes, snapshot.bytes);
+    }
+    while let Some(worker) = workers.pop() {
+        assert(worker.join() > 0);
+    }
+    other.join();
+    let after = heap_snapshot();
+    let later = heap_snapshot();
+    assert_eq(later.since(&after).blocks, 0);
+}

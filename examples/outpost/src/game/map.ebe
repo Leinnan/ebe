@@ -1,0 +1,184 @@
+//! The floor plan: walls, crates and where the two teams start.
+//!
+//! A map is written as rows of text, a character to a cell of a metre: `#` is wall, `o` a
+//! crate, `b` and `r` the starting places of the teams, `d` one more place to come back to in
+//! a deathmatch, and `.` open floor. A mission map also has `T` for a terminal, `R` for the
+//! reactor, `E` for the exit and `g` for a guard's post. Past the edge of the rows is wall.
+
+use core::math3d::Vec2;
+use core::ron;
+use nav::NavGrid;
+
+/// A solid box, by its middle and half its size.
+#[copy]
+pub struct Wall {
+    pub center: Vec2,
+    pub half: Vec2,
+}
+
+pub struct Map {
+    /// The size of the floor; it starts at the origin.
+    pub size: Vec2,
+    /// The walls, the four around the floor among them.
+    pub walls: Vec<Wall>,
+    /// The crates, a cell each.
+    pub crates: Vec<Wall>,
+    /// The starting places of team 0 and of team 1.
+    pub starts: [Vec<Vec2>; 2],
+    /// Where soldiers of a deathmatch may appear: the starts and the `d` cells.
+    pub spawns: Vec<Vec2>,
+    /// The terminals of a mission, a solid cell each.
+    pub terminals: Vec<Wall>,
+    /// The reactor of a mission, a solid cell.
+    pub reactor: Option<Wall>,
+    /// Where a mission is left.
+    pub exit: Option<Vec2>,
+    /// Where the guards of a mission stand.
+    pub posts: Vec<Vec2>,
+    /// The cells that nothing walks or sees through.
+    pub grid: NavGrid,
+}
+
+#[reflect]
+struct MapFile {
+    rows: Vec<String>,
+}
+
+impl Map {
+    /// Reads a map file: `(rows: ["..#..", ..])`.
+    pub fn parse(text: str) -> Result<Map, String> {
+        let file = ron::from_str::<MapFile>(text).map_err(|e| format("{}", e))?;
+        let rows: Vec<str> = file.rows.iter().map(|r| r.as_str()).collect();
+        Map::from_rows(rows.as_slice())
+    }
+
+    pub fn from_rows(rows: [str]) -> Result<Map, String> {
+        if rows.len() == 0 || rows[0].len() == 0 {
+            return Err(String::from("the map is empty"));
+        }
+        let (width, height) = (rows[0].len(), rows.len());
+        let size = Vec2::new(width as f32, height as f32);
+        let mut grid = NavGrid::new(width as i32, height as i32, 1.0);
+        let mut walls = around(size);
+        let mut crates: Vec<Wall> = Vec::new();
+        let mut blue: Vec<Vec2> = Vec::new();
+        let mut red: Vec<Vec2> = Vec::new();
+        let mut others: Vec<Vec2> = Vec::new();
+        let mut terminals: Vec<Wall> = Vec::new();
+        let mut reactor: Option<Wall> = None;
+        let mut exit: Option<Vec2> = None;
+        let mut posts: Vec<Vec2> = Vec::new();
+        // the walls begun in the rows above, by their columns, which this row may go on with
+        let mut open: Vec<(usize, usize, usize)> = Vec::new();
+        for y in 0..height {
+            let cells: Vec<char> = rows[y].chars().collect();
+            if cells.len() != width {
+                return Err(format("row {} of the map is {} cells wide and the first is {}", y + 1, cells.len(), width));
+            }
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for x in 0..width {
+                let middle = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                match cells[x] {
+                    '.' => {}
+                    'b' => blue.push(middle),
+                    'r' => red.push(middle),
+                    'd' => others.push(middle),
+                    'g' => posts.push(middle),
+                    'E' => exit = Some(middle),
+                    'T' | 'R' => {
+                        let solid = Wall { center: middle, half: Vec2::splat(0.5) };
+                        if cells[x] == 'T' {
+                            terminals.push(solid);
+                        } else {
+                            reactor = Some(solid);
+                        }
+                        grid.set_blocked(x as i32, y as i32, true);
+                    }
+                    'o' => {
+                        crates.push(Wall { center: middle, half: Vec2::splat(0.5) });
+                        grid.set_blocked(x as i32, y as i32, true);
+                    }
+                    '#' => {
+                        grid.set_blocked(x as i32, y as i32, true);
+                        match runs.last_mut() {
+                            Some(run) if run.1 == x => run.1 = x + 1,
+                            _ => runs.push((x, x + 1)),
+                        }
+                    }
+                    other => return Err(format("row {} of the map has `{}`, which means nothing", y + 1, other)),
+                }
+            }
+            // a run as wide as one above it makes that wall deeper
+            let mut still: Vec<(usize, usize, usize)> = Vec::new();
+            for wall in open.iter() {
+                let (from, to, top) = *wall;
+                match runs.iter().position(|run| run.0 == from && run.1 == to) {
+                    Some(i) => {
+                        runs.remove(i);
+                        still.push((from, to, top));
+                    }
+                    None => walls.push(block(from, to, top, y)),
+                }
+            }
+            for run in runs.iter() {
+                still.push((run.0, run.1, y));
+            }
+            open = still;
+        }
+        for wall in open.iter() {
+            let (from, to, top) = *wall;
+            walls.push(block(from, to, top, height));
+        }
+        let mut spawns: Vec<Vec2> = Vec::new();
+        for at in blue.iter().chain(red.iter()).chain(others.iter()) {
+            spawns.push(*at);
+        }
+        Ok(Map { size, walls, crates, starts: [blue, red], spawns, terminals, reactor, exit, posts, grid })
+    }
+
+    /// `point` when its cell is open, and else the middle of an open cell beside it.
+    pub fn beside(&self, point: Vec2) -> Vec2 {
+        if self.is_open(point) {
+            return point;
+        }
+        let steps = [Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, -1.0), Vec2::new(-1.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0)];
+        for step in steps.iter() {
+            if self.is_open(point + *step) {
+                return point + *step;
+            }
+        }
+        point
+    }
+
+    /// Whether a soldier can stand in the middle of the cell that `point` is in.
+    pub fn is_open(&self, point: Vec2) -> bool {
+        let (x, y) = self.grid.world_to_cell(point);
+        self.grid.is_walkable(x, y)
+    }
+}
+
+// the wall over the columns `from..to` of the rows `top..bottom`
+fn block(from: usize, to: usize, top: usize, bottom: usize) -> Wall {
+    let low = Vec2::new(from as f32, top as f32);
+    let high = Vec2::new(to as f32, bottom as f32);
+    Wall { center: (low + high) * 0.5, half: (high - low) * 0.5 }
+}
+
+// the four walls just outside the floor
+fn around(size: Vec2) -> Vec<Wall> {
+    let (w, h) = (size.x, size.y);
+    let mut walls: Vec<Wall> = Vec::new();
+    walls.push(Wall { center: Vec2::new(w * 0.5, -0.5), half: Vec2::new(w * 0.5 + 1.0, 0.5) });
+    walls.push(Wall { center: Vec2::new(w * 0.5, h + 0.5), half: Vec2::new(w * 0.5 + 1.0, 0.5) });
+    walls.push(Wall { center: Vec2::new(-0.5, h * 0.5), half: Vec2::new(0.5, h * 0.5) });
+    walls.push(Wall { center: Vec2::new(w + 0.5, h * 0.5), half: Vec2::new(0.5, h * 0.5) });
+    walls
+}
+
+/// Cover around a walled block with two doors, for two teams.
+pub fn yard() -> Map {
+    match Map::parse(include_str("../../assets/maps/yard.ron")) {
+        Ok(map) => map,
+        Err(why) => panic("assets/maps/yard.ron: {}", why),
+    }
+}

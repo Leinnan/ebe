@@ -1,0 +1,527 @@
+//! The match in three dimensions, seen from above, drawn into any texture, so a test needs no
+//! window: the floor, walls and crates, the soldiers with their animations and weapons, the
+//! bullets' trails, grenades and their blasts, and the dark over what the followed team does
+//! not see. The followed side wears blue and the other red, and an enemy out of sight is not
+//! drawn. A mission's objectives lie on pads that fill as they are worked on, and its station
+//! is built from the space pack. [Detail] trades sharpness and shadows for speed. The floor's
+//! `x` and `y` are the world's `x` and `z`. The view can also circle the whole floor, for the
+//! fight behind the menus ([View::orbit]).
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ebegine::anim::{AnimGraph, AnimState, BoneMask, Clip, Condition, EventTrack, Pose, StateSource};
+use ebegine::assets::Source;
+use ebegine::gpu;
+use ebegine::gpu::{Encoder, Format, Gpu, TextureView};
+use ebegine::post::{FogOfWar, FogSettings, Post, PostSettings};
+use ebegine::render::{Camera, DrawList, FrameGraph, Instance, Lighting, Material, MaterialDesc, Mesh, MeshBuilder, Model, Pbr, Renderer, SceneSettings, SceneTargets, Shadows, Sky, Sun, ViewId, Viewport, unlit_params};
+use ebegine::render::View as Seen;
+use ebegine::shader::Library;
+use game::{BLAST_RADIUS, Event, SIGHT, Sim, Weapon};
+use gfx_core::Color;
+use world::Entity;
+
+/// The height the guns are held at, which is also where the mouse aims.
+pub const AIM_HEIGHT: f32 = 1.25;
+const WALL_HEIGHT: f32 = 1.2;
+const TRAIL_TIME: f32 = 0.06;
+/// How far into a wall the sight that ends on it reaches, so that its top is lit.
+const LIT_WALL: f32 = 0.6;
+const BLAST_TIME: f32 = 0.18;
+
+/// How much work goes into a picture.
+#[copy]
+pub enum Detail {
+    /// Three shadow maps of 2048 texels and smoothed edges.
+    High,
+    /// Two shadow maps of 1024 texels and smoothed edges.
+    Medium,
+    /// No shadows, and the match drawn at seven tenths of the size and stretched, with its
+    /// edges as they are.
+    Low,
+}
+
+impl Detail {
+    /// The share of the target's width and height the match is drawn at.
+    fn scale(self) -> f32 {
+        match self {
+            Detail::High | Detail::Medium => 1.0,
+            Detail::Low => 0.7,
+        }
+    }
+}
+
+/// One soldier as it is shown.
+struct Figure {
+    entity: Entity,
+    graph: AnimGraph,
+    pose: Pose,
+    scratch: Pose,
+    /// The way the legs face, in radians from `+z` towards `+x`.
+    body: f32,
+    dead: bool,
+    /// Whether the followed team has it in view.
+    seen: bool,
+    /// Seconds before the kick of another shot is shown.
+    kick: f32,
+}
+
+struct Trail {
+    from: Vec2,
+    to: Vec2,
+    left: f32,
+}
+
+struct Blast {
+    at: Vec2,
+    left: f32,
+}
+
+/// The names of the mannequin's clips the game plays.
+struct Clips {
+    idle: usize,
+    run: usize,
+    aim: usize,
+    shoot: usize,
+    reload: usize,
+    die: usize,
+}
+
+pub struct View {
+    renderer: Renderer,
+    graph: FrameGraph,
+    list: DrawList,
+    post: Post,
+    soldier: Model,
+    /// The weapons, in the order of [Weapon]'s variants.
+    guns: Vec<Model>,
+    floor: Model,
+    block: Model,
+    crate_model: Model,
+    /// The table a terminal stands on.
+    terminal: Model,
+    reactor: Model,
+    /// The unlit colours of a pad: waiting, done and shut.
+    pads: [Material; 3],
+    terminals: Vec<Instance>,
+    reactors: Vec<Instance>,
+    floor_tiles: Vec<Instance>,
+    blocks: Vec<Instance>,
+    crates: Vec<Instance>,
+    fog: FogOfWar,
+    clips: Vec<Clip>,
+    named: Clips,
+    spine: usize,
+    hand: usize,
+    figures: Vec<Figure>,
+    trails: Vec<Trail>,
+    blasts: Vec<Blast>,
+    streak: Mesh,
+    ball: Mesh,
+    detail: Detail,
+    fire: Material,
+    glow: Material,
+    /// The mannequin's materials for each team, in the order of the file's.
+    uniforms: [Vec<Material>; 2],
+    gunmetal: Vec<Material>,
+    /// The place the camera looks at.
+    eye_on: Vec2,
+    /// The middle of the floor, and where the camera circles it when it follows nobody.
+    center: Vec2,
+    orbit: Option<f32>,
+    aside: f32,
+}
+
+fn load(gpu: &Gpu, renderer: &Renderer, files: &Source, path: str) -> Result<Model, String> {
+    Model::from_source(gpu, renderer, files, path, path)
+}
+
+fn paint(gpu: &Gpu, renderer: &mut Renderer, color: Color, metal: f32, rough: f32) -> Material {
+    let params = Pbr::new(color).with_metal(metal, rough).params();
+    renderer.material(gpu, &MaterialDesc::new(renderer.pbr()).with_params(gpu::bytes_of(params.as_slice())))
+}
+
+/// A material that shows `color` whatever the light.
+fn unlit(gpu: &Gpu, renderer: &mut Renderer, color: Vec4) -> Material {
+    renderer.material(gpu, &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(color).as_slice())))
+}
+
+/// A material for each of a model's: its default one and its body in `color`, the joints dark.
+fn uniform(gpu: &Gpu, renderer: &mut Renderer, color: Color) -> Vec<Material> {
+    let body = paint(gpu, renderer, color, 0.1, 0.55);
+    let joints = paint(gpu, renderer, Color::rgb(45, 48, 58), 0.3, 0.6);
+    let mut all: Vec<Material> = Vec::new();
+    all.push(body.clone());
+    all.push(body);
+    all.push(joints);
+    all
+}
+
+fn clip_named(clips: [Clip], name: str) -> Result<usize, String> {
+    for i in 0..clips.len() {
+        if clips[i].name.as_str() == name {
+            return Ok(i);
+        }
+    }
+    Err(format("the character has no clip `{}`", name))
+}
+
+/// The angle of a direction on the floor, as a turn about the world's `y`.
+fn yaw(way: Vec2) -> f32 {
+    way.x.atan2(way.y)
+}
+
+/// `angle` brought into the half turn either way of zero.
+fn wrap(angle: f32) -> f32 {
+    let turn = f32::PI * 2.0;
+    (angle + f32::PI).rem_euclid(turn) - f32::PI
+}
+
+impl View {
+    pub fn new(gpu: &Gpu, files: &Source, sim: &Sim) -> Result<View, String> {
+        let mut library = Library::new();
+        let mut renderer = Renderer::new(gpu, &mut library).map_err(|e| String::from(e.message()))?;
+        let post = Post::new(gpu, &mut library).map_err(|e| String::from(e.message()))?;
+        let soldier = load(gpu, &renderer, files, "assets/models/char/mannequin.glb")?;
+        let mut guns: Vec<Model> = Vec::new();
+        for path in ["assets/models/guns/pistol.glb", "assets/models/guns/smg.glb", "assets/models/guns/rifle.glb", "assets/models/guns/shotgun.glb"].iter() {
+            guns.push(load(gpu, &renderer, files, *path)?);
+        }
+        let floor = load(gpu, &renderer, files, "assets/models/proto/Floor.gltf")?;
+        let block = load(gpu, &renderer, files, "assets/models/proto/Cube_Prototype_Large_A.gltf")?;
+        // the reactor is what makes a map the station's
+        let station = sim.map.reactor.is_some();
+        let cover = if station { "assets/models/space/cargo_B_stacked.gltf" } else { "assets/models/proto/Box_A.gltf" };
+        let crate_model = load(gpu, &renderer, files, cover)?;
+        let terminal = load(gpu, &renderer, files, "assets/models/proto/table_medium_long.gltf")?;
+        let reactor = load(gpu, &renderer, files, "assets/models/space/structure_tall.gltf")?;
+
+        let clips = soldier.clips();
+        let named = Clips {
+            idle: clip_named(clips.as_slice(), "Idle_Loop")?,
+            run: clip_named(clips.as_slice(), "Jog_Fwd_Loop")?,
+            aim: clip_named(clips.as_slice(), "Pistol_Aim_Neutral")?,
+            shoot: clip_named(clips.as_slice(), "Pistol_Shoot")?,
+            reload: clip_named(clips.as_slice(), "Pistol_Reload")?,
+            die: clip_named(clips.as_slice(), "Death01")?,
+        };
+        let Some(spine) = soldier.find_bone("spine_01") else { return Err(String::from("the character has no spine")) };
+        let Some(hand) = soldier.find_bone("hand_r") else { return Err(String::from("the character has no right hand")) };
+
+        // the floor in tiles two metres across
+        let mut floor_tiles: Vec<Instance> = Vec::new();
+        let (across, down) = ((sim.map.size.x / 2.0).ceil() as i32, (sim.map.size.y / 2.0).ceil() as i32);
+        for z in 0..down {
+            for x in 0..across {
+                let at = Vec3::new(x as f32 * 2.0 + 1.0, -0.25, z as f32 * 2.0 + 1.0);
+                let shade = if station { Vec4::new(0.55, 0.6, 0.75, 1.0) } else { Vec4::ONE };
+                floor_tiles.push(Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::splat(0.5))).with_tint(shade));
+            }
+        }
+        // a wall as a row of blocks no longer than two metres, so its texture is not stretched
+        let mut blocks: Vec<Instance> = Vec::new();
+        for wall in sim.map.walls.iter() {
+            let size = wall.half * 2.0;
+            let (nx, nz) = ((size.x / 2.0).ceil().max(1.0) as i32, (size.y / 2.0).ceil().max(1.0) as i32);
+            let piece = Vec2::new(size.x / nx as f32, size.y / nz as f32);
+            for z in 0..nz {
+                for x in 0..nx {
+                    let corner = wall.center - wall.half;
+                    let at = Vec3::new(corner.x + piece.x * (x as f32 + 0.5), 0.0, corner.y + piece.y * (z as f32 + 0.5));
+                    let scale = Vec3::new(piece.x / 4.0, WALL_HEIGHT / 4.0, piece.y / 4.0);
+                    // the pack's blue, turned to concrete: blue is a team's colour
+                    let concrete = if station { Vec4::new(6.5, 1.5, 0.85, 1.0) } else { Vec4::new(5.5, 0.85, 0.42, 1.0) };
+                    blocks.push(Instance::new(Mat4::from_translation(at) * Mat4::from_scale(scale)).with_tint(concrete));
+                }
+            }
+        }
+
+        // the pack's box is under half a metre across, and the station's cargo a metre
+        let mut crates: Vec<Instance> = Vec::new();
+        for one in sim.map.crates.iter() {
+            let at = Vec3::new(one.center.x, 0.0, one.center.y);
+            let (scale, tint) = if station { (0.98, Vec4::ONE) } else { (2.1, Vec4::new(1.0, 0.66, 0.34, 1.0)) };
+            crates.push(Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::splat(scale))).with_tint(tint));
+        }
+        let mut terminals: Vec<Instance> = Vec::new();
+        for solid in sim.map.terminals.iter() {
+            let at = Vec3::new(solid.center.x, 0.0, solid.center.y);
+            terminals.push(Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::splat(0.34))));
+        }
+        let mut reactors: Vec<Instance> = Vec::new();
+        if let Some(solid) = sim.map.reactor {
+            let at = Vec3::new(solid.center.x, 0.0, solid.center.y);
+            reactors.push(Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::splat(0.55))));
+        }
+        // past the floor too, so that the faces of the outer walls are not on the edge of the mask
+        let fog = FogOfWar::new(gpu, &mut library, Vec2::splat(-2.0), sim.map.size + Vec2::splat(4.0), 6.0).map_err(|e| String::from(e.message()))?;
+
+        let mut builder = MeshBuilder::new();
+        builder.cuboid(Vec3::ZERO, Vec3::ONE);
+        let streak = builder.build(gpu, "trail");
+        let mut builder = MeshBuilder::new();
+        builder.sphere(Vec3::ZERO, 1.0, 8, 12);
+        let ball = builder.build(gpu, "ball");
+        let glow = unlit(gpu, &mut renderer, Vec4::new(4.0, 2.8, 0.9, 1.0));
+        let fire = unlit(gpu, &mut renderer, Vec4::new(1.3, 0.45, 0.05, 1.0));
+
+        let pads = [unlit(gpu, &mut renderer, Vec4::new(0.9, 0.42, 0.04, 1.0)), unlit(gpu, &mut renderer, Vec4::new(0.08, 0.9, 0.22, 1.0)), unlit(gpu, &mut renderer, Vec4::new(0.16, 0.18, 0.22, 1.0))];
+
+        let uniforms = [uniform(gpu, &mut renderer, Color::rgb(70, 150, 255)), uniform(gpu, &mut renderer, Color::rgb(235, 85, 65))];
+        let mut gunmetal: Vec<Material> = Vec::new();
+        gunmetal.push(paint(gpu, &mut renderer, Color::rgb(130, 136, 148), 0.7, 0.4));
+
+        Ok(View { renderer, graph: FrameGraph::new(), list: DrawList::new(), post, soldier, guns, floor, block, crate_model, terminal, reactor, pads, terminals, reactors, floor_tiles, blocks, crates, fog, clips, named, spine, hand, figures: Vec::new(), trails: Vec::new(), blasts: Vec::new(), streak, ball, detail: Detail::High, fire, glow, uniforms, gunmetal, eye_on: sim.map.size * 0.5, center: sim.map.size * 0.5, orbit: None, aside: 0.0 })
+    }
+
+    fn figure(&self, entity: Entity, facing: Vec2) -> Figure {
+        let mut graph = AnimGraph::new(self.clips.clone());
+        let idle = graph.add_clip_state("idle", self.named.idle, true);
+        let run = graph.add_clip_state("run", self.named.run, true);
+        let die = graph.add_clip_state("die", self.named.die, false);
+        // backing away is the run played backwards
+        let back = graph.add_state(AnimState { name: String::from("back"), source: StateSource::Clip(self.named.run), looping: true, speed: -1.0, events: EventTrack::new() });
+        let mut backing: Vec<Condition> = Vec::new();
+        backing.push(Condition::BoolEq(String::from("backing"), true));
+        graph.add_transition(Some(run), back, 0.2, backing);
+        let mut advancing: Vec<Condition> = Vec::new();
+        advancing.push(Condition::BoolEq(String::from("backing"), false));
+        graph.add_transition(Some(back), run, 0.2, advancing);
+        let mut halted: Vec<Condition> = Vec::new();
+        halted.push(Condition::BoolEq(String::from("moving"), false));
+        graph.add_transition(Some(back), idle, 0.2, halted);
+        let mut moving: Vec<Condition> = Vec::new();
+        moving.push(Condition::BoolEq(String::from("moving"), true));
+        graph.add_transition(Some(idle), run, 0.15, moving);
+        let mut stopped: Vec<Condition> = Vec::new();
+        stopped.push(Condition::BoolEq(String::from("moving"), false));
+        graph.add_transition(Some(run), idle, 0.2, stopped);
+        let mut dead: Vec<Condition> = Vec::new();
+        dead.push(Condition::BoolEq(String::from("dead"), true));
+        graph.add_transition(None, die, 0.1, dead);
+        // and up again when it comes back
+        let mut risen: Vec<Condition> = Vec::new();
+        risen.push(Condition::BoolEq(String::from("dead"), false));
+        graph.add_transition(Some(die), idle, 0.1, risen);
+        // the arms hold the weapon whatever the legs do
+        let upper = BoneMask::subtree(&self.soldier.skeleton, self.spine);
+        let layer = graph.add_layer("arms", upper, false);
+        graph.set_layer_clip(layer, self.named.aim, true, 0.0);
+        Figure { entity, graph, pose: self.soldier.pose(), scratch: self.soldier.pose(), body: yaw(facing), dead: false, seen: false, kick: 0.0 }
+    }
+
+    /// Takes in what the last tick of `sim` did and moves the animations on by its length.
+    /// The camera follows `followed`.
+    pub fn observe(&mut self, sim: &Sim, followed: Entity, dt: f32) {
+        // a client of a match loses sight of soldiers, and gets them back as new entities
+        self.figures.retain(|f| sim.place(f.entity).is_some());
+        for who in sim.soldiers().iter() {
+            if !self.figures.iter().any(|f| f.entity == *who) {
+                let facing = sim.place(*who).map_or(Vec2::new(0.0, 1.0), |p| p.facing);
+                let figure = self.figure(*who, facing);
+                self.figures.push(figure);
+            }
+        }
+        for trail in self.trails.iter_mut() {
+            trail.left -= dt;
+        }
+        self.trails.retain(|t| t.left > 0.0);
+        for blast in self.blasts.iter_mut() {
+            blast.left -= dt;
+        }
+        self.blasts.retain(|b| b.left > 0.0);
+
+        let upper = BoneMask::subtree(&self.soldier.skeleton, self.spine);
+        let open = self.orbit.is_some();
+        for figure in self.figures.iter_mut() {
+            let Some(place) = sim.place(figure.entity) else { continue };
+            let dead = !sim.is_alive(figure.entity);
+            if figure.dead && !dead {
+                figure.body = yaw(place.facing);
+            }
+            figure.dead = dead;
+            figure.seen = open || sim.in_view(sim.team(followed), figure.entity);
+            figure.kick -= dt;
+            let speed = place.velocity.length();
+            figure.graph.set_bool("moving", speed > 0.5);
+            figure.graph.set_bool("dead", figure.dead);
+            let reloading = sim.gun(figure.entity).map_or(false, |g| g.reload > 0.0);
+            if let Some(arms) = figure.graph.find_layer("arms") {
+                let clip = if reloading { self.named.reload } else { self.named.aim };
+                figure.graph.set_layer_clip(arms, clip, !reloading, 0.1);
+                figure.graph.set_layer_weight(arms, if figure.dead { 0.0 } else { 1.0 });
+            }
+            for event in sim.events.iter() {
+                if let Event::Shot { by, .. } = *event {
+                    if by == figure.entity && figure.kick <= 0.0 {
+                        figure.kick = 0.3;
+                        figure.graph.fire_oneshot(self.named.shoot, Some(upper.clone()), false, 0.02, 0.1);
+                    }
+                }
+            }
+            if !figure.dead {
+                // the legs go where the soldier walks, but no more than a quarter turn from the aim
+                let aim = yaw(place.facing);
+                let way = if speed > 0.5 { wrap(yaw(place.velocity) - aim) } else { 0.0 };
+                // going away from where it aims, its legs run backwards and face the other way
+                let backing = way.abs() > 2.0;
+                figure.graph.set_bool("backing", backing);
+                let turned = if backing { wrap(way - f32::PI) } else { way };
+                let wanted = aim + turned.clamp(-1.4, 1.4);
+                figure.body += wrap(wanted - figure.body) * (dt * 14.0).min(1.0);
+            }
+            let _ = figure.graph.update(dt);
+        }
+        for event in sim.events.iter() {
+            match *event {
+                Event::Shot { from, to, .. } => self.trails.push(Trail { from, to, left: TRAIL_TIME }),
+                Event::Exploded { at } => self.blasts.push(Blast { at, left: BLAST_TIME }),
+                _ => {}
+            }
+        }
+        if let Some(place) = sim.place(followed) {
+            self.eye_on = self.eye_on.lerp(place.at, (dt * 6.0).min(1.0));
+        }
+    }
+
+    /// Looks at the whole floor from a place on a circle round it, `angle` of the way, with
+    /// nothing hidden and nobody followed; the middle of the floor is shown `aside` metres
+    /// right of the middle of the screen. `None` follows a soldier again.
+    pub fn orbit(&mut self, angle: Option<f32>, aside: f32) {
+        self.orbit = angle;
+        self.aside = aside;
+    }
+
+    pub fn camera(&self) -> Camera {
+        if let Some(angle) = self.orbit {
+            let right = Vec3::new(angle.cos(), 0.0, -angle.sin());
+            let target = Vec3::new(self.center.x, 0.0, self.center.y) - right * self.aside;
+            let from = Vec3::new(angle.sin() * 17.0, 17.0, angle.cos() * 17.0);
+            return Camera::perspective(0.8).looking_at(target + from, target, Vec3::Y).with_range(1.0, 120.0);
+        }
+        let target = Vec3::new(self.eye_on.x, 0.0, self.eye_on.y);
+        Camera::perspective(0.8).looking_at(target + Vec3::new(0.0, 12.5, 7.0), target, Vec3::Y).with_range(1.0, 80.0)
+    }
+
+    /// Draws with `detail` from the next picture on.
+    pub fn set_detail(&mut self, detail: Detail) {
+        self.detail = detail;
+    }
+
+    /// What went wrong while drawing since the last call.
+    pub fn errors(&mut self) -> Vec<String> {
+        self.renderer.take_errors()
+    }
+
+    fn lighting(&self) -> Lighting {
+        // the camera never looks far, so the shadow maps need not reach far either
+        let (cast, cascades, size) = match self.detail {
+            Detail::High => (true, 3, 2048),
+            Detail::Medium => (true, 2, 1024),
+            Detail::Low => (false, 1, 16),
+        };
+        let shadows = Shadows { distance: 40.0, cascades, size, ..Shadows::new() };
+        Lighting { sun: Some(Sun { intensity: 1.0, shadows: cast, ..Sun::new(Vec3::new(-0.4, -0.8, -0.45)) }), sky: Sky { ambient: 0.45, ..Sky::day() }, shadows, ..Lighting::dark() }
+    }
+
+    /// Draws `sim` as `followed` and its side see it into `target`, which is `width` by
+    /// `height`, with `encoder`.
+    pub fn draw(&mut self, gpu: &Gpu, encoder: &Encoder, target: &TextureView, width: u32, height: u32, sim: &Sim, followed: Entity, time: f32) {
+        let scale = self.detail.scale();
+        let drawn = Viewport::new(((width as f32 * scale) as u32).max(1), ((height as f32 * scale) as u32).max(1));
+        let seen = self.camera().seen_in(drawn);
+        let light = self.lighting();
+        self.fill(sim, followed);
+        self.graph.begin();
+        self.renderer.begin(gpu, time);
+        // the fog reads the depth, which it can at one sample per texel; FXAA smooths the edges
+        let settings = SceneSettings { sky: false, clear: Vec4::new(0.02, 0.03, 0.05, 1.0), samples: 1, ..SceneSettings::new().with_format(Format::Rgba16Float) };
+        let shot = self.renderer.render_view(gpu, encoder, &mut self.graph, ViewId::MAIN, &seen, &light, &self.list, &settings);
+        if self.orbit.is_none() {
+            self.darken(gpu, encoder, sim, followed, &shot, &seen);
+        }
+        let smooth = match self.detail {
+            Detail::High | Detail::Medium => true,
+            Detail::Low => false,
+        };
+        let look = PostSettings { fxaa: smooth, ..PostSettings::new() };
+        self.post.apply(gpu, encoder, &mut self.graph, &shot.color, target, &look, time);
+    }
+
+    // what is to be drawn this frame
+    fn fill(&mut self, sim: &Sim, followed: Entity) {
+        self.list.clear();
+        let list = &mut self.list;
+        self.floor.draw_instances(list, self.floor_tiles.as_slice());
+        self.block.draw_instances(list, self.blocks.as_slice());
+        self.crate_model.draw_instances(list, self.crates.as_slice());
+        self.terminal.draw_instances(list, self.terminals.as_slice());
+        self.reactor.draw_instances(list, self.reactors.as_slice());
+        let open = sim.exit_is_open();
+        for objective in sim.objectives.iter() {
+            // a pad under each, which the way out has only dark until it opens
+            let waiting = if objective.goal.is_exit() && !open { 2 } else if objective.done { 1 } else { 0 };
+            let flat = |at: f32, side: f32| Mat4::from_translation(Vec3::new(objective.at.x, at, objective.at.y)) * Mat4::from_scale(Vec3::new(side, 0.02, side));
+            list.draw(&self.streak, &self.pads[waiting], flat(0.02, 1.7));
+            if !objective.done && objective.progress > 0.0 {
+                list.draw(&self.streak, &self.pads[1], flat(0.04, 1.7 * objective.progress));
+            }
+        }
+        for figure in self.figures.iter_mut() {
+            let Some(place) = sim.place(figure.entity) else { continue };
+            if !figure.seen {
+                continue;
+            }
+            figure.graph.sample(&mut figure.pose, &mut figure.scratch);
+            let aim = yaw(place.facing);
+            if !figure.dead {
+                // the chest turns the rest of the way to the aim
+                figure.pose.rotate_about(self.spine, Quat::from_rotation_y(wrap(aim - figure.body)));
+            }
+            let world = Mat4::from_translation(Vec3::new(place.at.x, 0.0, place.at.y)) * Mat4::from_rotation_y(figure.body);
+            let side = if sim.team(figure.entity) == sim.team(followed) { 0 } else { 1 };
+            let uniform = self.uniforms[side].as_slice();
+            let skin = self.soldier.skin(&figure.pose, list);
+            self.soldier.draw_with(list, uniform, world, None, Some(skin));
+            if !figure.dead {
+                let weapon = sim.gun(figure.entity).map_or(Weapon::Pistol, |g| g.weapon);
+                let hand = self.soldier.bone_world(world, &figure.pose, self.hand).transform_point3(Vec3::ZERO);
+                let held = Mat4::from_translation(hand) * Mat4::from_rotation_y(aim - f32::PI * 0.5) * Mat4::from_scale(Vec3::splat(0.28));
+                self.guns[weapon as i32 as usize].draw_with(list, self.gunmetal.as_slice(), held, None, None);
+            }
+        }
+        for trail in self.trails.iter() {
+            let way = trail.to - trail.from;
+            let middle = trail.from + way * 0.5;
+            let world = Mat4::from_translation(Vec3::new(middle.x, AIM_HEIGHT, middle.y))
+                * Mat4::from_rotation_y(yaw(way))
+                * Mat4::from_scale(Vec3::new(0.03, 0.03, way.length()));
+            list.draw(&self.streak, &self.glow, world);
+        }
+        for grenade in sim.grenades.iter() {
+            let world = Mat4::from_translation(Vec3::new(grenade.at.x, 0.4, grenade.at.y)) * Mat4::from_scale(Vec3::splat(0.14));
+            list.draw(&self.ball, &self.gunmetal[0], world);
+        }
+        for blast in self.blasts.iter() {
+            // a flash that opens out over its short life
+            let size = BLAST_RADIUS * 0.5 * (1.0 - blast.left / BLAST_TIME * 0.7);
+            let world = Mat4::from_translation(Vec3::new(blast.at.x, 0.1, blast.at.y)) * Mat4::from_scale(Vec3::new(size, size * 0.3, size));
+            list.draw(&self.ball, &self.fire, world);
+        }
+    }
+
+    // darkens what `followed` and those on its side do not see in `scene`, the drawn view
+    fn darken(&mut self, gpu: &Gpu, encoder: &Encoder, sim: &Sim, followed: Entity, scene: &SceneTargets, view: &Seen) {
+        let team = sim.team(followed);
+        let mut outlines: Vec<Vec<Vec2>> = Vec::new();
+        for who in sim.soldiers().iter() {
+            // the followed soldier still looks on after it has fallen
+            if sim.team(*who) != team || !(sim.is_alive(*who) || *who == followed) {
+                continue;
+            }
+            let Some(place) = sim.place(*who) else { continue };
+            outlines.push(sim.map.grid.visibility_polygon(place.at, SIGHT, place.facing, f32::PI));
+        }
+        self.fog.reveal(gpu, outlines.as_slice(), LIT_WALL);
+        self.fog.apply(gpu, encoder, &mut self.graph, ViewId::MAIN, scene, view, &FogSettings::new());
+    }
+}

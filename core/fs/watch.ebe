@@ -1,0 +1,103 @@
+//! Polls one file or directory for creation, modification or removal.
+
+use core::io::{Error, ErrorKind};
+use core::path::{AsPath, Path, PathBuf};
+
+#[copy]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified_seconds: i64,
+    modified_nanos: u32,
+    changed_seconds: i64,
+    changed_nanos: u32,
+    is_file: bool,
+    is_dir: bool,
+}
+
+fn file_stamp(path: Path) -> Result<Option<FileStamp>, Error> {
+    let meta = match metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            if error.kind == ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    };
+    let modified = meta.modified();
+    let changed = meta.changed();
+    Ok(Some(FileStamp {
+        device: meta.device(),
+        inode: meta.inode(),
+        length: meta.len(),
+        modified_seconds: modified.unix_seconds(),
+        modified_nanos: modified.subsec_nanos(),
+        changed_seconds: changed.unix_seconds(),
+        changed_nanos: changed.subsec_nanos(),
+        is_file: meta.is_file(),
+        is_dir: meta.is_dir(),
+    }))
+}
+
+fn same_stamp(a: FileStamp, b: FileStamp) -> bool {
+    a.device == b.device
+        && a.inode == b.inode
+        && a.length == b.length
+        && a.modified_seconds == b.modified_seconds
+        && a.modified_nanos == b.modified_nanos
+        && a.changed_seconds == b.changed_seconds
+        && a.changed_nanos == b.changed_nanos
+        && a.is_file == b.is_file
+        && a.is_dir == b.is_dir
+}
+
+/// A change noticed while polling a path.
+#[copy]
+pub enum FileChange {
+    /// The path now exists.
+    Created,
+    /// The path's identity, size or timestamps changed.
+    Modified,
+    /// The path no longer exists.
+    Removed,
+}
+
+/// Polls one file or directory's metadata for changes.
+///
+/// Polling reports the latest state. Several changes between calls can appear as one event,
+/// and a file changed and restored between calls may not be detected. Directory polling does
+/// not recurse into child directories.
+pub struct PollingWatcher {
+    path: PathBuf,
+    previous: Option<FileStamp>,
+}
+
+impl PollingWatcher {
+    /// Starts polling `path`, whether or not it exists yet.
+    pub fn new<P: AsPath>(path: P) -> Result<PollingWatcher, Error> {
+        let path = PathBuf::from(path.as_path().as_str());
+        let previous = file_stamp(path.as_path())?;
+        Ok(PollingWatcher { path, previous })
+    }
+
+    /// Returns and records the next observed change, or `None` when the path is unchanged.
+    pub fn poll(&mut self) -> Result<Option<FileChange>, Error> {
+        let current = file_stamp(self.path.as_path())?;
+        let change = match (self.previous, current) {
+            (None, None) => None,
+            (None, Some(_)) => Some(FileChange::Created),
+            (Some(_), None) => Some(FileChange::Removed),
+            (Some(before), Some(after)) if !same_stamp(before, after) => Some(FileChange::Modified),
+            (Some(_), Some(_)) => None,
+        };
+        self.previous = current;
+        Ok(change)
+    }
+
+    /// The path being polled.
+    pub fn path(&self) -> Path {
+        self.path.as_path()
+    }
+}

@@ -28,6 +28,8 @@ pub struct Body {
     pub has_proj: bool,
     /// Set for the body of a closure, which is compiled as a function of its own.
     pub closure: Option<ClosureBody>,
+    /// For a function that returns `impl Trait`: the types the body puts behind them.
+    pub hidden: Vec<Option<Ty>>,
 }
 
 /// How the body of a closure reaches the variables it captured.
@@ -40,6 +42,11 @@ pub struct ClosureBody {
     pub env: LocalId,
     /// The captured variables of the enclosing function, in the order they are stored.
     pub captures: Vec<LocalId>,
+    /// A `once` closure: its body takes the captured variables over, and may give them away.
+    pub once: bool,
+    /// The parameter the closure was passed to, when that one may call it more than once:
+    /// what a capture that is given away is reported with.
+    pub asked: Option<String>,
 }
 
 /// The type a closure's captured variables travel in: a core `TupleN` of them, and past
@@ -80,7 +87,8 @@ pub fn closure_def(parent: DefId, index: u32) -> DefId {
 
 /// The function a closure's body belongs to, when `def` is the id of one.
 pub fn closure_owner(def: DefId) -> Option<DefId> {
-    (def.index & 0x8000_0000 != 0).then_some(DefId { file: def.file, index: (def.index & 0x7fff_ffff) >> 10 })
+    (def.index & 0x8000_0000 != 0)
+        .then_some(DefId { file: def.file, index: (def.index & 0x7fff_ffff) >> 10 })
 }
 
 /// The most closures one function can contain.
@@ -95,6 +103,36 @@ impl Body {
     }
     pub fn local(&self, id: LocalId) -> &Local {
         &self.locals[id as usize]
+    }
+
+    /// Calls `f` on every type the body holds.
+    pub fn map_types(&mut self, f: &mut impl FnMut(&mut Ty)) {
+        f(&mut self.ret_ty);
+        for local in &mut self.locals {
+            f(&mut local.ty);
+        }
+        for pat in &mut self.pats {
+            f(&mut pat.ty);
+        }
+        for e in &mut self.exprs {
+            f(&mut e.ty);
+            match &mut e.kind {
+                ExprKind::Call {
+                    callee:
+                        Callee::Fn(_, targs) | Callee::TraitFn(_, targs) | Callee::Builtin(_, targs),
+                    ..
+                }
+                | ExprKind::FnRef(_, targs)
+                | ExprKind::GenericConst(_, targs)
+                | ExprKind::VariantCtor { targs, .. }
+                | ExprKind::Adt { targs, .. }
+                | ExprKind::AdtUpdate { targs, .. }
+                | ExprKind::Try { wrap: Some((_, targs, _)), .. } => {
+                    targs.iter_mut().for_each(&mut *f)
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -245,7 +283,9 @@ pub enum Builtin {
 }
 
 /// What `core::app` can tell about the program it is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum AppField {
     Name,
     Id,
@@ -278,6 +318,11 @@ impl AppField {
 /// overflows, how many bits are set, a rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum IntOp {
+    /// `int_wrapping_add(a, b) -> T`: `a + b` without its high bits, also where the profile
+    /// has `+` checked.
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
     /// `int_add_overflows(a, b) -> bool`: whether `a + b` wraps.
     AddOverflows,
     SubOverflows,
@@ -296,7 +341,10 @@ pub enum IntOp {
 }
 
 impl IntOp {
-    pub const ALL: [IntOp; 10] = [
+    pub const ALL: [IntOp; 13] = [
+        IntOp::WrappingAdd,
+        IntOp::WrappingSub,
+        IntOp::WrappingMul,
         IntOp::AddOverflows,
         IntOp::SubOverflows,
         IntOp::MulOverflows,
@@ -312,6 +360,9 @@ impl IntOp {
     /// The name of the built-in function.
     pub fn name(self) -> &'static str {
         match self {
+            IntOp::WrappingAdd => "int_wrapping_add",
+            IntOp::WrappingSub => "int_wrapping_sub",
+            IntOp::WrappingMul => "int_wrapping_mul",
             IntOp::AddOverflows => "int_add_overflows",
             IntOp::SubOverflows => "int_sub_overflows",
             IntOp::MulOverflows => "int_mul_overflows",
@@ -330,6 +381,7 @@ impl IntOp {
         match self {
             IntOp::AddOverflows | IntOp::SubOverflows | IntOp::MulOverflows | IntOp::MulHigh => 2,
             IntOp::RotateLeft | IntOp::RotateRight => 2,
+            IntOp::WrappingAdd | IntOp::WrappingSub | IntOp::WrappingMul => 2,
             IntOp::LeadingZeros | IntOp::TrailingZeros | IntOp::CountOnes | IntOp::SwapBytes => 1,
         }
     }
@@ -340,6 +392,7 @@ impl IntOp {
             IntOp::AddOverflows | IntOp::SubOverflows | IntOp::MulOverflows => Ty::Bool,
             IntOp::LeadingZeros | IntOp::TrailingZeros | IntOp::CountOnes => Ty::Int(IntTy::U32),
             IntOp::MulHigh | IntOp::RotateLeft | IntOp::RotateRight | IntOp::SwapBytes => t.clone(),
+            IntOp::WrappingAdd | IntOp::WrappingSub | IntOp::WrappingMul => t.clone(),
         }
     }
 
@@ -511,9 +564,14 @@ impl SimdOp {
 
     pub fn result(self) -> SimdResult {
         match self {
-            SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge | SimdOp::Cast | SimdOp::Bits => {
-                SimdResult::Other
-            }
+            SimdOp::Eq
+            | SimdOp::Ne
+            | SimdOp::Lt
+            | SimdOp::Le
+            | SimdOp::Gt
+            | SimdOp::Ge
+            | SimdOp::Cast
+            | SimdOp::Bits => SimdResult::Other,
             _ => SimdResult::Same,
         }
     }
@@ -753,73 +811,167 @@ pub enum ExprKind {
     /// A function used as a value.
     FnRef(DefId, Vec<Ty>),
     /// A tuple-like enum variant used as a function value.
-    VariantCtor { adt: DefId, targs: Vec<Ty>, variant: u32 },
+    /// The function that constructs a variant, or a tuple struct when `variant` is `None`.
+    VariantCtor {
+        adt: DefId,
+        targs: Vec<Ty>,
+        variant: Option<u32>,
+    },
     /// Struct literal or enum variant construction; fields in declaration order.
-    Adt { adt: DefId, targs: Vec<Ty>, variant: Option<u32>, fields: Vec<ExprId> },
+    Adt {
+        adt: DefId,
+        targs: Vec<Ty>,
+        variant: Option<u32>,
+        fields: Vec<ExprId>,
+    },
     /// `S { a: .., ..base }`: a struct literal whose fields not named (`None`, in declaration
     /// order) are taken from `base`, a value of the same type. The named fields are made
     /// first, then `base`.
-    AdtUpdate { adt: DefId, targs: Vec<Ty>, fields: Vec<Option<ExprId>>, base: ExprId },
-    Block { stmts: Vec<Stmt>, tail: Option<ExprId> },
+    AdtUpdate {
+        adt: DefId,
+        targs: Vec<Ty>,
+        fields: Vec<Option<ExprId>>,
+        base: ExprId,
+    },
+    Block {
+        stmts: Vec<Stmt>,
+        tail: Option<ExprId>,
+    },
     /// `const { ... }`: before extraction into a standalone `Body`.
     ConstBlock(ExprId),
     /// Reference to an extracted `const { ... }` body, evaluated at compile time during MIR monomorphization.
     ConstBlockRef(DefId),
     /// Reference to a generic associated `const` (`B::<i64>::ALIGN`), evaluated at compile time during MIR monomorphization.
     GenericConst(DefId, Vec<Ty>),
-    If { cond: ExprId, then: ExprId, els: Option<ExprId> },
-    Match { scrutinee: ExprId, arms: Vec<Arm> },
-    While { cond: ExprId, body: ExprId },
-    Loop { body: ExprId },
-    ForRange { var: LocalId, start: ExprId, end: ExprId, inclusive: bool, body: ExprId },
+    If {
+        cond: ExprId,
+        then: ExprId,
+        els: Option<ExprId>,
+    },
+    Match {
+        scrutinee: ExprId,
+        arms: Vec<Arm>,
+    },
+    While {
+        cond: ExprId,
+        body: ExprId,
+    },
+    Loop {
+        body: ExprId,
+    },
+    ForRange {
+        var: LocalId,
+        start: ExprId,
+        end: ExprId,
+        inclusive: bool,
+        body: ExprId,
+    },
     /// Iterate a `[T]` value. `by_ref` binds `&T` / `&mut T` instead of copying elements.
-    ForEach { var: LocalId, slice: ExprId, by_ref: Option<bool>, body: ExprId },
+    ForEach {
+        var: LocalId,
+        slice: ExprId,
+        by_ref: Option<bool>,
+        body: ExprId,
+    },
     Return(Option<ExprId>),
     /// A constant of a struct, enum, tuple or array type: read-only data that is read where it
     /// is, and copied when its value is used.
     ConstData(DefId),
     /// Leave the loop `depth` loops out from the innermost (0), with the value of a `loop`.
-    Break { depth: u32, value: Option<ExprId> },
+    Break {
+        depth: u32,
+        value: Option<ExprId>,
+    },
     /// Go on with the next round of the loop `depth` loops out.
-    Continue { depth: u32 },
+    Continue {
+        depth: u32,
+    },
     Unary(UnOp, ExprId),
     Binary(BinOp, ExprId, ExprId),
     /// Short-circuiting `&&` (`and == true`) or `||`.
-    Logic { and: bool, lhs: ExprId, rhs: ExprId },
-    Assign { place: ExprId, value: ExprId },
+    Logic {
+        and: bool,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    Assign {
+        place: ExprId,
+        value: ExprId,
+    },
     /// `place op= value`. On numbers the operator is built in. On another type `call` is a
     /// call without arguments that only names the method to use, as in `Add::add`: the old
     /// value and `value` go in, and what comes back is the new value of the place.
-    AssignOp { op: BinOp, place: ExprId, value: ExprId, call: Option<ExprId> },
-    Call { callee: Callee, args: Vec<ExprId> },
+    AssignOp {
+        op: BinOp,
+        place: ExprId,
+        value: ExprId,
+        call: Option<ExprId>,
+    },
+    Call {
+        callee: Callee,
+        args: Vec<ExprId>,
+    },
     /// Field of a struct place; auto-deref is made explicit with `Deref`.
-    Field { base: ExprId, index: u32 },
+    Field {
+        base: ExprId,
+        index: u32,
+    },
     /// Element of an array place or of a `[T]` value.
-    Index { base: ExprId, index: ExprId },
+    Index {
+        base: ExprId,
+        index: ExprId,
+    },
     /// `|params| body`: closure number `index` of this function. `captures` are the
     /// variables it takes with it, by value.
-    Closure { index: u32, captures: Vec<LocalId> },
+    Closure {
+        index: u32,
+        captures: Vec<LocalId>,
+    },
     /// Call of a closure value.
-    CallClosure { f: ExprId, args: Vec<ExprId> },
+    CallClosure {
+        f: ExprId,
+        args: Vec<ExprId>,
+    },
     /// `base[start..end]`: part of a `str` or `[T]` value, as a view of the same kind.
     /// A missing bound is the start or the end of `base`.
-    SubSlice { base: ExprId, start: Option<ExprId>, end: Option<ExprId>, inclusive: bool },
+    SubSlice {
+        base: ExprId,
+        start: Option<ExprId>,
+        end: Option<ExprId>,
+        inclusive: bool,
+    },
     Deref(ExprId),
-    Ref { expr: ExprId, mutable: bool },
+    Ref {
+        expr: ExprId,
+        mutable: bool,
+    },
     /// A pointer to a value turned into a pointer to a `dyn` value, or a `Box` of a value
     /// into a `Box` of a `dyn` value: the pointer is joined by the table of the methods of
     /// the type it points to, which is the type of `expr`.
-    Unsize { expr: ExprId },
+    Unsize {
+        expr: ExprId,
+    },
     /// `&NAME` of a `static`: where its value is, made first if this is the first use.
     Static(DefId),
     /// A closure used as one of a kind that asks less of it, as a `send` closure where a
     /// plain one is expected: the same three pointers under another type.
-    Retag { expr: ExprId },
+    Retag {
+        expr: ExprId,
+    },
     Cast(ExprId),
     /// `expr?`. `wrap` names the error-enum variant used to convert the error, if any.
-    Try { expr: ExprId, is_option: bool, wrap: Option<(DefId, Vec<Ty>, u32)> },
+    Try {
+        expr: ExprId,
+        is_option: bool,
+        wrap: Option<(DefId, Vec<Ty>, u32)>,
+    },
     /// `specs` has one entry per placeholder, in order.
-    Format { kind: FormatKind, pieces: Vec<String>, args: Vec<ExprId>, specs: Vec<FormatSpec> },
+    Format {
+        kind: FormatKind,
+        pieces: Vec<String>,
+        args: Vec<ExprId>,
+        specs: Vec<FormatSpec>,
+    },
     Array(Vec<ExprId>),
     Repeat(ExprId, u64),
     Error,
@@ -837,17 +989,28 @@ pub struct Pat {
 pub enum PatKind {
     Wild,
     /// Bind the matched value; `by_ref` binds a reference to it instead.
-    Bind { local: LocalId, by_ref: Option<bool> },
+    Bind {
+        local: LocalId,
+        by_ref: Option<bool>,
+    },
     Lit(Lit),
     /// Enum variant (`variant == Some`) or struct pattern. Sub-patterns by field index; fields
     /// not listed are ignored.
-    Adt { adt: DefId, variant: Option<u32>, fields: Vec<(u32, PatId)> },
+    Adt {
+        adt: DefId,
+        variant: Option<u32>,
+        fields: Vec<(u32, PatId)>,
+    },
     /// Match through a reference: the inner pattern applies to the pointee.
     Deref(PatId),
     /// `a | b`: any of the alternatives. Alternatives bind nothing.
     Or(Vec<PatId>),
     /// `low..high` or `low..=high` over integers or characters.
-    Range { low: Lit, high: Lit, inclusive: bool },
+    Range {
+        low: Lit,
+        high: Lit,
+        inclusive: bool,
+    },
     Error,
 }
 
@@ -856,7 +1019,11 @@ impl ExprKind {
     pub fn is_place(&self) -> bool {
         matches!(
             self,
-            ExprKind::Local(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) | ExprKind::ConstData(_)
+            ExprKind::Local(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Deref(_)
+                | ExprKind::ConstData(_)
         )
     }
 }

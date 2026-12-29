@@ -164,9 +164,14 @@ pub enum PresenceIr {
 pub enum SchemaKindIr {
     Scalar(ScalarKindIr),
     /// Reference to `#/components/schemas/<name>`. `boxed` is true on recursive back-edges.
-    Ref { name: String, boxed: bool },
+    Ref {
+        name: String,
+        boxed: bool,
+    },
     /// A constrained newtype wrapping another schema (`schema Email = String where { ... }`).
-    Newtype { inner: Box<SchemaTypeIr> },
+    Newtype {
+        inner: Box<SchemaTypeIr>,
+    },
     /// An object with named properties.
     Object {
         fields: Vec<FieldIr>,
@@ -280,11 +285,7 @@ impl NumLiteral {
             NumLiteral::Int(i) => i.to_string(),
             NumLiteral::Float(bits) => {
                 let v = f64::from_bits(bits);
-                if v.fract() == 0.0 && v.abs() < 1e15 {
-                    format!("{v:.1}")
-                } else {
-                    format!("{v}")
-                }
+                if v.fract() == 0.0 && v.abs() < 1e15 { format!("{v:.1}") } else { format!("{v}") }
             }
         }
     }
@@ -503,12 +504,16 @@ pub fn path_template_params(template: &str) -> Result<Vec<(String, usize, usize)
                 let name_start = i;
                 while i < bytes.len() && bytes[i] != b'}' {
                     if bytes[i] == b'{' || bytes[i] == b'/' {
-                        return Err(format!("unclosed path parameter starting at byte {start} in `{template}`"));
+                        return Err(format!(
+                            "unclosed path parameter starting at byte {start} in `{template}`"
+                        ));
                     }
                     i += 1;
                 }
                 if i >= bytes.len() {
-                    return Err(format!("unclosed path parameter starting at byte {start} in `{template}`"));
+                    return Err(format!(
+                        "unclosed path parameter starting at byte {start} in `{template}`"
+                    ));
                 }
                 let name = &template[name_start..i];
                 if name.is_empty() {

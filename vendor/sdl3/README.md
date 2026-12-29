@@ -94,19 +94,58 @@ fn main() {
   | `input.ebe` | the keyboard and the mouse as they are now, key names, the cursor |
   | `gamepad.ebe` | `Gamepad`: buttons, axes, rumble |
   | `audio.ebe` | `AudioSpec`, `AudioStream` (`open_playback`, `put_f32`, `put_i16`, `queued`, `resume`), `load_wav` |
-  | `misc.ebe` | the clipboard, message boxes, `open_url`, `base_path`, `pref_path`, displays |
-  | `device.ebe` | what only a phone has: `haptic`, `accessibility`, `request_frame_rate` (Android), `screen_edges` and `set_audio_session` (iOS); each does nothing, or answers `None`, elsewhere |
+  | `misc.ebe` | the clipboard, message boxes, `open_url`, `base_path`, `pref_path`, displays, `power_info` |
+  | `tray.ebe` | `Tray`, its menus and entries, with selection callbacks |
+  | `hid.ebe` | `hid_devices`, `HidDevice` (output, input and feature reports, strings, the report descriptor), `HidTransport` and `HidRecorder` for tests |
+  | `device.ebe` | what only a phone has: `haptic`, `accessibility`, `request_frame_rate` and `receive_broadcasts` (Android), `screen_edges` and `set_audio_session` (iOS); each does nothing, or answers `None`, elsewhere |
   | `types.ebe` | `Point`, `FPoint`, `Rect`, `FRect`, `Color`, `FColor`, `Vertex`, laid out as SDL's |
 
-  The GPU API, cameras, dialogs, the tray, storage, processes, HID, sensors and haptics are
-  there in `sdl3::sys`.
+  The GPU API, cameras, dialogs, storage, processes, sensors and haptics are there in
+  `sdl3::sys`. Tray icons need the video subsystem and calls on the main thread, and not
+  every platform has a tray.
 
 ## Handles
 
-`Window`, `Renderer`, `Texture`, `Surface`, `AudioStream` and `Gamepad` are handles, as in C:
+`Window`, `Renderer`, `Texture`, `Surface`, `AudioStream`, `Gamepad` and `HidDevice` are handles, as in C:
 copying one does not copy what it stands for, and each is released once, with `destroy`
-(`close` for a gamepad): textures before their renderer, renderers before their window.
+(`close` for a gamepad or a HID device): textures before their renderer, renderers before their window.
 `raw()` gives the C pointer for `sdl3::sys`, and `from_raw` makes a handle of one.
+
+## HID devices
+
+A HID device (human interface device) is a USB or Bluetooth device that exchanges short
+messages called reports: keyboards, game controllers, macro pads, LED controllers. SDL
+contains the hidapi library, and `hid.ebe` wraps it. It works on macOS, Linux and Windows,
+without `init` and without a window.
+
+```rust
+use sdl3::{HidDevice, hid_devices, hid_init};
+
+fn main() -> Result<(), String> {
+    hid_init()?;
+    for d in &hid_devices(0, 0) {
+        println("{:04x}:{:04x} {} {}", d.vendor_id, d.product_id, d.manufacturer, d.product);
+    }
+    let pad = HidDevice::open(0x1234, 0x5678, None)?;
+    pad.write([0u8, 0x05, 70].as_slice())?;       // report ID 0, then the report
+    let mut buffer: Vec<u8> = Vec::new();
+    buffer.resize(64, 0);
+    let count = pad.read(buffer.as_mut_slice(), 100)?;   // 0 when nothing arrived in 100 ms
+    pad.close();
+    Ok(())
+}
+```
+
+`hid_init` sets `HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS` to `"0"`, because SDL otherwise
+lists only game controllers. `hid_device_change_count` changes when a device is connected or
+removed, so a program can poll it and list the devices again. A driver written against the
+`HidTransport` trait runs on a `HidDevice` or on a `HidRecorder`, which records what the
+driver sends and returns reports that a test queued.
+
+On macOS, opening a keyboard makes the system ask the user for Input Monitoring permission.
+On Linux, a user can open a device only when a udev rule grants access to its `hidraw` node,
+for example `KERNEL=="hidraw*", ATTRS{idVendor}=="1234", MODE="0660", TAG+="uaccess"` in a
+file under `/etc/udev/rules.d/`.
 
 ## Without a display
 

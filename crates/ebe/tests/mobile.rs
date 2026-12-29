@@ -107,20 +107,32 @@ fn main() {}
 /// was built for.
 fn a_plain_program_runs(target: &str, system: &str, family: &str) {
     let _one = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = project(&format!("hello-{target}"), &[("ebe.toml", "[package]\nname = \"hello\"\n"), ("src/main.ebe", HELLO)]);
+    let dir = project(
+        &format!("hello-{target}"),
+        &[("ebe.toml", "[package]\nname = \"hello\"\n"), ("src/main.ebe", HELLO)],
+    );
     let out = ebe(&dir, &["run", "--target", target, "--", "one", "two words"]);
     let text = said(&out);
     assert!(out.status.success(), "{text}");
-    assert!(text.contains(&format!("hello from {system} of {family} with one and two words")), "{text}");
+    assert!(
+        text.contains(&format!("hello from {system} of {family} with one and two words")),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A project's tests run on the device, each reported here.
 fn tests_run(target: &str) {
     let _one = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = project(&format!("tested-{target}"), &[("ebe.toml", "[package]\nname = \"tested\"\n"), ("src/main.ebe", TESTED)]);
+    let dir = project(
+        &format!("tested-{target}"),
+        &[("ebe.toml", "[package]\nname = \"tested\"\n"), ("src/main.ebe", TESTED)],
+    );
     let text = ebe_ok(&dir, &["test", "--target", target]);
-    assert!(text.contains("twice_doubles") && text.contains("a_file_is_written_and_read_back"), "{text}");
+    assert!(
+        text.contains("twice_doubles") && text.contains("a_file_is_written_and_read_back"),
+        "{text}"
+    );
     // and a filter picks among them there too
     let text = ebe_ok(&dir, &["test", "--target", target, "twice"]);
     assert!(text.contains("twice_doubles") && !text.contains("a_file_is_written"), "{text}");
@@ -131,7 +143,10 @@ fn tests_run(target: &str) {
 /// its frames without an error of the GPU's, and its output comes back.
 fn the_cube_runs_as_an_app(target: &str) {
     let _one = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let text = ebe_ok(&ebegine(), &["run", "--target", target, "--example", "cube", "--", "--frames", "30"]);
+    let text = ebe_ok(
+        &ebegine(),
+        &["run", "--target", target, "--example", "cube", "--", "--frames", "30"],
+    );
     assert!(text.contains(", 0 errors"), "{text}");
     assert!(text.contains("done"), "{text}");
 }
@@ -181,16 +196,30 @@ fn ios_an_app_for_a_device_is_signed() {
     // an example's app has its program at the top, under the example's name
     let app = dir.join(".ebe/bundle/ios/dev/cube.app");
     assert!(app.join("cube").is_file() && app.join("Info.plist").is_file(), "{text}");
-    let verified = Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&app).output().unwrap();
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(&app)
+        .output()
+        .unwrap();
     assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
     if text.contains("is signed by ") {
         // a developer's signature comes with the profile that allows it
         assert!(app.join("embedded.mobileprovision").is_file(), "{text}");
-        let shown = Command::new("/usr/bin/codesign").args(["-d", "--entitlements", "-", "--xml"]).arg(&app).output().unwrap();
+        let shown = Command::new("/usr/bin/codesign")
+            .args(["-d", "--entitlements", "-", "--xml"])
+            .arg(&app)
+            .output()
+            .unwrap();
         let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
-        assert!(shown.contains("application-identifier") && shown.contains(".ebegine.cube<"), "{shown}");
+        assert!(
+            shown.contains("application-identifier") && shown.contains(".ebegine.cube<"),
+            "{shown}"
+        );
     } else {
-        assert!(text.contains("signed for this machine only") && text.contains("cannot sign"), "{text}");
+        assert!(
+            text.contains("signed for this machine only") && text.contains("cannot sign"),
+            "{text}"
+        );
     }
 }
 
@@ -207,7 +236,18 @@ fn ios_an_exported_app_project_builds_with_xcode() {
     let work = std::env::temp_dir().join(format!("ebe-mobile-xcode-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     let project = work.join("project");
-    let text = ebe_ok(&dir, &["bundle", "--target", "ios-sim", "--example", "2d", "--export-project", &project.to_string_lossy()]);
+    let text = ebe_ok(
+        &dir,
+        &[
+            "bundle",
+            "--target",
+            "ios-sim",
+            "--example",
+            "2d",
+            "--export-project",
+            &project.to_string_lossy(),
+        ],
+    );
     assert!(text.contains("Exported "), "{text}");
     let built = Command::new("/usr/bin/xcrun")
         .args(["xcodebuild", "-project"])
@@ -225,10 +265,23 @@ fn ios_an_exported_app_project_builds_with_xcode() {
     assert!(app.join("2d").is_file(), "no program in {}", app.display());
     // the resources of `[metadata]` came with the program
     assert!(app.join("assets").join("DroidSans.ttf").is_file());
-    let install = Command::new("/usr/bin/xcrun").args(["simctl", "install", "booted"]).arg(&app).output().unwrap();
+    let install = Command::new("/usr/bin/xcrun")
+        .args(["simctl", "install", "booted"])
+        .arg(&app)
+        .output()
+        .unwrap();
     assert!(install.status.success(), "{}", said(&install));
     let run = Command::new("/usr/bin/xcrun")
-        .args(["simctl", "launch", "--console-pty", "--terminate-running-process", "booted", "ebegine.2d", "--frames", "30"])
+        .args([
+            "simctl",
+            "launch",
+            "--console-pty",
+            "--terminate-running-process",
+            "booted",
+            "ebegine.2d",
+            "--frames",
+            "30",
+        ])
         .output()
         .unwrap();
     assert!(said(&run).contains(", 0 errors"), "{}", said(&run));
@@ -263,14 +316,36 @@ fn android_an_exported_app_project_builds_with_gradle() {
     let dir = ebegine();
     let work = std::env::temp_dir().join(format!("ebe-mobile-gradle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
-    let text = ebe_ok(&dir, &["bundle", "--target", "android", "--example", "2d", "--export-project", &work.to_string_lossy()]);
+    let text = ebe_ok(
+        &dir,
+        &[
+            "bundle",
+            "--target",
+            "android",
+            "--example",
+            "2d",
+            "--export-project",
+            &work.to_string_lossy(),
+        ],
+    );
     assert!(text.contains("Exported "), "{text}");
     for file in ["settings.gradle", "build.gradle", "2d/build.gradle", "2d/AndroidManifest.xml"] {
         assert!(work.join(file).is_file(), "no {file}");
     }
     // what the module's task asks of `ebe`
     let parts = work.join("2d/build/ebe/debug");
-    ebe_ok(&dir, &["bundle", "--target", "android", "--example", "2d", "--project-parts", &parts.to_string_lossy()]);
+    ebe_ok(
+        &dir,
+        &[
+            "bundle",
+            "--target",
+            "android",
+            "--example",
+            "2d",
+            "--project-parts",
+            &parts.to_string_lossy(),
+        ],
+    );
     assert!(parts.join("jniLibs/arm64-v8a/libmain.so").is_file());
     assert!(parts.join("assets/assets/DroidSans.ttf").is_file());
     if let Some(gradle) = std::env::var_os("EBE_TEST_GRADLE") {

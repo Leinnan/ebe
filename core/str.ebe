@@ -45,16 +45,6 @@ fn is_space(b: u8) -> bool {
 /// the locale of the program is.
 static C_NUMERIC: usize = unchecked { newlocale(NUMERIC_LOCALE, c"C", null()) as usize };
 
-/// Parses the number at the start of the NUL-terminated `text` in the C locale. Returns 0 when the
-/// system has no C locale.
-unchecked fn strtod_c(text: *u8) -> f64 {
-    let locale = C_NUMERIC as *u8;
-    if locale.is_null() {
-        return 0.0;
-    }
-    strtod_l(text, null(), locale)
-}
-
 /// Returns an error of `kind` when the bytes from `at` on are all digits, and of `InvalidDigit`
 /// otherwise.
 fn digits_then(bytes: [u8], at: usize, kind: IntErrorKind) -> ParseIntError {
@@ -110,6 +100,7 @@ impl str {
 
     /// Returns the text between two byte offsets, or `None` when the range is invalid or an offset
     /// is not at a character boundary.
+    #[points_into_self]
     pub fn get_slice(self, start: usize, end: usize) -> Option<str> {
         if start > end || !self.is_char_boundary(start) || !self.is_char_boundary(end) {
             return None;
@@ -119,6 +110,7 @@ impl str {
 
     /// Returns the text between two byte offsets. Panics when the range is invalid or an offset is
     /// not at a character boundary.
+    #[points_into_self]
     pub fn slice(self, start: usize, end: usize) -> str {
         self.get_slice(start, end).expect("invalid UTF-8 slice range")
     }
@@ -444,10 +436,11 @@ impl str {
             if digit >= base {
                 return Err(int_error(IntErrorKind::InvalidDigit));
             }
-            if n >(u64::MAX - digit) / base {
+            if n > (u64::MAX - digit) / base {
                 overflowed = true;
             }
-            n = n * base + digit;
+            // the digits past an overflow are still checked
+            n = n.wrapping_mul(base).wrapping_add(digit);
         }
         if overflowed { Err(int_error(IntErrorKind::PosOverflow)) } else { Ok(n) }
     }

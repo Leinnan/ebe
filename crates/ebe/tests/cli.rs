@@ -71,7 +71,6 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
 }
 
-
 /// A `file://` address for a path, as an editor sends it: `file:///C:/x` on Windows.
 fn file_uri(path: &std::path::Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
@@ -88,7 +87,8 @@ fn new_run_check_fmt_and_daemon_lifecycle() {
     assert_eq!(stdout(&out), "Hello, world!\n", "{}", stderr(&out));
     assert!(stdout(&p.ebe(&["daemon", "status"])).contains("serving"));
     // the cache belongs to this compiler build
-    let builds: Vec<_> = std::fs::read_dir(p.root.join(".ebe/builds")).unwrap().map(|e| e.unwrap().path()).collect();
+    let builds: Vec<_> =
+        std::fs::read_dir(p.root.join(".ebe/builds")).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(builds.len(), 1, "{builds:?}");
     assert!(builds[0].join("cache.redb").exists());
 
@@ -150,7 +150,9 @@ fn fmt_is_done_after_one_run() {
     let _ = std::fs::remove_dir_all(&alone);
     std::fs::create_dir_all(&alone).unwrap();
     std::fs::write(alone.join("loose.ebe"), nested).unwrap();
-    let fmt = |args: &[&str]| Command::new(EBE).arg("fmt").args(args).current_dir(&alone).output().unwrap();
+    let fmt = |args: &[&str]| {
+        Command::new(EBE).arg("fmt").args(args).current_dir(&alone).output().unwrap()
+    };
     assert_eq!(stdout(&fmt(&["loose.ebe"])), "formatted loose.ebe\n");
     assert_eq!(std::fs::read_to_string(alone.join("loose.ebe")).unwrap(), opened);
     assert!(fmt(&["--check", "loose.ebe"]).status.success());
@@ -159,6 +161,68 @@ fn fmt_is_done_after_one_run() {
 
 /// `--lto` and `--target-cpu` do nothing in a Cranelift build, and say so: the build used
 /// to succeed as if they had been taken.
+/// `ebe run --leaks` sets what a leak does to the program that it starts.
+#[test]
+fn run_chooses_what_a_leak_does() {
+    let p = Project::new("leaks");
+    p.write(
+        "src/main.ebe",
+        "fn lose() { forget(format(\"lost {}\", 1)); }\nfn main() { lose(); println(\"done\"); }\n",
+    );
+    for (args, status, reported) in [
+        (&["run"][..], 0, true),
+        (&["run", "--leaks", "warn"], 0, true),
+        (&["run", "--leaks", "off"], 0, false),
+        (&["run", "--leaks", "fail"], 1, true),
+        (&["run", "--leaks", "strict"], 1, true),
+        (&["run", "--release", "--leaks", "fail"], 1, false),
+    ] {
+        let out = p.ebe(args);
+        assert_eq!(
+            (stdout(&out).as_str(), out.status.code()),
+            ("done\n", Some(status)),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(
+            stderr(&out).contains("still allocated"),
+            reported,
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    // the flag wins over the variable, which holds without it
+    let with = |args: &[&str]| {
+        Command::new(EBE).args(args).current_dir(&p.root).env("EBE_LEAKS", "fail").output().unwrap()
+    };
+    assert_eq!(with(&["run"]).status.code(), Some(1));
+    assert_eq!(with(&["run", "--leaks", "off"]).status.code(), Some(0));
+    assert!(!p.ebe(&["run", "--leaks", "maybe"]).status.success());
+}
+
+/// `ebe run --heap` has the program report its live memory when it ends.
+#[test]
+fn run_reports_the_live_memory() {
+    let p = Project::new("heap");
+    p.write(
+        "src/main.ebe",
+        "use core::process;\nfn main() {\n    let kept: Vec<u64> = Vec::with_capacity(100);\n    println(\"{}\", kept.len());\n    \
+         process::exit(0);\n}\n",
+    );
+    let out = p.ebe(&["run"]);
+    assert!(!stderr(&out).contains("ebe: heap"), "{}", stderr(&out));
+    let out = p.ebe(&["run", "--heap", "--leaks", "fail"]);
+    assert_eq!((stdout(&out).as_str(), out.status.code()), ("0\n", Some(0)), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("ebe: heap when the program ended: 800 bytes in 1 block live"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("main  src/main.ebe:3"), "{}", stderr(&out));
+    let out = p.ebe(&["run", "--release", "--heap"]);
+    assert!(stderr(&out).contains("ebe: no heap report: a release build"), "{}", stderr(&out));
+}
+
 #[test]
 fn flags_of_the_llvm_backend_are_refused_without_it() {
     let p = Project::new("llvm-flags");
@@ -170,12 +234,17 @@ fn flags_of_the_llvm_backend_are_refused_without_it() {
     ] {
         let out = p.ebe(args);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
-        let expected = format!("error: `{flag}` is for the LLVM backend, and this build is made with Cranelift: add `--backend llvm`");
+        let expected = format!(
+            "error: `{flag}` is for the LLVM backend, and this build is made with Cranelift: add `--backend llvm`"
+        );
         assert!(stderr(&out).contains(&expected), "{args:?}: {}", stderr(&out));
     }
     assert!(!p.root.join(".ebe/build").exists(), "nothing was built");
     // a profile's `cpu` and `lto` are for its LLVM builds, and a Cranelift build of it is made
-    p.write("ebe.toml", "[package]\nname = \"llvm-flags\"\n\n[profile.release]\ncpu = \"native\"\nlto = true\n");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"llvm-flags\"\n\n[profile.release]\ncpu = \"native\"\nlto = true\n",
+    );
     let out = p.ebe(&["build", "--release"]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
@@ -203,7 +272,12 @@ fn fmt_checks_standard_input() {
     let out = fmt_stdin(&p, &["--stdin"], b"fn  main( ){}\n");
     assert_eq!((stdout(&out).as_str(), out.status.code()), ("fn main() {}\n", Some(0)));
     let out = fmt_stdin(&p, &["--stdin", "--check"], b"fn  main( ){}\n");
-    assert_eq!((stdout(&out).as_str(), out.status.code()), ("would reformat <stdin>\n", Some(1)), "{}", stderr(&out));
+    assert_eq!(
+        (stdout(&out).as_str(), out.status.code()),
+        ("would reformat <stdin>\n", Some(1)),
+        "{}",
+        stderr(&out)
+    );
     let out = fmt_stdin(&p, &["--check", "-"], b"fn  main( ){}\n");
     assert_eq!(out.status.code(), Some(1));
     let out = fmt_stdin(&p, &["--stdin", "--check"], b"fn main() {}\n");
@@ -236,19 +310,24 @@ fn a_byte_order_mark_is_no_part_of_the_source() {
     let out = p.ebe(&["fmt", "--check"]);
     assert_eq!(out.status.code(), Some(1), "{}{}", stdout(&out), stderr(&out));
     assert!(p.ebe(&["fmt"]).status.success());
-    assert_eq!(std::fs::read_to_string(p.root.join("src/main.ebe")).unwrap(), bom.trim_start_matches('\u{feff}'));
+    assert_eq!(
+        std::fs::read_to_string(p.root.join("src/main.ebe")).unwrap(),
+        bom.trim_start_matches('\u{feff}')
+    );
     assert!(p.ebe(&["fmt", "--check"]).status.success());
     let out = fmt_stdin(&p, &["--stdin"], "\u{feff}fn main(){}\n".as_bytes());
-    assert_eq!((stdout(&out).as_str(), out.status.code()), ("fn main() {}\n", Some(0)), "{}", stderr(&out));
+    assert_eq!(
+        (stdout(&out).as_str(), out.status.code()),
+        ("fn main() {}\n", Some(0)),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
 fn selects_backend_and_profile_per_daemon_request() {
     let p = Project::new("backends");
-    p.write(
-        "src/main.ebe",
-        r#"fn main(args: Vec<String>) { println("{}", args[1]); }"#,
-    );
+    p.write("src/main.ebe", r#"fn main(args: Vec<String>) { println("{}", args[1]); }"#);
     let default = p.ebe(&["run", "--", "--release"]);
     assert!(default.status.success(), "{}", stderr(&default));
     assert_eq!(stdout(&default), "--release\n");
@@ -256,13 +335,22 @@ fn selects_backend_and_profile_per_daemon_request() {
 
     let release = p.ebe(&["build", "--release"]);
     assert!(release.status.success(), "{}", stderr(&release));
-    assert!(stdout(&release).replace('\\', "/").contains(".ebe/build-variants/release/cranelift/demo"));
+    assert!(
+        stdout(&release).replace('\\', "/").contains(".ebe/build-variants/release/cranelift/demo")
+    );
 
     let llvm = p.ebe(&["run", "--release", "--backend", "llvm", "--", "--backend"]);
     if cfg!(feature = "llvm") {
         assert!(llvm.status.success(), "{}", stderr(&llvm));
         assert_eq!(stdout(&llvm), "--backend\n");
-        assert!(p.root.join(format!(".ebe/build-variants/release/llvm/demo{}", std::env::consts::EXE_SUFFIX)).is_file());
+        assert!(
+            p.root
+                .join(format!(
+                    ".ebe/build-variants/release/llvm/demo{}",
+                    std::env::consts::EXE_SUFFIX
+                ))
+                .is_file()
+        );
     } else {
         assert!(!llvm.status.success());
         assert!(stderr(&llvm).contains("--features llvm"), "{}", stderr(&llvm));
@@ -275,18 +363,34 @@ fn selects_backend_and_profile_per_daemon_request() {
     // `--profile release` is `--release`; a profile of the project's own builds apart
     let release = p.ebe(&["build", "--profile", "release"]);
     assert!(release.status.success(), "{}", stderr(&release));
-    assert!(stdout(&release).replace('\\', "/").contains(".ebe/build-variants/release/cranelift/demo"));
+    assert!(
+        stdout(&release).replace('\\', "/").contains(".ebe/build-variants/release/cranelift/demo")
+    );
     let both = p.ebe(&["build", "--profile", "release", "--release"]);
-    assert!(!both.status.success() && stderr(&both).contains("cannot be used with"), "{}", stderr(&both));
+    assert!(
+        !both.status.success() && stderr(&both).contains("cannot be used with"),
+        "{}",
+        stderr(&both)
+    );
     let unknown = p.ebe(&["build", "--profile", "fast"]);
     assert!(!unknown.status.success());
     assert!(stderr(&unknown).contains("there is no profile `fast`"), "{}", stderr(&unknown));
     let manifest = std::fs::read_to_string(p.root.join("ebe.toml")).unwrap();
-    p.write("ebe.toml", &format!("{manifest}\n[profile.fast]\ninherits = \"dev\"\nopt = \"speed\"\n"));
+    p.write(
+        "ebe.toml",
+        &format!("{manifest}\n[profile.fast]\ninherits = \"dev\"\nopt = \"speed\"\n"),
+    );
     let fast = p.ebe(&["run", "--profile", "fast", "--", "quick"]);
     assert!(fast.status.success(), "{}", stderr(&fast));
     assert_eq!(stdout(&fast), "quick\n");
-    assert!(p.root.join(format!(".ebe/build-variants/fast/cranelift/demo{}", std::env::consts::EXE_SUFFIX)).is_file());
+    assert!(
+        p.root
+            .join(format!(
+                ".ebe/build-variants/fast/cranelift/demo{}",
+                std::env::consts::EXE_SUFFIX
+            ))
+            .is_file()
+    );
     let tests = p.ebe(&["test", "--profile", "fast"]);
     assert!(tests.status.success(), "{}{}", stdout(&tests), stderr(&tests));
 }
@@ -308,7 +412,10 @@ fn test_coverage_reports_the_lines_the_tests_ran() {
     assert!(!text.contains("main_test.ebe"), "{text}");
     assert!(text.contains("wrote .ebe/coverage/lcov.info"), "{text}");
     let lcov = std::fs::read_to_string(p.root.join(".ebe/coverage/lcov.info")).unwrap();
-    assert!(lcov.contains("DA:3,0\n") && lcov.contains("DA:5,1\n") && lcov.contains("FNDA:1,sign\n"), "{lcov}");
+    assert!(
+        lcov.contains("DA:3,0\n") && lcov.contains("DA:5,1\n") && lcov.contains("FNDA:1,sign\n"),
+        "{lcov}"
+    );
 
     // the lines are those with code of their own: every statement and tail expression,
     // and no line that only closes a block or starts a function
@@ -325,14 +432,22 @@ fn test_coverage_reports_the_lines_the_tests_ran() {
     let lcov = std::fs::read_to_string(p.root.join(".ebe/coverage/lcov.info")).unwrap();
     let lines: Vec<&str> = lcov.lines().filter_map(|line| line.strip_prefix("DA:")).collect();
     // (`main` is all on line 23, body included)
-    assert_eq!(lines, ["2,1", "3,0", "5,1", "9,0", "10,0", "14,1", "15,1", "16,0", "17,0", "19,0", "23,0"], "{lcov}");
+    assert_eq!(
+        lines,
+        ["2,1", "3,0", "5,1", "9,0", "10,0", "14,1", "15,1", "16,0", "17,0", "19,0", "23,0"],
+        "{lcov}"
+    );
 
     // a run without it builds apart and writes no table
     let plain = p.ebe(&["test"]);
     assert!(plain.status.success(), "{}", stderr(&plain));
     assert!(!stdout(&plain).contains("lcov.info"), "{}", stdout(&plain));
     let both = p.ebe(&["test", "--coverage", "--doc"]);
-    assert!(!both.status.success() && stderr(&both).contains("cannot be used with"), "{}", stderr(&both));
+    assert!(
+        !both.status.success() && stderr(&both).contains("cannot be used with"),
+        "{}",
+        stderr(&both)
+    );
 }
 
 /// LLVM code generation reads no memory it has freed. Guard Malloc makes every freed page
@@ -406,9 +521,13 @@ fn a_build_says_how_far_it_is_when_asked() {
 #[test]
 fn dependencies_and_native_code() {
     let p = Project::new("deps");
-    let manifest = "[package]\nname = \"demo\"\n\n[dependencies]\nfast = { path = \"deps/fast\" }\n";
+    let manifest =
+        "[package]\nname = \"demo\"\n\n[dependencies]\nfast = { path = \"deps/fast\" }\n";
     p.write("ebe.toml", manifest);
-    p.write("deps/fast/ebe.toml", "[package]\nname = \"fast\"\n\n[native]\nsources = [\"native/fast.c\"]\n");
+    p.write(
+        "deps/fast/ebe.toml",
+        "[package]\nname = \"fast\"\n\n[native]\nsources = [\"native/fast.c\"]\n",
+    );
     p.write("deps/fast/native/fast.c", "typedef struct { float x, y; } V2;\nfloat fast_dot(V2 a, V2 b) { return a.x * b.x + a.y * b.y; }\n");
     p.write(
         "deps/fast/src/fast.ebe",
@@ -426,7 +545,13 @@ fn dependencies_and_native_code() {
         .unwrap();
     assert_eq!(stdout(&out), "11.0\n", "{}", stderr(&out));
     let err = stderr(&out);
-    for label in ["compiled native library `fast` (1 file)", "native compilers", "native archives", "link inputs", "platform linker"] {
+    for label in [
+        "compiled native library `fast` (1 file)",
+        "native compilers",
+        "native archives",
+        "link inputs",
+        "platform linker",
+    ] {
         assert!(err.contains(label), "{err}");
     }
 
@@ -446,7 +571,10 @@ fn dependencies_and_native_code() {
     let out = p.ebe(&["build"]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
-    assert!(err.contains("error: dependency `fast`: directory `deps/slow` does not exist"), "{err}");
+    assert!(
+        err.contains("error: dependency `fast`: directory `deps/slow` does not exist"),
+        "{err}"
+    );
     assert!(err.contains("--> ebe.toml:5:1"), "{err}");
     p.write("ebe.toml", manifest);
     assert!(p.ebe(&["check"]).status.success());
@@ -591,7 +719,10 @@ fn features_turn_code_on_and_off() {
         "[package]\nname = \"demo\"\n\n[dependencies]\nlib = { path = \"lib\", default-features = false }\n\n\
          [features]\ndefault = [\"fast\"]\nfast = []\neditor = [\"fast\", \"lib/extra\"]\n",
     );
-    p.write("lib/ebe.toml", "[package]\nname = \"lib\"\n\n[features]\ndefault = [\"extra\"]\nextra = []\n");
+    p.write(
+        "lib/ebe.toml",
+        "[package]\nname = \"lib\"\n\n[features]\ndefault = [\"extra\"]\nextra = []\n",
+    );
     p.write(
         "lib/src/lib.ebe",
         "/// Whether `extra` is on.\n#[cfg(feature = \"extra\")]\npub fn extra() -> bool {\n    true\n}\n\n\
@@ -613,7 +744,10 @@ fn features_turn_code_on_and_off() {
     assert_eq!(run(&["run"]), "fast false 4 true");
     assert_eq!(run(&["run", "--features", "editor"]), "editor true 8 true");
     assert_eq!(run(&["run", "--no-default-features"]), "slow false 4 true");
-    assert_eq!(run(&["run", "--no-default-features", "--features", "lib/extra"]), "slow true 4 true");
+    assert_eq!(
+        run(&["run", "--no-default-features", "--features", "lib/extra"]),
+        "slow true 4 true"
+    );
     assert_eq!(run(&["run", "--release"]), "fast false 4 false");
     // the daemon's defaults follow the manifest
     p.write(
@@ -624,7 +758,13 @@ fn features_turn_code_on_and_off() {
     assert_eq!(run(&["run"]), "editor true 8 true");
     let out = p.ebe(&["run", "--features", "nope"]);
     assert!(!out.status.success());
-    assert!(stdout(&out).contains("the project has no feature `nope`") || stderr(&out).contains("no feature `nope`"), "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        stdout(&out).contains("the project has no feature `nope`")
+            || stderr(&out).contains("no feature `nope`"),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
 }
 
 /// A feature adds `-D` definitions to its own package's C sources, and only while it is on.
@@ -743,7 +883,10 @@ fn an_optional_dependency_joins_the_build_with_a_feature() {
 #[test]
 fn tests_are_built_with_the_features_asked_for() {
     let p = Project::new("test-features");
-    p.write("ebe.toml", "[package]\nname = \"demo\"\n\n[features]\ndefault = [\"fast\"]\nfast = []\neditor = []\n");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\n\n[features]\ndefault = [\"fast\"]\nfast = []\neditor = []\n",
+    );
     p.write(
         "src/main.ebe",
         "#[cfg(feature = \"editor\")]\nfn mode() -> str {\n    \"editor\"\n}\n\n\
@@ -771,7 +914,10 @@ fn tests_are_built_with_the_features_asked_for() {
     assert_eq!(tests(&["test"]), "always fast_only");
     assert_eq!(tests(&["test", "--features", "editor"]), "always editor_only fast_only");
     assert_eq!(tests(&["test", "--no-default-features"]), "always");
-    assert_eq!(tests(&["test", "--no-default-features", "--features", "editor"]), "always editor_only");
+    assert_eq!(
+        tests(&["test", "--no-default-features", "--features", "editor"]),
+        "always editor_only"
+    );
     assert_eq!(tests(&["test"]), "always fast_only");
     let out = p.ebe(&["test", "--features", "nope"]);
     assert!(!out.status.success());
@@ -808,9 +954,7 @@ fn language_server_session() {
     let out = p.ebe(&["run"]);
     assert_eq!(stdout(&out), "Hello, world!\n", "{}", stderr(&out));
 
-    let at = |line: u32, character: u32| {
-        json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}})
-    };
+    let at = |line: u32, character: u32| json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
     let hover = lsp.request("textDocument/hover", at(8, 19));
     assert_eq!(hover["contents"]["value"], "```ebe\nfn dist(p: &Point) -> i32\n```");
     let hover = lsp.request("textDocument/hover", at(8, 25));
@@ -825,7 +969,8 @@ fn language_server_session() {
     let core_file = def["uri"].as_str().unwrap();
     assert!(core_file.contains("/.ebe/builds/") && core_file.ends_with("/core/vec.ebe"), "{def}");
 
-    let tokens = lsp.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let tokens =
+        lsp.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
     let data = tokens["data"].as_array().unwrap();
     assert_eq!(data.len() % 5, 0);
     // `struct` keyword, then `Point` as a struct declaration
@@ -883,16 +1028,23 @@ fn check_finds_what_cannot_be_instantiated() {
         assert_eq!(out.status.code(), Some(1), "{command}");
         let err = stderr(&out).replace('\\', "/");
         assert!(err.contains("error: cannot clone a value of type `Handle`: `Handle` has a destructor and no `impl Clone`\n"), "{err}");
-        assert!(err.contains("  `dup_twice<Handle>` needs `dup<Handle>` at src/main.ebe:5\n"), "{err}");
+        assert!(
+            err.contains("  `dup_twice<Handle>` needs `dup<Handle>` at src/main.ebe:5\n"),
+            "{err}"
+        );
         assert!(err.contains("--> src/main.ebe:9:16"), "{err}");
         assert!(err.contains("error: build failed with 1 error"), "{err}");
     }
     let out = p.ebe(&["check", "--format", "json"]);
-    let lines: Vec<Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines: Vec<Value> =
+        stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines[0]["file"], "src/main.ebe");
     assert_eq!(lines[0]["span"]["line"].as_u64(), Some(9));
     assert_eq!(lines[1]["errors"], 1);
-    p.write("src/main.ebe", "fn dup<T>(t: &T) -> T { t.clone() }\n\nfn main() {\n    println(\"{}\", dup(&1));\n}\n");
+    p.write(
+        "src/main.ebe",
+        "fn dup<T>(t: &T) -> T { t.clone() }\n\nfn main() {\n    println(\"{}\", dup(&1));\n}\n",
+    );
     assert!(p.ebe(&["check"]).status.success());
     assert_eq!(stdout(&p.ebe(&["run"])), "1\n");
     let _ = p.ebe(&["daemon", "stop"]);
@@ -904,31 +1056,103 @@ fn check_and_build_report_json() {
     p.write("src/main.ebe", "fn main() {\n    let x = 1;\n    x = 2;\n}\n");
     let out = p.ebe(&["check", "--format", "json"]);
     assert!(!out.status.success());
-    let lines: Vec<Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines: Vec<Value> =
+        stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["type"], "diagnostic");
     assert_eq!(lines[0]["code"], "not-mut");
     assert_eq!(lines[0]["file"], "src/main.ebe");
-    assert_eq!((lines[0]["span"]["line"].as_u64(), lines[0]["span"]["column"].as_u64()), (Some(3), Some(5)));
+    assert_eq!(
+        (lines[0]["span"]["line"].as_u64(), lines[0]["span"]["column"].as_u64()),
+        (Some(3), Some(5))
+    );
     assert_eq!(lines[1], json!({ "type": "result", "errors": 1, "warnings": 0, "output": null }));
     p.write("src/main.ebe", "fn main() {\n    let unused = 1;\n}\n");
     let out = p.ebe(&["build", "--message-format", "json"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    let lines: Vec<Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines: Vec<Value> =
+        stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines[0]["code"], "unused-variable");
     assert_eq!(lines[1]["warnings"], 1);
     assert!(lines[1]["output"].as_str().is_some_and(|o| o.contains("json")), "{lines:?}");
 }
 
 #[test]
+fn warnings_fail_a_command_when_they_are_denied() {
+    let p = Project::new("denywarn");
+    let main = "/// Adds.\n///\n/// ```\n/// let unread = 1;\n/// ```\nfn main() {\n    let unused = 1;\n}\n";
+    p.write("src/main.ebe", main);
+    let out = p.ebe(&["check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("warning[unused-variable]: unused variable `unused`"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.ebe(&["check", "--deny-warnings"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("warning[unused-variable]: "), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("error: 1 warning, and `--deny-warnings` is set"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("No errors found"), "{}", stdout(&out));
+    let out = p.ebe(&["check", "--deny-warnings", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let line: Value = serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (line["severity"].as_str(), line["code"].as_str()),
+        (Some("warning"), Some("unused-variable"))
+    );
+    // the build goes through, and a second one that reuses it reports the warning again
+    assert!(p.ebe(&["build"]).status.success());
+    for _ in 0..2 {
+        let out = p.ebe(&["build", "--deny-warnings"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stdout(&out).contains("Built "), "{}", stdout(&out));
+    }
+    let out = p.ebe(&["test", "--deny-warnings"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(stderr(&out).matches("`--deny-warnings` is set").count(), 1, "{}", stderr(&out));
+    assert!(p.ebe(&["test"]).status.success());
+    // `deny` takes effect in the running daemon, and on a build it could reuse
+    p.write("ebe.toml", "[package]\nname = \"denywarn\"\n\n[lints]\nunused-variable = \"deny\"\n");
+    for command in ["check", "build", "run"] {
+        let out = p.ebe(&[command]);
+        assert_eq!(out.status.code(), Some(1), "{command}: {}", stderr(&out));
+        assert!(stderr(&out).contains("error[unused-variable]: "), "{command}: {}", stderr(&out));
+    }
+    // warnings in a doc example are dropped, denied or not
+    let out = p.ebe(&["test"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("unread"), "{}", stderr(&out));
+    p.write("src/main.ebe", &main.replace("fn main", "#[allow(unused-variable)]\nfn main"));
+    let out = p.ebe(&["test", "--deny-warnings"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    p.write("ebe.toml", "[package]\nname = \"denywarn\"\n\n[lints]\nunused-variabel = \"deny\"\n");
+    let out = p.ebe(&["check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("did you mean `unused-variable`?"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("ebe.toml:5:1"), "{}", stderr(&out));
+    let _ = p.ebe(&["daemon", "stop"]);
+}
+
+#[test]
 fn several_programs_build_together_and_run_one_by_one() {
     let p = Project::new("bins");
-    p.write("ebe.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[bin.tool]\npackage = \"tool\"\n");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[bin.tool]\npackage = \"tool\"\n",
+    );
     p.write("src/tool/tool.ebe", "fn main() { println(\"tool ran\"); }\n");
     let built = p.ebe(&["build"]);
     assert!(built.status.success(), "{}", stderr(&built));
     let text = stdout(&built).replace('\\', "/");
-    assert!(text.contains("Built .ebe/build/demo") && text.contains("Built .ebe/build/tool"), "{text}");
+    assert!(
+        text.contains("Built .ebe/build/demo") && text.contains("Built .ebe/build/tool"),
+        "{text}"
+    );
     let tool = p.ebe(&["run", "--bin", "tool"]);
     assert_eq!(stdout(&tool), "tool ran\n");
     let main = p.ebe(&["run"]);
@@ -940,7 +1164,8 @@ fn several_programs_build_together_and_run_one_by_one() {
 #[test]
 fn bundle_lays_out_the_programs_for_this_system() {
     let p = Project::new("bundle");
-    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon/ebe-icon-256.png");
+    let icon =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon/ebe-icon-256.png");
     std::fs::copy(icon, p.root.join("icon.png")).unwrap();
     p.write("ebe.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[metadata]\nname = \"Demo\"\nicon = \"icon.png\"\nresources = [\"assets\"]\n");
     p.write("assets/hello.txt", "hello from the resources\n");
@@ -971,6 +1196,109 @@ fn bundle_lays_out_the_programs_for_this_system() {
     std::fs::write(p.root.join("assets/hello.txt"), "the project's copy\n").unwrap();
     let bundled = Command::new(&exe).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&bundled.stdout), "hello from the resources\n");
+}
+
+/// What a program is told of its package and where it looks for its resources, built each
+/// way there is: without `[metadata]` and with it, in both profiles, bundled, and copied
+/// away from the project.
+#[test]
+fn a_program_knows_its_metadata_and_resources_however_it_is_built() {
+    let p = Project::new("appinfo");
+    p.write("ebe.toml", "[package]\nname = \"demo\"\n");
+    p.write("assets/hello.txt", "from the resources");
+    p.write(
+        "src/main.ebe",
+        "use core::app;\n\
+         use core::fs;\n\
+         fn main() {\n    \
+             let dirs = app::project_dirs().unwrap();\n    \
+             println(\"{} | {} | {} | {:?} | {}\", app::name(), app::id(), app::version(), app::organization(), dirs.project_path());\n    \
+             let resources = app::resource_dir().unwrap();\n    \
+             println(\"{}\", fs::canonicalize(resources.as_path()).unwrap());\n    \
+             println(\"{}\", fs::read_to_string(resources.join(\"assets/hello.txt\")).unwrap());\n\
+         }\n",
+    );
+    let canonical = |path: &Path| dunce::canonicalize(path).unwrap();
+    // the lines a program printed, the second of them as a path
+    let told = |out: &std::process::Output| {
+        assert!(out.status.success(), "{}", stderr(out));
+        let lines: Vec<String> = stdout(out).lines().map(str::to_string).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[2], "from the resources");
+        (lines[0].clone(), canonical(Path::new(&lines[1])))
+    };
+    // macOS names the directories by the id, Linux by the name, Windows by both
+    let expected = |name: &str, id: &str, version: &str, organization: Option<&str>| {
+        let path = if cfg!(target_os = "macos") {
+            id.to_string()
+        } else if cfg!(windows) {
+            organization.map_or(name.to_string(), |organization| format!("{organization}\\{name}"))
+        } else {
+            name.replace(' ', "").to_lowercase()
+        };
+        let organization = organization.map_or("None".to_string(), |o| format!("Some(\"{o}\")"));
+        format!("{name} | {id} | {version} | {organization} | {path}")
+    };
+
+    let plain = expected("demo", "demo", "0.0.0", None);
+    let project = canonical(&p.root);
+    for arguments in [&["run"][..], &["run", "--release"]] {
+        assert_eq!(told(&p.ebe(arguments)), (plain.clone(), project.clone()), "{arguments:?}");
+    }
+
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\nversion = \"1.2.3\"\n\n[metadata]\nname = \"Example Game\"\n\
+         id = \"dev.example.game\"\norganization = \"Example Co\"\nresources = [\"assets\"]\n",
+    );
+    let full = expected("Example Game", "dev.example.game", "1.2.3", Some("Example Co"));
+    for arguments in [&["run"][..], &["run", "--release"]] {
+        assert_eq!(told(&p.ebe(arguments)), (full.clone(), project.clone()), "{arguments:?}");
+    }
+
+    for (profile, arguments) in [("dev", &["bundle"][..]), ("release", &["bundle", "--release"])] {
+        let out = p.ebe(arguments);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let into = p.root.join(".ebe/bundle");
+        // what is bundled, the program in it and where its resources are
+        let (made, program, resources) = if cfg!(target_os = "macos") {
+            let app = into.join("macos").join(profile).join("Example Game.app");
+            (app, "Contents/MacOS/demo", "Contents/Resources")
+        } else if cfg!(windows) {
+            (into.join("windows").join(profile).join("demo"), "demo.exe", "")
+        } else {
+            (into.join("linux").join(profile).join("demo"), "bin/demo", "share/demo")
+        };
+        let bundled = Command::new(made.join(program)).output().unwrap();
+        assert_eq!(told(&bundled), (full.clone(), canonical(&made.join(resources))), "{profile}");
+
+        // installed somewhere else, with nothing of the project around it
+        let installed =
+            std::env::temp_dir().join(format!("ebe-cli-appinfo-{profile}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&installed);
+        copy_tree(&made, &installed);
+        let moved = Command::new(installed.join(program)).output().unwrap();
+        assert_eq!(
+            told(&moved),
+            (full.clone(), canonical(&installed.join(resources))),
+            "{profile}"
+        );
+        std::fs::remove_dir_all(&installed).unwrap();
+    }
+}
+
+/// Copies a directory and everything in it, with what the files may be used for.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
 }
 
 /// Lines of a stream, as they come, through a channel.
@@ -1059,12 +1387,20 @@ fn watch_rebuilds_and_restarts_the_program() {
     std::thread::sleep(Duration::from_millis(600));
 
     // a program that ends is started again by the next change
-    p.write("src/main.ebe", "fn main() -> Result<(), String> {\n    Err(\"done\".to_string())\n}\n");
+    p.write(
+        "src/main.ebe",
+        "fn main() -> Result<(), String> {\n    Err(\"done\".to_string())\n}\n",
+    );
     wait_for(&lines, &mut seen, "exited with code 1; waiting for a change");
     p.write("src/main.ebe", &program("fourth"));
     wait_for(&lines, &mut seen, "started demo");
     wait_for_program(&lines, &mut seen, "tick 1 fourth");
-    assert_eq!(seen.iter().filter(|l| l.contains("a file changed")).count(), 5, "{}", seen.join("\n"));
+    assert_eq!(
+        seen.iter().filter(|l| l.contains("a file changed")).count(),
+        5,
+        "{}",
+        seen.join("\n")
+    );
 
     let selection = p.ebe(&["lsp", "current"]);
     assert_eq!(stdout(&selection).trim(), "wasm32-emscripten");
@@ -1083,7 +1419,9 @@ fn watch_rebuilds_and_restarts_the_program() {
     assert!(status.success(), "{status}");
     // the program's stderr was the watch's pipe: it is closed once the program is gone too
     let deadline = Instant::now() + Duration::from_secs(10);
-    while lines.recv_timeout(Duration::from_secs(1)) != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+    while lines.recv_timeout(Duration::from_secs(1))
+        != Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    {
         assert!(Instant::now() < deadline, "the program outlived ebe watch");
     }
 }
@@ -1112,7 +1450,10 @@ fn watch_keeps_values_across_restarts() {
     wait_for(&lines, &mut seen, "score 5");
 
     // a field added to the kept struct starts as the new build makes it; the rest goes on
-    p.write("src/main.ebe", &program("    lives: i32,\n", ", lives: 3", " lives {}\", game.score, game.lives); //"));
+    p.write(
+        "src/main.ebe",
+        &program("    lives: i32,\n", ", lives: 3", " lives {}\", game.score, game.lives); //"),
+    );
     wait_for(&lines, &mut seen, "keeping game");
     wait_for_program(&lines, &mut seen, " lives 3");
     let score = seen.iter().find_map(|line| {
@@ -1124,7 +1465,9 @@ fn watch_keeps_values_across_restarts() {
     assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
     assert!(watch.wait().unwrap().success());
     // the values kept for the program go with the watch
-    let left: Vec<_> = std::fs::read_dir(p.root.join(".ebe/watch")).map(|d| d.flatten().collect()).unwrap_or_default();
+    let left: Vec<_> = std::fs::read_dir(p.root.join(".ebe/watch"))
+        .map(|d| d.flatten().collect())
+        .unwrap_or_default();
     assert!(left.is_empty(), "{left:?}");
 }
 
@@ -1156,7 +1499,8 @@ fn watch_hot_patches_the_running_program() {
     p.write("src/main.ebe", &program("i32 {\n    2\n}").replace("        4\n", "        5\n"));
     wait_for(&lines, &mut seen, "patched demo: Square::sides, value");
     wait_for(&lines, &mut seen, "value 2 2 sides 5");
-    let count = |line: &str| line.split(' ').nth(1).and_then(|n| n.parse::<i32>().ok()).unwrap_or(0);
+    let count =
+        |line: &str| line.split(' ').nth(1).and_then(|n| n.parse::<i32>().ok()).unwrap_or(0);
     assert!(count(seen.last().unwrap()) > 5, "the program started again:\n{}", seen.join("\n"));
     assert!(!seen.iter().any(|l| l.contains("restarted")), "{}", seen.join("\n"));
 
@@ -1171,6 +1515,41 @@ fn watch_hot_patches_the_running_program() {
     assert!(watch.wait().unwrap().success());
 }
 
+/// A patch is a library of its own, whose line table the report has to find.
+#[cfg(unix)]
+#[test]
+fn a_panic_in_patched_code_names_the_new_line() {
+    let p = Project::new("watch-hot-panic");
+    let program = |body: &str| {
+        format!(
+            "use core::time;\n\nfn value() -> i32 {{\n{body}}}\n\nfn main() {{\n    loop {{\n        eprintln(\"value {{}}\", value());\n        time::sleep(time::Duration::from_millis(50));\n    }}\n}}\n"
+        )
+    };
+    p.write("src/main.ebe", &program("    1\n"));
+    let mut watch = Command::new(EBE)
+        .args(["watch", "--hot"])
+        .current_dir(&p.root)
+        .env("EBE_DAEMON_IDLE_SECS", "600")
+        .env("EBE_BACKTRACE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = lines_of(watch.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    wait_for(&lines, &mut seen, "value 1");
+    p.write("src/main.ebe", &program("\n    let v: Vec<i32> = Vec::new();\n    v[0]\n"));
+    wait_for_program(&lines, &mut seen, "stack backtrace:");
+    // Linux reads the table of a patch from its file, which is not tested here yet
+    if cfg!(target_os = "macos") {
+        wait_for_program(&lines, &mut seen, "value  src/main.ebe:6");
+    }
+    let pid = watch.id().to_string();
+    assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
+    watch.wait().unwrap();
+}
+
 #[test]
 fn a_library_exports_functions_that_another_program_loads() {
     let lib = Project::new("dylib");
@@ -1181,8 +1560,18 @@ fn a_library_exports_functions_that_another_program_loads() {
     );
     let built = lib.ebe(&["build"]);
     assert!(built.status.success(), "{}", stderr(&built));
-    let file = if cfg!(target_os = "macos") { "libshapes.dylib" } else if cfg!(windows) { "shapes.dll" } else { "libshapes.so" };
-    assert!(stdout(&built).replace('\\', "/").contains(&format!("Built .ebe/build/{file}")), "{}", stdout(&built));
+    let file = if cfg!(target_os = "macos") {
+        "libshapes.dylib"
+    } else if cfg!(windows) {
+        "shapes.dll"
+    } else {
+        "libshapes.so"
+    };
+    assert!(
+        stdout(&built).replace('\\', "/").contains(&format!("Built .ebe/build/{file}")),
+        "{}",
+        stdout(&built)
+    );
     let library = lib.root.join(".ebe/build").join(file).to_string_lossy().replace('\\', "/");
 
     let app = Project::new("dylib-user");
@@ -1198,7 +1587,12 @@ fn a_library_exports_functions_that_another_program_loads() {
     // what cannot be called from C is not exported
     lib.write("src/main.ebe", "#[export]\nfn named(text: String) -> i32 {\n    0\n}\n");
     let rejected = lib.ebe(&["build"]);
-    assert!(stderr(&rejected).contains("`named` is exported for C, and a function called from C can only take"), "{}", stderr(&rejected));
+    assert!(
+        stderr(&rejected)
+            .contains("`named` is exported for C, and a function called from C can only take"),
+        "{}",
+        stderr(&rejected)
+    );
 }
 
 /// `ebe doctor` works outside a project, names the compiler and the C compiler, and gives
@@ -1207,14 +1601,18 @@ fn a_library_exports_functions_that_another_program_loads() {
 fn doctor_reports_the_tools() {
     let dir = std::env::temp_dir().join(format!("ebe-doctor-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(EBE).args(["doctor", "--format", "json"]).current_dir(&dir).output().unwrap();
+    let out =
+        Command::new(EBE).args(["doctor", "--format", "json"]).current_dir(&dir).output().unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let checks = report["checks"].as_array().unwrap();
     let names: Vec<&str> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"ebe") && names.contains(&"C compiler"), "{names:?}");
     assert!(!names.contains(&"daemon"), "outside a project there is no daemon to ask about");
     for check in checks {
-        assert!(["ok", "optional", "missing"].contains(&check["status"].as_str().unwrap()), "{check}");
+        assert!(
+            ["ok", "optional", "missing"].contains(&check["status"].as_str().unwrap()),
+            "{check}"
+        );
     }
     assert_eq!(out.status.success(), report["healthy"].as_bool().unwrap());
     let _ = std::fs::remove_dir_all(&dir);

@@ -17,8 +17,8 @@ use crate::item_tree::{
     WherePred,
 };
 use crate::ty::{
-    ClosureKind, DefId, Diagnostic, DynTy, FileId, FloatTy, Lit, Proj, Span, TraitRef, Ty,
-    primitive_type,
+    ClosureKind, DefId, Diagnostic, DynTy, FileId, FloatTy, Lit, OpaqueTy, Proj, Span, TraitRef,
+    Ty, primitive_type,
 };
 
 pub const CORE: &str = "core";
@@ -30,32 +30,73 @@ pub const SCHEMA: &str = "core/schema";
 pub const PROCESS: &str = "core/process";
 pub const TESTING: &str = "core/testing";
 /// Core types visible in every file without a `use`.
-pub const PRELUDE_TYPES: &[&str] =
-    &["Option", "Result", "Vec", "String", "Map", "Set", "SortedMap", "SortedSet", "Deque", "Heap", "Reverse", "Box", "Ordering"];
+pub const PRELUDE_TYPES: &[&str] = &[
+    "Option",
+    "Result",
+    "Vec",
+    "String",
+    "Map",
+    "Set",
+    "SortedMap",
+    "SortedSet",
+    "Deque",
+    "Heap",
+    "Reverse",
+    "Box",
+    "Ordering",
+];
 /// Core traits visible in every file without a `use`: their methods can be called anywhere.
 pub const PRELUDE_TRAITS: &[&str] = &[
-    "Eq", "Ord", "Hash", "Fmt", "Clone", "Drop", "AsStr", "AsSlice", "AsMutSlice", "Add", "Sub", "Mul", "Div",
-    "Rem", "Neg", "Index", "IndexMut", "Iterator", "Send", "Sync", "Deref", "DerefMut", "Default",
-    "One", "FromIterator",
+    "Eq",
+    "Ord",
+    "Hash",
+    "Fmt",
+    "Clone",
+    "Drop",
+    "AsStr",
+    "AsSlice",
+    "AsMutSlice",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Rem",
+    "Neg",
+    "Index",
+    "IndexMut",
+    "Iterator",
+    "Send",
+    "Sync",
+    "Plain",
+    "Deref",
+    "DerefMut",
+    "Default",
+    "One",
+    "FromIterator",
 ];
 
-/// The traits that say what may cross between threads. They have no methods: a type has
-/// them when everything it is made of does, unless it says otherwise.
+/// The traits without methods that the compiler derives: a type has one when everything it
+/// is made of does, unless it says otherwise. `Send` and `Sync` say what may cross between
+/// threads, `Plain` what may be viewed as bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Marker {
     /// A value of the type can be handed to another thread.
     Send,
     /// A value of the type can be used by several threads at once through `&`.
     Sync,
+    /// Every pattern of bytes of the type's size is a value of it, and none of its bytes is
+    /// padding.
+    Plain,
 }
 
 impl Marker {
-    pub const ALL: [Marker; 2] = [Marker::Send, Marker::Sync];
+    pub const ALL: [Marker; 3] = [Marker::Send, Marker::Sync, Marker::Plain];
 
     pub fn name(self) -> &'static str {
         match self {
             Marker::Send => "Send",
             Marker::Sync => "Sync",
+            Marker::Plain => "Plain",
         }
     }
 }
@@ -119,7 +160,10 @@ impl LangTrait {
 
     /// Whether every type has the operation, derived from its fields unless it has an impl.
     pub fn derived(self) -> bool {
-        matches!(self, LangTrait::Eq | LangTrait::Ord | LangTrait::Hash | LangTrait::Fmt | LangTrait::Clone)
+        matches!(
+            self,
+            LangTrait::Eq | LangTrait::Ord | LangTrait::Hash | LangTrait::Fmt | LangTrait::Clone
+        )
     }
 }
 
@@ -278,10 +322,17 @@ pub struct AdtDef {
     /// built-in functions work on all at once.
     #[serde(default)]
     pub simd: bool,
+    /// The file that declares the type has `unchecked` code.
+    #[serde(default)]
+    pub beside_unchecked: bool,
     /// `#[keep_order]`: the fields of the struct are in the order they are in on purpose,
     /// so nothing suggests another one to save padding.
     #[serde(default)]
     pub keep_order: bool,
+    /// A struct declared as `struct Id(u32);`: its fields are named by their position, and
+    /// its name is a function that constructs it.
+    #[serde(default)]
+    pub tuple: bool,
     /// `#[must_use]`, with its reason (empty when none is given).
     #[serde(default)]
     pub must_use: Option<String>,
@@ -298,11 +349,7 @@ impl AdtDef {
 
     /// The wrapped base type of a `schema Name = Base` newtype.
     pub fn schema_newtype_inner(&self) -> Option<&Ty> {
-        if self.is_schema_newtype() {
-            self.struct_fields().first().map(|f| &f.ty)
-        } else {
-            None
-        }
+        if self.is_schema_newtype() { self.struct_fields().first().map(|f| &f.ty) } else { None }
     }
     /// The type of the lanes of a `#[simd]` struct.
     pub fn simd_lane(&self) -> Option<&Ty> {
@@ -452,6 +499,12 @@ pub struct FnSig {
     /// `#[optimize(..)]`.
     #[serde(default)]
     pub optimize: Option<crate::item_tree::Optimize>,
+    /// `#[points_into_self]`: where the result points, for the check of dangling references.
+    #[serde(default)]
+    pub points_into_self: bool,
+    /// `#[frees_argument]`, `#[empties_self]` or `#[reserves_room]`.
+    #[serde(default)]
+    pub memory: Option<crate::item_tree::Memory>,
     pub package: String,
     /// How many of `generics` belong to what the function is written in: the type parameters
     /// of the impl, or `Self` and the type parameters of the trait.
@@ -471,6 +524,31 @@ pub struct FnSig {
     pub has_proj: bool,
     /// The type parameters marked `?Sized`, which a `dyn` type can stand in for.
     pub maybe_unsized: Vec<u32>,
+    /// The `impl Trait` types of the result, by their index.
+    #[serde(default)]
+    pub opaques: Vec<Opaque>,
+}
+
+/// One `impl Trait` of a function's result.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Opaque {
+    /// What the type implements: the type of each bound is the opaque type itself.
+    pub bounds: Vec<Bound>,
+    /// The type the body returns. A package is built without it; it is filled in once the
+    /// bodies have been checked, so that it is part of the interface callers depend on.
+    pub hidden: Hidden,
+}
+
+/// The type behind an `impl Trait`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Hidden {
+    /// Not worked out, or the body does not settle it.
+    #[default]
+    Unknown,
+    /// In terms of the function's type parameters, with no `impl Trait` left in it.
+    Known(Ty),
+    /// It would contain itself: what to report.
+    Cycle(String),
 }
 
 /// `T: Shape`: a type has to implement a trait.
@@ -514,7 +592,23 @@ pub struct TraitDef {
     pub methods: BTreeMap<String, DefId>,
     /// The methods in the order they are declared.
     pub method_order: Vec<DefId>,
+    /// `const SIDES: i32;`, in the order declared.
+    pub consts: Vec<TraitConst>,
     pub doc: Option<String>,
+}
+
+/// A constant a trait declares.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TraitConst {
+    pub id: DefId,
+    pub name: String,
+    /// In terms of the trait's `generics`.
+    pub ty: Ty,
+    /// Whether an impl may leave it out.
+    pub has_default: bool,
+    /// The default, when it is a constant expression, which an impl in another package
+    /// works out for itself.
+    pub default: Option<crate::consteval::ConstExpr>,
 }
 
 /// An impl of a trait: the `index`-th impl block of `file`.
@@ -539,6 +633,9 @@ pub struct ImplDef {
     /// What the associated types of the trait are, in the order the trait declares them.
     pub assoc_types: Vec<Ty>,
     pub methods: BTreeMap<String, DefId>,
+    /// The constants the impl has, by name: those it writes and, without type parameters,
+    /// those it takes from the trait's defaults.
+    pub consts: BTreeMap<String, DefId>,
     /// `impl !Sync for Cell<T>`: the type does not implement the trait.
     pub negative: bool,
 }
@@ -635,7 +732,9 @@ pub struct ConstSig {
     pub id: DefId,
     pub name: String,
     pub ty: Ty,
-    pub value: Lit,
+    /// The value of a constant of a number, `bool`, `char` or `str` type. `None` where it is
+    /// not known: it takes running code that has not run, or the constant is in error.
+    pub value: Option<Lit>,
     pub is_pub: bool,
     /// The value of a constant of a struct, enum, tuple or array type; `value` is then unused.
     #[serde(default)]
@@ -650,6 +749,21 @@ pub struct ConstSig {
     /// Generic parameters inherited from an enclosing `impl<T>` block.
     #[serde(default)]
     pub generics: Vec<String>,
+    /// The trait, when this is a constant of a trait or of an impl of one.
+    pub of_trait: Option<DefId>,
+}
+
+/// The constants impls of traits give types, by the name of each: the trait and the
+/// constant of every one.
+pub type AssocTraitConsts = BTreeMap<HeadKey, BTreeMap<String, Vec<(DefId, DefId)>>>;
+
+/// The constants that are named through a type: `Vec3::ZERO`.
+#[derive(Debug, Clone, Default)]
+pub struct AssocConsts {
+    /// Those of the inherent impls of the package.
+    pub inherent: BTreeMap<DefId, BTreeMap<String, DefId>>,
+    /// Those of its impls of traits.
+    pub traits: AssocTraitConsts,
 }
 
 /// `type Name<T> = Type;`: what the alias stands for, with its own type parameters as
@@ -682,6 +796,9 @@ pub struct DefInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageScope {
     pub path: String,
+    /// The names that a `use` that failed would have brought into its file, and where that
+    /// `use` is: what is said of them follows from it.
+    pub failed_imports: Vec<(FileId, String, Span)>,
     pub files: Vec<FileId>,
     pub types: BTreeMap<String, DefId>,
     pub values: BTreeMap<String, DefId>,
@@ -716,6 +833,10 @@ pub struct PackageScope {
     /// `#[cfg(feature = "..")]` in its files sees.
     pub features: crate::cfg::Features,
     pub diagnostics: Vec<(FileId, Diagnostic)>,
+    /// The constants whose value was asked for while it was not known. The engine works
+    /// them out and builds the package again with [PackageInput::known].
+    #[serde(default)]
+    pub wanted: Vec<DefId>,
     /// Hash of everything other code can observe. Body edits never change it.
     pub interface_hash: [u8; 32],
     /// Hash of file metadata (package path, imports, and definition spans/docs).
@@ -724,15 +845,15 @@ pub struct PackageScope {
     pub impls_hash: [u8; 32],
 }
 
-
 mod build;
 mod consts;
 mod display;
 mod env;
 mod extern_abi;
 mod resolve;
+mod trait_consts;
 
-pub use build::{PackageInput, build_package, package_deps};
+pub use build::{ConstFailure, KnownConst, PackageInput, build_package, package_deps};
 pub use env::{CoreItems, Env};
 pub use extern_abi::{c_shaped, clone_blocker_reason, hash_blocker_reason, reflect_blocker_reason};
 pub use resolve::{HOLE, MAX_TUPLE, Res, Resolver, TyCx};

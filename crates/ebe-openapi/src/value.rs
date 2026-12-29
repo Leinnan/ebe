@@ -184,7 +184,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
             self.pos += 1;
         }
     }
@@ -194,7 +196,10 @@ impl<'a> JsonParser<'a> {
     }
 
     fn err(&self, start: usize, msg: impl Into<String>) -> ValueError {
-        ValueError { message: msg.into(), span: (start as u32, (self.pos.max(start + 1).min(self.bytes.len())) as u32) }
+        ValueError {
+            message: msg.into(),
+            span: (start as u32, (self.pos.max(start + 1).min(self.bytes.len())) as u32),
+        }
     }
 
     fn parse_value(&mut self) -> Result<Node, ValueError> {
@@ -233,7 +238,10 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Node { kind: ValueKind::Object(entries), span: (start as u32, self.pos as u32) });
+            return Ok(Node {
+                kind: ValueKind::Object(entries),
+                span: (start as u32, self.pos as u32),
+            });
         }
         loop {
             self.skip_ws();
@@ -268,7 +276,10 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Node { kind: ValueKind::Array(items), span: (start as u32, self.pos as u32) });
+            return Ok(Node {
+                kind: ValueKind::Array(items),
+                span: (start as u32, self.pos as u32),
+            });
         }
         loop {
             items.push(self.parse_value()?);
@@ -297,7 +308,10 @@ impl<'a> JsonParser<'a> {
             }
             if b == b'\\' {
                 self.pos += 1;
-                let esc = *self.bytes.get(self.pos).ok_or_else(|| self.err(start, "unterminated escape"))?;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| self.err(start, "unterminated escape"))?;
                 self.pos += 1;
                 match esc {
                     b'"' => out.push('"'),
@@ -310,18 +324,28 @@ impl<'a> JsonParser<'a> {
                     b't' => out.push('\t'),
                     b'u' => {
                         let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) && self.src[self.pos..].starts_with("\\u") {
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && self.src[self.pos..].starts_with("\\u")
+                        {
                             self.pos += 2;
                             let low = self.parse_hex4()?;
-                            let combined = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                            let ch = char::from_u32(combined).ok_or_else(|| self.err(start, "invalid surrogate pair"))?;
+                            let combined =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(combined)
+                                .ok_or_else(|| self.err(start, "invalid surrogate pair"))?;
                             out.push(ch);
                         } else {
-                            let ch = char::from_u32(code as u32).ok_or_else(|| self.err(start, "invalid unicode escape"))?;
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| self.err(start, "invalid unicode escape"))?;
                             out.push(ch);
                         }
                     }
-                    _ => return Err(self.err(self.pos - 1, format!("unknown JSON escape `\\{}`", esc as char))),
+                    _ => {
+                        return Err(self.err(
+                            self.pos - 1,
+                            format!("unknown JSON escape `\\{}`", esc as char),
+                        ));
+                    }
                 }
             } else {
                 let ch = self.src[self.pos..].chars().next().unwrap();
@@ -371,12 +395,16 @@ impl<'a> JsonParser<'a> {
         let text = &self.src[start..self.pos];
         let span = (start as u32, self.pos as u32);
         if is_float {
-            let f = text.parse::<f64>().map_err(|_| self.err(start, format!("invalid number `{text}`")))?;
+            let f = text
+                .parse::<f64>()
+                .map_err(|_| self.err(start, format!("invalid number `{text}`")))?;
             Ok(Node { kind: ValueKind::Float(f), span })
         } else if let Ok(i) = text.parse::<i128>() {
             Ok(Node { kind: ValueKind::Int(i), span })
         } else {
-            let f = text.parse::<f64>().map_err(|_| self.err(start, format!("invalid number `{text}`")))?;
+            let f = text
+                .parse::<f64>()
+                .map_err(|_| self.err(start, format!("invalid number `{text}`")))?;
             Ok(Node { kind: ValueKind::Float(f), span })
         }
     }
@@ -409,7 +437,10 @@ fn strip_yaml_comment(s: &str) -> &str {
             }
             b'"' if !in_single => in_double = !in_double,
             b'\'' if !in_double => in_single = !in_single,
-            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') => {
+            b'#' if !in_single
+                && !in_double
+                && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') =>
+            {
                 return s[..i].trim_end();
             }
             _ => {}
@@ -489,7 +520,12 @@ fn skip_ignorable(lines: &[YamlLine<'_>], idx: &mut usize) {
     }
 }
 
-fn parse_yaml_block(src: &str, lines: &[YamlLine<'_>], idx: &mut usize, min_indent: usize) -> Result<Node, ValueError> {
+fn parse_yaml_block(
+    src: &str,
+    lines: &[YamlLine<'_>],
+    idx: &mut usize,
+    min_indent: usize,
+) -> Result<Node, ValueError> {
     skip_ignorable(lines, idx);
     if *idx >= lines.len() {
         let end = src.len() as u32;
@@ -514,7 +550,12 @@ fn parse_yaml_block(src: &str, lines: &[YamlLine<'_>], idx: &mut usize, min_inde
     }
 }
 
-fn parse_yaml_seq(src: &str, lines: &[YamlLine<'_>], idx: &mut usize, seq_indent: usize) -> Result<Node, ValueError> {
+fn parse_yaml_seq(
+    src: &str,
+    lines: &[YamlLine<'_>],
+    idx: &mut usize,
+    seq_indent: usize,
+) -> Result<Node, ValueError> {
     let start = lines[*idx].content_start as u32;
     let mut end = start;
     let mut items = Vec::new();
@@ -546,12 +587,23 @@ fn parse_yaml_seq(src: &str, lines: &[YamlLine<'_>], idx: &mut usize, seq_indent
                 let child_indent = lines[*idx].indent;
                 parse_yaml_block(src, lines, idx, child_indent)?
             } else {
-                Node { kind: ValueKind::Null, span: (line.content_start as u32, (line.content_start + 1) as u32) }
+                Node {
+                    kind: ValueKind::Null,
+                    span: (line.content_start as u32, (line.content_start + 1) as u32),
+                }
             }
         } else if let Some(colon) = find_mapping_colon(after_dash) {
             // Inline mapping starting on the `- key: val` line!
             let item_indent = after_offset - line.raw_start;
-            let (k, kspan, v) = parse_yaml_map_entry(src, lines, idx, item_indent, after_offset, after_dash, colon)?;
+            let (k, kspan, v) = parse_yaml_map_entry(
+                src,
+                lines,
+                idx,
+                item_indent,
+                after_offset,
+                after_dash,
+                colon,
+            )?;
             let mut entries = vec![(k, kspan, v)];
             let mut map_end = entries[0].2.span.1;
             while *idx < lines.len() {
@@ -566,17 +618,22 @@ fn parse_yaml_seq(src: &str, lines: &[YamlLine<'_>], idx: &mut usize, seq_indent
                 let st = strip_yaml_comment(l.content);
                 let Some(c) = find_mapping_colon(st) else { break };
                 *idx += 1;
-                let (k2, ks2, v2) = parse_yaml_map_entry(src, lines, idx, item_indent, l.content_start, st, c)?;
+                let (k2, ks2, v2) =
+                    parse_yaml_map_entry(src, lines, idx, item_indent, l.content_start, st, c)?;
                 map_end = v2.span.1;
                 entries.push((k2, ks2, v2));
             }
             Node { kind: ValueKind::Object(entries), span: (after_offset as u32, map_end) }
         } else if after_dash.starts_with('{') || after_dash.starts_with('[') {
             parse_flow_inline(src, after_offset, after_dash)?
-        } else if after_dash == "|" || after_dash == "|-" || after_dash == ">" || after_dash == ">-" {
+        } else if after_dash == "|" || after_dash == "|-" || after_dash == ">" || after_dash == ">-"
+        {
             parse_block_scalar(lines, idx, seq_indent, after_dash, after_offset)
         } else {
-            parse_yaml_scalar(after_dash, (after_offset as u32, (after_offset + after_dash.len()) as u32))?
+            parse_yaml_scalar(
+                after_dash,
+                (after_offset as u32, (after_offset + after_dash.len()) as u32),
+            )?
         };
         end = item.span.1;
         items.push(item);
@@ -584,7 +641,12 @@ fn parse_yaml_seq(src: &str, lines: &[YamlLine<'_>], idx: &mut usize, seq_indent
     Ok(Node { kind: ValueKind::Array(items), span: (start, end) })
 }
 
-fn parse_yaml_map(src: &str, lines: &[YamlLine<'_>], idx: &mut usize, map_indent: usize) -> Result<Node, ValueError> {
+fn parse_yaml_map(
+    src: &str,
+    lines: &[YamlLine<'_>],
+    idx: &mut usize,
+    map_indent: usize,
+) -> Result<Node, ValueError> {
     let start = lines[*idx].content_start as u32;
     let mut end = start;
     let mut entries = Vec::new();
@@ -641,7 +703,8 @@ fn parse_yaml_map_entry(
             let next = &lines[*idx];
             let next_stripped = strip_yaml_comment(next.content);
             if next.indent > map_indent
-                || (next.indent == map_indent && (next_stripped == "-" || next_stripped.starts_with("- ")))
+                || (next.indent == map_indent
+                    && (next_stripped == "-" || next_stripped.starts_with("- ")))
             {
                 let child_indent = next.indent;
                 parse_yaml_block(src, lines, idx, child_indent)?
@@ -651,7 +714,13 @@ fn parse_yaml_map_entry(
         } else {
             Node { kind: ValueKind::Null, span: key_span }
         }
-    } else if rest == "|" || rest == "|-" || rest == "|+" || rest == ">" || rest == ">-" || rest == ">+" {
+    } else if rest == "|"
+        || rest == "|-"
+        || rest == "|+"
+        || rest == ">"
+        || rest == ">-"
+        || rest == ">+"
+    {
         parse_block_scalar(lines, idx, map_indent, rest, val_start)
     } else if rest.starts_with('{') || rest.starts_with('[') {
         parse_flow_inline(src, val_start, rest)?
@@ -719,7 +788,9 @@ struct FlowParser<'a> {
 
 impl<'a> FlowParser<'a> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
             self.pos += 1;
         }
     }
@@ -742,7 +813,10 @@ impl<'a> FlowParser<'a> {
                 self.skip_ws();
                 if self.peek() == Some(b']') {
                     self.pos += 1;
-                    return Ok(Node { kind: ValueKind::Array(items), span: self.span(start, self.pos) });
+                    return Ok(Node {
+                        kind: ValueKind::Array(items),
+                        span: self.span(start, self.pos),
+                    });
                 }
                 loop {
                     items.push(self.parse_value()?);
@@ -776,7 +850,10 @@ impl<'a> FlowParser<'a> {
                 self.skip_ws();
                 if self.peek() == Some(b'}') {
                     self.pos += 1;
-                    return Ok(Node { kind: ValueKind::Object(entries), span: self.span(start, self.pos) });
+                    return Ok(Node {
+                        kind: ValueKind::Object(entries),
+                        span: self.span(start, self.pos),
+                    });
                 }
                 loop {
                     self.skip_ws();
@@ -859,7 +936,10 @@ impl<'a> FlowParser<'a> {
                             self.pos += 2;
                         } else {
                             self.pos += 1;
-                            return Ok(Node { kind: ValueKind::Str(out), span: self.span(start, self.pos) });
+                            return Ok(Node {
+                                kind: ValueKind::Str(out),
+                                span: self.span(start, self.pos),
+                            });
                         }
                     } else {
                         let ch = self.src[self.base + self.pos..].chars().next().unwrap();
@@ -867,7 +947,10 @@ impl<'a> FlowParser<'a> {
                         self.pos += ch.len_utf8();
                     }
                 }
-                Err(ValueError { message: "unterminated single-quoted YAML string".to_string(), span: self.span(start, self.pos) })
+                Err(ValueError {
+                    message: "unterminated single-quoted YAML string".to_string(),
+                    span: self.span(start, self.pos),
+                })
             }
             _ => {
                 while self.pos < self.bytes.len() {

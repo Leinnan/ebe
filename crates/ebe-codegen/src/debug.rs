@@ -59,7 +59,11 @@ impl SourcePaths {
     pub fn package_dir(&self, logical: &str) -> &Path {
         match logical.split('/').next().unwrap_or_default() {
             "core" => &self.core,
-            name => self.deps.iter().find(|(dep, _)| dep == name).map_or(&self.root, |(_, dir)| dir.as_path()),
+            name => self
+                .deps
+                .iter()
+                .find(|(dep, _)| dep == name)
+                .map_or(&self.root, |(_, dir)| dir.as_path()),
         }
     }
 }
@@ -137,7 +141,13 @@ impl Types<'_, '_> {
         id
     }
 
-    fn structure(&mut self, unit: &mut Unit, parent: UnitEntryId, name: Vec<u8>, size: u64) -> UnitEntryId {
+    fn structure(
+        &mut self,
+        unit: &mut Unit,
+        parent: UnitEntryId,
+        name: Vec<u8>,
+        size: u64,
+    ) -> UnitEntryId {
         let id = unit.add(parent, gimli::DW_TAG_structure_type);
         let entry = unit.get_mut(id);
         entry.set(gimli::DW_AT_name, AttributeValue::String(name));
@@ -145,7 +155,14 @@ impl Types<'_, '_> {
         id
     }
 
-    fn member(&mut self, unit: &mut Unit, of: UnitEntryId, name: &str, ty: Option<UnitEntryId>, offset: u64) {
+    fn member(
+        &mut self,
+        unit: &mut Unit,
+        of: UnitEntryId,
+        name: &str,
+        ty: Option<UnitEntryId>,
+        offset: u64,
+    ) {
         let Some(ty) = ty else { return };
         let id = unit.add(of, gimli::DW_TAG_member);
         let entry = unit.get_mut(id);
@@ -162,12 +179,15 @@ impl Types<'_, '_> {
         let layout = self.layouts.of(ty);
         let id = match ty {
             Ty::Int(int) => {
-                let encoding = if int.signed() { gimli::DW_ATE_signed } else { gimli::DW_ATE_unsigned };
+                let encoding =
+                    if int.signed() { gimli::DW_ATE_signed } else { gimli::DW_ATE_unsigned };
                 Some(self.base(unit, ty, layout.size, encoding))
             }
             Ty::Bool => Some(self.base(unit, ty, 1, gimli::DW_ATE_boolean)),
             Ty::Char => Some(self.base(unit, ty, 4, gimli::DW_ATE_UTF)),
-            Ty::Float(FloatTy::F32) | Ty::Float(FloatTy::F64) => Some(self.base(unit, ty, layout.size, gimli::DW_ATE_float)),
+            Ty::Float(FloatTy::F32) | Ty::Float(FloatTy::F64) => {
+                Some(self.base(unit, ty, layout.size, gimli::DW_ATE_float))
+            }
             _ if ty.is_fat_pointer() => {
                 let id = self.structure(unit, self.root, self.name(ty), layout.size);
                 let raw = self.pointer(unit, None);
@@ -216,7 +236,14 @@ impl Types<'_, '_> {
         id
     }
 
-    fn adt(&mut self, unit: &mut Unit, ty: &Ty, adt: ebe_sema::ty::DefId, targs: &[Ty], size: u64) -> Option<UnitEntryId> {
+    fn adt(
+        &mut self,
+        unit: &mut Unit,
+        ty: &Ty,
+        adt: ebe_sema::ty::DefId,
+        targs: &[Ty],
+        size: u64,
+    ) -> Option<UnitEntryId> {
         let def = self.env.adt(adt)?.clone();
         let offsets = self.layouts.adt(ty).offsets.clone();
         match &def.kind {
@@ -225,11 +252,19 @@ impl Types<'_, '_> {
                 self.seen.insert(ty.clone(), Some(id));
                 for (i, field) in fields.iter().enumerate() {
                     let field_ty = self.of(unit, &field.ty.subst(targs));
-                    self.member(unit, id, &field.name, field_ty, offsets[0].get(i).copied().unwrap_or(0));
+                    self.member(
+                        unit,
+                        id,
+                        &field.name,
+                        field_ty,
+                        offsets[0].get(i).copied().unwrap_or(0),
+                    );
                 }
                 Some(id)
             }
-            AdtKind::Enum(variants) if variants.iter().all(|v| v.fields.is_empty()) && variants.len() > 1 => {
+            AdtKind::Enum(variants)
+                if variants.iter().all(|v| v.fields.is_empty()) && variants.len() > 1 =>
+            {
                 let id = unit.add(self.root, gimli::DW_TAG_enumeration_type);
                 let name = self.name(ty);
                 let entry = unit.get_mut(id);
@@ -238,7 +273,10 @@ impl Types<'_, '_> {
                 for (index, variant) in variants.iter().enumerate() {
                     let v = unit.add(id, gimli::DW_TAG_enumerator);
                     let entry = unit.get_mut(v);
-                    entry.set(gimli::DW_AT_name, AttributeValue::String(variant.name.as_bytes().to_vec()));
+                    entry.set(
+                        gimli::DW_AT_name,
+                        AttributeValue::String(variant.name.as_bytes().to_vec()),
+                    );
                     entry.set(gimli::DW_AT_const_value, AttributeValue::Udata(index as u64));
                 }
                 Some(id)
@@ -257,7 +295,8 @@ impl Types<'_, '_> {
                     let inner = self.structure(unit, self.root, name, size);
                     for (i, field) in variant.fields.iter().enumerate() {
                         let field_ty = self.of(unit, &field.ty.subst(targs));
-                        let offset = offsets.get(index).and_then(|o| o.get(i)).copied().unwrap_or(0);
+                        let offset =
+                            offsets.get(index).and_then(|o| o.get(i)).copied().unwrap_or(0);
                         self.member(unit, inner, &field.name, field_ty, offset);
                     }
                     self.member(unit, id, &variant.name, Some(inner), 0);
@@ -323,7 +362,9 @@ pub fn emit<'e>(
         if path.is_empty() || path.contains('\0') {
             continue;
         }
-        files.entry(f.file.clone()).or_insert_with(|| program.add_file(LineString::String(text(&path)), directory, None));
+        files
+            .entry(f.file.clone())
+            .or_insert_with(|| program.add_file(LineString::String(text(&path)), directory, None));
     }
     let mut ranges = Vec::new();
     for (index, f) in fns.iter().enumerate() {
@@ -332,7 +373,9 @@ pub fn emit<'e>(
         program.begin_sequence(Some(start));
         // the start of the function is on its first line, for a breakpoint on its name
         let mut rows = vec![(0u32, f.line.max(1))];
-        rows.extend(f.rows.iter().copied().filter(|(offset, line)| *line > 0 && (*offset as u64) < f.size));
+        rows.extend(
+            f.rows.iter().copied().filter(|(offset, line)| *line > 0 && (*offset as u64) < f.size),
+        );
         let mut last_line = 0;
         for (offset, line) in rows {
             if line == last_line {
@@ -353,10 +396,16 @@ pub fn emit<'e>(
 
     let root_id = dwarf.unit.root();
     let unit_root = dwarf.unit.get_mut(root_id);
-    unit_root.set(gimli::DW_AT_producer, AttributeValue::String(text(concat!("ebe ", env!("CARGO_PKG_VERSION")))));
+    unit_root.set(
+        gimli::DW_AT_producer,
+        AttributeValue::String(text(concat!("ebe ", env!("CARGO_PKG_VERSION")))),
+    );
     unit_root.set(gimli::DW_AT_language, AttributeValue::Language(gimli::DW_LANG_C99));
     unit_root.set(gimli::DW_AT_name, AttributeValue::String(text(unit_name)));
-    unit_root.set(gimli::DW_AT_comp_dir, AttributeValue::String(text(if working_dir.is_empty() { "." } else { &working_dir })));
+    unit_root.set(
+        gimli::DW_AT_comp_dir,
+        AttributeValue::String(text(if working_dir.is_empty() { "." } else { &working_dir })),
+    );
     unit_root.set(gimli::DW_AT_low_pc, AttributeValue::Address(Address::Constant(0)));
     unit_root.set(gimli::DW_AT_ranges, AttributeValue::RangeListRef(range_list));
 
@@ -368,7 +417,10 @@ pub fn emit<'e>(
         entry.set(gimli::DW_AT_name, AttributeValue::String(text(&f.name)));
         entry.set(gimli::DW_AT_linkage_name, AttributeValue::String(text(&f.linkage_name)));
         entry.set(gimli::DW_AT_external, AttributeValue::Flag(true));
-        entry.set(gimli::DW_AT_low_pc, AttributeValue::Address(Address::Symbol { symbol: index, addend: 0 }));
+        entry.set(
+            gimli::DW_AT_low_pc,
+            AttributeValue::Address(Address::Symbol { symbol: index, addend: 0 }),
+        );
         entry.set(gimli::DW_AT_high_pc, AttributeValue::Udata(f.size));
         entry.set(gimli::DW_AT_decl_file, AttributeValue::FileIndex(Some(file)));
         entry.set(gimli::DW_AT_decl_line, AttributeValue::Udata(f.line as u64));
@@ -377,7 +429,8 @@ pub fn emit<'e>(
         entry.set(gimli::DW_AT_frame_base, AttributeValue::Exprloc(frame_base));
         for local in &f.locals {
             let Some(ty) = types.of(&mut dwarf.unit, &local.ty) else { continue };
-            let tag = if local.param { gimli::DW_TAG_formal_parameter } else { gimli::DW_TAG_variable };
+            let tag =
+                if local.param { gimli::DW_TAG_formal_parameter } else { gimli::DW_TAG_variable };
             let var = dwarf.unit.add(id, tag);
             let entry = dwarf.unit.get_mut(var);
             entry.set(gimli::DW_AT_name, AttributeValue::String(text(&local.name)));
@@ -392,74 +445,84 @@ pub fn emit<'e>(
 
     // every target the compiler writes objects for is little-endian
     let endian = RunTimeEndian::Little;
-    let mut sections = Sections::new(DebugWriter { data: EndianVec::new(endian), relocations: Vec::new() });
+    let mut sections =
+        Sections::new(DebugWriter { data: EndianVec::new(endian), relocations: Vec::new() });
     dwarf.write(&mut sections).map_err(|e| format!("cannot write debug information: {e}"))?;
 
     // every section first, so that a relocation can name any of them
     let segment = object.segment_name(object::write::StandardSegment::Debug).to_vec();
     let mut ids: HashMap<SectionId, object::write::SectionId> = HashMap::new();
-    sections
-        .for_each(|id, writer| -> Result<(), String> {
-            if writer.data.len() == 0 {
-                return Ok(());
-            }
-            let name = match format {
-                // `.debug_info` is `__debug_info` in the `__DWARF` segment
-                BinaryFormat::MachO => format!("__{}", &id.name()[1..]),
-                _ => id.name().to_string(),
-            };
-            let section = object.add_section(segment.clone(), name.into_bytes(), SectionKind::Debug);
-            ids.insert(id, section);
-            Ok(())
-        })?;
+    sections.for_each(|id, writer| -> Result<(), String> {
+        if writer.data.len() == 0 {
+            return Ok(());
+        }
+        let name = match format {
+            // `.debug_info` is `__debug_info` in the `__DWARF` segment
+            BinaryFormat::MachO => format!("__{}", &id.name()[1..]),
+            _ => id.name().to_string(),
+        };
+        let section = object.add_section(segment.clone(), name.into_bytes(), SectionKind::Debug);
+        ids.insert(id, section);
+        Ok(())
+    })?;
     let symbols: Vec<SymbolId> = fns.iter().map(|f| f.symbol).collect();
-    sections
-        .for_each(|id, writer| -> Result<(), String> {
-            let Some(&section) = ids.get(&id) else { return Ok(()) };
-            let mut data = writer.data.clone();
-            let mut relocations = Vec::new();
-            for reloc in &writer.relocations {
-                match reloc.target {
-                    // Mach-O keeps the debug sections in the object file, unlinked: an offset
-                    // into another of them is simply written
-                    RelocationTarget::Section(_) if format == BinaryFormat::MachO => {
-                        data.write_udata_at(reloc.offset, reloc.addend as u64, reloc.size)
-                            .map_err(|e| format!("cannot write debug information: {e}"))?;
-                    }
-                    RelocationTarget::Section(target) => {
-                        let Some(&target) = ids.get(&target) else { continue };
-                        relocations.push((reloc.offset, object.section_symbol(target), reloc.addend, reloc.size));
-                    }
-                    // against the function's section, at its offset: Mach-O then writes the
-                    // address the function has in the object file in place, which is where
-                    // a debugger reading the object file looks for it
-                    RelocationTarget::Symbol(index) => {
-                        let (symbol, offset) =
-                            object.symbol_section_and_offset(symbols[index]).unwrap_or((symbols[index], 0));
-                        relocations.push((reloc.offset, symbol, reloc.addend + offset as i64, reloc.size));
-                    }
+    sections.for_each(|id, writer| -> Result<(), String> {
+        let Some(&section) = ids.get(&id) else { return Ok(()) };
+        let mut data = writer.data.clone();
+        let mut relocations = Vec::new();
+        for reloc in &writer.relocations {
+            match reloc.target {
+                // Mach-O keeps the debug sections in the object file, unlinked: an offset
+                // into another of them is simply written
+                RelocationTarget::Section(_) if format == BinaryFormat::MachO => {
+                    data.write_udata_at(reloc.offset, reloc.addend as u64, reloc.size)
+                        .map_err(|e| format!("cannot write debug information: {e}"))?;
+                }
+                RelocationTarget::Section(target) => {
+                    let Some(&target) = ids.get(&target) else { continue };
+                    relocations.push((
+                        reloc.offset,
+                        object.section_symbol(target),
+                        reloc.addend,
+                        reloc.size,
+                    ));
+                }
+                // against the function's section, at its offset: Mach-O then writes the
+                // address the function has in the object file in place, which is where
+                // a debugger reading the object file looks for it
+                RelocationTarget::Symbol(index) => {
+                    let (symbol, offset) = object
+                        .symbol_section_and_offset(symbols[index])
+                        .unwrap_or((symbols[index], 0));
+                    relocations.push((
+                        reloc.offset,
+                        symbol,
+                        reloc.addend + offset as i64,
+                        reloc.size,
+                    ));
                 }
             }
-            object.set_section_data(section, data.into_vec(), 1);
-            for (offset, symbol, addend, size) in relocations {
-                object
-                    .add_relocation(
-                        section,
-                        object::write::Relocation {
-                            offset: offset as u64,
-                            symbol,
-                            addend,
-                            flags: RelocationFlags::Generic {
-                                kind: RelocationKind::Absolute,
-                                encoding: RelocationEncoding::Generic,
-                                size: size * 8,
-                            },
+        }
+        object.set_section_data(section, data.into_vec(), 1);
+        for (offset, symbol, addend, size) in relocations {
+            object
+                .add_relocation(
+                    section,
+                    object::write::Relocation {
+                        offset: offset as u64,
+                        symbol,
+                        addend,
+                        flags: RelocationFlags::Generic {
+                            kind: RelocationKind::Absolute,
+                            encoding: RelocationEncoding::Generic,
+                            size: size * 8,
                         },
-                    )
-                    .map_err(|e| format!("cannot write debug information: {e}"))?;
-            }
-            Ok(())
-        })?;
+                    },
+                )
+                .map_err(|e| format!("cannot write debug information: {e}"))?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 

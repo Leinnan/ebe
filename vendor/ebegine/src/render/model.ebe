@@ -1,8 +1,9 @@
 //! Models from glTF files: meshes with their materials and a skeleton.
 
 use core::math3d::{Aabb3, Affine3A, Mat3A, Mat4, Transform, Vec2, Vec3, Vec4};
+use core::thread::par_map;
 use ebegine::anim::BoneAliasMap;
-use ebegine::assets::{Source, image_from_ktx2, is_ktx2, texture_from_ktx2};
+use ebegine::assets::{COOKED_FORMAT, Source, TextureData, TextureOptions, image_from_ktx2, is_ktx2, texture_from_ktx2};
 use ebegine::gpu;
 use ebegine::gpu::{Address, Cull, Filter, Gpu, Sampler, SamplerDesc, Texture, TextureView};
 use gfx_core::{Color, Image};
@@ -90,14 +91,261 @@ pub struct Model {
     pub document: Document,
 }
 
-impl Model {
-    /// Loads a model from the bytes of a `.glb` file. `label` names its meshes and textures in
-    /// error messages and GPU debuggers.
-    pub fn from_glb(gpu: &Gpu, renderer: &Renderer, label: str, bytes: [u8]) -> Result<Model, String> {
+/// A model that is parsed and whose pictures are decoded, but that is not on the GPU yet. A job
+/// makes one with [ModelData::decode], which needs no GPU, and the main thread creates the
+/// [Model] with [ModelData::build].
+///
+/// ```ebe no_run
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::assets::Source;
+/// # use ebegine::shader::Library;
+/// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let mut library = Library::new();
+/// # let renderer = Renderer::new(app.gpu(), &mut library)?;
+/// let source = Source::resources();
+/// let job = core::thread::submit(|| ModelData::from_source(&source, "rider", "rider.glb"));
+/// // ... other work ...
+/// if let Some(data) = job.wait() {
+///     let rider = data?.build(app.gpu(), &renderer, "rider")?;
+/// }
+/// ```
+pub struct ModelData {
+    document: Document,
+    // the pictures of the materials, by the index of the glTF texture
+    pictures: Vec<Option<TextureData>>,
+    meshes: Meshes,
+}
+
+enum Meshes {
+    /// The words of a cooked model, and its meshes unpacked.
+    Cooked { words: Vec<u32>, doc_len: usize, unpacked: Vec<MeshBuilder> },
+    /// The meshes of a glTF document.
+    Built(Vec<Placed>),
+}
+
+/// A mesh of a glTF document, moved by the transform of its node.
+struct Placed {
+    mesh: MeshBuilder,
+    material: usize,
+    node: usize,
+    weights: Vec<f32>,
+}
+
+impl ModelData {
+    /// Parses the bytes of a `.glb` file or of a cooked model ([cook_model]), and decodes the
+    /// pictures of its materials on the threads of the process. `label` appears in the load log.
+    ///
+    /// The pictures that a layered material packs into one texture are decoded by
+    /// [ModelData::build].
+    pub fn decode(label: str, bytes: [u8]) -> Result<ModelData, String> {
+        if is_cooked_model(bytes) {
+            return decode_cooked(label, bytes);
+        }
         let timer = LoadTimer::start();
         let document = Document::from_glb(bytes)?;
         timer.done("glb parse", label);
-        Ok(Model::from_document(gpu, renderer, label, document))
+        Ok(ModelData::of_document(label, document))
+    }
+
+    /// Reads and decodes the model at `path` of `source`: a `.glb`, a `.gltf` with its buffer
+    /// and images in separate files, or a cooked model.
+    pub fn from_source(source: &Source, label: str, path: str) -> Result<ModelData, String> {
+        if path.to_lower().ends_with(".gltf") {
+            let document = source.gltf(path).map_err(|why| String::from(why.message()))?;
+            return Ok(ModelData::of_document(label, document));
+        }
+        let bytes = source.bytes(path).map_err(|why| String::from(why.message()))?;
+        ModelData::decode(label, bytes.as_slice()).map_err(|why| format("{}: {}", path, why))
+    }
+
+    fn of_document(label: str, document: Document) -> ModelData {
+        let pictures = decode_pictures(label, &document);
+        let meshes = Meshes::Built(place_meshes(label, &document));
+        ModelData { document, pictures, meshes }
+    }
+
+    /// Creates the meshes, textures and materials on the GPU.
+    pub fn build(self, gpu: &Gpu, renderer: &Renderer, label: str) -> Result<Model, String> {
+        let ModelData { document, pictures, meshes } = self;
+        match meshes {
+            Meshes::Built(placed) => Ok(build_placed(gpu, renderer, label, document, pictures, placed)),
+            Meshes::Cooked { words, doc_len, unpacked } => build_cooked(gpu, renderer, label, document, pictures, words.as_slice(), doc_len, unpacked),
+        }
+    }
+}
+
+// The pictures that the materials read as they are, decoded side by side: those of `pbr` and
+// `unlit` materials, and the color and normals of layered ones.
+fn decode_pictures(label: str, document: &Document) -> Vec<Option<TextureData>> {
+    let timer = LoadTimer::start();
+    let mut wanted: Vec<(usize, bool)> = Vec::new();
+    for m in document.materials.iter() {
+        let mut uses: Vec<(Option<gltf::TextureRef>, bool)> = Vec::new();
+        uses.push((m.base_color_texture, true));
+        if !m.unlit {
+            uses.push((m.normal_texture, false));
+            if !m.layered {
+                uses.push((m.metallic_roughness_texture, false));
+                uses.push((m.occlusion_texture, false));
+                uses.push((m.emissive_texture, true));
+            }
+        }
+        for (r, srgb) in uses.iter() {
+            let Some(r) = r else { continue };
+            let texture = r.texture;
+            if texture < document.textures.len() && !wanted.iter().any(|w| w.0 == texture) {
+                wanted.push((texture, *srgb));
+            }
+        }
+    }
+    let decoded = par_map(wanted.as_slice(), |one: &(usize, bool)| -> Option<TextureData> {
+        let image = document.texture_image(one.0)?;
+        let options = TextureOptions { max_size: 0, srgb: one.1, mips: true, premultiply: false, bleed: 4 };
+        match TextureData::decode(label, image.bytes.clone(), &options) {
+            Ok(data) => Some(data),
+            Err(_) => None,
+        }
+    });
+    let mut pictures: Vec<Option<TextureData>> = Vec::with_capacity(document.textures.len());
+    for _ in 0..document.textures.len() {
+        pictures.push(None);
+    }
+    for (one, data) in wanted.iter().zip(decoded.into_iter()) {
+        pictures[one.0] = data;
+    }
+    timer.done("model pictures", label);
+    pictures
+}
+
+fn place_meshes(label: str, document: &Document) -> Vec<Placed> {
+    let timer = LoadTimer::start();
+    let mut placed: Vec<Placed> = Vec::new();
+    for n in 0..document.nodes.len() {
+        let Some(m) = document.nodes[n].mesh else { continue };
+        if m >= document.meshes.len() {
+            continue;
+        }
+        let affine = Affine3A::from_mat4(document.world(n));
+        let normal_matrix = affine.normal_matrix();
+        for prim in document.meshes[m].primitives.iter() {
+            if prim.mode != 4 || prim.positions.is_empty() {
+                continue;
+            }
+            // material 0 is the default one, so the file's are one further
+            let material = match prim.material {
+                Some(i) if i < document.materials.len() => i + 1,
+                _ => 0,
+            };
+            let mut weights: Vec<f32> = Vec::new();
+            weights.extend_from_slice(document.meshes[m].weights.as_slice());
+            placed.push(Placed { mesh: primitive_builder(prim, affine, normal_matrix), material, node: n, weights });
+        }
+    }
+    timer.done("model geometry", label);
+    placed
+}
+
+fn build_placed(gpu: &Gpu, renderer: &Renderer, label: str, document: Document, pictures: Vec<Option<TextureData>>, placed: Vec<Placed>) -> Model {
+    let timer = LoadTimer::start();
+    let (material_descs, textures, bumped) = load_materials(gpu, renderer, label, &document, pictures);
+    timer.done("model textures", label);
+    let materials = make_materials(gpu, renderer, material_descs.as_slice());
+    let timer = LoadTimer::start();
+    let mut model = Model::empty(materials, material_descs, textures, document);
+    let mut bounds: Option<Aabb3> = None;
+    for one in placed.into_iter() {
+        let Placed { mesh, material, node, weights } = one;
+        let mut mesh = mesh;
+        // a normal map needs tangents
+        if bumped[material] && mesh.tangents.is_empty() {
+            mesh.use_tangents = true;
+        }
+        if let Some(bb) = mesh.bounds() {
+            bounds = Some(match bounds {
+                Some(all) => all.union(bb),
+                None => bb,
+            });
+        }
+        model.meshes.push(mesh.build(gpu, label));
+        model.mesh_data.push(mesh);
+        model.mesh_material.push(material);
+        model.mesh_node.push(node);
+        model.mesh_weights.push(weights);
+    }
+    model.bounds = bounds.unwrap_or(Aabb3::new(Vec3::ZERO, Vec3::ZERO));
+    timer.done("model", label);
+    model
+}
+
+fn decode_cooked(label: str, bytes: [u8]) -> Result<ModelData, String> {
+    let timer = LoadTimer::start();
+    if bytes.len() % 4 != 0 || bytes.len() < 16 {
+        return Err(String::from("the cooked model is cut short"));
+    }
+    let mut words: Vec<u32> = Vec::with_capacity(bytes.len() / 4);
+    // bytes read from a file into memory start at a whole word; a loop covers the rest
+    match core::bytes::view::<u32>(bytes) {
+        Some(view) => words.extend_from_slice(view),
+        None => {
+            for i in 0..bytes.len() / 4 {
+                words.push((bytes[i * 4] as u32) | ((bytes[i * 4 + 1] as u32) << 8) | ((bytes[i * 4 + 2] as u32) << 16) | ((bytes[i * 4 + 3] as u32) << 24));
+            }
+        }
+    }
+    if words[1] != COOKED_FORMAT {
+        return Err(String::from("the cooked model is of another version of ebegine; cook it again"));
+    }
+    let doc_len = words[2] as usize;
+    if doc_len > bytes.len() - 16 {
+        return Err(String::from("the cooked model is cut short"));
+    }
+    let mut unpacked: Vec<MeshBuilder> = Vec::new();
+    for mesh in cooked_meshes(words.as_slice(), doc_len)?.iter() {
+        unpacked.push(mesh.unpack());
+    }
+    let document = Document::from_glb(bytes[16..16 + doc_len])?;
+    timer.done("cooked parse", label);
+    let pictures = decode_pictures(label, &document);
+    Ok(ModelData { document, pictures, meshes: Meshes::Cooked { words, doc_len, unpacked } })
+}
+
+fn build_cooked(gpu: &Gpu, renderer: &Renderer, label: str, document: Document, pictures: Vec<Option<TextureData>>, words: [u32], doc_len: usize, unpacked: Vec<MeshBuilder>) -> Result<Model, String> {
+    let timer = LoadTimer::start();
+    let (material_descs, textures, _) = load_materials(gpu, renderer, label, &document, pictures);
+    timer.done("model textures", label);
+    let materials = make_materials(gpu, renderer, material_descs.as_slice());
+    let timer = LoadTimer::start();
+    let cooked = cooked_meshes(words, doc_len)?;
+    let mut model = Model::empty(materials, material_descs, textures, document);
+    let mut bounds: Option<Aabb3> = None;
+    for (mesh, data) in cooked.iter().zip(unpacked.into_iter()) {
+        if mesh.node >= model.document.nodes.len() || mesh.material >= model.materials.len() {
+            return Err(String::from("a mesh of the cooked model names a node or material it lacks"));
+        }
+        if mesh.vertices.len() > 0 {
+            bounds = Some(match bounds {
+                Some(all) => all.union(mesh.bounds),
+                None => mesh.bounds,
+            });
+        }
+        model.meshes.push(mesh.upload(gpu, label));
+        model.mesh_data.push(data);
+        model.mesh_material.push(mesh.material);
+        model.mesh_node.push(mesh.node);
+        let mut weights: Vec<f32> = Vec::new();
+        weights.extend_from_slice(mesh.weights.as_slice());
+        model.mesh_weights.push(weights);
+    }
+    model.bounds = bounds.unwrap_or(Aabb3::new(Vec3::ZERO, Vec3::ZERO));
+    timer.done("model", label);
+    Ok(model)
+}
+
+impl Model {
+    /// Loads a model from the bytes of a `.glb` file, or of a cooked model ([cook_model]).
+    /// `label` names its meshes and textures in error messages and GPU debuggers.
+    pub fn from_glb(gpu: &Gpu, renderer: &Renderer, label: str, bytes: [u8]) -> Result<Model, String> {
+        ModelData::decode(label, bytes)?.build(gpu, renderer, label)
     }
 
     /// Loads the model in the file at `path`: a `.glb`, or a `.gltf` with its buffer and images in
@@ -119,10 +367,53 @@ impl Model {
         Ok(Model::from_document(gpu, renderer, label, document))
     }
 
-    /// Loads a model and its companion files from an asset source, including mounted paks.
+    /// Loads a model and its companion files from an asset source, including mounted paks. A
+    /// cooked model ([cook_model]) may have the name of the glTF file it was made from, so the
+    /// game asks for one name in development and in a release.
     pub fn from_source(gpu: &Gpu, renderer: &Renderer, source: &Source, label: str, path: str) -> Result<Model, String> {
-        let document = source.gltf(path).map_err(|why| String::from(why.message()))?;
-        Ok(Model::from_document(gpu, renderer, label, document))
+        ModelData::from_source(source, label, path)?.build(gpu, renderer, label).map_err(|why| format("{}: {}", path, why))
+    }
+
+    // a model with a skeleton and no meshes yet
+    fn empty(materials: Vec<Material>, material_descs: Vec<MaterialDesc>, textures: Vec<Texture>, document: Document) -> Model {
+        let mut bones: Vec<Bone> = Vec::new();
+        let mut bind_pose: Vec<Transform> = Vec::new();
+        if document.skins.len() > 0 {
+            let skin = &document.skins[0];
+            for j in 0..skin.joints.len() {
+                let node = skin.joints[j];
+                // the nearest joint above it
+                let mut parent = -1i32;
+                let mut up = document.nodes[node].parent;
+                while let Some(p) = up {
+                    if let Some(k) = skin.joints.iter().position(|q| *q == p) {
+                        parent = k as i32;
+                        break;
+                    }
+                    up = document.nodes[p].parent;
+                }
+                bones.push(Bone { name: document.nodes[node].name.clone(), parent, node });
+                let bind = if j < skin.inverse_bind.len() { skin.inverse_bind[j].inverse() } else { document.world(node) };
+                bind_pose.push(Transform::from_matrix(bind));
+            }
+        }
+        Model {
+            meshes: Vec::new(),
+            mesh_data: Vec::new(),
+            mesh_material: Vec::new(),
+            mesh_node: Vec::new(),
+            mesh_weights: Vec::new(),
+            mesh_lods: Vec::new(),
+            materials,
+            material_descs,
+            textures,
+            bones,
+            bind_pose,
+            skeleton: Skeleton::from_gltf(&document, 0),
+            transform: Mat4::IDENTITY,
+            bounds: Aabb3::new(Vec3::ZERO, Vec3::ZERO),
+            document,
+        }
     }
 
     /// Loads external clips for this model's skeleton. Pass aliases to transfer rest-pose
@@ -162,93 +453,9 @@ impl Model {
     /// Creates a model from a parsed glTF document. Its images are decoded and uploaded. An image
     /// that cannot be decoded is replaced by a white texture.
     pub fn from_document(gpu: &Gpu, renderer: &Renderer, label: str, document: Document) -> Model {
-        let timer = LoadTimer::start();
-        let (material_descs, textures, bumped) = load_materials(gpu, renderer, label, &document);
-        timer.done("model textures", label);
-        let mut materials: Vec<Material> = Vec::with_capacity(material_descs.len());
-        for desc in material_descs.iter() {
-            materials.push(renderer.material(gpu, desc));
-        }
-        let mut meshes: Vec<Mesh> = Vec::new();
-        let mut mesh_data: Vec<MeshBuilder> = Vec::new();
-        let mut mesh_material: Vec<usize> = Vec::new();
-        let mut mesh_node: Vec<usize> = Vec::new();
-        let mut mesh_weights: Vec<Vec<f32>> = Vec::new();
-        let mut bounds: Option<Aabb3> = None;
-        for n in 0..document.nodes.len() {
-            let Some(m) = document.nodes[n].mesh else { continue };
-            if m >= document.meshes.len() {
-                continue;
-            }
-            let affine = Affine3A::from_mat4(document.world(n));
-            let normal_matrix = affine.normal_matrix();
-            for prim in document.meshes[m].primitives.iter() {
-                if prim.mode != 4 || prim.positions.is_empty() {
-                    continue;
-                }
-                let material = match prim.material {
-                    Some(i) if i + 1 < materials.len() => i + 1,
-                    _ => 0,
-                };
-                let mut b = primitive_builder(prim, affine, normal_matrix);
-                // a normal map needs tangents
-                if bumped[material] && b.tangents.is_empty() {
-                    b.use_tangents = true;
-                }
-                if let Some(bb) = b.bounds() {
-                    bounds = Some(match bounds {
-                        Some(all) => all.union(bb),
-                        None => bb,
-                    });
-                }
-                meshes.push(b.build(gpu, label));
-                mesh_data.push(b);
-                mesh_material.push(material);
-                mesh_node.push(n);
-                let mut weights: Vec<f32> = Vec::new();
-                weights.extend_from_slice(document.meshes[m].weights.as_slice());
-                mesh_weights.push(weights);
-            }
-        }
-        let mut bones: Vec<Bone> = Vec::new();
-        let mut bind_pose: Vec<Transform> = Vec::new();
-        if document.skins.len() > 0 {
-            let skin = &document.skins[0];
-            for j in 0..skin.joints.len() {
-                let node = skin.joints[j];
-                // the nearest joint above it
-                let mut parent = -1i32;
-                let mut up = document.nodes[node].parent;
-                while let Some(p) = up {
-                    if let Some(k) = skin.joints.iter().position(|q| *q == p) {
-                        parent = k as i32;
-                        break;
-                    }
-                    up = document.nodes[p].parent;
-                }
-                bones.push(Bone { name: document.nodes[node].name.clone(), parent, node });
-                let bind = if j < skin.inverse_bind.len() { skin.inverse_bind[j].inverse() } else { document.world(node) };
-                bind_pose.push(Transform::from_matrix(bind));
-            }
-        }
-        timer.done("model", label);
-        Model {
-            meshes,
-            mesh_data,
-            mesh_material,
-            mesh_node,
-            mesh_weights,
-            mesh_lods: Vec::new(),
-            materials,
-            material_descs,
-            textures,
-            bones,
-            bind_pose,
-            skeleton: Skeleton::from_gltf(&document, 0),
-            transform: Mat4::IDENTITY,
-            bounds: bounds.unwrap_or(Aabb3::new(Vec3::ZERO, Vec3::ZERO)),
-            document,
-        }
+        let pictures = decode_pictures(label, &document);
+        let placed = place_meshes(label, &document);
+        build_placed(gpu, renderer, label, document, pictures, placed)
     }
 
     /// Generates levels of detail for each mesh without bones and morph targets, with the settings
@@ -537,6 +744,14 @@ impl Model {
     }
 }
 
+fn make_materials(gpu: &Gpu, renderer: &Renderer, descs: [MaterialDesc]) -> Vec<Material> {
+    let mut materials: Vec<Material> = Vec::with_capacity(descs.len());
+    for desc in descs.iter() {
+        materials.push(renderer.material(gpu, desc));
+    }
+    materials
+}
+
 /// Returns the vertices of a primitive, transformed by `world`.
 fn primitive_builder(prim: &gltf::Primitive, affine: Affine3A, normal_matrix: Mat3A) -> MeshBuilder {
     let n = prim.positions.len();
@@ -601,6 +816,8 @@ struct Uploads {
     all: Vec<Texture>,
     // by wrapping (clamped, repeating, mirrored) and filter (blended, nearest)
     samplers: Vec<Option<Sampler>>,
+    // the pictures that were decoded before the build, until each is uploaded
+    pictures: Vec<Option<TextureData>>,
     // the images of textures decoded to be packed into others, once each
     decoded: Vec<Option<Image>>,
     // the textures packed of the channels of others, by what they were packed of
@@ -612,8 +829,8 @@ struct Uploads {
 ///
 /// It reads the factors, the five textures (base color and emission as sRGB, the others as linear
 /// data), the alpha mode, the two-sided flag and `KHR_materials_unlit`.
-fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document) -> (Vec<MaterialDesc>, Vec<Texture>, Vec<bool>) {
-    let mut uploads = Uploads { made: Vec::new(), all: Vec::new(), samplers: Vec::new(), decoded: Vec::new(), packed: Vec::new() };
+fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document, pictures: Vec<Option<TextureData>>) -> (Vec<MaterialDesc>, Vec<Texture>, Vec<bool>) {
+    let mut uploads = Uploads { made: Vec::new(), all: Vec::new(), samplers: Vec::new(), pictures, decoded: Vec::new(), packed: Vec::new() };
     for _ in 0..doc.textures.len() {
         uploads.made.push(None);
         uploads.decoded.push(None);
@@ -897,8 +1114,12 @@ fn with_map(desc: MaterialDesc, slot: usize, gpu: &Gpu, label: str, doc: &Docume
         return desc;
     }
     if uploads.made[r.texture].is_none() {
+        let picture = if r.texture < uploads.pictures.len() { uploads.pictures[r.texture].take() } else { None };
         let Some(image) = doc.texture_image(r.texture) else { return desc };
-        let texture = if is_ktx2(image.bytes.as_slice()) {
+        let texture = if let Some(picture) = picture {
+            let Ok(texture) = picture.upload(gpu, label) else { return desc };
+            texture
+        } else if is_ktx2(image.bytes.as_slice()) {
             // a KTX2 picture keeps its levels and goes to the GPU in a block format
             let Ok(texture) = texture_from_ktx2(gpu, label, image.bytes.as_slice(), srgb) else { return desc };
             texture

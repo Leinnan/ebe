@@ -11,8 +11,7 @@ use ebe_sema::scope::{AdtKind, Env};
 use ebe_sema::ty::{DefId, Span, Ty};
 
 use crate::mir::{
-    BlockIdx, Body, Callee, Const, Glue, LocalIdx, Operand, Place, Proj, RETURN, Rvalue, Stmt,
-    Term,
+    BlockIdx, Body, Callee, Const, Glue, LocalIdx, Operand, Place, Proj, RETURN, Rvalue, Stmt, Term,
 };
 use crate::mono::needs_drop;
 
@@ -83,8 +82,7 @@ fn predecessors(body: &Body, reachable: &[bool]) -> Vec<Vec<BlockIdx>> {
 /// Iterative dominator sets over reachable blocks. `dom[b]` contains all blocks dominating `b`.
 fn compute_dominators(body: &Body, reachable: &[bool]) -> Vec<BTreeSet<BlockIdx>> {
     let n = body.blocks.len();
-    let all: BTreeSet<BlockIdx> =
-        (0..n as BlockIdx).filter(|&i| reachable[i as usize]).collect();
+    let all: BTreeSet<BlockIdx> = (0..n as BlockIdx).filter(|&i| reachable[i as usize]).collect();
     let mut dom = vec![BTreeSet::new(); n];
     if n == 0 || !reachable[0] {
         return dom;
@@ -254,14 +252,16 @@ fn callee_display(body: &Body, callee: &Callee, env: &Env) -> String {
             env.fn_sig(*def).map_or_else(|| format!("fn#{:?}", def.index), |s| s.name.clone())
         }
         Callee::Glue(kind, ty) => format!("{kind:?}<{}>", env.display(ty, &body.generics)),
+        Callee::Order(op, ty) => format!("{op:?}<{}>", env.display(ty, &body.generics)),
         Callee::Ptr(op) | Callee::Value(op) => format!("({})", operand_display(body, op, env)),
-        Callee::ConstAssert => "const_assert".to_string(),
+        Callee::ConstAssert(_) => "const_assert".to_string(),
     }
 }
 
 fn stmt_summary(body: &Body, stmt: &Stmt, env: &Env) -> Option<String> {
     match stmt {
         Stmt::Forget(local) => Some(format!("forget {}", local_display(body, *local))),
+        Stmt::StorageDead(_) => None,
         Stmt::Assign(place, rv) => {
             if matches!(rv, Rvalue::Use(Operand::Const(Const::Unit)))
                 && body.locals.get(place.local as usize).and_then(|l| l.name.as_ref()).is_none()
@@ -279,7 +279,18 @@ fn stmt_summary(body: &Body, stmt: &Stmt, env: &Env) -> Option<String> {
                 ),
                 Rvalue::UnOp(op, a) => format!("{op:?} {}", operand_display(body, a, env)),
                 Rvalue::Cast(op, _, to) => {
-                    format!("{} as {}", operand_display(body, op, env), env.display(to, &body.generics))
+                    format!(
+                        "{} as {}",
+                        operand_display(body, op, env),
+                        env.display(to, &body.generics)
+                    )
+                }
+                Rvalue::Unsize(op, _, to) => {
+                    format!(
+                        "unsize {} to {}",
+                        operand_display(body, op, env),
+                        env.display(to, &body.generics)
+                    )
                 }
                 Rvalue::Aggregate { ty, variant, fields } => {
                     let ty_name = env.display(ty, &body.generics);
@@ -289,7 +300,9 @@ fn stmt_summary(body: &Body, stmt: &Stmt, env: &Env) -> Option<String> {
                                 Ty::Adt(id, _) => env
                                     .adt(*id)
                                     .and_then(|a| match &a.kind {
-                                        AdtKind::Enum(vs) => vs.get(*v as usize).map(|x| x.name.as_str()),
+                                        AdtKind::Enum(vs) => {
+                                            vs.get(*v as usize).map(|x| x.name.as_str())
+                                        }
                                         AdtKind::Struct(_) => None,
                                     })
                                     .unwrap_or("variant"),
@@ -357,7 +370,9 @@ fn term_summary(body: &Body, term: &Term, env: &Env) -> String {
                 None => format!("{call} -> !"),
             }
         }
-        Term::Drop { place, target } => format!("drop {} -> bb{target}", place_display(body, place)),
+        Term::Drop { place, target } => {
+            format!("drop {} -> bb{target}", place_display(body, place))
+        }
     }
 }
 
@@ -439,7 +454,15 @@ pub fn function_flow(body: &Body, symbol_id: &str, qualified: &str, env: &Env) -
             record_stmt_ownership(body, b, stmt, span, env, &mut created_locals, &mut ownership);
         }
         note_span(block.term_span);
-        record_term_ownership(body, b, &block.term, block.term_span, env, &mut created_locals, &mut ownership);
+        record_term_ownership(
+            body,
+            b,
+            &block.term,
+            block.term_span,
+            env,
+            &mut created_locals,
+            &mut ownership,
+        );
 
         let mut calls = Vec::new();
         if let Term::Call { callee, .. } = &block.term {
@@ -447,7 +470,8 @@ pub fn function_flow(body: &Body, symbol_id: &str, qualified: &str, env: &Env) -
         }
 
         let is_cleanup = matches!(&block.term, Term::Drop { .. }) && block.stmts.is_empty();
-        let is_diverging = matches!(&block.term, Term::Unreachable | Term::Call { target: None, .. });
+        let is_diverging =
+            matches!(&block.term, Term::Unreachable | Term::Call { target: None, .. });
 
         blocks.push(CfgBlock {
             id: b,
@@ -591,6 +615,7 @@ fn record_stmt_ownership(
                 push_ownership(body, block, *local, OwnershipKind::Moved, span, env, out);
             }
         }
+        Stmt::StorageDead(_) => {}
         Stmt::Assign(place, rv) => {
             for_each_rvalue_operand(rv, |op| record_operand_moves(body, block, op, span, env, out));
             if interesting_local(body, place.local, env) {
@@ -647,12 +672,22 @@ fn record_term_ownership(
 
 pub fn for_each_rvalue_operand<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
     match rv {
-        Rvalue::Use(op) | Rvalue::UnOp(_, op) | Rvalue::Cast(op, _, _) | Rvalue::DataPtr(op) | Rvalue::Repeat(op, _) => f(op),
-        Rvalue::BinOp(_, a, b) | Rvalue::MakeSlice { ptr: a, len: b } | Rvalue::PtrOffset { ptr: a, offset: b, .. } => {
+        Rvalue::Use(op)
+        | Rvalue::UnOp(_, op)
+        | Rvalue::Cast(op, _, _)
+        | Rvalue::DataPtr(op)
+        | Rvalue::Repeat(op, _)
+        | Rvalue::Unsize(op, ..) => f(op),
+        Rvalue::BinOp(_, a, b)
+        | Rvalue::MakeSlice { ptr: a, len: b }
+        | Rvalue::PtrOffset { ptr: a, offset: b, .. } => {
             f(a);
             f(b);
         }
-        Rvalue::Aggregate { fields, .. } | Rvalue::Array(fields) | Rvalue::Int { args: fields, .. } | Rvalue::Simd { args: fields, .. } => {
+        Rvalue::Aggregate { fields, .. }
+        | Rvalue::Array(fields)
+        | Rvalue::Int { args: fields, .. }
+        | Rvalue::Simd { args: fields, .. } => {
             for op in fields {
                 f(op);
             }
@@ -700,8 +735,10 @@ pub fn slice_at(
     direction: SliceDirection,
     env: &Env,
 ) -> Option<SliceResult> {
-    let (index, local) = body.locals.iter().enumerate()
-        .find(|(_, decl)| decl.name.is_some() && decl.span.0 <= offset && offset < decl.span.1)?;
+    let (index, local) =
+        body.locals.iter().enumerate().find(|(_, decl)| {
+            decl.name.is_some() && decl.span.0 <= offset && offset < decl.span.1
+        })?;
     slice_local(body, symbol_id, index as LocalIdx, local.span, true, direction, env)
 }
 
@@ -737,7 +774,8 @@ pub fn slice_local(
                     copies.push((place.local, source.local));
                 }
                 Rvalue::Use(Operand::Copy(source) | Operand::Move(source))
-                    if source.proj.is_empty() && matches!(body.locals[place.local as usize].ty, Ty::Ref(..)) =>
+                    if source.proj.is_empty()
+                        && matches!(body.locals[place.local as usize].ty, Ty::Ref(..)) =>
                 {
                     copies.push((place.local, source.local));
                 }
@@ -764,7 +802,11 @@ pub fn slice_local(
         infos.push(StmtInfo {
             block: 0,
             span: body.locals[index as usize].span,
-            defs: vec![index], may_write: Vec::new(), uses: Vec::new(), is_move_of: Vec::new(), is_drop_of: None,
+            defs: vec![index],
+            may_write: Vec::new(),
+            uses: Vec::new(),
+            is_move_of: Vec::new(),
+            is_drop_of: None,
         });
     }
     let mut block_term_id: HashMap<BlockIdx, usize> = HashMap::new();
@@ -780,6 +822,7 @@ pub fn slice_local(
             let mut uses = Vec::new();
             let mut moves = Vec::new();
             match stmt {
+                Stmt::StorageDead(_) => {}
                 Stmt::Forget(l) => {
                     defs.push(*l);
                     uses.push(*l);
@@ -806,7 +849,15 @@ pub fn slice_local(
                     }
                 }
             }
-            infos.push(StmtInfo { block: b, span, defs, may_write, uses, is_move_of: moves, is_drop_of: None });
+            infos.push(StmtInfo {
+                block: b,
+                span,
+                defs,
+                may_write,
+                uses,
+                is_move_of: moves,
+                is_drop_of: None,
+            });
         }
         // Terminator
         let mut defs = Vec::new();
@@ -840,7 +891,10 @@ pub fn slice_local(
                     // Passing `&mut x` (via alias) may mutate `x` as well as read it.
                     if let Operand::Copy(p) | Operand::Move(p) = arg
                         && let Some(targets) = aliases.get(&p.local)
-                        && matches!(body.locals.get(p.local as usize).map(|d| &d.ty), Some(Ty::Ref(_, true)))
+                        && matches!(
+                            body.locals.get(p.local as usize).map(|d| &d.ty),
+                            Some(Ty::Ref(_, true))
+                        )
                     {
                         may_write.extend(targets);
                         uses.extend(targets);
@@ -860,29 +914,48 @@ pub fn slice_local(
         }
         let id = infos.len();
         block_term_id.insert(b, id);
-        infos.push(StmtInfo { block: b, span: block.term_span, defs, may_write, uses, is_move_of: moves, is_drop_of });
+        infos.push(StmtInfo {
+            block: b,
+            span: block.term_span,
+            defs,
+            may_write,
+            uses,
+            is_move_of: moves,
+            is_drop_of,
+        });
     }
 
-    let mut candidates: Vec<_> = infos.iter().enumerate().filter(|(_, info)| {
-        info.span.0 <= occurrence.0 && occurrence.1 <= info.span.1
-            && if declaration {
-                info.defs.contains(&target_local)
-            } else {
-                info.uses.contains(&target_local) || info.defs.contains(&target_local) || info.may_write.contains(&target_local)
-            }
-    }).collect();
+    let mut candidates: Vec<_> = infos
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| {
+            info.span.0 <= occurrence.0
+                && occurrence.1 <= info.span.1
+                && if declaration {
+                    info.defs.contains(&target_local)
+                } else {
+                    info.uses.contains(&target_local)
+                        || info.defs.contains(&target_local)
+                        || info.may_write.contains(&target_local)
+                }
+        })
+        .collect();
     if candidates.is_empty() && declaration {
         // Lowering can give the initializer its own span, excluding the binding.
-        candidates = infos.iter().enumerate().filter(|(_, info)| {
-            info.defs.contains(&target_local) && info.span.0 >= occurrence.0
-        }).collect();
+        candidates = infos
+            .iter()
+            .enumerate()
+            .filter(|(_, info)| info.defs.contains(&target_local) && info.span.0 >= occurrence.0)
+            .collect();
         candidates.sort_by_key(|(_, info)| info.span.0);
         candidates.truncate(1);
     }
     let shortest = candidates.iter().map(|(_, info)| info.span.1 - info.span.0).min()?;
-    let seeds: Vec<_> = candidates.into_iter()
+    let seeds: Vec<_> = candidates
+        .into_iter()
         .filter(|(_, info)| info.span.1 - info.span.0 == shortest)
-        .map(|(id, _)| id).collect();
+        .map(|(id, _)| id)
+        .collect();
     let (inputs, outputs) = reaching_dependencies(body, &infos, &reachable);
 
     let mut included: HashSet<usize> = HashSet::new();
@@ -1038,7 +1111,9 @@ fn reaching_dependencies(
     for (block, ids) in statements.iter().enumerate() {
         let mut reaching = entry(block, &at_exit);
         for &id in ids {
-            let defs: BTreeSet<_> = infos[id].uses.iter()
+            let defs: BTreeSet<_> = infos[id]
+                .uses
+                .iter()
                 .flat_map(|local| reaching.get(local).into_iter().flatten().copied())
                 .collect();
             for def in defs {
@@ -1090,7 +1165,12 @@ pub fn fallible_error_type(ty: &Ty, generics: &[String], env: &Env) -> Option<St
 /// `try_spans` are the `?` expressions of the file and `for_spans` its `for` loops. The
 /// `Err(..)` or `None` that a `?` returns is not a failure the function constructs, and the
 /// `Option` a `for` loop takes from its iterator's `next` is not an error the function handles.
-pub fn body_error_events(body: &Body, env: &Env, try_spans: &BTreeSet<Span>, for_spans: &BTreeSet<Span>) -> BodyErrorSummary {
+pub fn body_error_events(
+    body: &Body,
+    env: &Env,
+    try_spans: &BTreeSet<Span>,
+    for_spans: &BTreeSet<Span>,
+) -> BodyErrorSummary {
     let mut out = BodyErrorSummary::default();
     if let Some(ret) = body.locals.first() {
         out.return_error_type = fallible_error_type(&ret.ty, &body.generics, env);
@@ -1201,7 +1281,9 @@ fn fallible_use(
         }
         match &block.term {
             Term::Return if tracked.contains(&RETURN) => return FallibleUse::Propagates,
-            Term::Switch { value: Operand::Copy(p) | Operand::Move(p), .. } if discr.contains(&p.local) => {
+            Term::Switch { value: Operand::Copy(p) | Operand::Move(p), .. }
+                if discr.contains(&p.local) =>
+            {
                 if try_spans.contains(&block.term_span) {
                     return FallibleUse::Propagates;
                 }
@@ -1238,16 +1320,22 @@ mod tests {
         // fn sum(n: i64) -> i64 { let mut acc = 0; let mut i = 0; while i < n { acc += i; i += 1; } acc }
         let i64_ty = Ty::Int(IntTy::I64);
         let locals = vec![
-            LocalDecl { ty: i64_ty.clone(), name: None, span: (0, 10) },          // 0: return
+            LocalDecl { ty: i64_ty.clone(), name: None, span: (0, 10) }, // 0: return
             LocalDecl { ty: i64_ty.clone(), name: Some("n".into()), span: (7, 8) }, // 1: n
             LocalDecl { ty: i64_ty.clone(), name: Some("acc".into()), span: (20, 23) }, // 2: acc
             LocalDecl { ty: i64_ty.clone(), name: Some("i".into()), span: (35, 36) }, // 3: i
-            LocalDecl { ty: Ty::Bool, name: None, span: (45, 50) },               // 4: cond
+            LocalDecl { ty: Ty::Bool, name: None, span: (45, 50) },      // 4: cond
         ];
         let b0 = Block {
             stmts: vec![
-                Stmt::Assign(Place::local(2), Rvalue::Use(Operand::Const(Const::Int(0, i64_ty.clone())))),
-                Stmt::Assign(Place::local(3), Rvalue::Use(Operand::Const(Const::Int(0, i64_ty.clone())))),
+                Stmt::Assign(
+                    Place::local(2),
+                    Rvalue::Use(Operand::Const(Const::Int(0, i64_ty.clone()))),
+                ),
+                Stmt::Assign(
+                    Place::local(3),
+                    Rvalue::Use(Operand::Const(Const::Int(0, i64_ty.clone()))),
+                ),
             ],
             spans: vec![(15, 28), (30, 42)],
             term: Term::Goto(1),
@@ -1256,21 +1344,37 @@ mod tests {
         let b1 = Block {
             stmts: vec![Stmt::Assign(
                 Place::local(4),
-                Rvalue::BinOp(BinOp::Lt, Operand::Copy(Place::local(3)), Operand::Copy(Place::local(1))),
+                Rvalue::BinOp(
+                    BinOp::Lt,
+                    Operand::Copy(Place::local(3)),
+                    Operand::Copy(Place::local(1)),
+                ),
             )],
             spans: vec![(45, 50)],
-            term: Term::Switch { value: Operand::Copy(Place::local(4)), cases: vec![(0, 3)], default: 2 },
+            term: Term::Switch {
+                value: Operand::Copy(Place::local(4)),
+                cases: vec![(0, 3)],
+                default: 2,
+            },
             term_span: (45, 52),
         };
         let b2 = Block {
             stmts: vec![
                 Stmt::Assign(
                     Place::local(2),
-                    Rvalue::BinOp(BinOp::Add, Operand::Copy(Place::local(2)), Operand::Copy(Place::local(3))),
+                    Rvalue::BinOp(
+                        BinOp::Add,
+                        Operand::Copy(Place::local(2)),
+                        Operand::Copy(Place::local(3)),
+                    ),
                 ),
                 Stmt::Assign(
                     Place::local(3),
-                    Rvalue::BinOp(BinOp::Add, Operand::Copy(Place::local(3)), Operand::Const(Const::Int(1, i64_ty.clone()))),
+                    Rvalue::BinOp(
+                        BinOp::Add,
+                        Operand::Copy(Place::local(3)),
+                        Operand::Const(Const::Int(1, i64_ty.clone())),
+                    ),
                 ),
             ],
             spans: vec![(55, 65), (68, 76)],
@@ -1278,7 +1382,10 @@ mod tests {
             term_span: (76, 77),
         };
         let b3 = Block {
-            stmts: vec![Stmt::Assign(Place::local(RETURN), Rvalue::Use(Operand::Copy(Place::local(2))))],
+            stmts: vec![Stmt::Assign(
+                Place::local(RETURN),
+                Rvalue::Use(Operand::Copy(Place::local(2))),
+            )],
             spans: vec![(80, 85)],
             term: Term::Return,
             term_span: (80, 86),
@@ -1292,8 +1399,13 @@ mod tests {
             blocks: vec![b0, b1, b2, b3],
             span: (0, 90),
             projections: false,
-            lines: Lines { file: "src/main.ebe".into(), first_line: 1, starts: vec![0, 15, 30, 45, 55, 68, 80] },
+            lines: Lines {
+                file: "src/main.ebe".into(),
+                first_line: 1,
+                starts: vec![0, 15, 30, 45, 55, 68, 80],
+            },
             c_abi: false,
+            refs_may_leave: false,
             const_asserts: false,
         }
     }
@@ -1306,7 +1418,9 @@ mod tests {
         let flow = function_flow(&body, "main::sum#0", "sum", &env);
         assert_eq!(flow.blocks.len(), 4);
         assert!(flow.blocks[1].is_loop_header);
-        assert!(flow.edges.iter().any(|e| e.from == 2 && e.to == 1 && e.kind == CfgEdgeKind::LoopBack));
+        assert!(
+            flow.edges.iter().any(|e| e.from == 2 && e.to == 1 && e.kind == CfgEdgeKind::LoopBack)
+        );
         assert!(flow.ownership.iter().any(|o| o.name == "acc" && o.kind == OwnershipKind::Created));
         assert!(flow.ownership.iter().any(|o| o.name == "acc" && o.kind == OwnershipKind::Mutated));
     }
@@ -1314,29 +1428,42 @@ mod tests {
     /// A body of blocks with no statements: block `i` ends in `terms[i]`.
     fn body_of(terms: Vec<Term>) -> Body {
         let mut body = sample_loop_body();
-        body.blocks = terms.into_iter().map(|term| Block { stmts: Vec::new(), spans: Vec::new(), term, term_span: (0, 0) }).collect();
+        body.blocks = terms
+            .into_iter()
+            .map(|term| Block { stmts: Vec::new(), spans: Vec::new(), term, term_span: (0, 0) })
+            .collect();
         body
     }
 
     fn branch(no: BlockIdx, yes: BlockIdx) -> Term {
-        Term::Switch { value: Operand::Const(Const::Bool(true)), cases: vec![(0, no)], default: yes }
+        Term::Switch {
+            value: Operand::Const(Const::Bool(true)),
+            cases: vec![(0, no)],
+            default: yes,
+        }
     }
 
     #[test]
     fn early_returns_and_question_marks_do_not_lower_the_complexity() {
         // fn guards(n) { if n == 1 { return 10; } if n == 2 { return 20; } if n == 3 { return 30; } 0 }
         let guards = body_of(vec![
-            branch(2, 1), Term::Return,
-            branch(4, 3), Term::Return,
-            branch(6, 5), Term::Return,
+            branch(2, 1),
+            Term::Return,
+            branch(4, 3),
+            Term::Return,
+            branch(6, 5),
+            Term::Return,
             Term::Return,
         ]);
         assert_eq!(cyclomatic_complexity(&guards), 4);
         // the same three decisions, each branch coming back to one way out
         let chain = body_of(vec![
-            branch(2, 1), Term::Goto(2),
-            branch(4, 3), Term::Goto(4),
-            branch(6, 5), Term::Goto(6),
+            branch(2, 1),
+            Term::Goto(2),
+            branch(4, 3),
+            Term::Goto(4),
+            branch(6, 5),
+            Term::Goto(6),
             Term::Return,
         ]);
         assert_eq!(cyclomatic_complexity(&chain), 4);
@@ -1347,7 +1474,15 @@ mod tests {
             dest: Place::local(RETURN),
             target: Some(target),
         };
-        let tries = body_of(vec![call(1), branch(3, 2), Term::Return, call(4), branch(6, 5), Term::Return, Term::Return]);
+        let tries = body_of(vec![
+            call(1),
+            branch(3, 2),
+            Term::Return,
+            call(4),
+            branch(6, 5),
+            Term::Return,
+            Term::Return,
+        ]);
         assert_eq!(cyclomatic_complexity(&tries), 3);
         // a call that does not return leaves the function as a `return` does
         let diverges = Term::Call {
@@ -1366,7 +1501,9 @@ mod tests {
         let env = Env::default();
         let body = sample_loop_body();
         // The return use sees both initialization and the loop-carried definition.
-        let slice = slice_local(&body, "main::sum#0", 2, (82, 83), false, SliceDirection::Backward, &env).expect("slice");
+        let slice =
+            slice_local(&body, "main::sum#0", 2, (82, 83), false, SliceDirection::Backward, &env)
+                .expect("slice");
         assert_eq!(slice.target_name, "acc");
         // Block 1 (the while condition `i < n`) must be pulled in via control dependence + `i` def-use
         assert!(slice.blocks.contains(&1), "blocks={:?}", slice.blocks);

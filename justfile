@@ -68,10 +68,15 @@ build-zed:
 check:
     cargo check --workspace --all-targets
 
-# There is no rustfmt recipe: the Rust code is formatted by hand.
-# Run clippy as CI does
+# Format the Rust code with the settings of rustfmt.toml
+[group('build')]
+fmt:
+    cargo fmt --all
+
+# Check the formatting and run clippy as CI does
 [group('build')]
 lint:
+    cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
 
 # Run clippy over the LLVM backend's code too
@@ -98,7 +103,7 @@ test-llvm *args: llvm
 # Run the tests that build the vendored C libraries from source
 [group('test')]
 test-vendor *args:
-    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test raven --test gamekit --test box3d --test iroh --test tracy --test wgpu --test ebegine -- --ignored {{args}}
+    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test raven --test box3d --test iroh --test tracy --test wgpu --test ebegine -- --ignored {{args}}
 
 # Arguments go to the test harness.
 # Run the browser-target tests (needs EMSDK)

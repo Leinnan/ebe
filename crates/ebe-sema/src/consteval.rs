@@ -18,12 +18,23 @@ pub enum ConstExpr {
     Not(Box<ConstExpr>),
     Binary(BinOp, Box<ConstExpr>, Box<ConstExpr>),
     /// `&&` when `and`, otherwise `||`.
-    Logic { and: bool, lhs: Box<ConstExpr>, rhs: Box<ConstExpr> },
+    Logic {
+        and: bool,
+        lhs: Box<ConstExpr>,
+        rhs: Box<ConstExpr>,
+    },
     Cast(Box<ConstExpr>, Box<TypeRef>),
     /// `Point { x: 1, y: 2 }`, `Point { x: 1, ..BASE }`, or a variant with named fields.
-    Struct { path: Vec<String>, fields: Vec<(String, ConstExpr)>, base: Option<Box<ConstExpr>> },
+    Struct {
+        path: Vec<String>,
+        fields: Vec<(String, ConstExpr)>,
+        base: Option<Box<ConstExpr>>,
+    },
     /// `Pair(1, 2)`: a tuple struct, or a variant with fields by position.
-    Call { path: Vec<String>, args: Vec<ConstExpr> },
+    Call {
+        path: Vec<String>,
+        args: Vec<ConstExpr>,
+    },
     /// `(1, "a")`
     Tuple(Vec<ConstExpr>),
     /// `[1, 2, 3]`
@@ -31,7 +42,11 @@ pub enum ConstExpr {
     /// `[0; 16]`
     Repeat(Box<ConstExpr>, Box<ConstExpr>),
     /// `if cond { a } else { b }`
-    If { cond: Box<ConstExpr>, then_br: Box<ConstExpr>, else_br: Box<ConstExpr> },
+    If {
+        cond: Box<ConstExpr>,
+        then_br: Box<ConstExpr>,
+        else_br: Box<ConstExpr>,
+    },
     /// `ORIGIN.x` or `PAIR.0`
     Field(Box<ConstExpr>, String),
     /// `TABLE[i]`
@@ -48,7 +63,10 @@ pub enum ConstExpr {
 pub enum ConstVal {
     Lit(Lit),
     /// A struct or a tuple (`variant` is `None`), or a variant of an enum, by its fields.
-    Fields { variant: Option<u32>, fields: Vec<ConstVal> },
+    Fields {
+        variant: Option<u32>,
+        fields: Vec<ConstVal>,
+    },
     /// The elements of an array.
     Elems(Vec<ConstVal>),
 }
@@ -108,7 +126,9 @@ pub fn lower(expr: Option<ast::Expr>) -> Option<ConstExpr> {
                 ast::UnaryOp::Deref => return None,
             }
         }
-        ast::Expr::Cast(c) => ConstExpr::Cast(Box::new(lower(c.expr())?), Box::new(lower_type(c.ty()))),
+        ast::Expr::Cast(c) => {
+            ConstExpr::Cast(Box::new(lower(c.expr())?), Box::new(lower_type(c.ty())))
+        }
         ast::Expr::Struct(s) => {
             let base = match s.base() {
                 Some(b) => Some(Box::new(lower(b.expr())?)),
@@ -127,7 +147,8 @@ pub fn lower(expr: Option<ast::Expr>) -> Option<ConstExpr> {
             let path_node = callee.path()?;
             let segs: Vec<ast::PathSegment> = path_node.segments().collect();
             // `size_of::<T>()` and `align_of::<T>()`
-            if segs.len() == 1 && c.args().next().is_none()
+            if segs.len() == 1
+                && c.args().next().is_none()
                 && let Some(name) = segs[0].text()
                 && matches!(name.as_str(), "size_of" | "align_of")
                 && let Some(ga) = segs[0].generic_args()
@@ -285,8 +306,9 @@ fn compare<T: PartialOrd>(op: BinOp, a: T, b: T) -> Option<bool> {
 
 fn binary(op: BinOp, a: Lit, b: Lit) -> Result<Lit, String> {
     let overflow = || "this constant expression overflows".to_string();
-    let unsupported =
-        |a: &Lit, b: &Lit| format!("`{}` cannot be applied to {} and {}", symbol(op), describe(a), describe(b));
+    let unsupported = |a: &Lit, b: &Lit| {
+        format!("`{}` cannot be applied to {} and {}", symbol(op), describe(a), describe(b))
+    };
     match (&a, &b) {
         (Lit::Int(x), Lit::Int(y)) => {
             let (x, y) = (*x, *y);
@@ -297,7 +319,9 @@ fn binary(op: BinOp, a: Lit, b: Lit) -> Result<Lit, String> {
                 BinOp::Add => x.checked_add(y),
                 BinOp::Sub => x.checked_sub(y),
                 BinOp::Mul => x.checked_mul(y),
-                BinOp::Div | BinOp::Rem if y == 0 => return Err("division by zero in a constant".into()),
+                BinOp::Div | BinOp::Rem if y == 0 => {
+                    return Err("division by zero in a constant".into());
+                }
                 BinOp::Div => x.checked_div(y),
                 BinOp::Rem => x.checked_rem(y),
                 BinOp::BitAnd => Some(x & y),
@@ -352,7 +376,8 @@ fn cast(value: Lit, to: &TypeRef) -> Result<Lit, String> {
         }
         _ => None,
     };
-    let unsupported = |value: &Lit| format!("{} cannot be cast to this type in a constant", describe(value));
+    let unsupported =
+        |value: &Lit| format!("{} cannot be cast to this type in a constant", describe(value));
     match (target, &value) {
         (Some(Ty::Int(int)), Lit::Int(v)) => Ok(Lit::Int(wrap(*v, int))),
         (Some(Ty::Int(int)), Lit::Float(bits)) => {
@@ -369,9 +394,9 @@ fn cast(value: Lit, to: &TypeRef) -> Result<Lit, String> {
             Ok(Lit::Float(round(f64::from_bits(*bits), float).to_bits()))
         }
         (Some(Ty::Char), Lit::Int(v)) if (0..=255).contains(v) => Ok(Lit::Char(*v as u8 as char)),
-        (Some(Ty::Bool), Lit::Bool(_)) | (Some(Ty::Char), Lit::Char(_)) | (Some(Ty::Str), Lit::Str(_)) => {
-            Ok(value)
-        }
+        (Some(Ty::Bool), Lit::Bool(_))
+        | (Some(Ty::Char), Lit::Char(_))
+        | (Some(Ty::Str), Lit::Str(_)) => Ok(value),
         _ => Err(unsupported(&value)),
     }
 }
@@ -417,9 +442,17 @@ pub fn eval_with(
             if let [ty, name] = path.as_slice()
                 && primitive_type(ty).is_some()
             {
-                return primitive_const(ty, name)
-                    .map(|c| c.0)
-                    .ok_or_else(|| format!("`{ty}` has no constant named `{name}`"));
+                // a built-in type has its own constants, and those of the traits it implements
+                return match primitive_const(ty, name) {
+                    Some(c) => Ok(c.0),
+                    None => lookup(path).map_err(|why| {
+                        if why.starts_with("cannot find constant") {
+                            format!("`{ty}` has no constant named `{name}`")
+                        } else {
+                            why
+                        }
+                    }),
+                };
             }
             lookup(path)
         }
@@ -491,16 +524,20 @@ pub fn eval_with(
 pub fn needs_agg_phase(expr: &ConstExpr) -> bool {
     match expr {
         ConstExpr::Lit(_) | ConstExpr::Path(_) => false,
-        ConstExpr::Field(..) | ConstExpr::Index(..) | ConstExpr::SizeOf(_) | ConstExpr::AlignOf(_) => true,
+        ConstExpr::Field(..)
+        | ConstExpr::Index(..)
+        | ConstExpr::SizeOf(_)
+        | ConstExpr::AlignOf(_) => true,
         ConstExpr::Neg(e) | ConstExpr::Not(e) | ConstExpr::Cast(e, _) => needs_agg_phase(e),
-        ConstExpr::Binary(_, a, b) | ConstExpr::Logic { lhs: a, rhs: b, .. } | ConstExpr::Repeat(a, b) => {
-            needs_agg_phase(a) || needs_agg_phase(b)
-        }
+        ConstExpr::Binary(_, a, b)
+        | ConstExpr::Logic { lhs: a, rhs: b, .. }
+        | ConstExpr::Repeat(a, b) => needs_agg_phase(a) || needs_agg_phase(b),
         ConstExpr::If { cond, then_br, else_br } => {
             needs_agg_phase(cond) || needs_agg_phase(then_br) || needs_agg_phase(else_br)
         }
         ConstExpr::Struct { fields, base, .. } => {
-            fields.iter().any(|(_, e)| needs_agg_phase(e)) || base.as_deref().is_some_and(needs_agg_phase)
+            fields.iter().any(|(_, e)| needs_agg_phase(e))
+                || base.as_deref().is_some_and(needs_agg_phase)
         }
         ConstExpr::Call { args, .. } | ConstExpr::Tuple(args) | ConstExpr::Array(args) => {
             args.iter().any(needs_agg_phase)

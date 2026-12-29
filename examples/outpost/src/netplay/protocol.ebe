@@ -1,0 +1,105 @@
+//! What a server and its clients say to each other.
+
+use core::math3d::Vec2;
+use core::reflect;
+use game::{Armor, Event, Fall, Gun, Health, Item, Mode, Place, Purse, Soldier};
+use netcode::{Delivery, Interpolate, Predicted};
+use netcode_world::Protocol;
+
+/// The UDP port a game is served on.
+pub const GAME_PORT: u16 = 27150;
+/// The UDP port on which a game answers players who look for one.
+pub const DISCOVERY_PORT: u16 = 27151;
+pub const QUERY: str = "OUTPOST?";
+/// Ticks between two snapshots.
+pub const SNAPSHOT_EVERY: u32 = 3;
+
+/// Which of the match's soldiers an entity is, in the order they came in.
+#[reflect]
+#[copy]
+pub struct Slot {
+    pub number: u8,
+}
+
+#[reflect]
+#[copy]
+pub struct Score {
+    pub kills: i32,
+    pub deaths: i32,
+}
+
+/// Who has won: a soldier is named by its slot, as it may not be in view.
+#[reflect]
+#[copy]
+pub enum Winner {
+    Team(u8),
+    Slot(u8),
+    Draw,
+}
+
+/// How the match stands: a component of one entity, which every client has.
+#[reflect]
+pub struct Board {
+    pub tick: u64,
+    pub blue: i32,
+    pub red: i32,
+    pub winner: Option<Winner>,
+    /// By slot, the soldiers out of view among them.
+    pub scores: Vec<Score>,
+    pub grenades: Vec<Vec2>,
+}
+
+/// Tells a client which soldier is its own.
+#[reflect]
+#[copy]
+pub struct Welcome {
+    pub slot: u8,
+    pub mode: Mode,
+}
+
+/// What happened on a tick.
+#[reflect]
+pub struct News {
+    pub events: Vec<Event>,
+    /// Who fell, by slot: a client may not have the soldiers the events name.
+    pub falls: Vec<Fall>,
+}
+
+/// A client asks to buy.
+#[reflect]
+#[copy]
+pub struct Buy {
+    pub item: Item,
+}
+
+impl Predicted for Place {
+    fn error(&self, other: &Place) -> f32 {
+        self.at.distance(other.at)
+    }
+}
+
+impl Interpolate for Place {
+    fn interpolate(&self, other: &Place, t: f32) -> Place {
+        let facing = self.facing.lerp(other.facing, t);
+        // two aims that are opposite have no way between them
+        let facing = if facing.length() > 0.001 { facing.normalize_or_zero() } else { other.facing };
+        Place { at: self.at.lerp(other.at, t), facing, velocity: self.velocity.lerp(other.velocity, t) }
+    }
+}
+
+pub fn protocol() -> Protocol {
+    Protocol::new("outpost/2")
+        .component::<Slot>()
+        .component::<Soldier>()
+        .component::<Place>()
+        .predict::<Place>(0.02)
+        .interpolate::<Place>()
+        .component::<Health>()
+        .component::<Armor>()
+        .component::<Purse>()
+        .component::<Gun>()
+        .component::<Board>()
+        .message::<Welcome>(Delivery::Reliable)
+        .message::<News>(Delivery::Reliable)
+        .message::<Buy>(Delivery::Reliable)
+}

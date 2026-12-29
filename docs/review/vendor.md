@@ -149,7 +149,7 @@ missing was found.
 ## Findings
 
 ### VEND-001: Package READMEs show a repository-relative `path` dependency, not `{ vendor = true }`
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. No README has a repository path, and the snippets of 50 READMEs resolve with `ebe tree` in new projects.
 - Severity: low
 - Kind: docs mismatch
 - Feature: READMEs' dependency snippet
@@ -228,7 +228,7 @@ Replace the snippets with `<name> = { vendor = true }` (or `ebe add <name> --ven
 **Related**: VEND-002
 
 ### VEND-002: `tls`, `netcode_box3d` and `netcode_iroh` have no README
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. All 56 packages have a README, and the one of `tls` names the OpenSSL packages.
 - Severity: low
 - Kind: docs mismatch
 - Feature: tls, netcode_box3d, netcode_iroh
@@ -265,7 +265,7 @@ the netcode README plus their own API list and the `sleds` example.
 **Related**: VEND-001
 
 ### VEND-003: The `sleds` example of `netcode_box3d` ends with a leak report
-- Status: open
+- Status: fixed. Checked at 6415328d on 2026-12-22. Test `the_sleds_example_ends_with_nothing_left_allocated` passes.
 - Severity: low
 - Kind: bug
 - Feature: netcode_box3d
@@ -328,7 +328,7 @@ Destroy the three worlds when `local`, `serve` and `join` finish (a `close(self)
 **Related**: none
 
 ### VEND-004: Several shipped packages have no test and no runnable example of their own
-- Status: open
+- Status: partly fixed. Checked at 6415328d on 2026-12-22. Each listed package has a doc example or a test. `tls` has no loopback test of its own, `basisu` tests read stored files, and `ebe test` was not run in the packages.
 - Severity: low
 - Kind: test gap
 - Feature: basisu, gl, sdl3_image, sdl3_mixer, sdl3_ttf, imgui_sdl3_gl, box3d_ragdoll, box3d_raylib, ebegine_cloth, ebegine_box3d, tls, raven

@@ -1,0 +1,79 @@
+// A device used from the shared threads: jobs make textures, shaders and pipelines while the
+// main thread uses the device too.
+
+use core::thread;
+use ebegine::gpu::{BufferKind, ColorTarget, Format, Gpu, PipelineDesc, Texture, TextureDesc};
+
+const SOLID: str = "
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i), 0.0, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }
+";
+
+const BROKEN: str = "@fragment fn fs() -> @location(0) vec4f { return missing; }";
+
+fn shade(number: u32) -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::new();
+    for _i in 0..16 {
+        texels.push(number as u8);
+        texels.push(0);
+        texels.push(0);
+        texels.push(255);
+    }
+    texels
+}
+
+#[test]
+fn jobs_make_textures_that_the_main_thread_reads() {
+    let gpu = Gpu::headless().unwrap();
+    let mut jobs: Vec<thread::Job<Texture>> = Vec::new();
+    for number in 0..24u32 {
+        let device = gpu.clone();
+        jobs.push(thread::submit(|| {
+            let _buffer = device.buffer_with("numbers", BufferKind::Uniform, shade(number).as_slice());
+            let desc = TextureDesc { label: "shade", mips: 3, target: true, readable: true, ..TextureDesc::new(4, 4, Format::Rgba8) };
+            let texture = device.texture(&desc);
+            device.write_texture(&texture, 0, 0, shade(number).as_slice());
+            device.generate_mips(&texture);
+            texture
+        }));
+    }
+    let mut textures: Vec<Texture> = Vec::new();
+    for job in jobs.into_iter() {
+        textures.push(job.wait().unwrap());
+    }
+    for number in 0..24u32 {
+        // the smallest level, which the job's own commands filled
+        let texels = gpu.read_texture(&textures[number as usize], 0, 2).unwrap();
+        assert_eq(texels[0], number as u8);
+    }
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn each_thread_gets_the_errors_of_its_own_shaders_and_pipelines() {
+    let gpu = Gpu::headless().unwrap();
+    let mut jobs: Vec<thread::Job<bool>> = Vec::new();
+    for number in 0..64u32 {
+        let device = gpu.clone();
+        jobs.push(thread::submit(|| {
+            if number % 2 == 0 {
+                return device.shader("broken", BROKEN).is_err();
+            }
+            let shader = device.shader("solid", SOLID).unwrap();
+            let layout = device.bind_layout("none", [].as_slice());
+            let desc = PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice());
+            device.pipeline(&desc).is_ok()
+        }));
+    }
+    // the main thread makes objects at the same time
+    for _i in 0..16 {
+        assert(gpu.shader("solid", SOLID).is_ok());
+        assert(gpu.shader("broken", BROKEN).is_err());
+    }
+    for job in jobs.into_iter() {
+        assert(job.wait().unwrap());
+    }
+    assert_eq(gpu.error_count(), 0);
+}

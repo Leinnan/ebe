@@ -20,14 +20,15 @@
 //! ```
 //!
 //! Entries are stored, or compressed with DEFLATE through [core::compress]. Reading checks
-//! each entry against its CRC-32 checksum. [Archive::from_ranges] indexes an archive without
-//! keeping its bytes in memory, and reads each entry's bytes when asked.
+//! each entry against its CRC-32 checksum. [Archive::open_ranged] and [Archive::from_ranges]
+//! index an archive without keeping its bytes in memory, and read each entry's bytes when asked.
 //!
 //! Archives over 4 GiB (zip64), encrypted entries, and compression methods other than stored
 //! and DEFLATE are reported as errors.
 
 use core::compress;
 use core::fs;
+use core::io::{Read, Seek, SeekFrom};
 
 /// Why an archive or an entry could not be read.
 pub struct Error {
@@ -93,6 +94,18 @@ enum Backing {
 pub struct Archive {
     backing: Backing,
     entries: Vec<Entry>,
+    /// The index of the first entry with each name.
+    names: Map<String, usize>,
+}
+
+fn name_index(entries: [Entry]) -> Map<String, usize> {
+    let mut names: Map<String, usize> = Map::new();
+    for i in 0..entries.len() {
+        if !names.contains_key(&entries[i].name) {
+            names.insert(entries[i].name.clone(), i);
+        }
+    }
+    names
 }
 
 impl Archive {
@@ -104,11 +117,36 @@ impl Archive {
         }
     }
 
+    /// Indexes the archive in the file at `path` without reading its contents. Each entry is read
+    /// from the file when it is asked for, so the file has to stay as it is while the archive is
+    /// in use.
+    ///
+    /// ```ebe
+    /// use core::fs;
+    /// use core::zip;
+    ///
+    /// let mut writer = zip::Writer::new();
+    /// writer.add("level.txt", "##..##".bytes(), zip::Method::Stored)?;
+    /// fs::write("levels.zip", writer.finish()?.as_slice())?;
+    /// let archive = zip::Archive::open_ranged("levels.zip")?;
+    /// archive.read_text("level.txt")?       // => "##..##"
+    /// fs::remove_file("levels.zip")?;
+    /// ```
+    pub fn open_ranged(path: str) -> Result<Archive, Error> {
+        let len = match fs::metadata(path) {
+            Ok(metadata) => metadata.len(),
+            Err(e) => return fail(format("cannot read `{}`: {}", path, e)),
+        };
+        let path = String::from(path);
+        Archive::from_ranges(len, |offset: u64, size: usize| -> Result<Vec<u8>, Error> { read_file_range(path.as_str(), offset, size) })
+    }
+
     /// The archive in `bytes`, as read from a file or embedded with `include_bytes`.
     pub fn new(bytes: Vec<u8>) -> Result<Archive, Error> {
         let (offset, size, count) = directory_range(bytes.as_slice(), bytes.len() as u64)?;
         let entries = central_directory(bytes[offset as usize..(offset + size as u64) as usize], count)?;
-        Ok(Archive { backing: Backing::Memory(bytes), entries })
+        let names = name_index(entries.as_slice());
+        Ok(Archive { backing: Backing::Memory(bytes), entries, names })
     }
 
     /// Index an archive without retaining its contents. `read_at` reads exactly the named
@@ -125,7 +163,8 @@ impl Archive {
             let directory = read_range(&read_at, offset, size)?;
             central_directory(directory.as_slice(), count)?
         };
-        Ok(Archive { backing: Backing::Ranged { len, read_at }, entries })
+        let names = name_index(entries.as_slice());
+        Ok(Archive { backing: Backing::Ranged { len, read_at }, entries, names })
     }
 
     /// The entries, in the order of the central directory.
@@ -145,12 +184,30 @@ impl Archive {
 
     /// The index of the entry named `name`, if there is one.
     pub fn find(&self, name: str) -> Option<usize> {
-        for i in 0..self.entries.len() {
-            if self.entries[i].name.as_str() == name {
-                return Some(i);
-            }
+        let key = String::from(name);
+        match self.names.get(&key) {
+            Some(index) => Some(*index),
+            None => None,
         }
-        None
+    }
+
+    /// Where the bytes of entry `index` are in the archive, as the start and the length. They
+    /// are the file's own bytes when its method is [Method::Stored], which a program can then
+    /// map from the archive's file.
+    pub fn data_range(&self, index: usize) -> Result<(u64, u64), Error> {
+        let e = &self.entries[index];
+        let len = match &self.backing {
+            Backing::Memory(data) => data.len() as u64,
+            Backing::Ranged { len, read_at: _ } => *len,
+        };
+        if e.header_offset + 30 > len {
+            return fail(format("the local header of `{}` is missing", e.name));
+        }
+        let start = match &self.backing {
+            Backing::Memory(data) => entry_start(e, data[e.header_offset as usize..(e.header_offset + 30) as usize], len)?,
+            Backing::Ranged { len: _, read_at } => entry_start(e, read_range(read_at, e.header_offset, 30)?.as_slice(), len)?,
+        };
+        Ok((start, e.compressed_size))
     }
 
     /// The bytes of entry `index`, decompressed and checked.
@@ -232,6 +289,22 @@ fn le16(data: [u8], at: usize) -> u16 {
 
 fn le32(data: [u8], at: usize) -> u32 {
     data[at] as u32 | (data[at + 1] as u32) << 8 | (data[at + 2] as u32) << 16 | (data[at + 3] as u32) << 24
+}
+
+fn read_file_range(path: str, offset: u64, size: usize) -> Result<Vec<u8>, Error> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => return fail(format("cannot read `{}`: {}", path, e)),
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+        return fail(format("cannot read `{}`: {}", path, e));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.resize(size, 0);
+    if let Err(e) = file.read_exact(bytes.as_mut_slice()) {
+        return fail(format("cannot read `{}`: {}", path, e));
+    }
+    Ok(bytes)
 }
 
 fn read_range(read: &sync |u64, usize| -> Result<Vec<u8>, Error>, offset: u64, size: usize) -> Result<Vec<u8>, Error> {

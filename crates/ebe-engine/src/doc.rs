@@ -13,10 +13,11 @@ use ebe_doc_model::{
     DocExample, DocExampleFile, DocFile, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember,
     DocPackage, DocPiece, DocScope, DocSource, Docs, prim_page,
 };
+use ebe_sema::consteval::ConstExpr;
 use ebe_sema::item_tree::VariantKind;
 use ebe_sema::scope::{
     AdtDef, AdtKind, Bound, ConstSig, Env, FieldDef, FnSig, HeadKey, ImplDef, PackageScope,
-    TraitDef, VariantDef, head_key, is_core_package,
+    TraitConst, TraitDef, VariantDef, head_key, is_core_package,
 };
 use ebe_sema::ty::{DefId, FileId, TraitRef, Ty};
 use ebe_syntax::AstNode;
@@ -71,11 +72,7 @@ impl Links<'_> {
             return Some(link_to(adt));
         }
         let tr = self.env.trait_def(id)?;
-        Some(DocLink {
-            package: tr.package.clone(),
-            name: tr.name.clone(),
-            kind: DocKind::Trait,
-        })
+        Some(DocLink { package: tr.package.clone(), name: tr.name.clone(), kind: DocKind::Trait })
     }
 
     fn of_prim(&self, name: &str) -> Option<DocLink> {
@@ -107,10 +104,7 @@ impl Writer<'_> {
     fn text(&mut self, text: &str) {
         match self.pieces.last_mut() {
             Some(last) if last.link.is_none() => last.text.push_str(text),
-            _ => self.pieces.push(DocPiece {
-                text: text.to_string(),
-                link: None,
-            }),
+            _ => self.pieces.push(DocPiece { text: text.to_string(), link: None }),
         }
     }
 
@@ -122,10 +116,7 @@ impl Writer<'_> {
             None => self.links.of_prim(text),
         };
         match link {
-            Some(link) => self.pieces.push(DocPiece {
-                text: text.to_string(),
-                link: Some(link),
-            }),
+            Some(link) => self.pieces.push(DocPiece { text: text.to_string(), link: Some(link) }),
             None => self.text(text),
         }
     }
@@ -195,19 +186,11 @@ impl Writer<'_> {
 }
 
 fn link_to(adt: &AdtDef) -> DocLink {
-    DocLink {
-        package: adt.package.clone(),
-        name: adt.name.clone(),
-        kind: kind_of(adt),
-    }
+    DocLink { package: adt.package.clone(), name: adt.name.clone(), kind: kind_of(adt) }
 }
 
 fn kind_of(adt: &AdtDef) -> DocKind {
-    if adt.is_enum() {
-        DocKind::Enum
-    } else {
-        DocKind::Struct
-    }
+    if adt.is_enum() { DocKind::Enum } else { DocKind::Struct }
 }
 
 /// What the builder knows of a file besides its package's scope.
@@ -222,23 +205,15 @@ impl FileFacts {
     fn new(logical: String, text: &str, root: Option<SyntaxNode>) -> FileFacts {
         let mut lines = vec![0];
         lines.extend(text.match_indices('\n').map(|(i, _)| i as u32 + 1));
-        FileFacts {
-            logical,
-            lines,
-            root,
-        }
+        FileFacts { logical, lines, root }
     }
 }
 
 /// Whether a file says, in the comments it starts with, that a program wrote it and it is
 /// not to be edited.
 fn is_generated(text: &str) -> bool {
-    let head: String = text
-        .lines()
-        .take(6)
-        .take_while(|l| l.starts_with("//"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let head: String =
+        text.lines().take(6).take_while(|l| l.starts_with("//")).collect::<Vec<_>>().join(" ");
     let head = head.to_ascii_lowercase();
     head.contains("generated") && head.contains("do not edit")
 }
@@ -255,21 +230,14 @@ struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     fn writer(&self) -> Writer<'_> {
-        Writer {
-            env: self.env,
-            links: &self.links,
-            pieces: Vec::new(),
-        }
+        Writer { env: self.env, links: &self.links, pieces: Vec::new() }
     }
 
     /// Where `offset` of `file` is.
     fn at(&self, file: FileId, offset: u32) -> Option<DocSource> {
         let facts = self.files.get(&file)?;
         let line = facts.lines.partition_point(|start| *start <= offset) as u32;
-        Some(DocSource {
-            file: facts.logical.clone(),
-            line,
-        })
+        Some(DocSource { file: facts.logical.clone(), line })
     }
 
     fn source(&self, scope: &PackageScope, id: DefId) -> Option<DocSource> {
@@ -318,10 +286,7 @@ impl<'a> Builder<'a> {
 
     /// The doc comment of the impl block a method is written in.
     fn impl_doc(&self, scope: &PackageScope, method: DefId) -> Option<String> {
-        let block = self
-            .node(scope, method)?
-            .ancestors()
-            .find(|n| n.kind() == SyntaxKind::IMPL)?;
+        let block = self.node(scope, method)?.ancestors().find(|n| n.kind() == SyntaxKind::IMPL)?;
         ast::doc_comment(&block)
     }
 
@@ -340,18 +305,10 @@ impl<'a> Builder<'a> {
                 items.push(self.adt(scope, adt));
             }
         }
-        for tr in scope
-            .traits
-            .values()
-            .filter(|t| t.is_pub && !in_tests(t.id.file))
-        {
+        for tr in scope.traits.values().filter(|t| t.is_pub && !in_tests(t.id.file)) {
             items.push(self.trait_item(scope, tr));
         }
-        for alias in scope
-            .aliases
-            .values()
-            .filter(|a| a.is_pub && !in_tests(a.id.file))
-        {
+        for alias in scope.aliases.values().filter(|a| a.is_pub && !in_tests(a.id.file)) {
             let mut w = self.writer();
             w.text(&format!("pub type {}", alias.name));
             w.generics(&alias.generics);
@@ -404,13 +361,7 @@ impl<'a> Builder<'a> {
             }
         }
         items.sort_by(|a, b| a.name.cmp(&b.name));
-        DocPackage {
-            path: scope.path.clone(),
-            library,
-            doc,
-            files,
-            items,
-        }
+        DocPackage { path: scope.path.clone(), library, doc, files, items }
     }
 
     /// A function, or a method; `pub` is left out for the methods of a trait.
@@ -439,8 +390,11 @@ impl<'a> Builder<'a> {
         w.text(&format!("pub const {}: ", c.name));
         w.ty(&c.ty, &[]);
         // a struct, enum, tuple or array value is shown where it is declared
-        if c.aggregate.is_none() {
-            w.text(&format!(" = {}", c.value.display_text()));
+        if c.aggregate.is_none()
+            && !c.eval_in_mir
+            && let Some(value) = &c.value
+        {
+            w.text(&format!(" = {}", value.display_text()));
         }
         DocItem {
             name: c.name.clone(),
@@ -458,11 +412,7 @@ impl<'a> Builder<'a> {
     fn methods(&self, scope: &PackageScope, ids: impl Iterator<Item = DefId>) -> Vec<DocItem> {
         let mut found: Vec<(DefId, DocItem)> = Vec::new();
         for id in ids.filter(|id| !scope.test_files.contains(&id.file)) {
-            if let Some(sig) = self
-                .env
-                .fn_sig(id)
-                .filter(|sig| sig.is_pub && sig.test.is_none())
-            {
+            if let Some(sig) = self.env.fn_sig(id).filter(|sig| sig.is_pub && sig.test.is_none()) {
                 found.push((id, self.function(scope, sig, true)));
             } else if let Some(c) = self.env.const_sig(id).filter(|c| c.is_pub) {
                 found.push((id, self.constant(scope, c)));
@@ -495,7 +445,21 @@ impl<'a> Builder<'a> {
                 w.text(&format!("pub struct {}", adt.name));
                 w.generics(&adt.generics);
                 let shown: Vec<&FieldDef> = all.iter().filter(|f| f.is_pub).collect();
-                if all.is_empty() {
+                if adt.tuple {
+                    w.text("(");
+                    for (i, field) in all.iter().enumerate() {
+                        if i > 0 {
+                            w.text(", ");
+                        }
+                        if field.is_pub {
+                            w.text("pub ");
+                            w.ty(&field.ty, &adt.generics);
+                        } else {
+                            w.text("_");
+                        }
+                    }
+                    w.text(");");
+                } else if all.is_empty() {
                     w.text(";");
                 } else if shown.is_empty() {
                     w.text(" { /* private fields */ }");
@@ -535,11 +499,9 @@ impl<'a> Builder<'a> {
                         let mut w = self.writer();
                         self.variant(&mut w, v, &adt.generics);
                         let fields = match v.kind {
-                            VariantKind::Record => v
-                                .fields
-                                .iter()
-                                .map(|f| self.field(f, &adt.generics))
-                                .collect(),
+                            VariantKind::Record => {
+                                v.fields.iter().map(|f| self.field(f, &adt.generics)).collect()
+                            }
                             VariantKind::Unit | VariantKind::Tuple => Vec::new(),
                         };
                         DocMember {
@@ -554,11 +516,7 @@ impl<'a> Builder<'a> {
         }
         let methods = self.methods(
             scope,
-            scope
-                .methods
-                .get(&adt.id)
-                .into_iter()
-                .flat_map(|table| table.values().copied()),
+            scope.methods.get(&adt.id).into_iter().flat_map(|table| table.values().copied()),
         );
         DocItem {
             name: adt.name.clone(),
@@ -584,17 +542,19 @@ impl<'a> Builder<'a> {
             w.text(if i == 0 { ": " } else { " + " });
             w.trait_ref(sup, &tr.generics);
         }
-        let sigs: Vec<&FnSig> = tr
-            .method_order
-            .iter()
-            .filter_map(|id| self.env.fn_sig(*id))
-            .collect();
-        if tr.assoc_types.is_empty() && sigs.is_empty() {
+        let sigs: Vec<&FnSig> =
+            tr.method_order.iter().filter_map(|id| self.env.fn_sig(*id)).collect();
+        if tr.assoc_types.is_empty() && tr.consts.is_empty() && sigs.is_empty() {
             w.text(" {}");
         } else {
             w.text(" {\n");
             for name in &tr.assoc_types {
                 w.text(&format!("    type {name};\n"));
+            }
+            for c in &tr.consts {
+                w.text("    ");
+                self.trait_const(&mut w, tr, c);
+                w.text("\n");
             }
             for sig in &sigs {
                 w.text("    ");
@@ -611,9 +571,25 @@ impl<'a> Builder<'a> {
             source: self.source(scope, tr.id),
             cfg: self.cfg(scope, tr.id),
             deprecated: self.env.deprecated(tr.id).map(str::to_string),
-            methods: sigs
+            methods: tr
+                .consts
                 .iter()
-                .map(|sig| self.function(scope, sig, false))
+                .map(|c| {
+                    let mut w = self.writer();
+                    self.trait_const(&mut w, tr, c);
+                    DocItem {
+                        name: c.name.clone(),
+                        kind: DocKind::Const,
+                        signature: w.finish(),
+                        doc: doc_of(scope, c.id),
+                        source: self.source(scope, c.id),
+                        cfg: self.cfg(scope, c.id),
+                        deprecated: self.env.deprecated(c.id).map(str::to_string),
+                        provided: c.has_default,
+                        ..DocItem::default()
+                    }
+                })
+                .chain(sigs.iter().map(|sig| self.function(scope, sig, false)))
                 .collect(),
             implementors: self
                 .impls_of
@@ -624,6 +600,19 @@ impl<'a> Builder<'a> {
                 .collect(),
             ..DocItem::default()
         }
+    }
+
+    /// `const SIDES: i32;`, with the default where it is a literal.
+    fn trait_const(&self, w: &mut Writer<'_>, tr: &TraitDef, c: &TraitConst) {
+        w.text(&format!("const {}: ", c.name));
+        w.ty(&c.ty, &tr.generics);
+        if c.has_default {
+            match &c.default {
+                Some(ConstExpr::Lit(value)) => w.text(&format!(" = {}", value.display_text())),
+                _ => w.text(" = ..."),
+            }
+        }
+        w.text(";");
     }
 
     /// The page of a built-in type: the methods `core` gives it and the traits it
@@ -645,10 +634,8 @@ impl<'a> Builder<'a> {
         };
         let mut w = self.writer();
         w.text(shown);
-        let doc = table
-            .values()
-            .find_map(|id| self.impl_doc(scope, *id))
-            .or_else(|| prim_summary(key));
+        let doc =
+            table.values().find_map(|id| self.impl_doc(scope, *id)).or_else(|| prim_summary(key));
         let head = match key {
             "[]" => Some(HeadKey::Slice),
             "[mut]" => None,
@@ -682,9 +669,7 @@ impl<'a> Builder<'a> {
             let tr = self.env.trait_def(imp.trait_ref.trait_id);
             w.text(" {\n");
             for (i, ty) in imp.assoc_types.iter().enumerate() {
-                let name = tr
-                    .and_then(|t| t.assoc_types.get(i))
-                    .map_or("?", String::as_str);
+                let name = tr.and_then(|t| t.assoc_types.get(i)).map_or("?", String::as_str);
                 w.text(&format!("    type {name} = "));
                 w.ty(ty, &imp.generics);
                 w.text(";\n");
@@ -696,10 +681,7 @@ impl<'a> Builder<'a> {
             trait_link: self.links.of_def(imp.trait_ref.trait_id),
             ty_link: self.links.of_head(&imp.self_ty),
             negative: imp.negative,
-            source: self
-                .env
-                .impl_span(imp.id)
-                .and_then(|span| self.at(imp.id.file, span.0)),
+            source: self.env.impl_span(imp.id).and_then(|span| self.at(imp.id.file, span.0)),
         }
     }
 
@@ -746,16 +728,8 @@ fn relative_dir(from: &Path, to: &Path) -> String {
     let to: Vec<Component<'_>> = to.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
     let mut parts: Vec<String> = vec!["..".to_string(); from.len() - common];
-    parts.extend(
-        to[common..]
-            .iter()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
-    );
-    if parts.is_empty() {
-        ".".to_string()
-    } else {
-        parts.join("/")
-    }
+    parts.extend(to[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    if parts.is_empty() { ".".to_string() } else { parts.join("/") }
 }
 
 fn readme(dir: &Path) -> Option<String> {
@@ -784,10 +758,7 @@ fn examples_of(
     let mut found: BTreeMap<String, String> = BTreeMap::new();
     for path in &paths {
         if let Some(package) = ebe_sema::scope::example_root(&groups.package_of(path)) {
-            found.insert(
-                package["examples/".len()..].to_string(),
-                package.to_string(),
-            );
+            found.insert(package["examples/".len()..].to_string(), package.to_string());
         }
     }
     let mut declared = BTreeSet::new();
@@ -810,22 +781,14 @@ fn examples_of(
                 !declared
                     .range(prefix.clone()..)
                     .take_while(|other| other.starts_with(&prefix))
-                    .any(|other| {
-                        path.strip_prefix(other)
-                            .is_some_and(|tail| tail.starts_with('/'))
-                    })
+                    .any(|other| path.strip_prefix(other).is_some_and(|tail| tail.starts_with('/')))
             });
         let texts: Vec<(&String, String)> = paths
             .get(&single)
             .into_iter()
             .chain(children)
             .filter_map(|path| {
-                Some((
-                    path,
-                    std::fs::read_to_string(root.join(path))
-                        .ok()?
-                        .replace("\r\n", "\n"),
-                ))
+                Some((path, std::fs::read_to_string(root.join(path)).ok()?.replace("\r\n", "\n")))
             })
             .collect();
         let main = match entry_files {
@@ -853,22 +816,14 @@ fn examples_of(
                 output = printed;
                 source = without_module_doc(&code);
             }
-            let file = DocExampleFile {
-                path: (*path).clone(),
-                source,
-            };
+            let file = DocExampleFile { path: (*path).clone(), source };
             if i == main {
                 files.insert(0, file);
             } else {
                 files.push(file);
             }
         }
-        out.push(DocExample {
-            name,
-            doc,
-            files,
-            output,
-        });
+        out.push(DocExample { name, doc, files, output });
     }
     out
 }
@@ -876,10 +831,8 @@ fn examples_of(
 /// A file without the `//!` lines it starts with and the empty lines after them.
 fn without_module_doc(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let doc_end = lines
-        .iter()
-        .position(|l| !l.trim_start().starts_with("//!"))
-        .unwrap_or(lines.len());
+    let doc_end =
+        lines.iter().position(|l| !l.trim_start().starts_with("//!")).unwrap_or(lines.len());
     if doc_end == 0 {
         return text.to_string();
     }
@@ -917,11 +870,7 @@ impl Session<'_> {
         let documented: BTreeSet<DefId> = own
             .iter()
             .flat_map(|(scope, _)| {
-                let adts = scope
-                    .adts
-                    .values()
-                    .filter(|adt| adt.is_pub)
-                    .map(|adt| adt.id);
+                let adts = scope.adts.values().filter(|adt| adt.is_pub).map(|adt| adt.id);
                 let traits = scope.traits.values().filter(|tr| tr.is_pub).map(|tr| tr.id);
                 adts.chain(traits).collect::<Vec<_>>()
             })
@@ -941,24 +890,15 @@ impl Session<'_> {
         let mut impls_for: BTreeMap<HeadKey, Vec<&ImplDef>> = BTreeMap::new();
         let mut impls_of: BTreeMap<DefId, Vec<&ImplDef>> = BTreeMap::new();
         for (scope, _) in &own {
-            for imp in scope
-                .impls
-                .values()
-                .filter(|imp| !scope.test_files.contains(&imp.id.file))
-            {
-                let public = env
-                    .trait_def(imp.trait_ref.trait_id)
-                    .is_some_and(|tr| tr.is_pub);
+            for imp in scope.impls.values().filter(|imp| !scope.test_files.contains(&imp.id.file)) {
+                let public = env.trait_def(imp.trait_ref.trait_id).is_some_and(|tr| tr.is_pub);
                 if !public {
                     continue;
                 }
                 if let Some(head) = head_key(&imp.self_ty) {
                     impls_for.entry(head).or_default().push(imp);
                 }
-                impls_of
-                    .entry(imp.trait_ref.trait_id)
-                    .or_default()
-                    .push(imp);
+                impls_of.entry(imp.trait_ref.trait_id).or_default().push(imp);
             }
         }
 
@@ -966,10 +906,8 @@ impl Session<'_> {
         let mut file_docs: BTreeMap<FileId, (Option<String>, bool)> = BTreeMap::new();
         for (_, list) in &own {
             for (id, logical) in list {
-                let text = self
-                    .text(logical)
-                    .map(|(text, _)| text)
-                    .unwrap_or_else(|| Arc::from(""));
+                let text =
+                    self.text(logical).map(|(text, _)| text).unwrap_or_else(|| Arc::from(""));
                 let parse = self.parse(logical);
                 let doc = parse.as_ref().and_then(|p| p.parse.tree().module_doc());
                 file_docs.insert(*id, (doc, is_generated(&text)));
@@ -979,28 +917,14 @@ impl Session<'_> {
                 );
             }
         }
-        let builder = Builder {
-            env,
-            links: Links {
-                env,
-                documented,
-                prims,
-            },
-            files,
-            impls_for,
-            impls_of,
-        };
+        let builder =
+            Builder { env, links: Links { env, documented, prims }, files, impls_for, impls_of };
 
         let project = self.ws.manifest.package.name.clone();
         let mut out = Vec::new();
         for (scope, list) in &own {
             // the package's own file is named after it; the project's root package after the project
-            let named = scope
-                .path
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&project);
+            let named = scope.path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&project);
             let is_grouped = |logical: &str| {
                 logical
                     .rsplit_once('/')
@@ -1010,9 +934,7 @@ impl Session<'_> {
                 .iter()
                 .find(|(_, logical)| {
                     !is_grouped(logical)
-                        && Path::new(logical)
-                            .file_stem()
-                            .is_some_and(|stem| stem == named)
+                        && Path::new(logical).file_stem().is_some_and(|stem| stem == named)
                 })
                 .map(|(id, _)| *id);
             let doc = match overview {
@@ -1036,18 +958,11 @@ impl Session<'_> {
                         } else {
                             None
                         };
-                    DocFile {
-                        path: logical.clone(),
-                        doc,
-                        generated,
-                    }
+                    DocFile { path: logical.clone(), doc, generated }
                 })
                 .collect();
-            let library = if is_core_package(&scope.path) {
-                "core".to_string()
-            } else {
-                scope.owner.clone()
-            };
+            let library =
+                if is_core_package(&scope.path) { "core".to_string() } else { scope.owner.clone() };
             out.push(builder.package(scope, library, doc, doc_files));
         }
 
@@ -1059,14 +974,9 @@ impl Session<'_> {
                 .scopes()
                 .filter(|scope| scope.path.starts_with("examples/"))
                 .filter_map(|scope| {
-                    let main = scope
-                        .values
-                        .get("main")
-                        .filter(|id| scope.fns.contains_key(id))?;
+                    let main = scope.values.get("main").filter(|id| scope.fns.contains_key(id))?;
                     let logical = self.logical_of(main.file)?;
-                    logical
-                        .starts_with("examples/")
-                        .then(|| (scope.path.clone(), logical))
+                    logical.starts_with("examples/").then(|| (scope.path.clone(), logical))
                 })
                 .collect();
             libraries.push(DocLibrary {
@@ -1085,10 +995,7 @@ impl Session<'_> {
             });
         }
         if used("core") {
-            libraries.push(DocLibrary {
-                name: "core".to_string(),
-                ..DocLibrary::default()
-            });
+            libraries.push(DocLibrary { name: "core".to_string(), ..DocLibrary::default() });
         }
         let root =
             dunce::canonicalize(&self.engine.root).unwrap_or_else(|_| self.engine.root.clone());
@@ -1113,13 +1020,7 @@ impl Session<'_> {
             DocScope::Core => ("core".to_string(), None),
             _ => (project, manifest.package.version.clone()),
         };
-        let mut docs = Docs {
-            name,
-            version,
-            libraries,
-            packages: out,
-            warnings: Vec::new(),
-        };
+        let mut docs = Docs { name, version, libraries, packages: out, warnings: Vec::new() };
         self.expand_snippets(&mut docs);
         docs
     }
@@ -1152,9 +1053,7 @@ impl Session<'_> {
                 };
                 let (expanded, problems) = ebe_doc_model::examples::expand_snippets(text, &read);
                 warnings.extend(
-                    problems
-                        .into_iter()
-                        .map(|p| format!("{p}, in the documentation of {at}")),
+                    problems.into_iter().map(|p| format!("{p}, in the documentation of {at}")),
                 );
                 *doc = Some(expanded);
             };

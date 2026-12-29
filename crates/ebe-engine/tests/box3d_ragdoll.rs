@@ -13,14 +13,20 @@ fn repo(path: &str) -> PathBuf {
 fn manifest(name: &str, packages: &[&str]) -> String {
     let mut text = format!("[package]\nname = \"{name}\"\n\n[dependencies]\n");
     for package in packages {
-        text.push_str(&format!("{package} = {{ path = '{}' }}\n", repo(&format!("vendor/{package}")).display()));
+        text.push_str(&format!(
+            "{package} = {{ path = '{}' }}\n",
+            repo(&format!("vendor/{package}")).display()
+        ));
     }
     text
 }
 
 /// Run `program` with `box3d` and `box3d_ragdoll`, and check what it prints.
 fn run(name: &str, program: &str, expected: &str) {
-    let ws = common::Workspace::with_manifest(&manifest(name, &["box3d", "box3d_ragdoll"]), &[("src/main.ebe", program)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest(name, &["box3d", "box3d_ragdoll"]),
+        &[("src/main.ebe", program)],
+    );
     let out = common::run_workspace(&ws);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, expected, "{}", out.stderr);

@@ -94,8 +94,10 @@ The defines are the ones Raven's CMake sets for each target (`RAVEN_PLATFORM_*`,
 `RAVEN_BACKEND_*_ENABLED`, `_DARWIN_C_SOURCE`, `_WIN32_WINNT`/`WINVER` on Windows, the
 Emscripten feature macros), and `RVN_VERSION_STRING="0.3.1"`. `RAVEN_WITH_STB_IMAGE` and
 `RAVEN_WITH_SVG` enable image decoding with stb_image and nanosvg. `image_decode.c` retains
-Raven's per-source sanitizer setting for the integer JPEG transform. The manifest lists
-the libraries and frameworks Raven links on each system.
+Raven's per-source sanitizer setting for the integer JPEG transform, and
+`win32_manipulation.c` is compiled for Windows 8, which the SDK needs before it declares
+Direct Manipulation. The manifest lists the libraries
+and frameworks Raven links on each system.
 
 ## `api`
 

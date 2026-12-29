@@ -9,7 +9,8 @@ rest of the character follows the animation.
 It covers what [`bevy_mev_ragdoll`](https://github.com/Leinnan/bevy_mev_toolkit) does for
 Avian, with the same profile format and defaults, and adds powered and partial ragdolls (see
 "Compared with bevy_mev_ragdoll" below). It depends only on `box3d`;
-[box3d_raylib](../box3d_raylib/README.md) reads a raylib model's skeleton and pose for it.
+[ebegine_box3d](../ebegine_box3d/README.md) reads an ebegine model's skeleton and pose for it,
+and [box3d_raylib](../box3d_raylib/README.md) a raylib model's.
 
 ```toml
 [dependencies]
@@ -154,6 +155,6 @@ by itself.
 ## Example
 
 [`examples/ragdoll`](examples/ragdoll/main.ebe) has walking greenmen (a skinned
-glTF model, its skeleton read with `box3d_raylib::skeleton_of`) to knock over or hit in one
+glTF model, its skeleton read with `ebegine_box3d::skeleton_of`) to knock over or hit in one
 limb, powered humanoid dummies to push or knock out, the limits drawn, and G to get everything
 up again.

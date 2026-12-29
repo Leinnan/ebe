@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::Parser;
-use ebe_bench::generate;
 use ebe_bench::measure::{Repeat, median};
 use ebe_bench::project::{self, Project};
 use ebe_bench::report::{Cell, Meta, ProjectReport, Report, duration};
 use ebe_bench::scenario::{SCENARIOS, Session};
 use ebe_bench::tool::{Lang, Tools, VARIANTS, quiet};
+use ebe_bench::{alloc, generate};
 
 /// Measure how long Ebe and cargo take to build and check the same projects.
 #[derive(Parser)]
@@ -44,6 +44,9 @@ struct Cli {
     /// Keep the temporary copies of the projects
     #[arg(long)]
     keep: bool,
+    /// Measure what the debug allocator costs at run time instead of compile times
+    #[arg(long)]
+    alloc: bool,
     /// Print the projects, variants and scenarios and exit
     #[arg(long)]
     list: bool,
@@ -54,7 +57,10 @@ fn repository() -> PathBuf {
 }
 
 fn first_line(cmd: &mut Command) -> String {
-    quiet(cmd).ok().and_then(|out| out.lines().next().map(str::to_string)).unwrap_or_else(|| "unknown".into())
+    quiet(cmd)
+        .ok()
+        .and_then(|out| out.lines().next().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 fn processor() -> String {
@@ -87,7 +93,11 @@ fn slug(text: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-fn pick<'a>(wanted: &[String], known: impl Iterator<Item = &'a str>, what: &str) -> Result<Vec<&'a str>, String> {
+fn pick<'a>(
+    wanted: &[String],
+    known: impl Iterator<Item = &'a str>,
+    what: &str,
+) -> Result<Vec<&'a str>, String> {
     let known: Vec<&str> = known.collect();
     if let Some(bad) = wanted.iter().find(|w| !known.contains(&w.as_str())) {
         return Err(format!("unknown {what} `{bad}`; known: {}", known.join(", ")));
@@ -96,7 +106,8 @@ fn pick<'a>(wanted: &[String], known: impl Iterator<Item = &'a str>, what: &str)
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let repo = dunce::canonicalize(repository()).map_err(|e| format!("cannot find the repository: {e}"))?;
+    let repo = dunce::canonicalize(repository())
+        .map_err(|e| format!("cannot find the repository: {e}"))?;
     let projects_dir = repo.join("benchmarks").join("projects");
     let shapes = generate::shapes(cli.quick);
 
@@ -119,7 +130,9 @@ fn run(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
 
-    let ebe = cli.ebe.clone().unwrap_or_else(|| repo.join("target").join("release").join(format!("ebe{}", std::env::consts::EXE_SUFFIX)));
+    let ebe = cli.ebe.clone().unwrap_or_else(|| {
+        repo.join("target").join("release").join(format!("ebe{}", std::env::consts::EXE_SUFFIX))
+    });
     let ebe = dunce::canonicalize(&ebe).map_err(|_| {
         format!(
             "{} does not exist; build it with `cargo build --release -p ebe` (add `--features llvm` \
@@ -128,6 +141,9 @@ fn run(cli: Cli) -> Result<(), String> {
         )
     })?;
     let tools = Tools { ebe, cargo: PathBuf::from("cargo") };
+    if cli.alloc {
+        return run_alloc(&cli, &repo, &tools);
+    }
     let variants = pick(&cli.variants, VARIANTS.iter().map(|v| v.id), "variant")?;
     let scenarios = pick(&cli.scenarios, SCENARIOS.iter().map(|s| s.id), "scenario")?;
     let runs = if cli.quick { 1 } else { cli.runs };
@@ -139,7 +155,8 @@ fn run(cli: Cli) -> Result<(), String> {
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let work = dunce::canonicalize(work).map_err(|e| e.to_string())?;
 
-    let wanted = |name: &str| cli.filter.is_empty() || cli.filter.iter().any(|f| name.contains(f.as_str()));
+    let wanted =
+        |name: &str| cli.filter.is_empty() || cli.filter.iter().any(|f| name.contains(f.as_str()));
     let mut projects = Vec::new();
     for name in project::list(&projects_dir)? {
         if wanted(&name) {
@@ -164,7 +181,8 @@ fn run(cli: Cli) -> Result<(), String> {
     if !llvm {
         eprintln!("note: this ebe has no LLVM backend; its variants are skipped");
     }
-    let status = quiet(Command::new("git").args(["status", "--porcelain"]).current_dir(&repo)).unwrap_or_default();
+    let status = quiet(Command::new("git").args(["status", "--porcelain"]).current_dir(&repo))
+        .unwrap_or_default();
     let meta = Meta {
         date: first_line(Command::new("date").arg("+%Y-%m-%d")),
         cpu: processor(),
@@ -177,7 +195,9 @@ fn run(cli: Cli) -> Result<(), String> {
         ebe: first_line(Command::new(&tools.ebe).arg("--version")),
         cargo: first_line(Command::new(&tools.cargo).arg("--version")),
         rustc: first_line(Command::new("rustc").arg("--version")),
-        commit: first_line(Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(&repo)),
+        commit: first_line(
+            Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(&repo),
+        ),
         modified: !status.trim().is_empty(),
         llvm,
         runs,
@@ -185,7 +205,8 @@ fn run(cli: Cli) -> Result<(), String> {
         quick: cli.quick,
     };
 
-    let mut session = Session { tools: &tools, repeat: Repeat { runs, budget: cli.budget }, scenarios, edits: 0 };
+    let mut session =
+        Session { tools: &tools, repeat: Repeat { runs, budget: cli.budget }, scenarios, edits: 0 };
     let mut report = Report { meta, projects: Vec::new(), cells: Vec::new() };
     for project in &mut projects {
         let mut entry = ProjectReport {
@@ -207,14 +228,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(measured) => {
                     let mut line = format!("  {:<18}", variant.id);
                     for (scenario, seconds) in measured.samples {
-                        line.push_str(&format!(" {scenario} {}", duration(median(&seconds).unwrap_or(0.0))));
+                        line.push_str(&format!(
+                            " {scenario} {}",
+                            duration(median(&seconds).unwrap_or(0.0))
+                        ));
                         report.cells.push(Cell {
                             project: project.name.clone(),
                             variant: variant.id.to_string(),
                             scenario: scenario.to_string(),
                             seconds,
-                            stage_counts: measured.stage_counts.iter()
-                                .find(|(id, _)| *id == scenario).map(|(_, counts)| counts.clone()).unwrap_or_default(),
+                            stage_counts: measured
+                                .stage_counts
+                                .iter()
+                                .find(|(id, _)| *id == scenario)
+                                .map(|(_, counts)| counts.clone())
+                                .unwrap_or_default(),
                         });
                     }
                     if let Some(bytes) = measured.program_bytes {
@@ -235,7 +263,8 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let out = cli.out.unwrap_or_else(|| repo.join("benchmarks").join("results"));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let name = cli.name.unwrap_or_else(|| format!("{}-{}", report.meta.date, slug(&report.meta.cpu)));
+    let name =
+        cli.name.unwrap_or_else(|| format!("{}-{}", report.meta.date, slug(&report.meta.cpu)));
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     for (extension, text) in [("json", json + "\n"), ("md", report.markdown())] {
         let path = out.join(format!("{name}.{extension}"));
@@ -249,6 +278,29 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     if report.projects.iter().any(|p| !p.failures.is_empty()) {
         return Err("some measurements failed; see `Not measured` in the report".into());
+    }
+    Ok(())
+}
+
+/// Times the programs of `benchmarks/alloc` with each allocator, and writes the table to the
+/// report directory when `--name` or `--out` names one.
+fn run_alloc(cli: &Cli, repo: &Path, tools: &Tools) -> Result<(), String> {
+    let work = std::env::temp_dir().join(format!("ebe-bench-alloc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    project::copy_tree(&repo.join("benchmarks").join("alloc"), &work)?;
+    let runs = if cli.quick { 1 } else { cli.runs };
+    let measured = alloc::measure(tools, &work, runs);
+    tools.reset(Lang::Ebe, &work)?;
+    let _ = std::fs::remove_dir_all(&work);
+    let text = alloc::table(&measured?);
+    print!("{text}");
+    if cli.out.is_some() || cli.name.is_some() {
+        let out = cli.out.clone().unwrap_or_else(|| repo.join("benchmarks").join("results"));
+        std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let name = cli.name.clone().unwrap_or_else(|| format!("alloc-{}", slug(&processor())));
+        let path = out.join(format!("{name}.md"));
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("wrote {}", path.display());
     }
     Ok(())
 }

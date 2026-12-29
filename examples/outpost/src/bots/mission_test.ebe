@@ -1,0 +1,52 @@
+// A scripted run of each mission wins it, and another loses it.
+
+use game::{Level, Mode, Outcome, RATE, Sim};
+
+/// Plays `level` with a bot as the player and tells whether it was won. With `shoots` false
+/// the player walks into the mission without firing; with `moves` false it stays where it
+/// started.
+fn attempt(level: Level, seed: u64, moves: bool, shoots: bool) -> Option<Outcome> {
+    let mut sim = Sim::new(level.map(), seed);
+    sim.mode = Mode::Mission;
+    sim.limit = level.limit();
+    let mut cast = muster(&mut sim, level.squad(), seed, moves);
+    while !sim.is_over() && sim.tick < (RATE * 300.0) as u64 {
+        for brain in cast.brains.iter_mut() {
+            let mut intent = brain.think(&mut sim);
+            if brain.me == cast.player && !shoots {
+                intent.fire = false;
+                intent.throw_grenade = false;
+            }
+            sim.set_intent(brain.me, intent);
+        }
+        sim.step();
+    }
+    sim.outcome()
+}
+
+fn team(outcome: Option<Outcome>) -> i32 {
+    match outcome {
+        Some(Outcome::Team(team)) => team as i32,
+        _ => -1,
+    }
+}
+
+#[test]
+fn the_training_compound_is_won_by_fighting_through_it() {
+    assert_eq(team(attempt(Level::Training, 1, true, true)), 0);
+}
+
+#[test]
+fn the_training_compound_is_lost_without_shooting_back() {
+    assert_eq(team(attempt(Level::Training, 1, true, false)), 1);
+}
+
+#[test]
+fn the_station_is_saved_by_a_squad_that_advances() {
+    assert_eq(team(attempt(Level::Station, 1, true, true)), 0);
+}
+
+#[test]
+fn the_station_is_lost_by_a_squad_that_waits() {
+    assert_eq(team(attempt(Level::Station, 1, false, true)), 1);
+}

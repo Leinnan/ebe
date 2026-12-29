@@ -1,0 +1,108 @@
+//! Available and total space on the file system that contains a path.
+
+use core::io::Error;
+use core::path::{AsPath, Path};
+
+/// Disk space on the file system containing a path, in bytes.
+#[copy]
+pub struct DiskSpace {
+    /// Total space on the file system.
+    pub total_bytes: u64,
+    /// Space available to the current user.
+    pub available_bytes: u64,
+    /// Space free to the system, including reserved blocks.
+    pub free_bytes: u64,
+}
+
+fn scaled_blocks(blocks: u64, size: u64) -> u64 {
+    if size != 0 && blocks > u64::MAX / size {
+        u64::MAX
+    } else {
+        blocks * size
+    }
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn statvfs(path: *u8, stats: *StatVfs) -> i32;
+}
+
+/// The integer that `statvfs` counts blocks and files in. It has 32 bits on Apple systems.
+#[cfg(apple)]
+type FsCount = u32;
+#[cfg(family = "unix", not(apple))]
+type FsCount = u64;
+
+#[cfg(family = "unix")]
+#[copy]
+#[keep_order]
+struct StatVfs {
+    block_size: u64,
+    fragment_size: u64,
+    blocks: FsCount,
+    blocks_free: FsCount,
+    blocks_available: FsCount,
+    files: FsCount,
+    files_free: FsCount,
+    files_available: FsCount,
+    file_system_id: u64,
+    flags: u64,
+    name_max: u64,
+    spare: [i32; 6],
+}
+
+#[cfg(family = "unix")]
+fn disk_space_at(path: Path) -> Result<DiskSpace, Error> {
+    let name = c_path(path.as_str())?;
+    let mut stats = StatVfs {
+        block_size: 0,
+        fragment_size: 0,
+        blocks: 0,
+        blocks_free: 0,
+        blocks_available: 0,
+        files: 0,
+        files_free: 0,
+        files_available: 0,
+        file_system_id: 0,
+        flags: 0,
+        name_max: 0,
+        spare: [0; 6],
+    };
+    if unchecked { statvfs(name.as_str().ptr(), &mut stats as *StatVfs) } != 0 {
+        return Err(Error::last(path.as_str()));
+    }
+    let size = if stats.fragment_size == 0 { stats.block_size } else { stats.fragment_size };
+    Ok(DiskSpace {
+        total_bytes: scaled_blocks(stats.blocks as u64, size),
+        available_bytes: scaled_blocks(stats.blocks_available as u64, size),
+        free_bytes: scaled_blocks(stats.blocks_free as u64, size),
+    })
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetDiskFreeSpaceExW(path: *u16, available: *u64, total: *u64, free: *u64) -> i32;
+}
+
+#[cfg(os = "windows")]
+fn disk_space_at(path: Path) -> Result<DiskSpace, Error> {
+    let name = wide_path(path.as_str())?;
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    if unchecked {
+        GetDiskFreeSpaceExW(
+            name.as_slice().ptr(),
+            &mut available as *u64,
+            &mut total as *u64,
+            &mut free as *u64,
+        )
+    } == 0
+    {
+        return Err(last(path.as_str()));
+    }
+    Ok(DiskSpace { total_bytes: total, available_bytes: available, free_bytes: free })
+}
+
+/// Returns space on the file system containing `path`.
+pub fn disk_space<P: AsPath>(path: P) -> Result<DiskSpace, Error> {
+    disk_space_at(path.as_path())
+}

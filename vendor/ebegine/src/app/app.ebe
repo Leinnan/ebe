@@ -41,7 +41,8 @@
 //! minimized, the system provides no texture for the window. The frame then draws to an
 //! offscreen texture that the app owns, so the game keeps running. An app without a window
 //! ([AppDesc::headless]) draws every frame to the same texture, and screenshots are read
-//! from it ([App::screenshot], [App::captured]).
+//! from it ([App::screenshot], [App::captured]). While frames draw offscreen, [App::finish]
+//! waits so that the program is at most two frames ahead of the GPU, as a window does.
 //!
 //! # Other parts
 //!
@@ -53,11 +54,13 @@
 
 use ebegine::gpu;
 use ebegine::app::web;
-use ebegine::gpu::{Encoder, Format, Gpu, GpuDesc, Screen, ScreenFrame, Texture, TextureDesc, TextureView, Tier};
+use ebegine::kit::{load_mark, write_load_report};
+use ebegine::gpu::{ColorAttachment, Encoder, Format, Gpu, GpuDesc, PassDesc, Screen, ScreenFrame, Submission, Texture, TextureDesc, TextureView, Tier};
+use core::env;
 use core::fs;
 use core::io;
-use core::math3d::Vec2;
-use gfx_core::Image;
+use core::math3d::{Vec2, Vec4};
+use gfx_core::{Color, Image};
 use sdl3;
 use sdl3::{Event, Window};
 
@@ -287,6 +290,10 @@ pub struct AppDesc {
     pub override_scale: Option<f32>,
     /// Optional override for [App::safe_area_insets], in logical UI units.
     pub override_safe_area: Option<SafeAreaInsets>,
+    /// A color that [App::new] shows in the window as soon as it has a GPU device, so that the
+    /// window has content while the game creates its renderer and loads. `None` leaves the
+    /// window as the system made it until the first frame.
+    pub splash: Option<Color>,
 }
 
 impl AppDesc {
@@ -314,6 +321,7 @@ impl AppDesc {
             trap_back_button: false,
             override_scale: None,
             override_safe_area: None,
+            splash: None,
         }
     }
 
@@ -390,6 +398,8 @@ pub struct App {
     screen: Option<Screen>,
     /// The texture that frames draw to when the window provides none.
     offscreen: Option<Texture>,
+    /// The marks after the frames drawn to `offscreen` that the GPU may still be drawing.
+    behind: Deque<Submission>,
     format: Format,
     events: Vec<Event>,
     raw: Vec<sdl3::sys::SDL_Event>,
@@ -414,6 +424,10 @@ pub struct App {
     /// The size in bytes of the cache in the file. The file is written again only when the cache
     /// has grown.
     cache_saved: usize,
+    /// Where the list of pipelines is recorded (`EBEGINE_RECORD_PIPELINES`), empty for nowhere,
+    /// and how many pipelines the file holds.
+    list_path: String,
+    list_saved: usize,
     /// Whether the system took the program off the screen. No frame starts until it is back.
     suspended: bool,
     /// Whether the window currently has OS input focus.
@@ -460,9 +474,12 @@ impl App {
 
     /// Starts SDL, opens the window and creates the GPU device that draws to it.
     pub fn new(desc: &AppDesc) -> Result<App, Error> {
+        load_mark("app_new");
         let started = sdl3::ticks_ns();
         if desc.headless {
             let device = Gpu::headless_with(&GpuDesc::at_most(desc.max_tier))?;
+            load_mark("device_ready");
+            let (list_path, list_saved) = record_list(&device);
             let width = if desc.width > 0 { desc.width as u32 } else { 1 };
             let height = if desc.height > 0 { desc.height as u32 } else { 1 };
             return Ok(App {
@@ -470,6 +487,7 @@ impl App {
                 device,
                 screen: None,
                 offscreen: None,
+                behind: Deque::new(),
                 format: if desc.srgb { Format::Rgba8Srgb } else { Format::Rgba8 },
                 events: Vec::new(),
                 raw: Vec::new(),
@@ -486,6 +504,8 @@ impl App {
                 mouse_locked: false,
                 cache_path: String::new(),
                 cache_saved: 0,
+                list_path,
+                list_saved,
                 suspended: false,
                 focused: true,
                 inactive_sleep_ms: 0,
@@ -553,15 +573,21 @@ impl App {
                 return Err(Error::Gpu(error));
             }
         };
+        load_mark("device_ready");
         screen.set_vsync(desc.vsync);
         let format = screen.format();
+        if let Some(color) = desc.splash {
+            show_splash(&device, &mut screen, color, desc.srgb);
+        }
         let size = screen.size();
         let cache_saved = load_pipeline_cache(&device, desc.pipeline_cache);
+        let (list_path, list_saved) = record_list(&device);
         Ok(App {
             window: Some(window),
             device,
             screen: Some(screen),
             offscreen: None,
+            behind: Deque::new(),
             format,
             events: Vec::new(),
             raw: Vec::new(),
@@ -578,6 +604,8 @@ impl App {
             mouse_locked: false,
             cache_path: String::from(desc.pipeline_cache),
             cache_saved,
+            list_path,
+            list_saved,
             suspended: false,
             focused: true,
             inactive_sleep_ms: desc.inactive_sleep_ms,
@@ -598,7 +626,11 @@ impl App {
     /// The app calls it when it leaves the screen, when it ends and at a few frames while it runs.
     /// A game can also call it after it creates many pipelines at once. Does nothing without a
     /// file or a cache.
+    ///
+    /// While `EBEGINE_RECORD_PIPELINES` names a file, the app records the pipelines it makes
+    /// ([Gpu::record_pipelines]) and these are the moments it writes their list there.
     pub fn save_pipeline_cache(&mut self) {
+        self.save_pipeline_list();
         if self.cache_path.is_empty() {
             return;
         }
@@ -832,6 +864,16 @@ impl App {
     /// An Android app needs the `VIBRATE` permission (`[metadata.android] permissions`).
     pub fn haptic(&self, strength: Haptic) {
         sdl3::haptic(strength);
+    }
+
+    /// Sets whether an Android app receives broadcast packets over Wi-Fi, which a game that
+    /// hosts a server on the local network turns on while players look for it. It does
+    /// nothing on other systems.
+    ///
+    /// An Android app needs the `CHANGE_WIFI_MULTICAST_STATE` permission
+    /// (`[metadata.android] permissions`).
+    pub fn receive_broadcasts(&self, on: bool) {
+        sdl3::receive_broadcasts(on);
     }
 
     /// Returns the system's current accessibility settings (Reduce Motion, bold text, a running
@@ -1216,6 +1258,31 @@ impl App {
         }
     }
 
+    // writes the recorded pipeline list when it has grown
+    fn save_pipeline_list(&mut self) {
+        if self.list_path.is_empty() || self.device.recorded_count() <= self.list_saved {
+            return;
+        }
+        let count = self.device.recorded_count();
+        let list = self.device.recorded_pipelines();
+        match write_pipeline_cache(self.list_path.as_str(), list.as_slice()) {
+            Ok(_) => self.list_saved = count,
+            Err(why) => {
+                eprintln("pipeline list {}: {}", self.list_path, why);
+                self.list_path = String::new();
+            }
+        }
+    }
+
+    /// Says that the program now answers input: a menu is up or a level can be played. It ends
+    /// the startup timeline with the mark `interactive` and writes the report that
+    /// `EBEGINE_LOAD_REPORT` asks for ([ebegine::kit::write_load_report]). Without the variable
+    /// it does nothing.
+    pub fn interactive(&mut self) {
+        load_mark("interactive");
+        write_load_report();
+    }
+
     /// Begins a frame: reads the events, measures the elapsed time and returns the [Frame] to draw
     /// to. Returns `None` when the loop has ended.
     ///
@@ -1287,6 +1354,19 @@ impl App {
         Some(frame)
     }
 
+    // Without a surface to wait for, the loop would run ahead of the GPU by as many frames as
+    // it can record, and the work that comes later would wait for all of them. It stays two
+    // frames ahead at most, as with a window.
+    fn pace(&mut self) {
+        self.behind.push_back(self.device.submitted());
+        if self.behind.len() > FRAMES_AHEAD {
+            match self.behind.pop_front() {
+                Some(mark) => self.device.wait_for(mark),
+                None => {}
+            }
+        }
+    }
+
     /// Ends a frame: submits its passes and presents it.
     pub fn finish(&mut self, frame: Frame) {
         let Frame { dt: _, time: _, number: _, trace, encoder, screen: on_screen, offscreen, width: _, height: _ } = frame;
@@ -1297,6 +1377,7 @@ impl App {
                 None => {}
             },
             None => {
+                self.pace();
                 let wanted = self.capture;
                 self.capture = false;
                 // the view is let go before the texture is read or made anew
@@ -1323,6 +1404,9 @@ impl App {
                 }
             }
         }
+        if self.number == 1 {
+            load_mark("first_frame");
+        }
         if self.fps_cap > 0 {
             self.wait_for_cap();
         }
@@ -1347,12 +1431,33 @@ impl App {
 
 /// The frame at which the pipeline cache is first written, about ten seconds in, and how
 /// many frames later it is written again when it grew: about five minutes.
+// how many frames drawn offscreen the GPU may be behind
+const FRAMES_AHEAD: usize = 2;
+
 const CACHE_FIRST_SAVE: u64 = 600;
 const CACHE_SAVE_EVERY: u64 = 18000;
 
 /// Loads the pipeline cache at `path` into the device, or an empty cache when the file does not
 /// exist. Returns the file's size in bytes. Does nothing for an empty path or a GPU without a
 /// pipeline cache.
+// one frame of one color, so that the window has content before the game's first frame
+fn show_splash(device: &Gpu, screen: &mut Screen, color: Color, srgb: bool) {
+    let Some(shown) = screen.acquire() else { return };
+    let mut encoder = device.encoder("splash");
+    // an sRGB target encodes what it is given, so it is given linear light
+    let linear = color.linear();
+    let value = if srgb { Vec4::new(linear.x, linear.y, linear.z, 1.0) } else { color.to_vec4() };
+    {
+        let colors = [ColorAttachment::clear(shown.view(), value)];
+        let mut pass = encoder.render_pass(&PassDesc::new(colors.as_slice()));
+        pass.end();
+    }
+    device.submit(encoder);
+    screen.present(shown);
+    sdl3::pump_events();
+    load_mark("splash");
+}
+
 #[cfg(not(arch = "wasm32"))]
 fn load_pipeline_cache(device: &Gpu, path: str) -> usize {
     if path.is_empty() {
@@ -1368,6 +1473,26 @@ fn load_pipeline_cache(device: &Gpu, path: str) -> usize {
 #[cfg(arch = "wasm32")]
 fn load_pipeline_cache(_device: &Gpu, _path: str) -> usize {
     0
+}
+
+/// Starts recording pipelines when `EBEGINE_RECORD_PIPELINES` names the file for their list,
+/// with what the file holds already made ahead. Returns the name and how many it holds.
+#[cfg(not(arch = "wasm32"))]
+fn record_list(device: &Gpu) -> (String, usize) {
+    let Some(path) = env::var("EBEGINE_RECORD_PIPELINES") else { return (String::new(), 0) };
+    device.record_pipelines();
+    if let Ok(list) = fs::read(path.as_str()) {
+        if let Err(why) = device.precache_pipelines(list.as_slice()) {
+            eprintln("pipeline list {}: {}; it is recorded anew", path, why.message());
+        }
+    }
+    let held = device.recorded_count();
+    (path, held)
+}
+
+#[cfg(arch = "wasm32")]
+fn record_list(_device: &Gpu) -> (String, usize) {
+    (String::new(), 0)
 }
 
 /// Writes the cache file atomically, so a program that ends halfway leaves the old file intact.

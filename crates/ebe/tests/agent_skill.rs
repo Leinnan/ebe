@@ -30,7 +30,12 @@ fn ebe_blocks(text: &str) -> Vec<String> {
 }
 
 fn ebe(dir: &Path, args: &[&str]) -> Output {
-    Command::new(EBE).args(args).current_dir(dir).env("EBE_DAEMON_IDLE_SECS", "60").output().unwrap()
+    Command::new(EBE)
+        .args(args)
+        .current_dir(dir)
+        .env("EBE_DAEMON_IDLE_SECS", "60")
+        .output()
+        .unwrap()
 }
 
 fn text(out: &Output) -> String {
@@ -44,9 +49,13 @@ fn the_skill_says_what_it_is_for() {
     let mut sections = lines.split(|line| *line == "---");
     let before = sections.next().unwrap();
     let front = sections.next().unwrap_or_default();
-    assert!(before.is_empty() && sections.next().is_some(), "SKILL.md starts with front matter between `---` lines");
+    assert!(
+        before.is_empty() && sections.next().is_some(),
+        "SKILL.md starts with front matter between `---` lines"
+    );
     assert!(front.contains(&"name: ebe"), "{front:?}");
-    let description = front.iter().find_map(|l| l.strip_prefix("description: ")).expect("a description");
+    let description =
+        front.iter().find_map(|l| l.strip_prefix("description: ")).expect("a description");
     assert!(description.contains("not Rust") && description.len() < 1024, "{description}");
 }
 
@@ -66,16 +75,28 @@ fn the_skills_examples_work() {
         let dir = base.join(&name);
         std::fs::write(dir.join("src/main.ebe"), program).unwrap();
         let out = ebe(&dir, &["check"]);
-        assert!(out.status.success(), "a program of the skill does not check:\n{program}\n{}", text(&out));
+        assert!(
+            out.status.success(),
+            "a program of the skill does not check:\n{program}\n{}",
+            text(&out)
+        );
         let out = ebe(&dir, &["fmt", "--check"]);
-        assert!(out.status.success(), "a program of the skill is not formatted:\n{program}\n{}", text(&out));
+        assert!(
+            out.status.success(),
+            "a program of the skill is not formatted:\n{program}\n{}",
+            text(&out)
+        );
         let _ = ebe(&dir, &["daemon", "stop"]);
     }
 
     // the tests are about the function a new library starts with
     assert!(ebe(&base, &["new", "greeter", "--lib"]).status.success());
     let dir = base.join("greeter");
-    std::fs::write(dir.join("src/greeter_test.ebe"), tests.iter().map(|t| t.as_str()).collect::<Vec<_>>().join("\n")).unwrap();
+    std::fs::write(
+        dir.join("src/greeter_test.ebe"),
+        tests.iter().map(|t| t.as_str()).collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
     let out = ebe(&dir, &["test"]);
     let _ = ebe(&dir, &["daemon", "stop"]);
     assert!(out.status.success(), "the skill's tests fail:\n{}", text(&out));

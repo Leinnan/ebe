@@ -1,10 +1,10 @@
 //! Language server: one tower-lsp service per editor connection, all sharing the engine.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -13,8 +13,8 @@ use ebe_engine::{Code, EditorBuffers, Engine, Session, Severity, Span};
 use ebe_ide::{IdeSession, TokenKind};
 use tokio::sync::{Notify, oneshot, watch};
 use tower_lsp::jsonrpc::{Request, Response, Result};
-use tower_lsp::lsp_types::*;
 use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
+use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 use tower_service::Service;
 
@@ -101,8 +101,11 @@ fn with_type_hierarchy(response: Response) -> Response {
     let (id, result) = response.into_parts();
     match result {
         Ok(mut value) => {
-            if let Some(capabilities) = value.get_mut("capabilities").and_then(|c| c.as_object_mut()) {
-                capabilities.insert("typeHierarchyProvider".to_string(), serde_json::Value::Bool(true));
+            if let Some(capabilities) =
+                value.get_mut("capabilities").and_then(|c| c.as_object_mut())
+            {
+                capabilities
+                    .insert("typeHierarchyProvider".to_string(), serde_json::Value::Bool(true));
             }
             Response::from_ok(id, value)
         }
@@ -181,11 +184,17 @@ struct Backend {
 }
 
 impl Backend {
-    async fn ebe_slice(&self, params: features::EbeSliceParams) -> Result<Option<features::EbeSliceResponse>> {
+    async fn ebe_slice(
+        &self,
+        params: features::EbeSliceParams,
+    ) -> Result<Option<features::EbeSliceResponse>> {
         Ok(features::ebe_slice(&self.inner, params).await)
     }
 
-    async fn ebe_type_layout(&self, params: TextDocumentPositionParams) -> Result<Option<ebe_inspect_model::TypeLayout>> {
+    async fn ebe_type_layout(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<ebe_inspect_model::TypeLayout>> {
         Ok(features::ebe_type_layout(&self.inner, params).await)
     }
 }
@@ -264,7 +273,14 @@ fn log(event: &str, detail: impl std::fmt::Display) {
 }
 
 fn shown(uri: &Url) -> String {
-    uri.path().rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")
+    uri.path()
+        .rsplit('/')
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 impl Inner {
@@ -279,7 +295,11 @@ impl Inner {
 
     /// A title with its icon, for an editor that draws `$(name)` as one.
     fn titled(&self, icon: &str, title: &str) -> String {
-        if self.codicons.load(Ordering::SeqCst) { format!("$({icon}) {title}") } else { title.to_string() }
+        if self.codicons.load(Ordering::SeqCst) {
+            format!("$({icon}) {title}")
+        } else {
+            title.to_string()
+        }
     }
 
     /// Run a blocking engine call off the async runtime.
@@ -288,7 +308,8 @@ impl Inner {
         f: impl FnOnce(&Engine) -> T + Send + 'static,
     ) -> Option<T> {
         let engine = self.shared.engine.clone();
-        let result = tokio::task::spawn_blocking(move || ebe_engine::ice::catch(|| f(&engine))).await;
+        let result =
+            tokio::task::spawn_blocking(move || ebe_engine::ice::catch(|| f(&engine))).await;
         let error = match result {
             Ok(Ok(value)) => return Some(value),
             Ok(Err(ice)) => ice.to_string(),
@@ -328,17 +349,24 @@ impl Inner {
     ) -> Option<T> {
         let queued = Instant::now();
         let trace_timings = self.trace_timings;
-        self.blocking(move |engine| engine.with_editor(&buffers.text, |session| {
-            let started = Instant::now();
-            let result = f(session);
-            if trace_timings {
-                log("timing", format_args!(
-                    "{method} queue_us={} analysis_us={}",
-                    (started - queued).as_micros(), started.elapsed().as_micros()
-                ));
-            }
-            result
-        })).await
+        self.blocking(move |engine| {
+            engine.with_editor(&buffers.text, |session| {
+                let started = Instant::now();
+                let result = f(session);
+                if trace_timings {
+                    log(
+                        "timing",
+                        format_args!(
+                            "{method} queue_us={} analysis_us={}",
+                            (started - queued).as_micros(),
+                            started.elapsed().as_micros()
+                        ),
+                    );
+                }
+                result
+            })
+        })
+        .await
     }
 
     fn update_buffer(self: &Arc<Self>, path: PathBuf, update: BufferUpdate) {
@@ -417,58 +445,83 @@ impl Inner {
                     return None;
                 }
                 let diagnostics = session.diagnostics();
-                Some(diagnostics
-                    .into_iter()
-                    .filter(|(_, diags)| !diags.is_empty())
-                    .map(|(path, diags)| {
-                        // a manifest is no source of the program: its problems are placed
-                        // in the file as it is on disk
-                        let text = session.source(&path).or_else(|| std::fs::read_to_string(&path).ok().map(Into::into)).unwrap_or_default();
-                        let index = LineIndex::new(&text, utf8);
-                        let uri = Url::from_file_path(&path).ok();
-                        let lsp: Vec<Diagnostic> = diags
-                            .iter()
-                            .map(|d| {
-                                // the related places are in the same file
-                                let related = uri.as_ref().filter(|_| !d.notes.is_empty()).map(|uri| {
-                                    d.notes
-                                        .iter()
-                                        .map(|(span, message)| DiagnosticRelatedInformation {
-                                            location: Location { uri: uri.clone(), range: index.range(*span) },
-                                            message: message.clone(),
-                                        })
-                                        .collect()
-                                });
-                                // what is unused or cannot run shows faded
-                                let unnecessary = matches!(
-                                    d.code,
-                                    Some(Code::UnusedVariable | Code::UnusedImport | Code::Unreachable | Code::UnneededMut)
-                                );
-                                Diagnostic {
-                                    range: index.range(d.span),
-                                    severity: Some(match d.severity {
-                                        Severity::Error => DiagnosticSeverity::ERROR,
-                                        Severity::Warning => DiagnosticSeverity::WARNING,
-                                    }),
-                                    code: d.code.map(|c| NumberOrString::String(c.as_str().to_string())),
-                                    source: Some("ebe".to_string()),
-                                    message: d.message.clone(),
-                                    related_information: related,
-                                    tags: if unnecessary {
-                                        Some(vec![DiagnosticTag::UNNECESSARY])
-                                    } else if d.code == Some(Code::Deprecated) {
-                                        Some(vec![DiagnosticTag::DEPRECATED])
-                                    } else {
-                                        None
-                                    },
-                                    data: d.data.as_ref().and_then(|data| serde_json::to_value(data).ok()),
-                                    ..Diagnostic::default()
-                                }
-                            })
-                            .collect();
-                        (path, lsp)
-                    })
-                    .collect::<BTreeMap<_, _>>())
+                Some(
+                    diagnostics
+                        .into_iter()
+                        .filter(|(_, diags)| !diags.is_empty())
+                        .map(|(path, diags)| {
+                            // a manifest is no source of the program: its problems are placed
+                            // in the file as it is on disk
+                            let text = session
+                                .source(&path)
+                                .or_else(|| std::fs::read_to_string(&path).ok().map(Into::into))
+                                .unwrap_or_default();
+                            let index = LineIndex::new(&text, utf8);
+                            let uri = Url::from_file_path(&path).ok();
+                            let lsp: Vec<Diagnostic> = diags
+                                .iter()
+                                .map(|d| {
+                                    // the related places are in the same file
+                                    let related =
+                                        uri.as_ref().filter(|_| !d.notes.is_empty()).map(|uri| {
+                                            d.notes
+                                                .iter()
+                                                .map(|(span, message)| {
+                                                    DiagnosticRelatedInformation {
+                                                        location: Location {
+                                                            uri: uri.clone(),
+                                                            range: index.range(*span),
+                                                        },
+                                                        message: message.clone(),
+                                                    }
+                                                })
+                                                .collect()
+                                        });
+                                    // what is unused or cannot run shows faded
+                                    let unnecessary = matches!(
+                                        d.code,
+                                        Some(
+                                            Code::UnusedVariable
+                                                | Code::UnusedImport
+                                                | Code::Unreachable
+                                                | Code::UnneededMut
+                                                | Code::DeadCode
+                                                | Code::UnusedField
+                                                | Code::UnusedVariant
+                                                | Code::UnusedAssignment
+                                        )
+                                    );
+                                    Diagnostic {
+                                        range: index.range(d.span),
+                                        severity: Some(match d.severity {
+                                            Severity::Error => DiagnosticSeverity::ERROR,
+                                            Severity::Warning => DiagnosticSeverity::WARNING,
+                                        }),
+                                        code: d.code.map(|c| {
+                                            NumberOrString::String(c.as_str().to_string())
+                                        }),
+                                        source: Some("ebe".to_string()),
+                                        message: d.message.clone(),
+                                        related_information: related,
+                                        tags: if unnecessary {
+                                            Some(vec![DiagnosticTag::UNNECESSARY])
+                                        } else if d.code == Some(Code::Deprecated) {
+                                            Some(vec![DiagnosticTag::DEPRECATED])
+                                        } else {
+                                            None
+                                        },
+                                        data: d
+                                            .data
+                                            .as_ref()
+                                            .and_then(|data| serde_json::to_value(data).ok()),
+                                        ..Diagnostic::default()
+                                    }
+                                })
+                                .collect();
+                            (path, lsp)
+                        })
+                        .collect::<BTreeMap<_, _>>(),
+                )
             })
             .await
         else {
@@ -490,7 +543,10 @@ impl Inner {
                 continue;
             }
             if let Ok(uri) = Url::from_file_path(&path) {
-                log("publishDiagnostics", format!("{} ({} diagnostics)", shown(&uri), current.diagnostics.len()));
+                log(
+                    "publishDiagnostics",
+                    format!("{} ({} diagnostics)", shown(&uri), current.diagnostics.len()),
+                );
                 let diagnostics = current.diagnostics.clone();
                 if diagnostics.is_empty() {
                     published.remove(&path);
@@ -505,7 +561,10 @@ impl Inner {
 
 fn semantic_legend() -> SemanticTokensLegend {
     SemanticTokensLegend {
-        token_types: TokenKind::LEGEND.iter().map(|(_, name)| SemanticTokenType::new(name)).collect(),
+        token_types: TokenKind::LEGEND
+            .iter()
+            .map(|(_, name)| SemanticTokenType::new(name))
+            .collect(),
         token_modifiers: ebe_ide::MODIFIERS.iter().map(|m| SemanticTokenModifier::new(m)).collect(),
     }
 }
@@ -520,23 +579,23 @@ impl LanguageServer for Backend {
             .and_then(|g| g.position_encodings.as_ref())
             .is_some_and(|e| e.contains(&PositionEncodingKind::UTF8));
         self.inner.utf8.store(utf8, Ordering::SeqCst);
-        let document_changes = params.capabilities.workspace.as_ref()
+        let document_changes = params
+            .capabilities
+            .workspace
+            .as_ref()
             .and_then(|workspace| workspace.workspace_edit.as_ref())
             .and_then(|edit| edit.document_changes)
             .unwrap_or(false);
         self.inner.document_changes.store(document_changes, Ordering::SeqCst);
-        let client = params
-            .client_info
-            .as_ref()
-            .map_or("unknown client".to_string(), |c| {
-                format!("{} {}", c.name, c.version.clone().unwrap_or_default())
-            });
-        let wants_tokens = params
+        let client = params.client_info.as_ref().map_or("unknown client".to_string(), |c| {
+            format!("{} {}", c.name, c.version.clone().unwrap_or_default())
+        });
+        let wants_tokens =
+            params.capabilities.text_document.as_ref().is_some_and(|t| t.semantic_tokens.is_some());
+        let prepare_rename = params
             .capabilities
             .text_document
             .as_ref()
-            .is_some_and(|t| t.semantic_tokens.is_some());
-        let prepare_rename = params.capabilities.text_document.as_ref()
             .and_then(|document| document.rename.as_ref())
             .and_then(|rename| rename.prepare_support)
             .unwrap_or(false);
@@ -586,25 +645,31 @@ impl LanguageServer for Backend {
                 document_symbol_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
                 rename_provider: Some(if prepare_rename {
-                    OneOf::Right(RenameOptions { prepare_provider: Some(true), work_done_progress_options: WorkDoneProgressOptions::default() })
+                    OneOf::Right(RenameOptions {
+                        prepare_provider: Some(true),
+                        work_done_progress_options: WorkDoneProgressOptions::default(),
+                    })
                 } else {
                     OneOf::Left(true)
                 }),
                 inlay_hint_provider: Some(OneOf::Left(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
-                code_lens_provider: lenses.then_some(CodeLensOptions { resolve_provider: Some(false) }),
+                code_lens_provider: lenses
+                    .then_some(CodeLensOptions { resolve_provider: Some(false) }),
                 implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
-                code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
-                    code_action_kinds: Some(vec![
-                        CodeActionKind::QUICKFIX,
-                        CodeActionKind::REFACTOR_REWRITE,
-                        CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
-                    ]),
-                    ..CodeActionOptions::default()
-                })),
+                code_action_provider: Some(CodeActionProviderCapability::Options(
+                    CodeActionOptions {
+                        code_action_kinds: Some(vec![
+                            CodeActionKind::QUICKFIX,
+                            CodeActionKind::REFACTOR_REWRITE,
+                            CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                        ]),
+                        ..CodeActionOptions::default()
+                    },
+                )),
                 execute_command_provider: (!routed_fetch).then(|| ExecuteCommandOptions {
                     commands: vec![FETCH.to_string()],
                     ..ExecuteCommandOptions::default()
@@ -618,12 +683,14 @@ impl LanguageServer for Backend {
                     ..SignatureHelpOptions::default()
                 }),
                 semantic_tokens_provider: Some(
-                    SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
-                        legend: semantic_legend(),
-                        full: Some(SemanticTokensFullOptions::Bool(true)),
-                        range: Some(false),
-                        ..SemanticTokensOptions::default()
-                    }),
+                    SemanticTokensServerCapabilities::SemanticTokensOptions(
+                        SemanticTokensOptions {
+                            legend: semantic_legend(),
+                            full: Some(SemanticTokensFullOptions::Bool(true)),
+                            range: Some(false),
+                            ..SemanticTokensOptions::default()
+                        },
+                    ),
                 ),
                 call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
                 ..ServerCapabilities::default()
@@ -664,12 +731,17 @@ impl LanguageServer for Backend {
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let Some(path) = file_path(&params.text_document.uri) else { return };
         // full sync: the last change carries the whole document
-        if let Some(change) = params.content_changes.into_iter().last().filter(|change| change.range.is_none()) {
+        if let Some(change) =
+            params.content_changes.into_iter().last().filter(|change| change.range.is_none())
+        {
             log(
                 "didChange",
                 format!("{} ({} bytes)", shown(&params.text_document.uri), change.text.len()),
             );
-            self.inner.update_buffer(path, BufferUpdate::Change(params.text_document.version, change.text));
+            self.inner.update_buffer(
+                path,
+                BufferUpdate::Change(params.text_document.version, change.text),
+            );
         }
     }
 
@@ -782,7 +854,8 @@ impl LanguageServer for Backend {
                 result.as_ref().map_or(0, |d| d.len())
             ),
         );
-        Ok(result.map(|data| SemanticTokensResult::Tokens(SemanticTokens { result_id: None, data })))
+        Ok(result
+            .map(|data| SemanticTokensResult::Tokens(SemanticTokens { result_id: None, data })))
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -808,19 +881,30 @@ impl LanguageServer for Backend {
         features::rename(&self.inner, params).await
     }
 
-    async fn prepare_rename(&self, params: TextDocumentPositionParams) -> Result<Option<PrepareRenameResponse>> {
+    async fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
         Ok(features::prepare_rename(&self.inner, params).await)
     }
 
-    async fn goto_type_definition(&self, params: GotoTypeDefinitionParams) -> Result<Option<GotoTypeDefinitionResponse>> {
-        Ok(features::type_definition(&self.inner, params.text_document_position_params).await.map(GotoDefinitionResponse::Scalar))
+    async fn goto_type_definition(
+        &self,
+        params: GotoTypeDefinitionParams,
+    ) -> Result<Option<GotoTypeDefinitionResponse>> {
+        Ok(features::type_definition(&self.inner, params.text_document_position_params)
+            .await
+            .map(GotoDefinitionResponse::Scalar))
     }
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
         Ok(features::code_lens(&self.inner, params).await)
     }
 
-    async fn symbol(&self, params: WorkspaceSymbolParams) -> Result<Option<Vec<SymbolInformation>>> {
+    async fn symbol(
+        &self,
+        params: WorkspaceSymbolParams,
+    ) -> Result<Option<Vec<SymbolInformation>>> {
         Ok(features::workspace_symbol(&self.inner, params).await)
     }
 
@@ -833,7 +917,10 @@ impl LanguageServer for Backend {
             .map(GotoDefinitionResponse::Array))
     }
 
-    async fn document_highlight(&self, params: DocumentHighlightParams) -> Result<Option<Vec<DocumentHighlight>>> {
+    async fn document_highlight(
+        &self,
+        params: DocumentHighlightParams,
+    ) -> Result<Option<Vec<DocumentHighlight>>> {
         Ok(features::document_highlight(&self.inner, params).await)
     }
 
@@ -841,7 +928,10 @@ impl LanguageServer for Backend {
         Ok(features::folding_range(&self.inner, params).await)
     }
 
-    async fn selection_range(&self, params: SelectionRangeParams) -> Result<Option<Vec<SelectionRange>>> {
+    async fn selection_range(
+        &self,
+        params: SelectionRangeParams,
+    ) -> Result<Option<Vec<SelectionRange>>> {
         Ok(features::selection_range(&self.inner, params).await)
     }
 
@@ -853,22 +943,39 @@ impl LanguageServer for Backend {
         features::code_action(&self.inner, params).await
     }
 
-    async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<serde_json::Value>> {
+    async fn execute_command(
+        &self,
+        params: ExecuteCommandParams,
+    ) -> Result<Option<serde_json::Value>> {
         if params.command != FETCH {
             return Err(tower_lsp::jsonrpc::Error::method_not_found());
         }
         // what the command line does before a build; the daemon never fetches by itself
         let root = self.inner.shared.engine.root().to_path_buf();
-        let exe = std::env::current_exe().map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
         let out = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(exe).arg("fetch").current_dir(root).env("GIT_TERMINAL_PROMPT", "0").output()
+            std::process::Command::new(exe)
+                .arg("fetch")
+                .current_dir(root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
         })
         .await
         .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?
         .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-        let text = String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr }).trim().to_string();
+        let text =
+            String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr })
+                .trim()
+                .to_string();
         let kind = if out.status.success() { MessageType::INFO } else { MessageType::ERROR };
-        self.inner.client.show_message(kind, if text.is_empty() { "Fetched the git dependencies".to_string() } else { text }).await;
+        self.inner
+            .client
+            .show_message(
+                kind,
+                if text.is_empty() { "Fetched the git dependencies".to_string() } else { text },
+            )
+            .await;
         Ok(None)
     }
 

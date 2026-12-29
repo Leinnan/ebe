@@ -15,9 +15,40 @@ const DEFINED: &[&str] = &["IMGUI_DISABLE_OBSOLETE_FUNCTIONS"];
 
 /// Words Ebe reserves, which a C name may not use as it is.
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "struct", "enum", "impl", "const", "static", "async", "await", "use", "pub", "extern",
-    "unchecked", "if", "else", "match", "while", "loop", "for", "in", "return", "break", "continue", "defer", "as",
-    "true", "false", "trait", "dyn", "where", "self", "Self", "str",
+    "fn",
+    "let",
+    "mut",
+    "struct",
+    "enum",
+    "impl",
+    "const",
+    "static",
+    "async",
+    "await",
+    "use",
+    "pub",
+    "extern",
+    "unchecked",
+    "if",
+    "else",
+    "match",
+    "while",
+    "loop",
+    "for",
+    "in",
+    "return",
+    "break",
+    "continue",
+    "defer",
+    "as",
+    "true",
+    "false",
+    "trait",
+    "dyn",
+    "where",
+    "self",
+    "Self",
+    "str",
 ];
 
 pub struct Bindings {
@@ -139,10 +170,14 @@ impl<'a> Cx<'a> {
         for e in root["enums"].as_array().unwrap().iter().filter(|e| active(e)) {
             cx.enums.insert(e["name"].as_str().unwrap().to_string(), e);
             for el in e["elements"].as_array().unwrap().iter().filter(|el| active(el)) {
-                cx.values.insert(el["name"].as_str().unwrap().to_string(), el["value"].as_i64().unwrap());
+                cx.values.insert(
+                    el["name"].as_str().unwrap().to_string(),
+                    el["value"].as_i64().unwrap(),
+                );
             }
         }
-        for d in root["defines"].as_array().unwrap().iter().filter(|d| try_active(d) == Some(true)) {
+        for d in root["defines"].as_array().unwrap().iter().filter(|d| try_active(d) == Some(true))
+        {
             let Some(content) = d.get("content").and_then(Value::as_str) else { continue };
             let parsed = match content.strip_prefix("0x") {
                 Some(hex) => i64::from_str_radix(hex, 16).ok(),
@@ -281,7 +316,10 @@ impl<'a> Cx<'a> {
         if let Ok(v) = token.parse() {
             return v;
         }
-        *self.values.get(&token).unwrap_or_else(|| panic!("unknown name `{token}` in an array bound"))
+        *self
+            .values
+            .get(&token)
+            .unwrap_or_else(|| panic!("unknown name `{token}` in an array bound"))
     }
 }
 
@@ -400,7 +438,12 @@ pub fn generate(json: &str) -> Bindings {
     // anonymous unions by name: the Ebe field that stands for one, its integer, its first C member
     let mut unions: BTreeMap<String, (String, Ty, String)> = BTreeMap::new();
     // unions first: dear_bindings lists an anonymous union after the struct it sits in
-    for s in root["structs"].as_array().unwrap().iter().filter(|s| active(s) && s["kind"].as_str() == Some("union")) {
+    for s in root["structs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| active(s) && s["kind"].as_str() == Some("union"))
+    {
         let name = s["name"].as_str().unwrap();
         let fields: Vec<(String, Ty, Option<String>)> = s["fields"]
             .as_array()
@@ -409,7 +452,11 @@ pub fn generate(json: &str) -> Bindings {
             .filter(|f| active(f))
             .map(|f| {
                 let fname = f["name"].as_str().unwrap();
-                (fname.to_string(), cx.ty(&f["type"]["description"]).unwrap(), Some(fname.to_string()))
+                (
+                    fname.to_string(),
+                    cx.ty(&f["type"]["description"]).unwrap(),
+                    Some(fname.to_string()),
+                )
             })
             .collect();
         if fields.is_empty() {
@@ -432,7 +479,11 @@ pub fn generate(json: &str) -> Bindings {
         let first = fields[0].2.clone().unwrap();
         let names: Vec<&str> = fields.iter().map(|f| f.0.as_str()).collect();
         let prefix = common_prefix(&names);
-        let fname = if prefix.len() > 1 { prefix.trim_end_matches('_').to_string() } else { "value".to_string() };
+        let fname = if prefix.len() > 1 {
+            prefix.trim_end_matches('_').to_string()
+        } else {
+            "value".to_string()
+        };
         unions.insert(name.to_string(), (fname, Ty::Prim(prim, size), first));
         cx.layouts.insert(name.to_string(), (size, align));
     }
@@ -454,8 +505,11 @@ pub fn generate(json: &str) -> Bindings {
                 fields.push((ebe_name, prim, Some(first), Some(f)));
                 continue;
             }
-            let mut ty = cx.ty(&f["type"]["description"]).unwrap_or_else(|| panic!("field {name}.{fname}"));
-            if f.get("is_array").and_then(Value::as_bool) == Some(true) && !matches!(ty, Ty::Array(..)) {
+            let mut ty =
+                cx.ty(&f["type"]["description"]).unwrap_or_else(|| panic!("field {name}.{fname}"));
+            if f.get("is_array").and_then(Value::as_bool) == Some(true)
+                && !matches!(ty, Ty::Array(..))
+            {
                 let n = cx.eval(f["array_bounds"].as_str().unwrap()) as usize;
                 ty = Ty::Array(Box::new(ty), n);
             }
@@ -493,7 +547,11 @@ pub fn generate(json: &str) -> Bindings {
                 comments(&mut ffi, f, "    ", false);
             }
             if member.is_none() {
-                let _ = writeln!(ffi, "    /// Bitfields, from the lowest bit: {}.", bitfield_doc(s, fname));
+                let _ = writeln!(
+                    ffi,
+                    "    /// Bitfields, from the lowest bit: {}.",
+                    bitfield_doc(s, fname)
+                );
             }
             let _ = writeln!(ffi, "    pub {fname}: {rendered},");
             info.fields.push((fname.clone(), rendered.clone(), member.clone(), offset));

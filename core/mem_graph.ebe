@@ -1,0 +1,153 @@
+// The graph of the leaked blocks, for the leak report: which nodes are cycles (strongly
+// connected components), which components no other one leads to (the roots), and which root
+// each other component belongs to. It runs while the heap is locked, so it allocates nothing:
+// the caller passes the room. It does not recurse, because a list of leaked blocks is as
+// deep as it is long.
+
+/// No node: what the successor function returns after the last successor.
+const NO_NODE: usize = 0xFFFF_FFFF;
+
+/// The owner of a component that more than one root reaches.
+const SHARED_OWNER: usize = 0xFFFF_FFFF;
+
+/// The words of scratch room that [find_owners] needs for `count` nodes.
+fn graph_room(count: usize) -> usize {
+    9 * count + 3
+}
+
+/// The result of [find_owners]. Components are numbered from 1, and every edge goes to the same
+/// component or to one with a lower number.
+#[copy]
+struct Owners {
+    /// The number of components.
+    components: usize,
+    /// The component of each node.
+    component: *usize,
+    /// For each component, the root component that alone reaches it, itself for a root, or
+    /// [SHARED_OWNER].
+    owner: *usize,
+    /// The nodes of component `c` are `members[start[c]..start[c + 1]]`.
+    members: *usize,
+    start: *usize,
+}
+
+/// Finds the components of a graph of `count` nodes and who owns each, in time linear in the
+/// nodes and edges. `next(data, node, cursor)` returns the next successor of `node` and moves
+/// `cursor` past it, or returns [NO_NODE]. A cursor starts at 0. `room` holds [graph_room]
+/// words, which the result points into.
+unchecked fn find_owners(count: usize, data: *u8, next: fn(*u8, usize, *usize) -> usize, room: *usize) -> Owners {
+    let component = room;
+    let owner = component.add(count);
+    let start = owner.add(count + 1);
+    let members = start.add(count + 2);
+    // Tarjan's algorithm, with its own stack of the nodes being visited
+    let index = members.add(count);
+    let lowest = index.add(count);
+    let cursor = lowest.add(count);
+    let path = cursor.add(count);
+    // a node waits for its component here; `members` fills from the start as they are popped
+    let waiting = path.add(count);
+    let mut i = 0;
+    while i < count {
+        component.add(i).write(0);
+        index.add(i).write(0);
+        i += 1;
+    }
+    let mut components = 0;
+    let mut popped = 0;
+    let mut held = 0;
+    let mut time = 0;
+    let mut from = 0;
+    while from < count {
+        if index.add(from).read() == 0 {
+            let mut depth = 0;
+            let mut enter = from;
+            loop {
+                if enter != NO_NODE {
+                    time += 1;
+                    index.add(enter).write(time);
+                    lowest.add(enter).write(time);
+                    cursor.add(enter).write(0);
+                    waiting.add(held).write(enter);
+                    held += 1;
+                    path.add(depth).write(enter);
+                    depth += 1;
+                    enter = NO_NODE;
+                }
+                if depth == 0 {
+                    break;
+                }
+                let node = path.add(depth - 1).read();
+                let to = next(data, node, cursor.add(node));
+                if to != NO_NODE {
+                    let seen = index.add(to).read();
+                    if seen == 0 {
+                        enter = to;
+                    } else if component.add(to).read() == 0 && seen < lowest.add(node).read() {
+                        lowest.add(node).write(seen);
+                    }
+                    continue;
+                }
+                depth -= 1;
+                if lowest.add(node).read() == index.add(node).read() {
+                    components += 1;
+                    start.add(components).write(popped);
+                    loop {
+                        held -= 1;
+                        let member = waiting.add(held).read();
+                        component.add(member).write(components);
+                        members.add(popped).write(member);
+                        popped += 1;
+                        if member == node {
+                            break;
+                        }
+                    }
+                }
+                if depth > 0 {
+                    let parent = path.add(depth - 1).read();
+                    if lowest.add(node).read() < lowest.add(parent).read() {
+                        lowest.add(parent).write(lowest.add(node).read());
+                    }
+                }
+            }
+        }
+        from += 1;
+    }
+    start.add(components + 1).write(popped);
+    let mut c = 1;
+    while c <= components {
+        owner.add(c).write(0);
+        c += 1;
+    }
+    // edges go down, so every component is owned before it is read
+    c = components;
+    while c > 0 {
+        if owner.add(c).read() == 0 {
+            owner.add(c).write(c);
+        }
+        let mine = owner.add(c).read();
+        let mut m = start.add(c).read();
+        while m < start.add(c + 1).read() {
+            let node = members.add(m).read();
+            let mut at: usize = 0;
+            loop {
+                let to = next(data, node, &mut at as *usize);
+                if to == NO_NODE {
+                    break;
+                }
+                let other = component.add(to).read();
+                if other != c {
+                    let theirs = owner.add(other).read();
+                    if theirs == 0 {
+                        owner.add(other).write(mine);
+                    } else if theirs != mine {
+                        owner.add(other).write(SHARED_OWNER);
+                    }
+                }
+            }
+            m += 1;
+        }
+        c -= 1;
+    }
+    Owners { components, component, owner, members, start }
+}

@@ -56,7 +56,7 @@ use ebegine::app;
 use ebegine::app::{App, AppDesc, Frame, FullscreenMode};
 use ebegine::assets::AssetCache;
 use ebegine::audio::{Mixer, MusicId, SoundId};
-use ebegine::input::{Input, PadSnapshot, Pads, TouchPad};
+use ebegine::input::{Edges, Input, PAD_BUTTONS, PadSnapshot, Pads, TouchPad};
 use ebegine::kit::{FixedStep, Store, Time};
 
 /// The timing values passed to [Game::update] and [Game::draw], like MonoGame's `GameTime`.
@@ -285,6 +285,39 @@ impl GameError {
     }
 }
 
+/// Adds the frame's presses to those that wait for an update, and returns the frame's own.
+fn hold_pads(pads: &mut Vec<PadSnapshot>, waiting: &mut Vec<(i32, [bool; PAD_BUTTONS])>) -> Vec<(i32, [bool; PAD_BUTTONS])> {
+    let mut frame: Vec<(i32, [bool; PAD_BUTTONS])> = Vec::new();
+    for pad in pads.iter() {
+        frame.push((pad.id, pad.pressed));
+        let mut found = false;
+        for held in waiting.iter_mut() {
+            if held.0 == pad.id {
+                for i in 0..PAD_BUTTONS {
+                    held.1[i] = held.1[i] || pad.pressed[i];
+                }
+                found = true;
+            }
+        }
+        if !found {
+            waiting.push((pad.id, pad.pressed));
+        }
+    }
+    frame
+}
+
+/// Gives each pad the presses listed for it, and the others none.
+fn set_pads(pads: &mut Vec<PadSnapshot>, presses: [(i32, [bool; PAD_BUTTONS])]) {
+    for pad in pads.iter_mut() {
+        pad.pressed = [false; PAD_BUTTONS];
+        for held in presses.iter() {
+            if held.0 == pad.id {
+                pad.pressed = held.1;
+            }
+        }
+    }
+}
+
 /// Opens the window/GPU, runs [Game::init], drives the fixed-or-variable update/draw loop,
 /// and cleanly shuts down audio on exit.
 pub fn run_game<G: Game>(desc: &AppDesc, config: &GameConfig, game: &mut G) -> Result<(), GameError> {
@@ -337,6 +370,9 @@ pub fn run_game<G: Game>(desc: &AppDesc, config: &GameConfig, game: &mut G) -> R
     let mut last_size = ctx.app.size();
     let mut last_focused = ctx.app.is_focused();
     let mut frames_run = 0u64;
+    // the presses that no fixed update has seen yet
+    let mut waiting = Edges::new();
+    let mut waiting_pads: Vec<(i32, [bool; PAD_BUTTONS])> = Vec::new();
     startup.finish();
     loop {
         if let Some(limit) = config.max_frames {
@@ -401,12 +437,28 @@ pub fn run_game<G: Game>(desc: &AppDesc, config: &GameConfig, game: &mut G) -> R
                 let ticks = step.advance(ctx.time.delta);
                 slowly = ticks >= step.max_steps;
                 let step_dt = step.step;
+                // the first update sees what was pressed since the last one, the others
+                // nothing, and drawing sees what the frame brought
+                let frame_edges = ctx.input.take_edges();
+                waiting.add(&frame_edges);
+                let frame_pads = hold_pads(&mut ctx.pad_snapshots, &mut waiting_pads);
+                if ticks > 0 {
+                    ctx.input.put_edges(&waiting);
+                    waiting = Edges::new();
+                    set_pads(&mut ctx.pad_snapshots, waiting_pads.as_slice());
+                    waiting_pads.clear();
+                }
                 let mut t = 0u32;
                 while t < ticks {
                     let gt = GameTime { dt: step_dt, elapsed: step.elapsed(), real_dt: frame.dt, alpha: 1.0, is_running_slowly: slowly };
                     game.update(&mut ctx, gt);
+                    let _ = ctx.input.take_edges();
+                    set_pads(&mut ctx.pad_snapshots, Vec::new().as_slice());
                     t += 1;
                 }
+                let _ = ctx.input.take_edges();
+                ctx.input.put_edges(&frame_edges);
+                set_pads(&mut ctx.pad_snapshots, frame_pads.as_slice());
                 alpha = step.alpha();
             }
             None => {

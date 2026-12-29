@@ -15,22 +15,10 @@ fn failure(ws: &Workspace) -> String {
 
 fn grouped() -> Workspace {
     Workspace::new(&[
-        (
-            "src/main.ebe",
-            "use helper;\nfn main() { println(\"{}\", helper::twice(21)); }\n",
-        ),
-        (
-            "src/helper/mod.ebe",
-            "// The helper's files, one package.\n",
-        ),
-        (
-            "src/helper/deep/mod.ebe",
-            "// Deeper still: the same package.\n",
-        ),
-        (
-            "src/helper/deep/math.ebe",
-            "pub fn twice(v: i32) -> i32 { v * 2 }\n",
-        ),
+        ("src/main.ebe", "use helper;\nfn main() { println(\"{}\", helper::twice(21)); }\n"),
+        ("src/helper/mod.ebe", "// The helper's files, one package.\n"),
+        ("src/helper/deep/mod.ebe", "// Deeper still: the same package.\n"),
+        ("src/helper/deep/math.ebe", "pub fn twice(v: i32) -> i32 { v * 2 }\n"),
     ])
 }
 
@@ -42,21 +30,12 @@ fn a_group_hands_its_files_to_the_package_above() {
 #[test]
 fn without_the_marker_a_subdirectory_is_a_package_of_its_own() {
     let ws = Workspace::new(&[
-        (
-            "src/main.ebe",
-            "use helper;\nfn main() { println(\"{}\", helper::twice(21)); }\n",
-        ),
+        ("src/main.ebe", "use helper;\nfn main() { println(\"{}\", helper::twice(21)); }\n"),
         ("src/helper/helper.ebe", "pub fn one() -> i32 { 1 }\n"),
-        (
-            "src/helper/deep/math.ebe",
-            "pub fn twice(v: i32) -> i32 { v * 2 }\n",
-        ),
+        ("src/helper/deep/math.ebe", "pub fn twice(v: i32) -> i32 { v * 2 }\n"),
     ]);
     let text = failure(&ws);
-    assert!(
-        text.contains("twice"),
-        "the subdirectory's item is not the package's: {text}"
-    );
+    assert!(text.contains("twice"), "the subdirectory's item is not the package's: {text}");
 }
 
 #[test]
@@ -82,10 +61,7 @@ fn a_group_preserves_the_same_packages_in_a_dependency() {
 #[test]
 fn a_marker_in_a_package_root_is_a_source_file() {
     let ws = Workspace::new(&[
-        (
-            "src/main.ebe",
-            "use helper;\nfn main() { println(\"{}\", helper::three()); }\n",
-        ),
+        ("src/main.ebe", "use helper;\nfn main() { println(\"{}\", helper::three()); }\n"),
         ("src/helper/mod.ebe", "pub const N: i32 = 3;\n"),
         ("src/helper/helper.ebe", "pub fn three() -> i32 { N }\n"),
     ]);
@@ -132,10 +108,8 @@ fn adding_and_removing_a_marker_updates_warm_packages() {
 
 #[test]
 fn an_unmarked_directory_interrupts_a_chain_of_groups() {
-    let groups = ebe_engine::Groups::of([
-        "src/game/rules/mod.ebe",
-        "src/game/rules/weapons/swords/mod.ebe",
-    ]);
+    let groups =
+        ebe_engine::Groups::of(["src/game/rules/mod.ebe", "src/game/rules/weapons/swords/mod.ebe"]);
     assert_eq!(groups.package_of("src/game/rules/damage.ebe"), "game");
     assert_eq!(groups.package_of("src/game/rules/weapons/swords/item.ebe"), "game/rules/weapons");
 }

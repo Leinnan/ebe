@@ -4,13 +4,13 @@
 //! JSON description, or into Markdown files. A server started with `--serve` asks again
 //! whenever a page is loaded, so the browser shows the sources as they are now.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use ebe_daemon::client;
 use ebe_daemon::proto::Request;
-use ebe_engine::{DocScope, Docs};
+use ebe_engine::{Code, DocScope, Docs, LintLevel};
 use tiny_http::{Header, Method, Response, Server};
 
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
@@ -53,7 +53,8 @@ fn this_target() -> String {
 /// What `--format raw` writes to `docs.json`: `{"target": "linux-x86_64", "docs": {..}}`.
 fn raw(docs: &Docs, target: &str) -> Result<String, String> {
     let docs = serde_json::to_value(docs).map_err(|e| e.to_string())?;
-    serde_json::to_string(&serde_json::json!({ "target": target, "docs": docs })).map_err(|e| e.to_string())
+    serde_json::to_string(&serde_json::json!({ "target": target, "docs": docs }))
+        .map_err(|e| e.to_string())
 }
 
 /// Where the pages of `scope` go: `.ebe/doc`, `.ebe/doc-core` for the core library,
@@ -93,14 +94,30 @@ pub fn generate(root: &Path, scope: DocScope) -> Result<PathBuf, String> {
 pub struct Written {
     pub dirs: Vec<(Format, PathBuf)>,
     pub warnings: usize,
+    /// Those of them that `[lints]` denies, reported as errors.
+    pub denied: usize,
 }
 
 /// Write each of `formats` of `scope`: to `out`, or below it in a directory named after the
 /// format when there are several, or else to `.ebe/doc...`. Each link in a doc comment that
 /// names nothing is a warning, told once.
-pub fn generate_formats(root: &Path, scope: DocScope, formats: &[Format], out: Option<&Path>) -> Result<Written, String> {
+pub fn generate_formats(
+    root: &Path,
+    scope: DocScope,
+    formats: &[Format],
+    out: Option<&Path>,
+) -> Result<Written, String> {
     let docs = describe(root, scope)?;
-    write_formats(&docs, &this_target(), formats, out, &|format| format_dir(root, scope, format))
+    // `[lints]` is for the project's own documentation, not for that of its libraries
+    let levels = match scope {
+        DocScope::Core | DocScope::Libraries => BTreeMap::new(),
+        DocScope::Project | DocScope::WithDependencies | DocScope::All => {
+            ebe_engine::read_manifest(root)?.lints
+        }
+    };
+    write_formats(&docs, &this_target(), formats, out, &levels, &|format| {
+        format_dir(root, scope, format)
+    })
 }
 
 /// Merge the descriptions `--format raw` wrote on several systems, and write each of
@@ -108,17 +125,27 @@ pub fn generate_formats(root: &Path, scope: DocScope, formats: &[Format], out: O
 pub fn merge_formats(raw: &[PathBuf], formats: &[Format], out: &Path) -> Result<Written, String> {
     let mut parts = Vec::new();
     for path in raw {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let not_raw = |e: String| format!("{} is not a description `ebe doc --format raw` wrote: {e}", path.display());
-        let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| not_raw(e.to_string()))?;
-        let target = value["target"].as_str().ok_or_else(|| not_raw("it names no target".to_string()))?.to_string();
-        let docs: Docs = serde_json::from_value(value["docs"].take()).map_err(|e| not_raw(e.to_string()))?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let not_raw = |e: String| {
+            format!("{} is not a description `ebe doc --format raw` wrote: {e}", path.display())
+        };
+        let mut value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| not_raw(e.to_string()))?;
+        let target = value["target"]
+            .as_str()
+            .ok_or_else(|| not_raw("it names no target".to_string()))?
+            .to_string();
+        let docs: Docs =
+            serde_json::from_value(value["docs"].take()).map_err(|e| not_raw(e.to_string()))?;
         parts.push((target, docs));
     }
     let targets: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
     let target = targets.join(", ");
     let docs = ebe_doc::merge(&parts);
-    write_formats(&docs, &target, formats, Some(out), &|format| out.join(format.name()))
+    write_formats(&docs, &target, formats, Some(out), &BTreeMap::new(), &|format| {
+        out.join(format.name())
+    })
 }
 
 fn write_formats(
@@ -126,30 +153,42 @@ fn write_formats(
     target: &str,
     formats: &[Format],
     out: Option<&Path>,
+    levels: &BTreeMap<String, LintLevel>,
     default_dir: &dyn Fn(Format) -> PathBuf,
 ) -> Result<Written, String> {
     let mut warned = BTreeSet::new();
-    for warning in &docs.warnings {
-        if warned.insert(warning.clone()) {
-            eprintln!("warning: {warning}");
+    let mut denied = 0;
+    let mut tell = |code: Code, warning: &String| {
+        let level = levels.get(code.as_str()).copied().unwrap_or(LintLevel::Warn);
+        if level == LintLevel::Allow || !warned.insert(warning.clone()) {
+            return;
         }
+        let label = if level == LintLevel::Deny { "error" } else { "warning" };
+        denied += usize::from(level == LintLevel::Deny);
+        eprintln!("{label}[{}]: {warning}", code.as_str());
+    };
+    for warning in &docs.warnings {
+        tell(Code::MissingDocExample, warning);
     }
     let mut dirs = Vec::new();
     for &format in formats {
         let (pages, warnings) = match format {
             Format::Html => ebe_doc::render_with_warnings(docs),
             Format::Json => {
-                let options =
-                    ebe_doc::JsonOptions { generator: format!("ebe {}", env!("EBE_VERSION")), target: target.to_string() };
+                let options = ebe_doc::JsonOptions {
+                    generator: format!("ebe {}", env!("EBE_VERSION")),
+                    target: target.to_string(),
+                };
                 ebe_doc::render_json(docs, &options)
             }
             Format::Markdown => ebe_doc::render_markdown(docs),
-            Format::Raw => (vec![ebe_doc::Page { path: "docs.json".to_string(), contents: raw(docs, target)? }], Vec::new()),
+            Format::Raw => (
+                vec![ebe_doc::Page { path: "docs.json".to_string(), contents: raw(docs, target)? }],
+                Vec::new(),
+            ),
         };
-        for warning in warnings {
-            if warned.insert(warning.clone()) {
-                eprintln!("warning: {warning}");
-            }
+        for warning in &warnings {
+            tell(Code::BrokenDocLink, warning);
         }
         let dir = match out {
             Some(out) if formats.len() == 1 => out.to_path_buf(),
@@ -159,7 +198,7 @@ fn write_formats(
         ebe_doc::write(&pages, &dir)?;
         dirs.push((format, dir));
     }
-    Ok(Written { dirs, warnings: warned.len() })
+    Ok(Written { dirs, warnings: warned.len(), denied })
 }
 
 /// The Markdown of one documented thing, looked for in the project, its dependencies and the
@@ -195,7 +234,8 @@ pub fn open(target: &str) {
 /// Serve the documentation to this machine until the process is stopped.
 pub fn serve(root: &Path, port: u16, open_browser: bool, scope: DocScope) -> Result<(), String> {
     let out = generate(root, scope)?;
-    let server = Server::http(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
+    let server = Server::http(("127.0.0.1", port))
+        .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     let address = server.server_addr().to_ip().ok_or("the server has no address")?;
     let address = format!("http://{address}/");
     println!("Serving documentation at {address} (Ctrl-C to stop)");
@@ -214,7 +254,8 @@ pub fn serve(root: &Path, port: u16, open_browser: bool, scope: DocScope) -> Res
 }
 
 fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("header names and values are plain text")
+    Header::from_bytes(name.as_bytes(), value.as_bytes())
+        .expect("header names and values are plain text")
 }
 
 fn text(status: u16, message: &str) -> Reply {
@@ -307,7 +348,10 @@ mod tests {
         assert_eq!(file("").as_deref(), Some("index.html"));
         assert_eq!(file("/style.css?v=1").as_deref(), Some("style.css"));
         assert_eq!(file("/shapes/").as_deref(), Some("shapes/index.html"));
-        assert_eq!(file("/shapes/struct.Circle.html#method.area").as_deref(), Some("shapes/struct.Circle.html"));
+        assert_eq!(
+            file("/shapes/struct.Circle.html#method.area").as_deref(),
+            Some("shapes/struct.Circle.html")
+        );
         assert_eq!(file("/a%20b/enum.%C5%81.html").as_deref(), Some("a b/enum.Ł.html"));
         assert_eq!(file("//shapes//index.html").as_deref(), Some("shapes/index.html"));
 

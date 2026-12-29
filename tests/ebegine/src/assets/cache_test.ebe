@@ -2,7 +2,7 @@
 // hot-reloading on disk changes, and incremental manifest baking into a .pak archive.
 
 use core::fs;
-use ebegine::assets::{AssetCache, BakeManifest, LoadState, Reloaded, Source, TextureOptions, bake_manifest, fit_size, prepare_image};
+use ebegine::assets::{AssetCache, BakeManifest, LoadState, Reloaded, Source, TextureData, TextureOptions, bake_manifest, fit_size, prepare_image};
 use ebegine::gpu::Gpu;
 use gfx_core::{Color, Image};
 use sdl3;
@@ -74,6 +74,58 @@ fn cache_loads_textures_asynchronously_and_polls_to_ready() {
     let tex = cache.get_texture(h1).unwrap();
     assert_eq(tex.width(), 8);
     assert_eq(tex.height(), 8);
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn cache_waits_for_one_load_and_forgets_unloaded_ones() {
+    let gpu = Gpu::headless().unwrap();
+    let dir = make_temp_dir("wait");
+    for i in 0..24 {
+        Image::filled(64, 64, Color::rgba(i as u8, 180, 240, 255)).save_png(format("{}/{}.png", dir, i).as_str()).unwrap();
+    }
+
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    let mut handles = Vec::new();
+    for i in 0..24 {
+        handles.push(cache.load_texture_async(format("{}.png", i).as_str(), &TextureOptions::sprite()));
+    }
+    // the last one queued, which no thread is likely to have started
+    match cache.wait_texture(&gpu, handles[23]) {
+        LoadState::Ready => {}
+        _ => panic("expected Ready after waiting"),
+    }
+    assert_eq(cache.get_texture(handles[23]).unwrap().width(), 64);
+
+    // a synchronous load of a pending texture finishes that load
+    let same = cache.texture(&gpu, "22.png", &TextureOptions::sprite()).unwrap();
+    assert(same == handles[22]);
+    assert(cache.get_texture(same).is_some());
+
+    cache.unload_texture(handles[21]);
+    match cache.wait_texture(&gpu, handles[21]) {
+        LoadState::Unloaded => {}
+        _ => panic("expected Unloaded"),
+    }
+    for i in 0..21 {
+        let _ = cache.wait_texture(&gpu, handles[i]);
+    }
+    assert_eq(cache.pending_count(), 0);
+    assert_eq(cache.texture_count(), 23);
+
+    let missing = cache.load_texture_async("nothing.png", &TextureOptions::sprite());
+    match cache.wait_texture(&gpu, missing) {
+        LoadState::Failed(_) => {}
+        _ => panic("expected Failed"),
+    }
+
+    let image = cache.load_image_async("3.png");
+    match cache.wait_image(image) {
+        LoadState::Ready => {}
+        _ => panic("expected the image"),
+    }
+    assert_eq(cache.get_image(image).unwrap().width, 64);
 
     let _ = fs::remove_dir_all(dir.as_str());
 }
@@ -371,5 +423,69 @@ fn an_unloaded_image_is_gone_and_loads_anew() {
         spins += 1;
     }
     assert(cache.get_image(fresh).is_none());
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+// three 4x4 textures of 64 bytes each, without mipmaps
+fn three(tag: str) -> (String, TextureOptions) {
+    let dir = make_temp_dir(tag);
+    for name in ["a.png", "b.png", "c.png"].iter() {
+        Image::filled(4, 4, Color::rgba(1, 2, 3, 255)).save_png(format("{}/{}", dir, name).as_str()).unwrap();
+    }
+    (dir, TextureOptions { mips: false, ..TextureOptions::color() })
+}
+
+#[test]
+fn released_textures_stay_while_the_budget_allows() {
+    let gpu = Gpu::headless().unwrap();
+    let (dir, options) = three("budget");
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    cache.set_budget(128);
+    let a = cache.texture(&gpu, "a.png", &options).unwrap();
+    let b = cache.texture(&gpu, "b.png", &options).unwrap();
+    assert_eq(cache.memory_used(), 128);
+    cache.release_texture(a);
+    assert(cache.get_texture(a).is_none());
+    assert_eq(cache.texture_count(), 1);
+    assert_eq(cache.memory_used(), 128);
+    // the file is gone, so only the kept texture can answer
+    fs::remove_file(format("{}/a.png", dir).as_str()).unwrap();
+    let again = cache.texture(&gpu, "a.png", &options).unwrap();
+    assert(cache.get_texture(again).is_some());
+    assert_eq(cache.texture_count(), 2);
+
+    // over the budget, what was released longest ago goes; what is in use stays
+    cache.release_texture(b);
+    cache.release_texture(again);
+    let c = cache.texture(&gpu, "c.png", &options).unwrap();
+    assert_eq(cache.memory_used(), 128);
+    assert(cache.find_texture("b.png", &options).is_none());
+    assert(cache.find_texture("a.png", &options).is_some());
+    assert(cache.get_texture(c).is_some());
+
+    cache.release_all();
+    assert_eq(cache.texture_count(), 0);
+    assert_eq(cache.memory_used(), 128);
+    cache.set_budget(0);
+    assert_eq(cache.memory_used(), 0);
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn a_texture_decoded_on_a_job_is_inserted_once() {
+    let gpu = Gpu::headless().unwrap();
+    let (dir, options) = three("insert");
+    let source = Source::dir(dir.as_str());
+    let mut cache = AssetCache::new(source.clone());
+    let job = core::thread::submit(|| -> Result<TextureData, String> {
+        let bytes = source.bytes("a.png").map_err(|e| String::from(e.message()))?;
+        TextureData::decode("a.png", bytes, &options)
+    });
+    let data = job.wait().unwrap().unwrap();
+    let handle = cache.insert_texture(&gpu, "a.png", data).unwrap();
+    assert_eq(cache.get_texture(handle).unwrap().width(), 4);
+    assert(cache.find_texture("a.png", &options) == Some(handle));
+    assert(cache.texture(&gpu, "a.png", &options).unwrap() == handle);
+    assert_eq(cache.texture_count(), 1);
     let _ = fs::remove_dir_all(dir.as_str());
 }

@@ -9,10 +9,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use ebe_engine::{Backend, Bins, BuildOptions, Progress, runner};
 use ebe_daemon::client;
 use ebe_daemon::configuration::{self, Configuration};
 use ebe_daemon::proto::{Request, Response, WireDiagnostic};
+use ebe_engine::{Backend, Bins, BuildOptions, Progress, runner};
 
 mod device;
 mod doc;
@@ -108,9 +108,20 @@ enum Command {
         /// Check the core library and its tests instead of the project
         #[arg(long, hide = true)]
         core: bool,
+        /// Exit with status 1 when a warning remains after `#[allow]` and `[lints]` of
+        /// ebe.toml. The warnings are still reported as warnings
+        #[arg(long)]
+        deny_warnings: bool,
     },
     /// Compile and link the project
-    Build(BuildArgs),
+    Build {
+        #[command(flatten)]
+        build: BuildArgs,
+        /// Exit with status 1 when a warning remains after `#[allow]` and `[lints]` of
+        /// ebe.toml. The programs are built all the same
+        #[arg(long)]
+        deny_warnings: bool,
+    },
     /// Build, then lay the programs out as the system installs them, with the icon and
     /// metadata of `[metadata]`: an application on macOS, a tree with desktop entries and an
     /// AppDir (or AppImage) on Linux, a directory and its zip on Windows, an app for
@@ -143,6 +154,8 @@ enum Command {
         trace: bool,
         #[command(flatten)]
         trace_options: TraceOptions,
+        #[command(flatten)]
+        memory: ProgramMemory,
         /// Arguments passed to the program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -155,6 +168,8 @@ enum Command {
         /// Clear the terminal before each build
         #[arg(long)]
         clear: bool,
+        #[command(flatten)]
+        memory: ProgramMemory,
         /// Arguments passed to the program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -358,13 +373,19 @@ impl BuildArgs {
     fn run_directory(&self, root: &Path) -> Option<PathBuf> {
         let name = self.example.as_deref()?;
         let manifest = ebe_engine::read_manifest(root).ok();
-        let package = manifest.as_ref().and_then(|m| m.example.get(name)).map(|e| e.package_path()).filter(|p| !p.is_empty());
+        let package = manifest
+            .as_ref()
+            .and_then(|m| m.example.get(name))
+            .map(|e| e.package_path())
+            .filter(|p| !p.is_empty());
         let dir = package.as_deref().map_or(name, |p| p.split('/').next().unwrap_or(p));
         Some(root.join("examples").join(dir)).filter(|d| d.is_dir())
     }
 
     fn configuration(&self, root: &Path) -> Result<Configuration, String> {
-        let config = Configuration::parse(self.target.as_deref(), &self.features, self.no_default_features)?;
+        let config =
+            Configuration::parse(self.target.as_deref(), &self.features, self.no_default_features)?
+                .for_project(root, self.example.as_deref());
         config.check_features(root)?;
         config.apply()?;
         config.apply_minimum(root)?;
@@ -381,15 +402,21 @@ fn llvm_only(backend: Backend, lto: bool, target_cpu: bool) -> Result<(), String
         (_, true, _) => "--lto",
         (_, false, true) => "--target-cpu",
     };
-    Err(format!("`{flag}` is for the LLVM backend, and this build is made with Cranelift: add `--backend llvm`"))
+    Err(format!(
+        "`{flag}` is for the LLVM backend, and this build is made with Cranelift: add `--backend llvm`"
+    ))
 }
 
 impl BuildArgs {
     /// The options of the build these arguments ask for, of the project at `root`.
     fn options(&self, root: &Path) -> Result<BuildOptions, String> {
-        let other_target =
-            self.target.as_deref().and_then(ebe_sema::target::Target::parse).is_some_and(|t| !t.is_host());
-        let (profile, custom_profile) = ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
+        let other_target = self
+            .target
+            .as_deref()
+            .and_then(ebe_sema::target::Target::parse)
+            .is_some_and(|t| !t.is_host());
+        let (profile, custom_profile) =
+            ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
         let backend = match self.backend {
             // only LLVM generates code for another machine
             _ if other_target => Backend::Llvm,
@@ -424,12 +451,56 @@ enum TestFormat {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliLeaks {
-    /// The test fails
+    /// A leak fails: the test, or the program with status 1
     Fail,
-    /// The test passes, with a warning and the report of what it leaked
+    /// As `fail`, and possible leaks are listed: blocks that only a stack or a register refers to
+    Strict,
+    /// The report of what was leaked is written, and nothing fails
     Warn,
     /// Leaks are not looked for
     Off,
+}
+
+impl CliLeaks {
+    /// What `EBE_LEAKS` tells a program that `ebe run` or `ebe watch` starts.
+    fn variable(self) -> &'static str {
+        match self {
+            CliLeaks::Fail => "fail",
+            CliLeaks::Strict => "strict",
+            CliLeaks::Warn => "warn",
+            CliLeaks::Off => "off",
+        }
+    }
+}
+
+/// `--leaks` and `--heap` of a program that `ebe` starts.
+#[derive(Args, Clone, Copy)]
+struct ProgramMemory {
+    /// What memory the program leaves allocated, with nothing referring to it, comes to: `warn`
+    /// (the default) reports it, `fail` also ends the program with status 1, `strict` also lists
+    /// possible leaks, and `off` does not look. Sets `EBE_LEAKS` for the program
+    #[arg(long, value_enum)]
+    leaks: Option<CliLeaks>,
+    /// When the program ends, report the memory still in use by the lines that allocated it,
+    /// and the most that was in use at one time. Sets `EBE_HEAP` for the program.
+    /// `EBE_HEAP_EVERY=<seconds>` also reports while the program runs
+    #[arg(long)]
+    heap: bool,
+}
+
+impl ProgramMemory {
+    /// The variables to start the program with: none for a flag that was left out, so that
+    /// `EBE_LEAKS` and `EBE_HEAP` of this environment hold.
+    fn env(self) -> Vec<(String, String)> {
+        let leaks = self.leaks.map(|leaks| ("EBE_LEAKS".to_string(), leaks.variable().to_string()));
+        let heap = self.heap.then(|| ("EBE_HEAP".to_string(), "on".to_string()));
+        leaks.into_iter().chain(heap).collect()
+    }
+
+    /// The first of the flags that was given.
+    fn flag(self) -> Option<&'static str> {
+        self.leaks.map(|_| "--leaks").or(self.heap.then_some("--heap"))
+    }
 }
 
 #[derive(Args)]
@@ -520,11 +591,16 @@ struct TestArgs {
     /// LLVM backend (`--backend llvm`)
     #[arg(long)]
     lto: bool,
+    /// Exit with status 1 when building the tests left a warning, after `#[allow]` and
+    /// `[lints]` of ebe.toml. The tests run all the same
+    #[arg(long)]
+    deny_warnings: bool,
 }
 
 impl TestArgs {
     fn build_options(&self, root: &Path) -> Result<BuildOptions, String> {
-        let (profile, custom_profile) = ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
+        let (profile, custom_profile) =
+            ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
         let backend = match self.backend {
             // only LLVM generates code for another machine
             _ if !ebe_sema::target::current().is_host() => Backend::Llvm,
@@ -571,6 +647,7 @@ impl TestArgs {
             update: self.update,
             leaks: match self.leaks {
                 CliLeaks::Fail => runner::Leaks::Fail,
+                CliLeaks::Strict => runner::Leaks::Strict,
                 CliLeaks::Warn => runner::Leaks::Warn,
                 CliLeaks::Off => runner::Leaks::Off,
             },
@@ -585,7 +662,15 @@ impl TestArgs {
     /// they print run: a plain run of a package that has examples.
     fn runs_examples_too(&self, root: &Path) -> bool {
         let examples = root.join(ebe_sema::scope::EXAMPLES);
-        if self.doc || self.core || self.coverage || self.trace || self.no_run || self.ignored || self.list || !examples.is_dir() {
+        if self.doc
+            || self.core
+            || self.coverage
+            || self.trace
+            || self.no_run
+            || self.ignored
+            || self.list
+            || !examples.is_dir()
+        {
             return false;
         }
         if self.filters.is_empty() {
@@ -599,9 +684,15 @@ impl TestArgs {
             .map(|entry| entry.path())
             .filter_map(|path| path.file_stem().map(|n| n.to_string_lossy().into_owned()))
             .collect();
-        names.extend(ebe_engine::read_manifest(root).map(|m| m.example.into_keys().collect::<Vec<_>>()).unwrap_or_default());
+        names.extend(
+            ebe_engine::read_manifest(root)
+                .map(|m| m.example.into_keys().collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
         names.iter().map(|n| format!("examples::{n}")).any(|name| {
-            self.filters.iter().any(|f| if self.exact { name == *f } else { name.contains(f.as_str()) })
+            self.filters
+                .iter()
+                .any(|f| if self.exact { name == *f } else { name.contains(f.as_str()) })
         })
     }
 
@@ -615,7 +706,11 @@ impl TestArgs {
             let function = doctest::test_function(e);
             self.filters.is_empty()
                 || self.filters.iter().any(|f| {
-                    if self.exact { f.rsplit("::").next() == Some(function.as_str()) } else { function.contains(f.as_str()) }
+                    if self.exact {
+                        f.rsplit("::").next() == Some(function.as_str())
+                    } else {
+                        function.contains(f.as_str())
+                    }
                 })
         })
     }
@@ -623,15 +718,27 @@ impl TestArgs {
 
 /// Build every example of the package, and run those whose main file ends in an `// Output:`
 /// comment, comparing what they print with it. `false` when one did not build or failed.
-fn run_examples(root: &Path, test: &TestArgs, options: BuildOptions, config: &Configuration) -> Result<bool, String> {
-    let response = request_configured_shown(root, config, &Request::Build { options, bins: Bins::Examples, trace_exclude: Vec::new() })?;
+fn run_examples(
+    root: &Path,
+    test: &TestArgs,
+    options: BuildOptions,
+    config: &Configuration,
+) -> Result<bool, String> {
+    let response = request_configured_shown(
+        root,
+        config,
+        &Request::Build { options, bins: Bins::Examples, trace_exclude: Vec::new() },
+    )?;
     if report(root, &response) > 0 {
         return Ok(false);
     }
     let mut programs = Vec::new();
     for (name, program) in &response.outputs {
         let Some(example) = name.strip_prefix("examples/") else { continue };
-        let main = response.example_mains.get(name).ok_or_else(|| format!("no entry source reported for example `{example}`"))?;
+        let main = response
+            .example_mains
+            .get(name)
+            .ok_or_else(|| format!("no entry source reported for example `{example}`"))?;
         let text = std::fs::read_to_string(root.join(main))
             .map_err(|error| format!("cannot read example entry source `{main}`: {error}"))?;
         let dir = match main.strip_prefix("examples/").and_then(|path| path.split_once('/')) {
@@ -639,7 +746,12 @@ fn run_examples(root: &Path, test: &TestArgs, options: BuildOptions, config: &Co
             None => root.to_path_buf(),
         };
         if let (_, Some(expected)) = ebe_doc_model::examples::split_output(&text) {
-            programs.push(runner::ProgramRun { name: format!("examples::{example}"), program: program.clone(), dir, expected_output: expected });
+            programs.push(runner::ProgramRun {
+                name: format!("examples::{example}"),
+                program: program.clone(),
+                dir,
+                expected_output: expected,
+            });
         }
     }
     if programs.is_empty() {
@@ -650,7 +762,8 @@ fn run_examples(root: &Path, test: &TestArgs, options: BuildOptions, config: &Co
     let summary = match test.format {
         TestFormat::Pretty => {
             println!("\nThe examples:");
-            let mut reporter = runner::Pretty::new(stdout.lock(), stdout.is_terminal(), test.show_output);
+            let mut reporter =
+                runner::Pretty::new(stdout.lock(), stdout.is_terminal(), test.show_output);
             runner::run_programs(&programs, &run, &mut reporter)
         }
         TestFormat::Json => {
@@ -701,12 +814,18 @@ fn parse_size(text: &str) -> Result<u64, String> {
                 "K" => 1 << 10,
                 "M" => 1 << 20,
                 "G" => 1 << 30,
-                _ => return Err(format!("`{text}` is not a size: use bytes, or a number with K, M or G")),
+                _ => {
+                    return Err(format!(
+                        "`{text}` is not a size: use bytes, or a number with K, M or G"
+                    ));
+                }
             };
             (&t[..at], scale)
         }
     };
-    let value: f64 = digits.parse().map_err(|_| format!("`{text}` is not a size: use bytes, or a number with K, M or G"))?;
+    let value: f64 = digits
+        .parse()
+        .map_err(|_| format!("`{text}` is not a size: use bytes, or a number with K, M or G"))?;
     Ok((value * scale as f64) as u64)
 }
 
@@ -732,8 +851,15 @@ fn human_duration(ns: u64) -> String {
 /// stopped at its limit or did not finish, and which functions to leave out when a few make
 /// most of the calls.
 fn trace_summary(root: &Path, trace_file: &Path, options: &TraceOptions) -> String {
-    let shown = trace_file.strip_prefix(root).unwrap_or(trace_file).display().to_string().replace('\\', "/");
-    let Ok(rec) = ebe_engine::trace::format::scan(trace_file) else { return format!("wrote trace {shown}") };
+    let shown = trace_file
+        .strip_prefix(root)
+        .unwrap_or(trace_file)
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let Ok(rec) = ebe_engine::trace::format::scan(trace_file) else {
+        return format!("wrote trace {shown}");
+    };
     let kept: u64 = rec.ends.iter().map(|e| e.kept).sum();
     let mut line = format!("wrote trace {shown} ({}", human_bytes(rec.bytes));
     if !rec.ends.is_empty() {
@@ -762,10 +888,17 @@ fn trace_summary(root: &Path, trace_file: &Path, options: &TraceOptions) -> Stri
         let names: Vec<String> = top
             .iter()
             .filter_map(|(id, _)| map.functions.iter().find(|f| f.id == *id))
-            .map(|f| if f.package.is_empty() { f.name.clone() } else { format!("{}::{}", f.package, f.name) })
+            .map(|f| {
+                if f.package.is_empty() {
+                    f.name.clone()
+                } else {
+                    format!("{}::{}", f.package, f.name)
+                }
+            })
             .collect();
         if !names.is_empty() {
-            let flags: Vec<String> = names.iter().map(|n| format!("--trace-exclude '{n}'")).collect();
+            let flags: Vec<String> =
+                names.iter().map(|n| format!("--trace-exclude '{n}'")).collect();
             line.push_str(&format!(
                 "\n  {}% of the calls are to {}: to record longer, leave them out with {}",
                 top_calls * 100 / calls,
@@ -790,20 +923,31 @@ fn clear_trace(path: &Path) -> Result<(), String> {
 fn merge_test_traces(recordings: &Path, trace: &Path, build_dir: &Path) -> Result<bool, String> {
     use std::io::{Read, Write};
     let merge = || -> std::io::Result<bool> {
-        let mut files = std::fs::read_dir(recordings)?.map(|entry| entry.map(|entry| entry.path()))
+        let mut files = std::fs::read_dir(recordings)?
+            .map(|entry| entry.map(|entry| entry.path()))
             .collect::<Result<Vec<_>, _>>()?;
-        files.sort_by_key(|file| file.file_stem().and_then(|name| name.to_str()).and_then(|name| name.parse::<u64>().ok()));
+        files.sort_by_key(|file| {
+            file.file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<u64>().ok())
+        });
         let staging = recordings.join("merged");
         let mut output = std::io::BufWriter::new(std::fs::File::create(&staging)?);
         let mut any = false;
         for file in files {
-            let Some(process) = file.file_stem().and_then(|name| name.to_str()).and_then(|name| name.parse::<u64>().ok()) else {
+            let Some(process) = file
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<u64>().ok())
+            else {
                 continue;
             };
             let mut bytes = Vec::new();
             std::fs::File::open(&file)?.read_to_end(&mut bytes)?;
             // a test that made no traced call wrote nothing; one cut short reads up to the cut
-            if bytes.len() < ebe_engine::trace::format::HEADER_LEN || &bytes[..8] != ebe_engine::trace::format::MAGIC {
+            if bytes.len() < ebe_engine::trace::format::HEADER_LEN
+                || &bytes[..8] != ebe_engine::trace::format::MAGIC
+            {
                 continue;
             }
             // the process ID in the segment's header
@@ -815,7 +959,10 @@ fn merge_test_traces(recordings: &Path, trace: &Path, build_dir: &Path) -> Resul
             return Ok(false);
         }
         output.flush()?;
-        std::fs::copy(build_dir.join(ebe_engine::trace::MAP_FILE), trace.with_extension("map.json"))?;
+        std::fs::copy(
+            build_dir.join(ebe_engine::trace::MAP_FILE),
+            trace.with_extension("map.json"),
+        )?;
         std::fs::rename(staging, trace)?;
         Ok(true)
     };
@@ -833,18 +980,27 @@ fn report_coverage(root: &Path, build_dir: &Path, counted: &Path) -> Result<Stri
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
         .map_err(|e| format!("cannot read {}: {e}", map_path.display()))?;
     let mut texts = Vec::new();
-    for entry in std::fs::read_dir(counted).map_err(|e| format!("cannot read {}: {e}", counted.display()))? {
+    for entry in
+        std::fs::read_dir(counted).map_err(|e| format!("cannot read {}: {e}", counted.display()))?
+    {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.extension().is_some_and(|e| e == "cov") {
-            texts.push(std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?);
+            texts.push(
+                std::fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+            );
         }
     }
     let mut files = coverage::collect(&map, &texts);
     coverage::keep_code_lines(&map, &mut files, |file| {
-        std::fs::read_to_string(file.split('/').fold(root.to_path_buf(), |path, part| path.join(part))).ok()
+        std::fs::read_to_string(
+            file.split('/').fold(root.to_path_buf(), |path, part| path.join(part)),
+        )
+        .ok()
     });
     let lcov = root.join(".ebe").join("coverage").join("lcov.info");
-    std::fs::write(&lcov, coverage::lcov(root, &files)).map_err(|e| format!("cannot write {}: {e}", lcov.display()))?;
+    std::fs::write(&lcov, coverage::lcov(root, &files))
+        .map_err(|e| format!("cannot write {}: {e}", lcov.display()))?;
     let shown = lcov.strip_prefix(root).unwrap_or(&lcov).display().to_string().replace('\\', "/");
     Ok(format!("{}\nwrote {shown}\n", coverage::summary(&files)))
 }
@@ -954,9 +1110,21 @@ enum DaemonCommand {
 /// fetches, looks at them; and say what was fetched.
 /// With `verify`, and always with `--locked`, the files of each checkout are compared with
 /// the hash in `ebe.lock`, and a checkout that was changed is restored.
-fn sync_dependencies(root: &Path, offline: bool, locked: bool, verify: bool, prompt: bool) -> Result<ebe_engine::deps::SyncReport, String> {
+fn sync_dependencies(
+    root: &Path,
+    offline: bool,
+    locked: bool,
+    verify: bool,
+    prompt: bool,
+) -> Result<ebe_engine::deps::SyncReport, String> {
     let _coordination = configuration::dependency_lock(root)?;
-    let options = ebe_engine::deps::SyncOptions { offline, locked, verify: verify || locked, update: None, prompt };
+    let options = ebe_engine::deps::SyncOptions {
+        offline,
+        locked,
+        verify: verify || locked,
+        update: None,
+        prompt,
+    };
     let report = ebe_engine::deps::sync(root, &options)?;
     for fetched in &report.fetched {
         eprintln!("Fetched {fetched}");
@@ -972,7 +1140,10 @@ fn sync_dependencies(root: &Path, offline: bool, locked: bool, verify: bool, pro
 fn print_test_commands(root: &Path, program: &Path, tests: &[runner::TestInfo], args: &TestArgs) {
     let chosen = |name: &str| {
         args.filters.is_empty()
-            || args.filters.iter().any(|f| if args.exact { name == f } else { name.contains(f.as_str()) })
+            || args
+                .filters
+                .iter()
+                .any(|f| if args.exact { name == f } else { name.contains(f.as_str()) })
     };
     for (index, info) in tests.iter().enumerate().filter(|(_, t)| chosen(&t.name)) {
         let dir = info.location.rsplit_once('/').map_or(".", |(dir, _)| dir);
@@ -983,7 +1154,8 @@ fn print_test_commands(root: &Path, program: &Path, tests: &[runner::TestInfo], 
             ("EBE_TEST_EVENTS", scratch.with_extension("events").to_string_lossy().into_owned()),
         ];
         if matches!(args.format, TestFormat::Json) {
-            let env: serde_json::Map<String, serde_json::Value> = env.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect();
+            let env: serde_json::Map<String, serde_json::Value> =
+                env.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect();
             println!(
                 "{}",
                 serde_json::json!({
@@ -1006,7 +1178,9 @@ fn print_test_commands(root: &Path, program: &Path, tests: &[runner::TestInfo], 
 fn format_stdin(check: bool) -> Result<ExitCode, String> {
     use std::io::Read;
     let mut text = String::new();
-    std::io::stdin().read_to_string(&mut text).map_err(|e| format!("cannot read standard input: {e}"))?;
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read standard input: {e}"))?;
     match format_text(&text) {
         // as for a file: say so and fail, and write nothing else to standard output
         Ok(formatted) if check && formatted != text => {
@@ -1029,7 +1203,8 @@ fn format_stdin(check: bool) -> Result<ExitCode, String> {
 fn format_text(text: &str) -> Result<String, String> {
     let parse = ebe_syntax::parse(text);
     if let Some(error) = parse.errors.first() {
-        let line = text[..usize::from(error.range.start()).min(text.len())].matches('\n').count() + 1;
+        let line =
+            text[..usize::from(error.range.start()).min(text.len())].matches('\n').count() + 1;
         return Err(format!("{line}: error: {}", error.message));
     }
     Ok(ebe_fmt::format(&parse.syntax()))
@@ -1039,14 +1214,16 @@ fn format_text(text: &str) -> Result<String, String> {
 fn format_files(paths: &[PathBuf], check: bool) -> Result<ExitCode, String> {
     let mut failed = false;
     for path in paths {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         match format_text(&text) {
             Ok(formatted) if formatted != text => {
                 if check {
                     println!("would reformat {}", path.display());
                     failed = true;
                 } else {
-                    std::fs::write(path, formatted).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                    std::fs::write(path, formatted)
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
                     println!("formatted {}", path.display());
                 }
             }
@@ -1082,7 +1259,12 @@ impl Style {
 /// refers to.
 fn render(root: &Path, d: &WireDiagnostic, style: &Style) {
     let (label, code) = if d.error { ("error", "1;31") } else { ("warning", "1;33") };
-    eprintln!("{}{}", style.paint(code, label), style.paint("1", &format!(": {}", d.message)));
+    // the code of a warning is what `[lints]` and `#[allow]` name it by, denied or not
+    let label = match d.code.as_deref().filter(|c| ebe_engine::Code::warning_named(c).is_ok()) {
+        Some(lint) => format!("{label}[{lint}]"),
+        None => label.to_string(),
+    };
+    eprintln!("{}{}", style.paint(code, &label), style.paint("1", &format!(": {}", d.message)));
     let text = std::fs::read_to_string(&d.path).unwrap_or_default();
     snippet(root, &d.path, &text, d.span, code, style);
     for (span, message) in &d.notes {
@@ -1097,7 +1279,11 @@ fn snippet(root: &Path, path: &Path, text: &str, span: (u32, u32), code: &str, s
     let start = text.floor_char_boundary((span.0 as usize).min(text.len()));
     let end = text.ceil_char_boundary((span.1 as usize).clamp(start, text.len()));
     // the first line starts after a byte order mark, which editors neither show nor count
-    let mark = if text.starts_with(ebe_syntax::BYTE_ORDER_MARK) { ebe_syntax::BYTE_ORDER_MARK.len_utf8().min(start) } else { 0 };
+    let mark = if text.starts_with(ebe_syntax::BYTE_ORDER_MARK) {
+        ebe_syntax::BYTE_ORDER_MARK.len_utf8().min(start)
+    } else {
+        0
+    };
     let line_start = text[..start].rfind('\n').map_or(mark, |i| i + 1);
     let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
     let line_no = text[..start].matches('\n').count() + 1;
@@ -1107,13 +1293,13 @@ fn snippet(root: &Path, path: &Path, text: &str, span: (u32, u32), code: &str, s
     let bar = style.paint("1;34", "|");
     eprintln!("{gutter}{} {}:{line_no}:{column}", style.paint("1;34", "-->"), shown.display());
     eprintln!("{gutter} {bar}");
-    eprintln!("{} {bar} {}", style.paint("1;34", &line_no.to_string()), &text[line_start..line_end]);
-    let width = text[start..end.min(line_end)].chars().count().max(1);
     eprintln!(
-        "{gutter} {bar} {}{}",
-        " ".repeat(column - 1),
-        style.paint(code, &"^".repeat(width))
+        "{} {bar} {}",
+        style.paint("1;34", &line_no.to_string()),
+        &text[line_start..line_end]
     );
+    let width = text[start..end.min(line_end)].chars().count().max(1);
+    eprintln!("{gutter} {bar} {}{}", " ".repeat(column - 1), style.paint(code, &"^".repeat(width)));
 }
 
 /// Print a response's diagnostics; returns the number of errors.
@@ -1135,10 +1321,28 @@ fn report(root: &Path, response: &Response) -> usize {
             "{}: build failed with {errors} error{}{}",
             style.paint("1;31", "error"),
             if errors == 1 { "" } else { "s" },
-            if warnings > 0 { format!(" and {warnings} warning{}", if warnings == 1 { "" } else { "s" }) } else { String::new() }
+            if warnings > 0 {
+                format!(" and {warnings} warning{}", if warnings == 1 { "" } else { "s" })
+            } else {
+                String::new()
+            }
         );
     }
     errors
+}
+
+fn warnings(response: &Response) -> usize {
+    response.diagnostics.iter().filter(|d| !d.error).count()
+}
+
+/// What `--deny-warnings` makes of `count` warnings: whether the command fails, saying why.
+fn warnings_denied(count: usize, deny: bool) -> bool {
+    let denied = deny && count > 0;
+    if denied {
+        let s = if count == 1 { "" } else { "s" };
+        eprintln!("error: {count} warning{s}, and `--deny-warnings` is set");
+    }
+    denied
 }
 
 /// Line and column (from 1, the column in characters) of a byte offset.
@@ -1159,21 +1363,25 @@ fn report_json(root: &Path, response: &Response, output: Option<&Path>) -> usize
         serde_json::json!({ "line": line, "column": column, "end_line": end_line, "end_column": end_column, "start": span.0, "end": span.1 })
     };
     for d in &diagnostics {
-        let text = std::fs::read_to_string(&d.path).unwrap_or_default();
+        let source = std::fs::read_to_string(&d.path).unwrap_or_default();
         let notes: Vec<serde_json::Value> = d
             .notes
             .iter()
-            .map(|(span, message)| serde_json::json!({ "message": message, "span": place(&text, *span) }))
+            .map(|(span, message)| serde_json::json!({ "message": message, "span": place(&source, *span) }))
             .collect();
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "type": "diagnostic",
             "severity": if d.error { "error" } else { "warning" },
             "code": d.code,
             "message": d.message,
             "file": d.path.strip_prefix(root).unwrap_or(&d.path).to_string_lossy().replace('\\', "/"),
-            "span": place(&text, d.span),
+            "span": place(&source, d.span),
             "notes": notes,
         });
+        if !d.fix.is_empty() {
+            let edits = d.fix.iter().map(|(span, text)| serde_json::json!({ "span": place(&source, *span), "replacement": text }));
+            value["fix"] = edits.collect();
+        }
         println!("{value}");
     }
     let mut errors = diagnostics.iter().filter(|d| d.error).count();
@@ -1183,7 +1391,10 @@ fn report_json(root: &Path, response: &Response, output: Option<&Path>) -> usize
     }
     let warnings = diagnostics.iter().filter(|d| !d.error).count();
     let output = output.map(|o| o.to_string_lossy().into_owned());
-    println!("{}", serde_json::json!({ "type": "result", "errors": errors, "warnings": warnings, "output": output }));
+    println!(
+        "{}",
+        serde_json::json!({ "type": "result", "errors": errors, "warnings": warnings, "output": output })
+    );
     errors
 }
 
@@ -1199,7 +1410,11 @@ fn request_shown(root: &Path, request: &Request) -> Result<Response, String> {
     response
 }
 
-fn request_configured_shown(root: &Path, config: &Configuration, request: &Request) -> Result<Response, String> {
+fn request_configured_shown(
+    root: &Path,
+    config: &Configuration,
+    request: &Request,
+) -> Result<Response, String> {
     if config.is_default() {
         return request_shown(root, request);
     }
@@ -1208,16 +1423,32 @@ fn request_configured_shown(root: &Path, config: &Configuration, request: &Reque
         return client::request_configured(root, config, request, None);
     }
     let status = progress::Status::start(mode);
-    let response = client::request_configured(root, config, request, Some(&mut |snapshot| status.update(snapshot)));
+    let response = client::request_configured(
+        root,
+        config,
+        request,
+        Some(&mut |snapshot| status.update(snapshot)),
+    );
     status.finish();
     response
 }
 
-fn request_selected_build(root: &Path, config: &Configuration, options: BuildOptions, bins: Bins) -> Result<Response, String> {
+fn request_selected_build(
+    root: &Path,
+    config: &Configuration,
+    options: BuildOptions,
+    bins: Bins,
+) -> Result<Response, String> {
     request_traced_build(root, config, options, bins, Vec::new())
 }
 
-fn request_traced_build(root: &Path, config: &Configuration, options: BuildOptions, bins: Bins, trace_exclude: Vec<String>) -> Result<Response, String> {
+fn request_traced_build(
+    root: &Path,
+    config: &Configuration,
+    options: BuildOptions,
+    bins: Bins,
+    trace_exclude: Vec<String>,
+) -> Result<Response, String> {
     configuration::write_selection(root, config)?;
     request_configured_shown(root, config, &Request::Build { options, bins, trace_exclude })
 }
@@ -1242,12 +1473,15 @@ fn cache_command(command: CacheCommand) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let size = shared::configured_size();
-    let store = shared::SharedStore::open(&root, size).map_err(|e| format!("cannot open the cache {}: {e}", root.display()))?;
+    let store = shared::SharedStore::open(&root, size)
+        .map_err(|e| format!("cannot open the cache {}: {e}", root.display()))?;
     let gib = |bytes: u64| format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64);
     match command {
         CacheCommand::Dir => unreachable!(),
         CacheCommand::Stats => {
-            let stats = store.stats().map_err(|e| format!("cannot read the cache {}: {e}", root.display()))?;
+            let stats = store
+                .stats()
+                .map_err(|e| format!("cannot read the cache {}: {e}", root.display()))?;
             println!("{}", root.display());
             if !shared::enabled() {
                 println!("off: EBE_SHARED_CACHE turns it off");
@@ -1262,8 +1496,15 @@ fn cache_command(command: CacheCommand) -> Result<ExitCode, String> {
             println!("Removed what {} held", root.display());
         }
         CacheCommand::Trim => {
-            let collected = store.collect().map_err(|e| format!("cannot trim the cache {}: {e}", root.display()))?;
-            println!("Let go of {} in {} files; {} left", gib(collected.bytes), collected.files, gib(collected.left));
+            let collected = store
+                .collect()
+                .map_err(|e| format!("cannot trim the cache {}: {e}", root.display()))?;
+            println!(
+                "Let go of {} in {} files; {} left",
+                gib(collected.bytes),
+                collected.files,
+                gib(collected.left)
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1282,7 +1523,12 @@ fn report_timings(response: &Response, started: Instant) {
         if std::env::var("EBE_TIMING_DETAILS").as_deref() == Ok("1") {
             let details = &timings.details;
             let mut rows = vec![("native compilers".to_string(), details.native_compile)];
-            rows.extend(details.cargo.iter().map(|(package, elapsed)| (format!("cargo ({package})"), *elapsed)));
+            rows.extend(
+                details
+                    .cargo
+                    .iter()
+                    .map(|(package, elapsed)| (format!("cargo ({package})"), *elapsed)),
+            );
             rows.extend([
                 ("native archives".to_string(), details.native_archive),
                 ("dev shared libraries".to_string(), details.dev_dylib),
@@ -1296,7 +1542,10 @@ fn report_timings(response: &Response, started: Instant) {
         eprintln!("{:>14} {}", "daemon total", ms(timings.total));
     }
     if let Some(counters) = &response.counters {
-        eprintln!("stage counts: checked={} objects={} instances={}", counters.checked, counters.objects, counters.instances);
+        eprintln!(
+            "stage counts: checked={} objects={} instances={}",
+            counters.checked, counters.objects, counters.instances
+        );
     }
     eprintln!("{:>14} {}", "command total", ms(started.elapsed().as_micros() as u64));
 }
@@ -1310,16 +1559,23 @@ fn built_executable(
 ) -> Result<PathBuf, String> {
     let output = output.ok_or_else(|| format!("the build produced no {what}"))?;
     if !output.starts_with(build_dir) {
-        return Err(format!("the daemon reported an {what} outside this workspace: {}", output.display()));
+        return Err(format!(
+            "the daemon reported an {what} outside this workspace: {}",
+            output.display()
+        ));
     }
     Ok(output)
 }
 
 /// Replace this process with the program, so it owns the terminal and its exit status.
 #[cfg(unix)]
-fn run_program(program: &Path, args: &[String]) -> Result<ExitCode, String> {
+fn run_program(
+    program: &Path,
+    args: &[String],
+    env: Vec<(String, String)>,
+) -> Result<ExitCode, String> {
     use std::os::unix::process::CommandExt;
-    let error = std::process::Command::new(program).args(args).exec();
+    let error = std::process::Command::new(program).args(args).envs(env).exec();
     Err(format!("cannot run {}: {error}", program.display()))
 }
 
@@ -1327,17 +1583,23 @@ fn run_program(program: &Path, args: &[String]) -> Result<ExitCode, String> {
 /// exit status. Ctrl-C goes to every process on the console; this one lets the program decide
 /// what it means.
 #[cfg(windows)]
-fn run_program(program: &Path, args: &[String]) -> Result<ExitCode, String> {
+fn run_program(
+    program: &Path,
+    args: &[String],
+    env: Vec<(String, String)>,
+) -> Result<ExitCode, String> {
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
     }
     let mut child = std::process::Command::new(program)
         .args(args)
+        .envs(env)
         .spawn()
         .map_err(|error| format!("cannot run {}: {error}", program.display()))?;
     // SAFETY: a null handler with `add` set makes this process ignore Ctrl-C; nothing else.
     unsafe { SetConsoleCtrlHandler(std::ptr::null(), 1) };
-    let status = child.wait().map_err(|error| format!("cannot run {}: {error}", program.display()))?;
+    let status =
+        child.wait().map_err(|error| format!("cannot run {}: {error}", program.display()))?;
     // Exit codes are 32 bits on Windows, more than `ExitCode` carries.
     std::process::exit(status.code().unwrap_or(1))
 }
@@ -1355,12 +1617,15 @@ fn bundle_programs(
     let target = ebe_engine::metadata::MetadataTarget::for_target(machine);
     // a phone and its simulator are bundled side by side
     let system = if machine.is_simulator() { "ios-sim" } else { target.name() };
-    let into = ebe_engine::feature_directory(root.join(".ebe").join("bundle").join(system).join(options.profile_name()));
+    let into = ebe_engine::feature_directory(
+        root.join(".ebe").join("bundle").join(system).join(options.profile_name()),
+    );
     // a development build, or one of a profile that begins as one, is one a debugger may
     // attach to
     let debuggable = options.profile == ebe_engine::BuildProfile::Dev;
     let phone = phone.map(|phone| ebe_engine::bundle::Phone { debuggable, ..phone.clone() });
-    let bundled = ebe_engine::bundle::bundle(root, &manifest, outputs, target, phone.as_ref(), &into)?;
+    let bundled =
+        ebe_engine::bundle::bundle(root, &manifest, outputs, target, phone.as_ref(), &into)?;
     for note in &bundled.notes {
         eprintln!("note: {note}");
     }
@@ -1395,13 +1660,60 @@ fn export_project_of(
     let ebe = std::env::current_exe().map_err(|e| format!("cannot tell where `ebe` is: {e}"))?;
     // and with the features this export was asked for
     let selection = ebe_engine::selected_features();
-    let features = ebe_engine::project::feature_arguments(&selection.features, selection.no_default);
+    let features =
+        ebe_engine::project::feature_arguments(&selection.features, selection.no_default);
     if machine.is_ios() {
         ebe_engine::project::export_xcode(root, &manifest, &names, phone, &ebe, &features, &into)
     } else {
         let sdk = ebe_engine::toolchain::android_sdk();
-        ebe_engine::project::export_gradle(root, &manifest, &names, phone, &ebe, &features, sdk.as_deref(), &into)
+        ebe_engine::project::export_gradle(
+            root,
+            &manifest,
+            &names,
+            phone,
+            &ebe,
+            &features,
+            sdk.as_deref(),
+            &into,
+        )
     }
+}
+
+/// Run the example that `[assets] cook` names, which writes the files the program loads, for
+/// the system the build is for. It runs on this machine as `ebe run --example`, which cooks
+/// nothing itself.
+fn cook_assets(root: &Path, build: &BuildArgs, offline: bool, locked: bool) -> Result<(), String> {
+    if build.example.is_some() || build.examples {
+        return Ok(());
+    }
+    let Some(assets) = ebe_engine::read_manifest(root)?.assets else {
+        return Ok(());
+    };
+    let target = build.target.as_deref().and_then(ebe_sema::target::Target::parse);
+    let system = match target {
+        Some(t) if t.is_ios() => "ios",
+        Some(t) if t.is_android() => "android",
+        Some(t) if t.is_wasm() => "web",
+        _ => "desktop",
+    };
+    let ebe = std::env::current_exe().map_err(|e| format!("cannot tell where `ebe` is: {e}"))?;
+    let mut command = std::process::Command::new(ebe);
+    command.current_dir(root);
+    if offline {
+        command.arg("--offline");
+    }
+    if locked {
+        command.arg("--locked");
+    }
+    command.args(["run", "--release", "--example", &assets.cook, "--", system]);
+    let status = command.status().map_err(|e| format!("cannot run `ebe` to cook: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "`[assets] cook`: the example `{}` failed to make the files for {system}",
+            assets.cook
+        ));
+    }
+    Ok(())
 }
 
 fn run() -> Result<ExitCode, String> {
@@ -1409,7 +1721,8 @@ fn run() -> Result<ExitCode, String> {
     let cli = Cli::parse();
     let (offline, locked) = (cli.offline, cli.locked);
     let interactive = std::io::stdin().is_terminal();
-    let sync = |root: &Path| sync_dependencies(root, offline, locked, false, interactive).map(|_| ());
+    let sync =
+        |root: &Path| sync_dependencies(root, offline, locked, false, interactive).map(|_| ());
     match cli.command {
         Command::New { name, template } => {
             pkg::new_project(&name, &template, offline, interactive)?;
@@ -1421,14 +1734,22 @@ fn run() -> Result<ExitCode, String> {
         }
         Command::Add { source, name, branch, tag, rev, dir, vendor } => {
             let root = workspace_root()?;
-            let options = ebe_engine::deps::SyncOptions { offline, locked, verify: false, update: None, prompt: interactive };
+            let options = ebe_engine::deps::SyncOptions {
+                offline,
+                locked,
+                verify: false,
+                update: None,
+                prompt: interactive,
+            };
             pkg::add(&root, pkg::AddArgs { source, name, branch, tag, rev, dir, vendor }, options)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Update { names } => {
             let root = workspace_root()?;
             if locked {
-                return Err("`ebe update` changes ebe.lock, which `--locked` keeps as it is".to_string());
+                return Err(
+                    "`ebe update` changes ebe.lock, which `--locked` keeps as it is".to_string()
+                );
             }
             pkg::update(&root, names, offline, interactive)?;
             Ok(ExitCode::SUCCESS)
@@ -1448,16 +1769,18 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::DumpCst { file } => {
-            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let text =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             print!("{}", ebe_syntax::parse(&text).debug_tree());
             Ok(ExitCode::SUCCESS)
         }
-        Command::Check { timings, format, target, core } => {
+        Command::Check { timings, format, target, core, deny_warnings } => {
             let root = workspace_root()?;
             if !core {
                 sync(&root)?;
             }
             let config = Configuration::parse(target.as_deref(), &[], false)?;
+            let config = if core { config } else { config.for_project(&root, None) };
             let response = if core {
                 config.apply()?;
                 config.apply_minimum(&root)?;
@@ -1470,15 +1793,21 @@ fn run() -> Result<ExitCode, String> {
             }
             if matches!(format, MessageFormat::Json) {
                 let errors = report_json(&root, &response, None);
-                return Ok(if errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+                let denied = warnings_denied(warnings(&response), deny_warnings);
+                return Ok(if errors == 0 && !denied {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
             }
             let errors = report(&root, &response);
-            if errors == 0 {
+            let denied = warnings_denied(warnings(&response), deny_warnings);
+            if errors == 0 && !denied {
                 println!("No errors found.");
             }
-            Ok(if errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+            Ok(if errors == 0 && !denied { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
-        Command::Build(build) => {
+        Command::Build { build, deny_warnings } => {
             let root = workspace_root()?;
             sync(&root)?;
             let timings = build.timings;
@@ -1495,20 +1824,32 @@ fn run() -> Result<ExitCode, String> {
             }
             if json {
                 let errors = report_json(&root, &response, response.output.as_deref());
-                return Ok(if errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+                let denied = warnings_denied(warnings(&response), deny_warnings);
+                return Ok(if errors == 0 && !denied {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
             }
             if report(&root, &response) > 0 {
                 return Ok(ExitCode::FAILURE);
             }
-            progress::summary(progress::mode(), "Finished", started.elapsed(), response.counters.as_ref());
+            progress::summary(
+                progress::mode(),
+                "Finished",
+                started.elapsed(),
+                response.counters.as_ref(),
+            );
             for output in response.outputs.iter().map(|(_, o)| o).chain(&response.libraries) {
                 println!("Built {}", output.strip_prefix(&root).unwrap_or(output).display());
             }
-            Ok(ExitCode::SUCCESS)
+            let denied = warnings_denied(warnings(&response), deny_warnings);
+            Ok(if denied { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
         Command::Bundle { build, export_project, project_parts } => {
             let root = workspace_root()?;
             sync(&root)?;
+            cook_assets(&root, &build, offline, locked)?;
             let timings = build.timings;
             let config = build.configuration(&root)?;
             let bins = build.bins(Bins::All);
@@ -1526,8 +1867,16 @@ fn run() -> Result<ExitCode, String> {
             }
             if let Some(into) = &project_parts {
                 let manifest = ebe_engine::read_manifest(&root)?;
-                let target = ebe_engine::metadata::MetadataTarget::for_target(ebe_sema::target::current());
-                ebe_engine::project::parts(&root, &manifest, &response.outputs, target, response.phone.as_ref(), into)?;
+                let target =
+                    ebe_engine::metadata::MetadataTarget::for_target(ebe_sema::target::current());
+                ebe_engine::project::parts(
+                    &root,
+                    &manifest,
+                    &response.outputs,
+                    target,
+                    response.phone.as_ref(),
+                    into,
+                )?;
                 return Ok(ExitCode::SUCCESS);
             }
             if let Some(into) = &export_project {
@@ -1535,11 +1884,20 @@ fn run() -> Result<ExitCode, String> {
                 for note in &exported.notes {
                     eprintln!("note: {note}");
                 }
-                println!("Exported {}", exported.project.strip_prefix(&root).unwrap_or(&exported.project).display());
+                println!(
+                    "Exported {}",
+                    exported.project.strip_prefix(&root).unwrap_or(&exported.project).display()
+                );
                 return Ok(ExitCode::SUCCESS);
             }
-            let bundled = bundle_programs(&root, options, &response.outputs, response.phone.as_ref())?;
-            progress::summary(progress::mode(), "Finished", started.elapsed(), response.counters.as_ref());
+            let bundled =
+                bundle_programs(&root, options, &response.outputs, response.phone.as_ref())?;
+            progress::summary(
+                progress::mode(),
+                "Finished",
+                started.elapsed(),
+                response.counters.as_ref(),
+            );
             let mut listed = std::collections::BTreeSet::new();
             for (_, made) in &bundled.made {
                 if listed.insert(made.clone()) {
@@ -1548,7 +1906,7 @@ fn run() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run { build, device, trace, trace_options, args } => {
+        Command::Run { build, device, trace, trace_options, memory, args } => {
             let root = workspace_root()?;
             if let Some(device) = &device {
                 if build.target.as_deref().is_none_or(|t| t == "host") {
@@ -1557,9 +1915,11 @@ fn run() -> Result<ExitCode, String> {
                 device::ask_for(device);
             }
             if build.examples {
-                return Err("`ebe run` runs one program; name the example with `--example <name>`".to_string());
+                return Err("`ebe run` runs one program; name the example with `--example <name>`"
+                    .to_string());
             }
             sync(&root)?;
+            cook_assets(&root, &build, offline, locked)?;
             let timings = build.timings;
             let config = build.configuration(&root)?;
             let bins = build.bins(Bins::Default);
@@ -1584,16 +1944,25 @@ fn run() -> Result<ExitCode, String> {
             }
             let build_dir = ebe_engine::build_dir(&root, options);
             let output = built_executable(&build_dir, response.output, "executable")?;
-            let name = output.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            progress::summary(progress::mode(), &format!("Built {name}"), started.elapsed(), response.counters.as_ref());
+            let name =
+                output.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress::summary(
+                progress::mode(),
+                &format!("Built {name}"),
+                started.elapsed(),
+                response.counters.as_ref(),
+            );
             if trace {
                 let traces_dir = root.join(".ebe").join("traces");
                 std::fs::create_dir_all(&traces_dir)
                     .map_err(|e| format!("cannot create {}: {e}", traces_dir.display()))?;
                 let trace_file = traces_dir.join(format!("{name}.ebetrace"));
                 clear_trace(&trace_file)?;
-                std::fs::copy(build_dir.join(ebe_engine::trace::MAP_FILE), trace_file.with_extension("map.json"))
-                    .map_err(|e| format!("cannot copy trace map: {e}"))?;
+                std::fs::copy(
+                    build_dir.join(ebe_engine::trace::MAP_FILE),
+                    trace_file.with_extension("map.json"),
+                )
+                .map_err(|e| format!("cannot copy trace map: {e}"))?;
                 if let Some(dir) = &run_in {
                     std::env::set_current_dir(dir)
                         .map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
@@ -1602,6 +1971,7 @@ fn run() -> Result<ExitCode, String> {
                     .args(&args)
                     .env("EBE_TRACE_FILE", &trace_file)
                     .envs(trace_options.env())
+                    .envs(memory.env())
                     .status()
                     .map_err(|error| format!("cannot run {}: {error}", output.display()))?;
                 let shown = trace_file.strip_prefix(&root).unwrap_or(&trace_file).display();
@@ -1615,9 +1985,18 @@ fn run() -> Result<ExitCode, String> {
                 }
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
+            // an app and a page in a browser are not started with variables of this environment
+            if (response.phone.is_some() || ebe_sema::target::current().is_wasm())
+                && let Some(flag) = memory.flag()
+            {
+                return Err(format!(
+                    "`{flag}` is for a program that `ebe run` starts itself, not for an app or a web page"
+                ));
+            }
             if let Some(phone) = &response.phone {
                 // an app: it is installed and started as one
-                let built: Vec<(String, PathBuf)> = response.outputs.into_iter().filter(|(_, path)| *path == output).collect();
+                let built: Vec<(String, PathBuf)> =
+                    response.outputs.into_iter().filter(|(_, path)| *path == output).collect();
                 let (name, _) = built.first().ok_or("the program built has no name")?;
                 let meta = ebe_engine::metadata::resolve(
                     &ebe_engine::read_manifest(&root)?,
@@ -1638,54 +2017,90 @@ fn run() -> Result<ExitCode, String> {
             if ebe_sema::target::current().is_wasm() {
                 // a page for the browser: serve it, on the port given as `--port N`
                 let port = match args.iter().position(|a| a == "--port") {
-                    Some(i) => args.get(i + 1).and_then(|p| p.parse().ok()).ok_or("`--port` needs a number")?,
+                    Some(i) => args
+                        .get(i + 1)
+                        .and_then(|p| p.parse().ok())
+                        .ok_or("`--port` needs a number")?,
                     None => 8080,
                 };
-                let page = output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                web::serve(output.parent().unwrap_or(&root), &page, port, !args.iter().any(|a| a == "--no-open"))?;
+                let page = output
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                web::serve(
+                    output.parent().unwrap_or(&root),
+                    &page,
+                    port,
+                    !args.iter().any(|a| a == "--no-open"),
+                )?;
                 return Ok(ExitCode::SUCCESS);
             }
             if let Some(dir) = &run_in {
-                std::env::set_current_dir(dir).map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
+                std::env::set_current_dir(dir)
+                    .map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
             }
             if let Some(launcher) = device::launcher()? {
                 // where it was started from, as a program of this machine would be
                 let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
                 launcher.prepare(&output, &root, &[])?;
                 let status = launcher
-                    .command(&output, &cwd, &args, &[])
+                    .command(&output, &cwd, &args, &memory.env())
                     .status()
                     .map_err(|error| format!("cannot run {}: {error}", output.display()))?;
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
-            run_program(&output, &args)
+            run_program(&output, &args, memory.env())
         }
-        Command::Watch { build, clear, args } => {
+        Command::Watch { build, clear, memory, args } => {
             let root = workspace_root()?;
             if build.target.as_deref().is_some_and(|t| t != "host") {
-                return Err("`ebe watch` runs the program on this machine; it takes no `--target`".to_string());
+                return Err("`ebe watch` runs the program on this machine; it takes no `--target`"
+                    .to_string());
             }
             if !build.features.is_empty() || build.no_default_features {
                 return Err("`ebe watch` builds with the default features; set `default` in `[features]` of ebe.toml to change them".to_string());
             }
             if build.hot && !cfg!(unix) {
-                return Err("`ebe watch --hot` patches programs on macOS and Linux; leave out `--hot` here".to_string());
+                return Err(
+                    "`ebe watch --hot` patches programs on macOS and Linux; leave out `--hot` here"
+                        .to_string(),
+                );
             }
             if build.examples {
-                return Err("`ebe watch` runs one program; name the example with `--example <name>`".to_string());
+                return Err(
+                    "`ebe watch` runs one program; name the example with `--example <name>`"
+                        .to_string(),
+                );
             }
             sync(&root)?;
             let (timings, json) = (build.timings, matches!(build.format, MessageFormat::Json));
             let bins = build.bins(Bins::Default);
             let options = build.options(&root)?;
             if let Some(dir) = build.run_directory(&root) {
-                std::env::set_current_dir(&dir).map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
+                std::env::set_current_dir(&dir)
+                    .map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
             }
-            watch::watch(watch::Options { root, build: options, bins, args, clear, timings, json })
+            watch::watch(watch::Options {
+                root,
+                build: options,
+                bins,
+                args,
+                env: memory.env(),
+                clear,
+                timings,
+                json,
+            })
         }
         Command::Test(test) => {
             let root = workspace_root()?;
-            let config = Configuration::parse(test.target.as_deref(), &test.features, test.no_default_features)?;
+            let mut config = Configuration::parse(
+                test.target.as_deref(),
+                &test.features,
+                test.no_default_features,
+            )?;
+            if !test.core {
+                config = config.for_project(&root, None);
+            }
             if !test.core {
                 config.check_features(&root)?;
             }
@@ -1708,6 +2123,8 @@ fn run() -> Result<ExitCode, String> {
             let examples_too = launcher.is_none() && test.runs_examples_too(&root);
             let mut launcher = launcher;
             let mut failed = false;
+            // each pass builds the project's code again, and finds the same warnings in it
+            let mut warned = 0;
             for (pass, doc) in passes.into_iter().enumerate() {
                 if pass > 0 && matches!(test.format, TestFormat::Pretty) {
                     println!("\nThe examples in doc comments:");
@@ -1715,18 +2132,34 @@ fn run() -> Result<ExitCode, String> {
                 // where the tests are built and run from: a copy of the project for doc tests
                 let mut run_root = root.clone();
                 let (response, build_dir) = if test.core && !doc {
-                    let response = shown(|progress| ebe_daemon::server::build_core_tests_in_process(&root, options, progress))?;
+                    let response = shown(|progress| {
+                        ebe_daemon::server::build_core_tests_in_process(&root, options, progress)
+                    })?;
                     (response, ebe_engine::core_test_build_dir(&root, options))
                 } else if doc {
                     // the examples, where their files are, and where the generated tests are
-                    let (examples, originals, dir, mapping, mut response, build_dir) = if test.core {
+                    let (examples, originals, dir, mapping, mut response, build_dir) = if test.core
+                    {
                         let (examples, originals, dir, mapping) = doctest::prepare_core(&root)?;
-                        let response = shown(|progress| ebe_daemon::server::build_core_doc_tests_in_process(&root, options, progress))?;
-                        (examples, originals, dir, mapping, response, ebe_engine::core_doctest_build_dir(&root, options))
+                        let response = shown(|progress| {
+                            ebe_daemon::server::build_core_doc_tests_in_process(
+                                &root, options, progress,
+                            )
+                        })?;
+                        (
+                            examples,
+                            originals,
+                            dir,
+                            mapping,
+                            response,
+                            ebe_engine::core_doctest_build_dir(&root, options),
+                        )
                     } else {
                         let examples = doctest::examples(&root);
                         let (dir, mapping) = doctest::prepare(&root, &examples)?;
-                        let response = shown(|progress| ebe_daemon::server::build_tests_in_process(&dir, options, progress))?;
+                        let response = shown(|progress| {
+                            ebe_daemon::server::build_tests_in_process(&dir, options, progress)
+                        })?;
                         let build_dir = ebe_engine::test_build_dir(&dir, options);
                         (examples, root.clone(), dir, mapping, response, build_dir)
                     };
@@ -1734,14 +2167,21 @@ fn run() -> Result<ExitCode, String> {
                         .into_iter()
                         .filter_map(|d| doctest::map_back(&originals, &dir, &mapping, d))
                         .collect();
-                    let staged: std::collections::BTreeMap<_, _> = mapping.iter()
+                    let staged: std::collections::BTreeMap<_, _> = mapping
+                        .iter()
                         .zip(examples.iter().filter(|example| !example.ignore))
-                        .map(|((path, _), example)| (path.as_str(), (doctest::test_function(example), example)))
+                        .map(|((path, _), example)| {
+                            (path.as_str(), (doctest::test_function(example), example))
+                        })
                         .collect();
                     for t in &mut response.tests {
-                        let example = t.location.rsplit_once(':')
+                        let example = t
+                            .location
+                            .rsplit_once(':')
                             .and_then(|(file, _)| staged.get(file))
-                            .filter(|(function, _)| t.name.rsplit("::").next() == Some(function.as_str()));
+                            .filter(|(function, _)| {
+                                t.name.rsplit("::").next() == Some(function.as_str())
+                            });
                         if let Some((_, example)) = example {
                             if example.should_panic {
                                 t.panics = Some(String::new());
@@ -1758,7 +2198,21 @@ fn run() -> Result<ExitCode, String> {
                     }
                     (response, build_dir)
                 } else {
-                    (request_configured_shown(&root, &config, &Request::Test { options, trace_exclude: if test.trace { test.trace_options.trace_exclude.clone() } else { Vec::new() } })?, ebe_engine::test_build_dir(&root, options))
+                    (
+                        request_configured_shown(
+                            &root,
+                            &config,
+                            &Request::Test {
+                                options,
+                                trace_exclude: if test.trace {
+                                    test.trace_options.trace_exclude.clone()
+                                } else {
+                                    Vec::new()
+                                },
+                            },
+                        )?,
+                        ebe_engine::test_build_dir(&root, options),
+                    )
                 };
                 if let Some(notes) = &response.info {
                     eprintln!("{notes}");
@@ -1766,15 +2220,29 @@ fn run() -> Result<ExitCode, String> {
                 if report(&root, &response) > 0 {
                     return Ok(ExitCode::FAILURE);
                 }
+                warned = warned.max(warnings(&response));
                 let output = built_executable(&build_dir, response.output, "test executable")?;
-                progress::summary(progress::mode(), "Built the tests", started.elapsed(), response.counters.as_ref());
-                let mut run = runner::RunOptions { launcher: launcher.take(), ..test.run_options() };
+                progress::summary(
+                    progress::mode(),
+                    "Built the tests",
+                    started.elapsed(),
+                    response.counters.as_ref(),
+                );
+                let mut run =
+                    runner::RunOptions { launcher: launcher.take(), ..test.run_options() };
                 if test.no_run {
                     print_test_commands(&run_root, &output, &response.tests, &test);
                     continue;
                 }
                 if test.list {
-                    print!("{}", runner::list(&response.tests, &run, matches!(test.format, TestFormat::Json)));
+                    print!(
+                        "{}",
+                        runner::list(
+                            &response.tests,
+                            &run,
+                            matches!(test.format, TestFormat::Json)
+                        )
+                    );
                     continue;
                 }
                 if let Some(launcher) = &run.launcher {
@@ -1784,22 +2252,32 @@ fn run() -> Result<ExitCode, String> {
                 if test.coverage {
                     // what earlier runs counted is not this run's
                     let _ = std::fs::remove_dir_all(&counted);
-                    std::fs::create_dir_all(&counted).map_err(|e| format!("cannot create {}: {e}", counted.display()))?;
-                    std::fs::copy(build_dir.join(ebe_engine::coverage::MAP_FILE), counted.join(ebe_engine::coverage::MAP_FILE))
-                        .map_err(|error| format!("cannot copy coverage map: {error}"))?;
+                    std::fs::create_dir_all(&counted)
+                        .map_err(|e| format!("cannot create {}: {e}", counted.display()))?;
+                    std::fs::copy(
+                        build_dir.join(ebe_engine::coverage::MAP_FILE),
+                        counted.join(ebe_engine::coverage::MAP_FILE),
+                    )
+                    .map_err(|error| format!("cannot copy coverage map: {error}"))?;
                     run.coverage = Some(counted.clone());
                 }
                 let trace_file = root.join(".ebe").join("traces").join("tests.ebetrace");
                 if test.trace {
-                    let recordings = trace_file.with_extension(format!("parts-{}", std::process::id()));
-                    std::fs::create_dir_all(&recordings).map_err(|error| format!("cannot create test trace directory: {error}"))?;
+                    let recordings =
+                        trace_file.with_extension(format!("parts-{}", std::process::id()));
+                    std::fs::create_dir_all(&recordings)
+                        .map_err(|error| format!("cannot create test trace directory: {error}"))?;
                     run.trace = Some(recordings);
                     run.trace_env = test.trace_options.env();
                 }
                 let stdout = std::io::stdout();
                 let summary = match test.format {
                     TestFormat::Pretty => {
-                        let mut reporter = runner::Pretty::new(stdout.lock(), stdout.is_terminal(), test.show_output);
+                        let mut reporter = runner::Pretty::new(
+                            stdout.lock(),
+                            stdout.is_terminal(),
+                            test.show_output,
+                        );
                         runner::run(&run_root, &output, &response.tests, &run, &mut reporter)
                     }
                     TestFormat::Json => {
@@ -1834,6 +2312,7 @@ fn run() -> Result<ExitCode, String> {
             if examples_too && !run_examples(&root, &test, options, &config)? {
                 failed = true;
             }
+            failed |= warnings_denied(warned, test.deny_warnings);
             Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
         Command::Fmt { check, stdin, paths } => {
@@ -1847,7 +2326,8 @@ fn run() -> Result<ExitCode, String> {
             }
             let root = workspace_root()?;
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            let paths = paths.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
+            let paths =
+                paths.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect();
             let response = client::request(&root, &Request::Fmt { paths, check })?;
             let errors = report(&root, &response);
             for path in &response.changed {
@@ -1862,7 +2342,19 @@ fn run() -> Result<ExitCode, String> {
             Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
         Command::Openapi { action } => openapi::run(action),
-        Command::Doc { action, serve, port, open, core, deps, libraries, formats, out, deny_warnings, merge } => {
+        Command::Doc {
+            action,
+            serve,
+            port,
+            open,
+            core,
+            deps,
+            libraries,
+            formats,
+            out,
+            deny_warnings,
+            merge,
+        } => {
             let mut formats: Vec<doc::Format> = formats
                 .iter()
                 .map(|f| match f {
@@ -1882,7 +2374,10 @@ fn run() -> Result<ExitCode, String> {
                     println!("Generated {}", dir.display());
                 }
                 if deny_warnings && written.warnings > 0 {
-                    eprintln!("error: {} warning(s) about doc comments: links that name nothing documented, or example files that are not there", written.warnings);
+                    eprintln!(
+                        "error: {} warning(s) about doc comments: links that name nothing documented, or example files that are not there",
+                        written.warnings
+                    );
                     return Ok(ExitCode::FAILURE);
                 }
                 return Ok(ExitCode::SUCCESS);
@@ -1919,18 +2414,25 @@ fn run() -> Result<ExitCode, String> {
             for (format, dir) in &written.dirs {
                 let shown = dir.strip_prefix(&root).unwrap_or(dir);
                 match format {
-                    doc::Format::Html => println!("Generated {}", shown.join("index.html").display()),
+                    doc::Format::Html => {
+                        println!("Generated {}", shown.join("index.html").display())
+                    }
                     _ => println!("Generated {}", shown.display()),
                 }
             }
-            if open && let Some((_, dir)) = written.dirs.iter().find(|(f, _)| *f == doc::Format::Html) {
+            if open
+                && let Some((_, dir)) = written.dirs.iter().find(|(f, _)| *f == doc::Format::Html)
+            {
                 doc::open(&dir.join("index.html").to_string_lossy());
             }
             if deny_warnings && written.warnings > 0 {
-                eprintln!("error: {} warning(s) about doc comments: links that name nothing documented, or example files that are not there", written.warnings);
+                eprintln!(
+                    "error: {} warning(s) about doc comments: links that name nothing documented, or example files that are not there",
+                    written.warnings
+                );
                 return Ok(ExitCode::FAILURE);
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(if written.denied == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
         Command::Inspect(args) => {
             if matches!(args.command, Some(inspect::InspectCommand::Trace { .. })) {
@@ -1949,9 +2451,12 @@ fn run() -> Result<ExitCode, String> {
             })();
             if let (Err(error), Some(format)) = (&result, check_format) {
                 match format {
-                    inspect::OutputFormat::Json => println!("{}", serde_json::json!({
-                        "ok": false, "status": "incomplete", "error": error, "violations": [],
-                    })),
+                    inspect::OutputFormat::Json => println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false, "status": "incomplete", "error": error, "violations": [],
+                        })
+                    ),
                     inspect::OutputFormat::Pretty => eprintln!("Audit incomplete: {error}"),
                 }
                 return Ok(ExitCode::from(2));
@@ -1998,7 +2503,11 @@ fn run() -> Result<ExitCode, String> {
             };
             match command {
                 Some(LspCommand::Select { target, features }) => {
-                    let config = Configuration::parse(target.as_deref(), &features.features, features.no_default_features)?;
+                    let config = Configuration::parse(
+                        target.as_deref(),
+                        &features.features,
+                        features.no_default_features,
+                    )?;
                     configuration::write_selection(&root, &config)?;
                     println!("{config}");
                     return Ok(ExitCode::SUCCESS);
@@ -2009,7 +2518,10 @@ fn run() -> Result<ExitCode, String> {
                         Configuration::default()
                     });
                     if json {
-                        println!("{}", serde_json::to_string(&config).map_err(|error| error.to_string())?);
+                        println!(
+                            "{}",
+                            serde_json::to_string(&config).map_err(|error| error.to_string())?
+                        );
                     } else {
                         println!("{config}");
                     }
@@ -2017,8 +2529,15 @@ fn run() -> Result<ExitCode, String> {
                 }
                 None => {}
             }
-            let pin = if pin.target.is_some() || !pin.features.features.is_empty() || pin.features.no_default_features {
-                Some(Configuration::parse(pin.target.as_deref(), &pin.features.features, pin.features.no_default_features)?)
+            let pin = if pin.target.is_some()
+                || !pin.features.features.is_empty()
+                || pin.features.no_default_features
+            {
+                Some(Configuration::parse(
+                    pin.target.as_deref(),
+                    &pin.features.features,
+                    pin.features.no_default_features,
+                )?)
             } else {
                 None
             };
@@ -2035,7 +2554,11 @@ fn run() -> Result<ExitCode, String> {
                     Some(r) => r,
                     None => workspace_root()?,
                 };
-                let config = configuration.as_deref().map(Configuration::decode).transpose()?.unwrap_or_default();
+                let config = configuration
+                    .as_deref()
+                    .map(Configuration::decode)
+                    .transpose()?
+                    .unwrap_or_default();
                 ebe_daemon::server::run(&root, config, background, build_context, editor)?;
                 Ok(ExitCode::SUCCESS)
             }

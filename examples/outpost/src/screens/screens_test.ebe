@@ -1,0 +1,280 @@
+// Every screen is reached with the keys a player has, the match's menu by touch too, and what
+// is saved is there on the next run.
+
+use core::fs;
+use ebegine::app::{AppDesc, Frame};
+use ebegine::game::{Game, GameConfig, GameCtx, GameTime, ScreenStack, run_game};
+use ebegine::input::{KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESCAPE, KEY_ONE, KEY_PERIOD, KEY_SEMICOLON, KEY_UP, KEY_ZERO, TouchPhase};
+use ebegine::kit::Store;
+use game::{Level, Mode};
+use netplay::Host;
+
+#[copy]
+enum Step {
+    /// Press a key, then be on the named screen.
+    Key(i32, str),
+    /// Tap the touch controls' menu button, then be on the named screen.
+    TapMenu(str),
+    /// Wait until the named screen comes up.
+    Until(str),
+    /// Do nothing for this many frames.
+    Wait(u32),
+    /// Wait until somebody has joined the driver's server.
+    UntilJoined,
+}
+
+/// Plays a script of steps on the game's screens, a step every few frames.
+struct Driver {
+    screens: Option<ScreenStack<Shared>>,
+    saves: String,
+    steps: Vec<Step>,
+    /// The step it is on, and the frames since it began.
+    at: usize,
+    since: u32,
+    /// What went wrong, if anything did.
+    wrong: Option<String>,
+    /// A match on this machine for the screens to join.
+    server: Option<Host>,
+}
+
+/// Frames from a press until the screen it leads to is drawn.
+const SETTLE: u32 = 4;
+
+impl Driver {
+    fn next(&mut self, ctx: &mut GameCtx, expected: str) {
+        let Some(screens) = &self.screens else { return };
+        if screens.shared.shown.as_str() != expected {
+            self.wrong = Some(format("step {}: on `{}` and not `{}`", self.at, screens.shared.shown, expected));
+            ctx.quit();
+        }
+        self.at += 1;
+        self.since = 0;
+        if self.at >= self.steps.len() {
+            ctx.quit();
+        }
+    }
+}
+
+impl Game for Driver {
+    fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String> {
+        ctx.store = Store::at(self.saves.as_str());
+        let mut settings = Settings::new();
+        settings.touch = TouchMode::On;
+        save_settings(&mut ctx.store, &settings);
+        let shared = Shared::new(ctx, 1, false)?;
+        let mut screens = ScreenStack::new(shared);
+        screens.push(Box::new(Title::new()), ctx);
+        self.screens = Some(screens);
+        Ok(())
+    }
+
+    fn update(&mut self, ctx: &mut GameCtx, time: GameTime) {
+        if let Some(screens) = &mut self.screens {
+            screens.update(ctx, time);
+        }
+        if let Some(server) = &mut self.server {
+            server.update(None);
+        }
+    }
+
+    fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        if self.at >= self.steps.len() || self.wrong.is_some() {
+            return;
+        }
+        let step = self.steps[self.at];
+        if self.since == 1 {
+            match step {
+                Step::Key(key, _) => ctx.input.inject_key(key, true),
+                Step::TapMenu(_) => match &ctx.touch_pad {
+                    Some(pad) => {
+                        let center = pad.buttons()[3].center;
+                        ctx.input.feed_touch(1, TouchPhase::Began, center.x / frame.width() as f32, center.y / frame.height() as f32);
+                    }
+                    None => self.wrong = Some(format("step {}: no touch controls to tap", self.at)),
+                },
+                Step::Until(_) | Step::Wait(_) | Step::UntilJoined => {}
+            }
+        }
+        if let Some(screens) = &mut self.screens {
+            screens.draw(ctx, frame, time);
+            screens.shared.present(ctx, frame);
+        }
+        if let Step::Key(key, _) = step {
+            if self.since == 1 {
+                ctx.input.inject_key(key, false);
+            }
+        }
+        // the finger stays for a frame or two, as a real one does
+        if let Step::TapMenu(_) = step {
+            if self.since == 3 {
+                ctx.input.feed_touch(1, TouchPhase::Ended, 0.0, 0.0);
+            }
+        }
+        self.since += 1;
+        match step {
+            Step::Wait(frames) => {
+                if self.since > frames {
+                    self.at += 1;
+                    self.since = 0;
+                }
+            }
+            Step::UntilJoined => {
+                if self.server.as_ref().map_or(false, |s| s.players() == 2) {
+                    self.at += 1;
+                    self.since = 0;
+                }
+            }
+            Step::Key(_, expected) => {
+                if self.since > SETTLE + 1 {
+                    self.next(ctx, expected);
+                }
+            }
+            Step::TapMenu(expected) => {
+                if self.since > SETTLE + 1 {
+                    self.next(ctx, expected);
+                }
+            }
+            Step::Until(expected) => {
+                let there = self.screens.as_ref().map_or(false, |s| s.shared.shown.as_str() == expected);
+                if there {
+                    self.next(ctx, expected);
+                }
+            }
+        }
+    }
+}
+
+/// Plays `steps` in a store of its own, with `server` running beside the screens.
+fn play(dir: str, steps: [Step], server: Option<Host>) -> Driver {
+    let mut driver = Driver { screens: None, saves: String::from(dir), steps: steps.iter().map(|s| *s).collect(), at: 0, since: 0, wrong: None, server };
+    let config = GameConfig { audio: false, max_frames: Some(20000), ..GameConfig::variable() };
+    let mut desc = AppDesc::headless(320, 180);
+    // the tests' directory is two below the project's, where the assets are
+    desc.inactive_sleep_ms = 0;
+    run_game(&desc, &config, &mut driver).unwrap();
+    if let Some(why) = &driver.wrong {
+        panic("{}", why);
+    }
+    assert_eq(driver.at, driver.steps.len());
+    assert_eq(driver.screens.as_ref().unwrap().shared.errors, 0);
+    driver
+}
+
+#[test]
+fn every_screen_is_reached_and_left() {
+    let dir = fs::TempDir::new("outpost-screens-").unwrap();
+    let steps = [
+        Step::Until("title"),
+        // settings from the title, where a choice changes the music's volume
+        Step::Key(KEY_UP, "title"),
+        Step::Key(KEY_UP, "title"),
+        Step::Key(KEY_ENTER, "settings"),
+        Step::Key(KEY_ENTER, "settings"),
+        Step::Key(KEY_ESCAPE, "title"),
+        // the station, by way of the second button
+        Step::Key(KEY_DOWN, "title"),
+        Step::Key(KEY_DOWN, "title"),
+        Step::Key(KEY_DOWN, "title"),
+        Step::Key(KEY_ENTER, "match"),
+        Step::Key(KEY_ESCAPE, "pause"),
+        Step::Key(KEY_DOWN, "pause"),
+        Step::Key(KEY_ENTER, "settings"),
+        Step::Key(KEY_ESCAPE, "pause"),
+        Step::Key(KEY_ESCAPE, "match"),
+        // the menu button of the touch controls opens the pause menu too
+        Step::TapMenu("pause"),
+        Step::Key(KEY_ENTER, "match"),
+        // nobody plays the player, so the mission is lost and the results come
+        Step::Until("results"),
+        // the results ignore choices at first, so that a last shot does not make one
+        Step::Wait(40),
+        Step::Key(KEY_DOWN, "results"),
+        Step::Key(KEY_ENTER, "title"),
+    ];
+    let _ = play(dir.path().as_str(), steps.as_slice(), None);
+
+    let mut store = Store::at(dir.path().as_str());
+    assert_eq(load_settings(&mut store).music, Settings::new().music + 1);
+}
+
+#[test]
+fn the_screens_of_the_local_network_are_reached_and_left() {
+    let dir = fs::TempDir::new("outpost-lobby-").unwrap();
+    let steps = [
+        Step::Until("title"),
+        // the local network, by the fifth button
+        Step::Key(KEY_DOWN, "title"),
+        Step::Key(KEY_DOWN, "title"),
+        Step::Key(KEY_DOWN, "title"),
+        Step::Key(KEY_DOWN, "title"),
+        Step::Key(KEY_ENTER, "lobby"),
+        // the keypad, from the bottom of the list whatever games it has
+        Step::Key(KEY_UP, "lobby"),
+        Step::Key(KEY_UP, "lobby"),
+        Step::Key(KEY_ENTER, "address"),
+        // what is no address is not joined, and Backspace takes a figure back
+        Step::Key(KEY_ONE, "address"),
+        Step::Key(KEY_ENTER, "address"),
+        Step::Key(KEY_BACKSPACE, "address"),
+        Step::Key(KEY_ESCAPE, "lobby"),
+        // a game that answers is listed above, and the focus stays on the button it was on
+        Step::Wait(90),
+        // a match of one's own, and out of it
+        Step::Key(KEY_DOWN, "lobby"),
+        Step::Key(KEY_DOWN, "lobby"),
+        Step::Key(KEY_DOWN, "lobby"),
+        Step::Key(KEY_ENTER, "match"),
+        Step::Key(KEY_ESCAPE, "pause"),
+        Step::Key(KEY_DOWN, "pause"),
+        Step::Key(KEY_ENTER, "title"),
+    ];
+    let other = Host::open(Mode::Deathmatch, 0, 6, true).unwrap();
+    let _ = play(dir.path().as_str(), steps.as_slice(), Some(other));
+}
+
+#[test]
+fn a_match_is_joined_by_typing_its_address() {
+    let dir = fs::TempDir::new("outpost-join-").unwrap();
+    let server = Host::open(Mode::Deathmatch, 0, 2, true).unwrap();
+    let mut steps: Vec<Step> = Vec::new();
+    steps.push(Step::Until("title"));
+    for _ in 0..4 {
+        steps.push(Step::Key(KEY_DOWN, "title"));
+    }
+    steps.push(Step::Key(KEY_ENTER, "lobby"));
+    steps.push(Step::Key(KEY_UP, "lobby"));
+    steps.push(Step::Key(KEY_UP, "lobby"));
+    steps.push(Step::Key(KEY_ENTER, "address"));
+    for c in format("127.0.0.1:{}", server.port()).as_str().chars() {
+        let key = if c == '.' { KEY_PERIOD } else if c == ':' { KEY_SEMICOLON } else { KEY_ZERO + (c as i32 - '0' as i32) };
+        steps.push(Step::Key(key, "address"));
+    }
+    steps.push(Step::Key(KEY_ENTER, "match"));
+    steps.push(Step::UntilJoined);
+    steps.push(Step::Wait(60));
+    steps.push(Step::Key(KEY_ESCAPE, "pause"));
+    steps.push(Step::Key(KEY_DOWN, "pause"));
+    steps.push(Step::Key(KEY_ENTER, "title"));
+    // the server hears that the player left
+    steps.push(Step::Wait(60));
+    let driver = play(dir.path().as_str(), steps.as_slice(), Some(server));
+    assert_eq(driver.server.as_ref().unwrap().players(), 1);
+}
+
+#[test]
+fn what_was_done_is_there_on_the_next_run() {
+    let dir = fs::TempDir::new("outpost-saves-").unwrap();
+    let mut progress = Progress::new();
+    progress.record(Mode::Mission, Some(Level::Training), true, 80.0);
+    progress.record(Mode::Mission, Some(Level::Training), true, 95.0);
+    progress.record(Mode::Mission, Some(Level::Station), false, 20.0);
+    progress.record(Mode::Deathmatch, None, true, 60.0);
+    progress.record(Mode::TeamDeathmatch, None, false, 60.0);
+    let mut store = Store::at(dir.path().as_str());
+    save_progress(&mut store, &progress);
+
+    let kept = load_progress(&mut Store::at(dir.path().as_str()));
+    assert(kept.training_done && !kept.station_done);
+    assert_eq(kept.training_best, 80.0);
+    assert_eq((kept.deathmatch_wins, kept.team_wins), (1, 0));
+}

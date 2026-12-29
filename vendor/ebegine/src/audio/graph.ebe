@@ -121,6 +121,8 @@ struct Graph {
     /// The buses in processing order: each comes before the buses it feeds.
     order: Vec<usize>,
     work: Vec<f32>,
+    /// Pre-allocated scratch for active bus sends so `finish` never allocates on the audio thread.
+    sends_scratch: Vec<(usize, f32, f32)>,
     rate: f32,
     channels: usize,
 }
@@ -133,7 +135,7 @@ struct VoiceFilter {
 }
 
 fn new_graph() -> *Graph {
-    let graph = Graph { nodes: Vec::new(), order: Vec::new(), work: Vec::new(), rate: RENDER_RATE as f32, channels: 2 };
+    let graph = Graph { nodes: Vec::new(), order: Vec::new(), work: Vec::new(), sends_scratch: Vec::with_capacity(16), rate: RENDER_RATE as f32, channels: 2 };
     unchecked {
         let held = alloc::<Graph>(1);
         held.write(graph);
@@ -396,9 +398,9 @@ impl Graph {
             node.peak = peak;
             // on to the buses it feeds
             let parent = node.parent;
-            let mut sends: Vec<(usize, f32, f32)> = Vec::new();
+            self.sends_scratch.clear();
             for s in node.sends.iter_mut() {
-                sends.push((s.to, s.heard, s.level));
+                self.sends_scratch.push((s.to, s.heard, s.level));
                 s.heard = if frames >= RAMP_FRAMES { s.level } else { s.heard + (s.level - s.heard) * (frames as f32 / RAMP_FRAMES as f32) };
             }
             match parent {
@@ -414,13 +416,14 @@ impl Graph {
                     }
                 }
             }
-            for (to, from_level, to_level) in sends.iter() {
-                if *from_level == 0.0 && *to_level == 0.0 {
+            for idx in 0..self.sends_scratch.len() {
+                let (to, from_level, to_level) = self.sends_scratch[idx];
+                if from_level == 0.0 && to_level == 0.0 {
                     continue;
                 }
-                let into = &mut self.nodes[*to].input;
+                let into = &mut self.nodes[to].input;
                 for f in 0..frames {
-                    let level = if f < RAMP_FRAMES { *from_level + (*to_level - *from_level) * ((f + 1) as f32 / RAMP_FRAMES as f32) } else { *to_level };
+                    let level = if f < RAMP_FRAMES { from_level + (to_level - from_level) * ((f + 1) as f32 / RAMP_FRAMES as f32) } else { to_level };
                     for ch in 0..channels {
                         let at = f * channels + ch;
                         into[at] = into[at] + work[at] * level;

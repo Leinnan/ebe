@@ -79,7 +79,10 @@ pub enum ArgAbi {
     Scalar(AbiParam),
     /// Passed as separate values. `pad` are throw-away values that come first: they use up
     /// the registers the C ABI leaves empty when a struct has to go to the stack as a whole.
-    Direct { pad: Vec<Type>, pieces: Vec<Piece> },
+    Direct {
+        pad: Vec<Type>,
+        pieces: Vec<Piece>,
+    },
     /// Passed as a pointer to a copy made by the caller.
     IndirectCopy,
     /// Copied onto the stack by value; the size is rounded up to eight bytes.
@@ -145,7 +148,10 @@ pub fn classify(target: CTarget, params: &[CTy], ret: &CTy) -> CSig {
 /// makes, and comes back through a pointer the caller passes. Every argument takes the next of
 /// four positional slots whatever its kind, which the Cranelift convention itself places.
 fn x64_win(params: &[CTy], ret: &CTy) -> CSig {
-    let whole = |flat: &Flat| matches!(flat.size, 1 | 2 | 4 | 8).then(|| vec![Piece { offset: 0, ty: types::I64, bytes: flat.size as u8 }]);
+    let whole = |flat: &Flat| {
+        matches!(flat.size, 1 | 2 | 4 | 8)
+            .then(|| vec![Piece { offset: 0, ty: types::I64, bytes: flat.size as u8 }])
+    };
     let ret_abi = match ret {
         CTy::Void => RetAbi::Void,
         CTy::Int(p) | CTy::Float(p) => RetAbi::Scalar(*p),
@@ -156,9 +162,8 @@ fn x64_win(params: &[CTy], ret: &CTy) -> CSig {
         .map(|param| match param {
             CTy::Void => ArgAbi::Skip,
             CTy::Int(p) | CTy::Float(p) => ArgAbi::Scalar(*p),
-            CTy::Struct(flat) => {
-                whole(flat).map_or(ArgAbi::IndirectCopy, |pieces| ArgAbi::Direct { pad: Vec::new(), pieces })
-            }
+            CTy::Struct(flat) => whole(flat)
+                .map_or(ArgAbi::IndirectCopy, |pieces| ArgAbi::Direct { pad: Vec::new(), pieces }),
         })
         .collect();
     CSig { ret: ret_abi, args }
@@ -234,7 +239,11 @@ fn aarch64(params: &[CTy], ret: &CTy, apple: bool) -> CSig {
                         let pieces = flat
                             .leaves
                             .iter()
-                            .map(|(off, _)| Piece { offset: *off as u32, ty, bytes: base.size() as u8 })
+                            .map(|(off, _)| Piece {
+                                offset: *off as u32,
+                                ty,
+                                bytes: base.size() as u8,
+                            })
                             .collect();
                         ArgAbi::Direct { pad: Vec::new(), pieces }
                     } else {
@@ -246,7 +255,11 @@ fn aarch64(params: &[CTy], ret: &CTy, apple: bool) -> CSig {
                             // stack arguments are packed at their natural size
                             flat.leaves
                                 .iter()
-                                .map(|(off, _)| Piece { offset: *off as u32, ty, bytes: base.size() as u8 })
+                                .map(|(off, _)| Piece {
+                                    offset: *off as u32,
+                                    ty,
+                                    bytes: base.size() as u8,
+                                })
                                 .collect()
                         } else {
                             // every stack argument occupies eight bytes: send the floats in
@@ -385,7 +398,17 @@ mod tests {
         st(16, 4, &[(0, Leaf::F32), (4, Leaf::F32), (8, Leaf::F32), (12, Leaf::F32)])
     }
     fn texture() -> CTy {
-        st(20, 4, &[(0, Leaf::Int(4)), (4, Leaf::Int(4)), (8, Leaf::Int(4)), (12, Leaf::Int(4)), (16, Leaf::Int(4))])
+        st(
+            20,
+            4,
+            &[
+                (0, Leaf::Int(4)),
+                (4, Leaf::Int(4)),
+                (8, Leaf::Int(4)),
+                (12, Leaf::Int(4)),
+                (16, Leaf::Int(4)),
+            ],
+        )
     }
     fn long_double() -> CTy {
         st(16, 8, &[(0, Leaf::Int(8)), (8, Leaf::F64)])
@@ -404,7 +427,8 @@ mod tests {
         format!("({}) -> ({})", params.join(" "), returns.join(" "))
     }
 
-    const ALL: [CTarget; 4] = [CTarget::Aarch64Apple, CTarget::Aarch64, CTarget::X64SysV, CTarget::X64Win];
+    const ALL: [CTarget; 4] =
+        [CTarget::Aarch64Apple, CTarget::Aarch64, CTarget::X64SysV, CTarget::X64Win];
 
     #[test]
     fn windows_passes_small_power_of_two_structs_as_one_integer() {
@@ -426,10 +450,16 @@ mod tests {
     #[test]
     fn float_structs() {
         for target in [CTarget::Aarch64Apple, CTarget::Aarch64] {
-            assert_eq!(shape(target, &[vec2(), rect()], &rect()), "(f32 f32 f32 f32 f32 f32) -> (f32 f32 f32 f32)");
+            assert_eq!(
+                shape(target, &[vec2(), rect()], &rect()),
+                "(f32 f32 f32 f32 f32 f32) -> (f32 f32 f32 f32)"
+            );
             assert_eq!(shape(target, &[vec3()], &vec3()), "(f32 f32 f32) -> (f32 f32 f32)");
         }
-        assert_eq!(shape(CTarget::X64SysV, &[vec2(), rect()], &rect()), "(f64 f64 f64) -> (f64 f64)");
+        assert_eq!(
+            shape(CTarget::X64SysV, &[vec2(), rect()], &rect()),
+            "(f64 f64 f64) -> (f64 f64)"
+        );
         assert_eq!(shape(CTarget::X64SysV, &[vec3()], &vec3()), "(f64 f32) -> (f64 f32)");
     }
 
@@ -438,19 +468,34 @@ mod tests {
         for target in [CTarget::Aarch64Apple, CTarget::Aarch64] {
             assert_eq!(shape(target, &[texture(), int()], &texture()), "(sret i64 i64) -> ()");
         }
-        assert_eq!(shape(CTarget::X64SysV, &[texture(), int()], &texture()), "(sret sarg24 i64) -> ()");
+        assert_eq!(
+            shape(CTarget::X64SysV, &[texture(), int()], &texture()),
+            "(sret sarg24 i64) -> ()"
+        );
     }
 
     #[test]
     fn mixed_eightbytes() {
-        assert_eq!(shape(CTarget::X64SysV, &[long_double()], &long_double()), "(i64 f64) -> (i64 f64)");
-        assert_eq!(shape(CTarget::Aarch64, &[long_double()], &long_double()), "(i64 i64) -> (i64 i64)");
+        assert_eq!(
+            shape(CTarget::X64SysV, &[long_double()], &long_double()),
+            "(i64 f64) -> (i64 f64)"
+        );
+        assert_eq!(
+            shape(CTarget::Aarch64, &[long_double()], &long_double()),
+            "(i64 i64) -> (i64 i64)"
+        );
         // an int and a float sharing eight bytes are an integer eightbyte
         let int_float = st(8, 4, &[(0, Leaf::Int(4)), (4, Leaf::F32)]);
-        assert_eq!(shape(CTarget::X64SysV, std::slice::from_ref(&int_float), &CTy::Void), "(i64) -> ()");
+        assert_eq!(
+            shape(CTarget::X64SysV, std::slice::from_ref(&int_float), &CTy::Void),
+            "(i64) -> ()"
+        );
         // four doubles are an HFA on arm64 and memory on x86-64
         let d4 = st(32, 8, &[(0, Leaf::F64), (8, Leaf::F64), (16, Leaf::F64), (24, Leaf::F64)]);
-        assert_eq!(shape(CTarget::Aarch64Apple, std::slice::from_ref(&d4), &d4), "(f64 f64 f64 f64) -> (f64 f64 f64 f64)");
+        assert_eq!(
+            shape(CTarget::Aarch64Apple, std::slice::from_ref(&d4), &d4),
+            "(f64 f64 f64 f64) -> (f64 f64 f64 f64)"
+        );
         assert_eq!(shape(CTarget::X64SysV, std::slice::from_ref(&d4), &d4), "(sret sarg32) -> ()");
     }
 
@@ -495,7 +540,10 @@ mod tests {
         let three_ints = st(12, 4, &[(0, Leaf::Int(4)), (4, Leaf::Int(4)), (8, Leaf::Int(4))]);
         let sig = classify(CTarget::Aarch64Apple, std::slice::from_ref(&three_ints), &CTy::Void);
         let ArgAbi::Direct { pieces, .. } = &sig.args[0] else { panic!("{sig:?}") };
-        assert_eq!(pieces.iter().map(|p| (p.offset, p.bytes)).collect::<Vec<_>>(), vec![(0, 8), (8, 4)]);
+        assert_eq!(
+            pieces.iter().map(|p| (p.offset, p.bytes)).collect::<Vec<_>>(),
+            vec![(0, 8), (8, 4)]
+        );
         let sig = classify(CTarget::X64SysV, &[color()], &CTy::Void);
         let ArgAbi::Direct { pieces, .. } = &sig.args[0] else { panic!("{sig:?}") };
         assert_eq!(pieces[0].bytes, 4);

@@ -86,10 +86,7 @@ fn transitive_dependencies_must_be_declared_to_be_imported() {
     let ws = Workspace::with_manifest(
         "[package]\nname = \"app\"\n\n[dependencies]\nouter = { path = \"deps/outer\" }\n",
         &[
-            (
-                "src/main.ebe",
-                "use outer;\nfn main() { println(\"{}\", outer::twice(4)); }\n",
-            ),
+            ("src/main.ebe", "use outer;\nfn main() { println(\"{}\", outer::twice(4)); }\n"),
             (
                 "deps/outer/ebe.toml",
                 "[package]\nname = \"outer\"\n\n[dependencies]\ninner = { path = \"../inner\" }\n",
@@ -147,23 +144,29 @@ fn manifest_problems_are_reported_on_the_manifest() {
             "ebe.toml:5: Error: dependency `other` points at package `geo`; the dependency name \
              must match the package name",
         ),
-        ("core = { path = \"deps/geo\" }", "ebe.toml:1: Error: a dependency cannot be named `core`"),
-        ("app = { path = \".\" }", "ebe.toml:5: Error: dependency `app` points at the project itself"),
+        (
+            "core = { path = \"deps/geo\" }",
+            "ebe.toml:1: Error: a dependency cannot be named `core`",
+        ),
+        (
+            "app = { path = \".\" }",
+            "ebe.toml:5: Error: dependency `app` points at the project itself",
+        ),
         (
             "empty = { path = \"deps/empty\" }",
             "ebe.toml:5: Error: dependency `empty` has no `src` directory",
         ),
-        (
-            "bare = { path = \"deps/bare\" }",
-            "ebe.toml:5: Error: dependency `bare`: cannot read",
-        ),
+        ("bare = { path = \"deps/bare\" }", "ebe.toml:5: Error: dependency `bare`: cannot read"),
     ];
     for (dependency, expected) in cases {
         let ws = workspace();
         ws.write("deps/empty/ebe.toml", "[package]\nname = \"empty\"\n");
         ws.write("deps/bare/readme.txt", "no manifest here\n");
         ws.write("src/main.ebe", "fn main() {}\n");
-        ws.write("ebe.toml", &format!("[package]\nname = \"app\"\n\n[dependencies]\n{dependency}\n"));
+        ws.write(
+            "ebe.toml",
+            &format!("[package]\nname = \"app\"\n\n[dependencies]\n{dependency}\n"),
+        );
         let text = failure(&ws);
         assert!(text.contains(expected), "expected `{expected}` in:\n{text}");
     }
@@ -205,17 +208,37 @@ fn unknown_tables_and_package_keys_are_errors() {
         ebe_engine::Engine::open(&ws.root).err().expect("the manifest is invalid")
     };
     let error = open("[package]\nname = \"app\"\n\n[dependecies]\ngeo = { path = \"deps/geo\" }\n");
-    assert!(error.contains("line 4") && error.contains("unknown field `dependecies`") && error.contains("did you mean `dependencies`?"), "{error}");
+    assert!(
+        error.contains("line 4")
+            && error.contains("unknown field `dependecies`")
+            && error.contains("did you mean `dependencies`?"),
+        "{error}"
+    );
     let error = open("[package]\nname = \"app\"\n\n[feature]\nfast = []\n");
-    assert!(error.contains("unknown field `feature`") && error.contains("did you mean `features`?"), "{error}");
+    assert!(
+        error.contains("unknown field `feature`") && error.contains("did you mean `features`?"),
+        "{error}"
+    );
     let error = open("[package]\nname = \"app\"\n\n[natve]\nsources = [\"a.c\"]\n");
     assert!(error.contains("did you mean `native`?"), "{error}");
     let error = open("[package]\nname = \"app\"\n\n[wibble]\nx = 1\n");
-    assert!(error.contains("unknown field `wibble`, expected one of `package`, `dependencies`") && !error.contains("did you mean"), "{error}");
+    assert!(
+        error.contains("unknown field `wibble`, expected one of `package`, `dependencies`")
+            && !error.contains("did you mean"),
+        "{error}"
+    );
     let error = open("[package]\nname = \"app\"\nversoin = \"0.1.0\"\n");
-    assert!(error.contains("line 3") && error.contains("unknown field `versoin`") && error.contains("did you mean `version`?"), "{error}");
+    assert!(
+        error.contains("line 3")
+            && error.contains("unknown field `versoin`")
+            && error.contains("did you mean `version`?"),
+        "{error}"
+    );
     let error = open("[package]\nname = \"app\"\nedition = \"2024\"\n");
-    assert!(error.contains("unknown field `edition`, expected one of `name`, `version`, `description`"), "{error}");
+    assert!(
+        error.contains("unknown field `edition`, expected one of `name`, `version`, `description`"),
+        "{error}"
+    );
 
     // a running engine shows it at the line, once, without the parser's picture of it
     ws.write("ebe.toml", APP);
@@ -223,8 +246,15 @@ fn unknown_tables_and_package_keys_are_errors() {
     assert!(engine.build().output.is_some());
     ws.write("ebe.toml", "[package]\nname = \"app\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n\n[dev-dependancies]\n");
     let text = render(&ws.root, &engine.build());
-    assert!(text.contains("ebe.toml:7: Error: invalid") && text.contains("unknown field `dev-dependancies`"), "{text}");
-    assert!(text.contains("did you mean `dev-dependencies`?") && !text.contains("TOML parse error"), "{text}");
+    assert!(
+        text.contains("ebe.toml:7: Error: invalid")
+            && text.contains("unknown field `dev-dependancies`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("did you mean `dev-dependencies`?") && !text.contains("TOML parse error"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -235,7 +265,12 @@ fn a_git_dependency_that_is_not_fetched_says_so() {
         "[package]\nname = \"app\"\n\n[dependencies]\ngeo = { git = \"https://example.com/geo\" }\n",
     );
     let text = failure(&ws);
-    assert!(text.contains("dependency `geo` from `https://example.com/geo` is not fetched yet; run `ebe fetch`"), "{text}");
+    assert!(
+        text.contains(
+            "dependency `geo` from `https://example.com/geo` is not fetched yet; run `ebe fetch`"
+        ),
+        "{text}"
+    );
     ws.write("ebe.toml", "[package]\nname = \"app\"\n\n[dependencies]\ngeo = { svn = \"x\" }\n");
     let error = ebe_engine::Engine::open(&ws.root).err().expect("the manifest is invalid");
     assert!(error.contains("invalid") && error.contains("ebe.toml"), "{error}");
@@ -247,9 +282,15 @@ fn dependency_cycles_and_conflicting_paths_are_errors() {
         "[package]\nname = \"app\"\n\n[dependencies]\na = { path = \"deps/a\" }\n",
         &[
             ("src/main.ebe", "fn main() {}\n"),
-            ("deps/a/ebe.toml", "[package]\nname = \"a\"\n\n[dependencies]\nb = { path = \"../b\" }\n"),
+            (
+                "deps/a/ebe.toml",
+                "[package]\nname = \"a\"\n\n[dependencies]\nb = { path = \"../b\" }\n",
+            ),
             ("deps/a/src/a.ebe", "pub fn a() {}\n"),
-            ("deps/b/ebe.toml", "[package]\nname = \"b\"\n\n[dependencies]\na = { path = \"../a\" }\n"),
+            (
+                "deps/b/ebe.toml",
+                "[package]\nname = \"b\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+            ),
             ("deps/b/src/b.ebe", "pub fn b() {}\n"),
         ],
     );
@@ -274,11 +315,16 @@ fn a_source_directory_cannot_shadow_a_dependency() {
     ws.write("src/geo/local.ebe", "pub fn local() {}\n");
     let text = failure(&ws);
     assert!(
-        text.contains("ebe.toml:1: Error: the directory `src/geo` conflicts with the dependency `geo`"),
+        text.contains(
+            "ebe.toml:1: Error: the directory `src/geo` conflicts with the dependency `geo`"
+        ),
         "{text}"
     );
 
-    let ws = Workspace::new(&[("src/main.ebe", "fn main() {}\n"), ("src/core/extra.ebe", "fn f() {}\n")]);
+    let ws = Workspace::new(&[
+        ("src/main.ebe", "fn main() {}\n"),
+        ("src/core/extra.ebe", "fn f() {}\n"),
+    ]);
     let text = failure(&ws);
     assert!(text.contains("the directory `src/core` conflicts with the core library"), "{text}");
 }
@@ -301,7 +347,10 @@ fn manifest_and_dependency_edits_are_picked_up_by_a_running_engine() {
     assert!(result.output.is_some(), "{}", render(&ws.root, &result));
 
     // an edit inside the dependency re-checks the code that uses it
-    ws.write("deps/geo/src/geo.ebe", &GEO.replace("pub fn origin() -> Point", "pub fn origin(n: i32) -> Point"));
+    ws.write(
+        "deps/geo/src/geo.ebe",
+        &GEO.replace("pub fn origin() -> Point", "pub fn origin(n: i32) -> Point"),
+    );
     let text = render(&ws.root, &engine.build());
     assert!(text.contains("src/main.ebe:8: Error:"), "{text}");
 
@@ -319,7 +368,10 @@ fn manifest_and_dependency_edits_are_picked_up_by_a_running_engine() {
     // an unreadable manifest is an error, and the engine recovers once it is fixed
     ws.write("ebe.toml", "[package\n");
     let text = render(&ws.root, &engine.build());
-    assert!(text.contains("ebe.toml:1: Error: invalid") && !text.contains("TOML parse error at line"), "{text}");
+    assert!(
+        text.contains("ebe.toml:1: Error: invalid") && !text.contains("TOML parse error at line"),
+        "{text}"
+    );
     ws.write("ebe.toml", APP);
     ws.write("deps/geo/src/geo.ebe", GEO);
     let result = engine.build();
@@ -385,7 +437,13 @@ fn a_symbolic_link_to_a_dependency_that_names_another_directory_is_followed() {
     let engine = ws.engine();
     let check = || {
         engine.sync_disk();
-        render(&ws.root, &ebe_engine::BuildResult { diagnostics: engine.diagnostics(ebe_engine::View::Disk), ..Default::default() })
+        render(
+            &ws.root,
+            &ebe_engine::BuildResult {
+                diagnostics: engine.diagnostics(ebe_engine::View::Disk),
+                ..Default::default()
+            },
+        )
     };
     assert_eq!(check(), "");
     point_at("one");
@@ -419,7 +477,10 @@ fn a_projects_own_sources_may_name_it_as_its_users_do() {
                 "use app;\nuse app::seven;\nuse app::shapes::corner;\n\nfn main() { println(\"{} {} {} {}\", corner(2).x, app::seven(), seven(), app::shapes::corner(3).y); }\n\npub fn seven() -> i32 { 7 }\n",
             ),
             ("src/geom/geom.ebe", "#[copy]\npub struct Point { pub x: i32, pub y: i32 }\n"),
-            ("src/shapes/shapes.ebe", "use app::geom::Point;\n\npub fn corner(size: i32) -> Point { Point { x: size, y: size } }\n"),
+            (
+                "src/shapes/shapes.ebe",
+                "use app::geom::Point;\n\npub fn corner(size: i32) -> Point { Point { x: size, y: size } }\n",
+            ),
         ],
     );
     assert_eq!(run_workspace(&ws).stdout, "2 7 7 3\n");
@@ -434,7 +495,10 @@ fn a_projects_own_sources_may_name_it_as_its_users_do() {
 fn a_dependency_of_the_projects_own_name_keeps_it() {
     // a project named `geo` that depends on another `geo`: `geo::` is the dependency's
     let ws = workspace();
-    ws.write("ebe.toml", "[package]\nname = \"geo\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n");
+    ws.write(
+        "ebe.toml",
+        "[package]\nname = \"geo\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n",
+    );
     assert_eq!(run_workspace(&ws).stdout, "7 Point { x: 0, y: 0 } 4\n");
 }
 
@@ -444,7 +508,8 @@ fn checked(ws: &Workspace) -> String {
     render(&ws.root, &ebe_engine::BuildResult { diagnostics, ..Default::default() })
 }
 
-const SHOP: &str = "[package]\nname = \"shop\"\n";
+// `prices` has a private function that nothing uses, for the examples to name
+const SHOP: &str = "[package]\nname = \"shop\"\n\n[lints]\ndead-code = \"allow\"\n";
 
 const PRICES: &str = "#[copy]\npub struct Price { pub cents: i32 }\n\npub fn price(cents: i32) -> Price { Price { cents } }\n\nfn discount() -> i32 { 10 }\n";
 
@@ -452,10 +517,16 @@ fn shop() -> Workspace {
     Workspace::with_manifest(
         SHOP,
         &[
-            ("src/main.ebe", "use shop::prices;\n\nfn main() { println(\"{}\", prices::price(250).cents); }\n"),
+            (
+                "src/main.ebe",
+                "use shop::prices;\n\nfn main() { println(\"{}\", prices::price(250).cents); }\n",
+            ),
             ("src/prices/prices.ebe", PRICES),
             // an example of one file, and one of a directory with a package of its own
-            ("examples/receipt.ebe", "use shop::prices;\n\nfn main() { println(\"{}\", prices::price(99).cents); }\n"),
+            (
+                "examples/receipt.ebe",
+                "use shop::prices;\n\nfn main() { println(\"{}\", prices::price(99).cents); }\n",
+            ),
             (
                 "examples/till/main.ebe",
                 "use drawer;\nuse shop::prices::{Price, price};\n\nfn main() {\n    let p: Price = price(drawer::float());\n    println(\"{}\", p.cents);\n}\n",
@@ -479,7 +550,10 @@ fn an_example_uses_the_package_as_its_users_do() {
     let text = checked(&ws);
     assert!(text.contains("examples/receipt.ebe:1: Error: package `prices` is not a dependency of this project; add it to `[dependencies]` in ebe.toml, or, for the package's own code, name it as its users do: `use shop::prices`"), "{text}");
     assert!(text.contains("examples/receipt.ebe:3: Error: unknown package `till`"), "{text}");
-    assert!(text.contains("examples/receipt.ebe:5: Error: `discount` is private to package `prices`"), "{text}");
+    assert!(
+        text.contains("examples/receipt.ebe:5: Error: `discount` is private to package `prices`"),
+        "{text}"
+    );
     // the program is built without its examples, so what is wrong in them does not stop it
     assert_eq!(run_workspace(&ws).stdout, "250\n");
 }
@@ -492,7 +566,12 @@ fn nothing_imports_an_example() {
     assert!(text.contains("src/main.ebe:1: Error: `shop::examples::till` is the example `till`, and an example cannot be imported"), "{text}");
     ws.write("src/main.ebe", "fn main() {}\n");
     ws.write("examples/receipt.ebe", "use examples::till;\n\nfn main() {}\n");
-    assert!(checked(&ws).contains("examples/receipt.ebe:1: Error: `examples::till` is the example `till`"), "{}", checked(&ws));
+    assert!(
+        checked(&ws)
+            .contains("examples/receipt.ebe:1: Error: `examples::till` is the example `till`"),
+        "{}",
+        checked(&ws)
+    );
 
     // one name, two examples
     ws.write("examples/receipt.ebe", "fn main() {}\n");
@@ -502,14 +581,18 @@ fn nothing_imports_an_example() {
 
 /// A package of helpers for the shop's examples, which depends on the shop: a dev-dependency
 /// that depends on the project back, as imgui_sdl3 is for imgui.
-const LEDGER_MANIFEST: &str = "[package]\nname = \"ledger\"\n\n[dependencies]\nshop = { path = \"../..\" }\n";
+const LEDGER_MANIFEST: &str =
+    "[package]\nname = \"ledger\"\n\n[dependencies]\nshop = { path = \"../..\" }\n";
 
 const LEDGER: &str = "use shop::prices::{Price, price};\n\npub fn total(prices: Vec<Price>) -> Price {\n    let mut cents = 0;\n    for p in prices.iter() {\n        cents = cents + p.cents;\n    }\n    price(cents)\n}\n";
 
 #[test]
 fn a_dev_dependency_may_depend_on_the_project_back() {
     let ws = shop();
-    ws.write("ebe.toml", &format!("{SHOP}\n[dev-dependencies]\nledger = {{ path = \"deps/ledger\" }}\n"));
+    ws.write(
+        "ebe.toml",
+        &format!("{SHOP}\n[dev-dependencies]\nledger = {{ path = \"deps/ledger\" }}\n"),
+    );
     ws.write("deps/ledger/ebe.toml", LEDGER_MANIFEST);
     ws.write("deps/ledger/src/ledger.ebe", LEDGER);
     // the shop's `Price` and the one the ledger knows are one type: the shop is built once

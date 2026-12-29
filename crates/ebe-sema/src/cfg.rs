@@ -5,6 +5,9 @@
 //! combines answers with `not(..)`, `any(..)` and `all(..)`. Several predicates side by
 //! side must all hold: `#[cfg(os = "linux", arch = "x86_64")]`.
 //!
+//! `threads` holds where a program can start threads: every system, and the browser only in a
+//! build with threads.
+//!
 //! Two more words name systems that share what is underneath: `apple` is macOS and iOS
 //! (Darwin's C library, frameworks), `linux_like` is Linux, Android and the browser (the
 //! Linux kernel's numbers and layouts). `os = "linux"` is Linux alone and the browser.
@@ -44,6 +47,8 @@ pub enum Pred {
     Apple,
     /// `linux_like`: Linux, Android or the browser.
     LinuxLike,
+    /// `threads`: the program can start threads.
+    Threads,
     Not(Box<Pred>),
     Any(Vec<Pred>),
     All(Vec<Pred>),
@@ -101,7 +106,7 @@ pub fn parse(attr: &ast::Attr, features: &Features) -> Result<Pred, String> {
 fn usage() -> &'static str {
     "expected what to ask, as in `#[cfg(os = \"linux\")]`, `#[cfg(family = \"unix\")]`, \
      `#[cfg(arch = \"aarch64\")]`, `#[cfg(feature = \"name\")]`, `#[cfg(apple)]`, \
-     `#[cfg(linux_like)]`, combined with `not(..)`, `any(..)` and `all(..)`"
+     `#[cfg(linux_like)]`, `#[cfg(threads)]`, combined with `not(..)`, `any(..)` and `all(..)`"
 }
 
 struct PredParser<'a> {
@@ -134,7 +139,9 @@ impl PredParser<'_> {
     }
 
     fn pred(&mut self) -> Result<Pred, String> {
-        let Some(name) = self.peek(0).filter(|t| t.kind() == SyntaxKind::IDENT).map(|t| t.text().to_string()) else {
+        let Some(name) =
+            self.peek(0).filter(|t| t.kind() == SyntaxKind::IDENT).map(|t| t.text().to_string())
+        else {
             return Err(usage().to_string());
         };
         self.pos += 1;
@@ -152,7 +159,9 @@ impl PredParser<'_> {
                 },
                 "any" => Ok(Pred::Any(inner)),
                 "all" => Ok(Pred::All(inner)),
-                other => Err(format!("unknown `#[cfg]` combinator `{other}(..)`; the combinators are `not`, `any` and `all`")),
+                other => Err(format!(
+                    "unknown `#[cfg]` combinator `{other}(..)`; the combinators are `not`, `any` and `all`"
+                )),
             };
         }
         if self.at(SyntaxKind::EQ) {
@@ -161,13 +170,16 @@ impl PredParser<'_> {
                 .peek(0)
                 .filter(|t| t.kind() == SyntaxKind::STRING)
                 .and_then(|t| ebe_syntax::unescape_string(t.text()).ok())
-                .ok_or_else(|| format!("expected a string after `{name} =`, as in `{name} = \"..\"`"))?;
+                .ok_or_else(|| {
+                    format!("expected a string after `{name} =`, as in `{name} = \"..\"`")
+                })?;
             self.pos += 1;
             let check = |allowed: &[&str]| {
                 if allowed.contains(&value.as_str()) {
                     Ok(())
                 } else {
-                    let list = allowed.iter().map(|a| format!("`\"{a}\"`")).collect::<Vec<_>>().join(", ");
+                    let list =
+                        allowed.iter().map(|a| format!("`\"{a}\"`")).collect::<Vec<_>>().join(", ");
                     Err(format!("unknown `{name}` `\"{value}\"`; it is one of {list}"))
                 }
             };
@@ -191,13 +203,16 @@ impl PredParser<'_> {
                         ))
                     }
                 }
-                other => Err(format!("unknown `#[cfg]` key `{other}`; the keys are `os`, `family`, `arch` and `feature`")),
+                other => Err(format!(
+                    "unknown `#[cfg]` key `{other}`; the keys are `os`, `family`, `arch` and `feature`"
+                )),
             };
         }
         match name.as_str() {
             "unix" | "windows" => Ok(Pred::Family(name)),
             "apple" => Ok(Pred::Apple),
             "linux_like" => Ok(Pred::LinuxLike),
+            "threads" => Ok(Pred::Threads),
             "debug_assertions" => Err(
                 "`debug_assertions` is not known before code is generated, so it cannot leave items out; \
                  inside a function, `if debug_assertions() { .. }` runs code in development builds only"
@@ -218,6 +233,7 @@ pub fn eval(pred: &Pred, features: &Features) -> bool {
         Pred::Feature(name) => features.enabled.contains(name),
         Pred::Apple => crate::target::current().is_apple(),
         Pred::LinuxLike => crate::target::current().is_linux_like(),
+        Pred::Threads => crate::target::current().has_threads(),
         Pred::Not(inner) => !eval(inner, features),
         Pred::Any(all) => all.iter().any(|p| eval(p, features)),
         Pred::All(all) => all.iter().all(|p| eval(p, features)),

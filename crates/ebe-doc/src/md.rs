@@ -9,11 +9,16 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use ebe_doc_model::{DocExample, DocImpl, DocItem, DocKind, DocLibrary, DocMember, DocPackage, DocPiece, DocSource, Docs};
+use ebe_doc_model::{
+    DocExample, DocImpl, DocItem, DocKind, DocLibrary, DocMember, DocPackage, DocPiece, DocSource,
+    Docs,
+};
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::json::item_address;
-use crate::links::{Address, From, Linker, Style, Target, example_command, example_target, package_name, qualified};
+use crate::links::{
+    Address, From, Linker, Style, Target, example_command, example_target, package_name, qualified,
+};
 use crate::{GROUPS, MARKDOWN, Page, is_ebe, kind_title, shown_lines, summary_text};
 
 /// The Markdown files, and the links in doc comments that name nothing.
@@ -28,7 +33,11 @@ pub fn render_markdown(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     // files all sit in sub-packages lacks
     for library in docs.libraries.iter().filter(|l| !l.examples.is_empty() && !l.name.is_empty()) {
         if !docs.packages.iter().any(|p| p.path == library.name) {
-            let top = DocPackage { path: library.name.clone(), library: library.name.clone(), ..DocPackage::default() };
+            let top = DocPackage {
+                path: library.name.clone(),
+                library: library.name.clone(),
+                ..DocPackage::default()
+            };
             let file = Target::Package(top.path.clone()).md_file();
             pages.push(Page { contents: writer.package_page(&top, &file), path: file });
         }
@@ -41,10 +50,18 @@ pub fn render_markdown(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     }
     for package in &docs.packages {
         let file = Target::Package(package.path.clone()).md_file();
-        let contents = if package.path.is_empty() { writer.front_page(Some(package)) } else { writer.package_page(package, &file) };
+        let contents = if package.path.is_empty() {
+            writer.front_page(Some(package))
+        } else {
+            writer.package_page(package, &file)
+        };
         pages.push(Page { path: file, contents });
         for item in package.items.iter().filter(|i| i.kind.has_page()) {
-            let target = Target::Item { package: package.path.clone(), kind: item.kind, name: item.name.clone() };
+            let target = Target::Item {
+                package: package.path.clone(),
+                kind: item.kind,
+                name: item.name.clone(),
+            };
             let file = target.md_file();
             pages.push(Page { contents: writer.type_page(package, item, &file), path: file });
         }
@@ -61,9 +78,12 @@ pub fn show(docs: &Docs, query: &str) -> Result<String, String> {
     let writer = Writer::new(docs, &linker);
     match found.as_slice() {
         [] => Err(format!("nothing documented is called `{}`", query.trim())),
-        [(name, address)] => writer.show(name, address).ok_or_else(|| format!("`{name}` has no documentation to show")),
+        [(name, address)] => writer
+            .show(name, address)
+            .ok_or_else(|| format!("`{name}` has no documentation to show")),
         many => {
-            let mut message = format!("`{}` could be any of these; name one in full:", query.trim());
+            let mut message =
+                format!("`{}` could be any of these; name one in full:", query.trim());
             for (name, _) in many.iter().take(30) {
                 message.push_str(&format!("\n  {name}"));
             }
@@ -137,13 +157,19 @@ impl<'a> Writer<'a> {
             out.push_str("\n\n");
         }
         out.push_str(&self.examples("", from));
-        let others: Vec<&DocPackage> = self.docs.packages.iter().filter(|p| !p.path.is_empty()).collect();
+        let others: Vec<&DocPackage> =
+            self.docs.packages.iter().filter(|p| !p.path.is_empty()).collect();
         if !others.is_empty() {
             out.push_str("## Packages\n\n");
             for package in others {
                 let address = Address::page(Target::Package(package.path.clone()));
-                out.push_str(&format!("- {}", self.link(&package_name(self.docs, &package.path), from, &address)));
-                if let Some(summary) = package.doc.as_deref().map(summary_text).filter(|s| !s.is_empty()) {
+                out.push_str(&format!(
+                    "- {}",
+                    self.link(&package_name(self.docs, &package.path), from, &address)
+                ));
+                if let Some(summary) =
+                    package.doc.as_deref().map(summary_text).filter(|s| !s.is_empty())
+                {
                     out.push_str(&format!(": {summary}"));
                 }
                 out.push('\n');
@@ -157,7 +183,11 @@ impl<'a> Writer<'a> {
     }
 
     fn package_page(&self, package: &DocPackage, file: &str) -> String {
-        let mut out = format!("# {}\n\n{}\n\n", package_name(self.docs, &package.path), self.about_package(package));
+        let mut out = format!(
+            "# {}\n\n{}\n\n",
+            package_name(self.docs, &package.path),
+            self.about_package(package)
+        );
         let from = From { package: &package.path, file };
         if let Some(doc) = &package.doc {
             out.push_str(&self.doc(doc, from, 2));
@@ -170,14 +200,18 @@ impl<'a> Writer<'a> {
 
     /// The examples of the library whose top package is `package`, one line each.
     fn examples(&self, package: &str, from: From<'_>) -> String {
-        let Some(library) = self.docs.libraries.iter().find(|l| l.name == package && !l.examples.is_empty()) else {
+        let Some(library) =
+            self.docs.libraries.iter().find(|l| l.name == package && !l.examples.is_empty())
+        else {
             return String::new();
         };
         let mut out = "## Examples\n\n".to_string();
         for example in &library.examples {
             let address = Address::page(example_target(&library.name, example));
             out.push_str(&format!("- {}", self.link(&example.name, from, &address)));
-            if let Some(summary) = example.doc.as_deref().map(summary_text).filter(|s| !s.is_empty()) {
+            if let Some(summary) =
+                example.doc.as_deref().map(summary_text).filter(|s| !s.is_empty())
+            {
                 out.push_str(&format!(": {summary}"));
             }
             out.push_str(&format!(" Run it with `{}`.\n", example_command(library, &example.name)));
@@ -221,8 +255,11 @@ impl<'a> Writer<'a> {
         let from = From { package: &package.path, file };
         let mut out = String::new();
         for (kind, _, heading) in GROUPS {
-            let items: Vec<&DocItem> =
-                package.items.iter().filter(|i| i.kind == kind && (kind.has_page() || !self.is_generated(i))).collect();
+            let items: Vec<&DocItem> = package
+                .items
+                .iter()
+                .filter(|i| i.kind == kind && (kind.has_page() || !self.is_generated(i)))
+                .collect();
             if items.is_empty() {
                 continue;
             }
@@ -231,25 +268,35 @@ impl<'a> Writer<'a> {
                 if kind.has_page() {
                     let address = item_address(&package.path, item);
                     out.push_str(&format!("- {}", self.link(&item.name, from, &address)));
-                    if let Some(summary) = item.doc.as_deref().map(summary_text).filter(|s| !s.is_empty()) {
+                    if let Some(summary) =
+                        item.doc.as_deref().map(summary_text).filter(|s| !s.is_empty())
+                    {
                         out.push_str(&format!(": {summary}"));
                     }
                     out.push('\n');
                 } else {
                     self.linker.set_quiet(self.is_generated(item));
-                    out.push_str(&self.section(&format!("### `{}`", item.name), &item.signature, item.doc.as_deref(), from));
+                    out.push_str(&self.section(
+                        &format!("### `{}`", item.name),
+                        &item.signature,
+                        item.doc.as_deref(),
+                        from,
+                    ));
                     self.linker.set_quiet(false);
                     out.push_str(&self.where_it_is(item));
                 }
             }
             out.push('\n');
         }
-        let bindings: Vec<&DocItem> = package.items.iter().filter(|i| !i.kind.has_page() && self.is_generated(i)).collect();
+        let bindings: Vec<&DocItem> =
+            package.items.iter().filter(|i| !i.kind.has_page() && self.is_generated(i)).collect();
         if !bindings.is_empty() {
             out.push_str("## Generated bindings\n\nThe C library's own functions and constants, under their C names. Prefer the safe API above where it covers what you need.\n\n");
             for item in bindings {
                 out.push_str(&format!("- `{}`", text(&item.signature)));
-                if let Some(summary) = item.doc.as_deref().map(summary_text).filter(|s| !s.is_empty()) {
+                if let Some(summary) =
+                    item.doc.as_deref().map(summary_text).filter(|s| !s.is_empty())
+                {
                     out.push_str(&format!(": {summary}"));
                 }
                 out.push('\n');
@@ -260,7 +307,13 @@ impl<'a> Writer<'a> {
     }
 
     /// A heading, a declaration and what is said about it.
-    fn section(&self, heading: &str, signature: &[DocPiece], doc: Option<&str>, from: From<'_>) -> String {
+    fn section(
+        &self,
+        heading: &str,
+        signature: &[DocPiece],
+        doc: Option<&str>,
+        from: From<'_>,
+    ) -> String {
         let mut out = format!("{heading}\n\n```ebe\n{}\n```\n\n", text(signature));
         if let Some(doc) = doc {
             out.push_str(&self.doc(doc, from, 3));
@@ -310,7 +363,10 @@ impl<'a> Writer<'a> {
         let name = qualified(&package.path, &item.name);
         let mut out = format!("# {} `{name}`\n\n", kind_title(item.kind));
         let up = Address::page(Target::Package(package.path.clone()));
-        out.push_str(&format!("In package {}.\n\n", self.link(&package_name(self.docs, &package.path), from, &up)));
+        out.push_str(&format!(
+            "In package {}.\n\n",
+            self.link(&package_name(self.docs, &package.path), from, &up)
+        ));
         out.push_str(&format!("```ebe\n{}\n```\n\n", text(&item.signature)));
         if let Some(doc) = &item.doc {
             out.push_str(&self.doc(doc, from, 2));
@@ -326,17 +382,31 @@ impl<'a> Writer<'a> {
                 out.push_str(&self.member(member, from));
             }
         }
-        if !item.methods.is_empty() {
-            out.push_str("## Methods\n\n");
-            for method in &item.methods {
+        // a trait's constants are apart from its methods
+        let constant = |m: &&DocItem| item.kind == DocKind::Trait && m.kind == DocKind::Const;
+        for (constants, title) in [(true, "Constants"), (false, "Methods")] {
+            let members: Vec<&DocItem> =
+                item.methods.iter().filter(|m| constant(m) == constants).collect();
+            if members.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("## {title}\n\n"));
+            for method in members {
                 let mut heading = format!("### `{}`", method.name);
                 if method.provided {
                     heading.push_str(" (provided)");
                 }
-                out.push_str(&self.section(&heading, &method.signature, method.doc.as_deref(), from));
+                out.push_str(&self.section(
+                    &heading,
+                    &method.signature,
+                    method.doc.as_deref(),
+                    from,
+                ));
             }
         }
-        for (impls, heading) in [(&item.impls, "Trait implementations"), (&item.implementors, "Implementors")] {
+        for (impls, heading) in
+            [(&item.impls, "Trait implementations"), (&item.implementors, "Implementors")]
+        {
             if impls.is_empty() {
                 continue;
             }
@@ -350,9 +420,18 @@ impl<'a> Writer<'a> {
     }
 
     fn member(&self, member: &DocMember, from: From<'_>) -> String {
-        let mut out = self.section(&format!("### `{}`", member.name), &member.signature, member.doc.as_deref(), from);
+        let mut out = self.section(
+            &format!("### `{}`", member.name),
+            &member.signature,
+            member.doc.as_deref(),
+            from,
+        );
         for field in member.fields.iter().filter(|f| f.doc.is_some()) {
-            out.push_str(&format!("- `{}`: {}\n", text(&field.signature), summary_text(field.doc.as_deref().unwrap_or_default())));
+            out.push_str(&format!(
+                "- `{}`: {}\n",
+                text(&field.signature),
+                summary_text(field.doc.as_deref().unwrap_or_default())
+            ));
         }
         if member.fields.iter().any(|f| f.doc.is_some()) {
             out.push('\n');
@@ -363,7 +442,10 @@ impl<'a> Writer<'a> {
     /// `impl Display for Vec<T>`, with a link to the other side: the trait on a type's page,
     /// the type on a trait's.
     fn impl_line(&self, imp: &DocImpl, from: From<'_>, on_trait: bool) -> String {
-        let mut out = format!("- `{}`", text(&imp.signature).split_whitespace().collect::<Vec<_>>().join(" "));
+        let mut out = format!(
+            "- `{}`",
+            text(&imp.signature).split_whitespace().collect::<Vec<_>>().join(" ")
+        );
         let other = if on_trait { &imp.ty_link } else { &imp.trait_link };
         if let Some(link) = other {
             let address = Address::page(Target::of_link(link));
@@ -386,10 +468,15 @@ impl<'a> Writer<'a> {
             (Target::Example { .. }, _) => None,
             (Target::Package(_), None) => Some(self.package_page(package, "")),
             (Target::Package(_), Some(anchor)) => {
-                let item = package.items.iter().find(|i| format!("{}.{}", i.kind.word(), i.name) == *anchor)?;
+                let item = package
+                    .items
+                    .iter()
+                    .find(|i| format!("{}.{}", i.kind.word(), i.name) == *anchor)?;
                 let heading = format!("# {} `{name}`", kind_title(item.kind));
                 let mut out = format!("{heading}\n\n{}\n\n", self.about_package(package));
-                out.push_str(self.section("", &item.signature, item.doc.as_deref(), from).trim_start());
+                out.push_str(
+                    self.section("", &item.signature, item.doc.as_deref(), from).trim_start(),
+                );
                 out.push_str(&self.where_it_is(item));
                 Some(tidy(out))
             }
@@ -400,15 +487,32 @@ impl<'a> Writer<'a> {
             (Target::Item { name: owner, kind, .. }, Some(anchor)) => {
                 let item = package.items.iter().find(|i| i.name == *owner && i.kind == *kind)?;
                 let (what, member) = anchor.split_once('.')?;
-                let mut out = format!("# {what} `{name}`\n\nOf {} `{}`.\n\n", kind_title(*kind).to_lowercase(), qualified(&package.path, owner));
+                let mut out = format!(
+                    "# {what} `{name}`\n\nOf {} `{}`.\n\n",
+                    kind_title(*kind).to_lowercase(),
+                    qualified(&package.path, owner)
+                );
                 match what {
                     "method" => {
                         let method = item.methods.iter().find(|m| m.name == member)?;
-                        out.push_str(self.section("", &method.signature, method.doc.as_deref(), from).trim_start());
+                        out.push_str(
+                            self.section("", &method.signature, method.doc.as_deref(), from)
+                                .trim_start(),
+                        );
                         out.push_str(&self.where_it_is(method));
                     }
-                    "field" => out.push_str(self.member(item.fields.iter().find(|f| f.name == member)?, from).split_once('\n')?.1.trim_start()),
-                    "variant" => out.push_str(self.member(item.variants.iter().find(|v| v.name == member)?, from).split_once('\n')?.1.trim_start()),
+                    "field" => out.push_str(
+                        self.member(item.fields.iter().find(|f| f.name == member)?, from)
+                            .split_once('\n')?
+                            .1
+                            .trim_start(),
+                    ),
+                    "variant" => out.push_str(
+                        self.member(item.variants.iter().find(|v| v.name == member)?, from)
+                            .split_once('\n')?
+                            .1
+                            .trim_start(),
+                    ),
                     _ => return None,
                 }
                 Some(tidy(out))
@@ -457,7 +561,9 @@ fn rewrite(text: &str, linker: &Linker, from: From<'_>, level: usize) -> String 
         linker.resolve(from, &link.reference).map(|url| (url.into(), "".into()))
     };
     let mut code: Option<(Range<usize>, String, Option<String>)> = None;
-    for (event, range) in Parser::new_with_broken_link_callback(text, MARKDOWN, Some(resolve)).into_offset_iter() {
+    for (event, range) in
+        Parser::new_with_broken_link_callback(text, MARKDOWN, Some(resolve)).into_offset_iter()
+    {
         match event {
             Event::Start(Tag::Link { link_type, dest_url, .. }) => {
                 let source = &text[range.clone()];
@@ -486,7 +592,9 @@ fn rewrite(text: &str, linker: &Linker, from: From<'_>, level: usize) -> String 
             Event::Start(Tag::CodeBlock(kind)) => {
                 if is_ebe(&kind) {
                     let from = match &kind {
-                        CodeBlockKind::Fenced(info) => ebe_doc_model::examples::Fence::parse(info).from,
+                        CodeBlockKind::Fenced(info) => {
+                            ebe_doc_model::examples::Fence::parse(info).from
+                        }
                         CodeBlockKind::Indented => None,
                     };
                     code = Some((range, String::new(), from));
@@ -502,11 +610,18 @@ fn rewrite(text: &str, linker: &Linker, from: From<'_>, level: usize) -> String 
             Event::End(TagEnd::CodeBlock) => {
                 if let Some((range, content, from)) = code.take() {
                     let ends_line = text[range.clone()].ends_with('\n');
-                    let (code, printed) = ebe_doc_model::examples::split_output(&shown_lines(&content));
+                    let (code, printed) =
+                        ebe_doc_model::examples::split_output(&shown_lines(&content));
                     let mut block = format!("```ebe\n{code}```");
                     if let Some(file) = from {
-                        match linker.example_of_file(from_page.package, &file).filter(|_| linker.style() != Style::Plain) {
-                            Some(example) => block.push_str(&format!("\n\nFrom [`{file}`]({}).", linker.address(from_page, example))),
+                        match linker
+                            .example_of_file(from_page.package, &file)
+                            .filter(|_| linker.style() != Style::Plain)
+                        {
+                            Some(example) => block.push_str(&format!(
+                                "\n\nFrom [`{file}`]({}).",
+                                linker.address(from_page, example)
+                            )),
                             None => block.push_str(&format!("\n\nFrom `{file}`.")),
                         }
                     }

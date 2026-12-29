@@ -62,15 +62,15 @@ export const WASM_DEMOS: WasmDemoItem[] = [
   {
     id: 'sled',
     title: 'Sled race',
-    subtitle: 'vendor/engine3d/examples/sled: engine3d, Box3D and raylib',
+    subtitle: 'vendor/ebegine/examples/sled: ebegine and Box3D',
     description:
-      'A sled race down a mountain slope, with cascaded shadows, instanced trees and Box3D physics. It is built for the browser with --target wasm32-emscripten.',
-    controls: 'Click the canvas first. A and D or the arrow keys steer, W or Up pushes, S or Space brakes, R respawns.',
+      'A sled race down a mountain slope, with shadows, thousands of trees, falling snow and Box3D physics. It is built for the browser with --target wasm32-emscripten and draws with WebGPU.',
+    controls: 'Click the canvas first. A and D or the arrow keys steer, W pushes, S or Space brakes, R puts the sled back on the road.',
     // prose-allow: units
-    sizeLabel: '2.8 MB of WebAssembly',
-    examplePath: 'vendor/engine3d/examples/sled',
+    sizeLabel: '7.0 MB of WebAssembly',
+    examplePath: 'vendor/ebegine/examples/sled',
     demoPath: '/demos/sled/',
-    tags: ['3D Game', 'Box3D Physics', 'wasm32-emscripten'],
+    tags: ['3D Game', 'WebGPU', 'Box3D Physics', 'wasm32-emscripten'],
   },
   {
     id: 'physics',
@@ -84,19 +84,6 @@ export const WASM_DEMOS: WasmDemoItem[] = [
     examplePath: 'vendor/box3d_raylib/examples/physics',
     demoPath: '/demos/physics/',
     tags: ['Physics', 'C Interop', 'wasm32-emscripten'],
-  },
-  {
-    id: 'hud',
-    title: 'Game HUD',
-    subtitle: 'vendor/gamekit/examples/hud: 2D layout and widgets',
-    description:
-      'In-game menus and HUD widgets from gamekit. The same code builds for the desktop and the browser.',
-    controls: 'Click the canvas first. Tab opens the menu.',
-    // prose-allow: units
-    sizeLabel: '1.0 MB of WebAssembly',
-    examplePath: 'vendor/gamekit/examples/hud',
-    demoPath: '/demos/hud/',
-    tags: ['2D UI', 'Widgets', 'wasm32-emscripten'],
   },
 ];
 

@@ -1,0 +1,781 @@
+// The stacks that panics, heap errors, stack overflows and leak reports show: the name, the
+// file and the line of each address.
+//
+// Names come from the system's loader, except on Windows, which keeps none. Files and lines
+// come from a line table that a development build made with Cranelift puts into each program
+// and library, in a section of its own, one record per function:
+//
+//     u64 address of the function, u32 bytes of code, u32 bytes of payload,
+//     payload: ULEB128 length of the file name, the name, then for each line that starts
+//     new code a pair (ULEB128 distance in code, zigzag ULEB128 distance in lines),
+//     zeros up to a multiple of 8
+//
+// On Windows the payload starts with the symbol of the function (ULEB128 length, then the
+// symbol), and every function of a development or release build has a record. The records
+// that LLVM's back end writes have 0 bytes of code and no file: the unwind tables say where
+// a function starts, and the record for that address names it.
+//
+// A record is found by walking the section, so there is no index to build and nothing to
+// lock. Everything here runs in fault handlers, with the heap locked or broken: it does not
+// allocate, and it checks every length before it reads, because a panic here would recurse.
+
+/// The bytes of a record in front of its payload.
+const RECORD_HEADER: usize = 16;
+
+/// The most bytes of padding that names are aligned with.
+const NAME_WIDTH: usize = 40;
+
+// What a frame of a stack is, to decide which frames a report shows.
+const FRAME_USER: u8 = 0;
+const FRAME_CORE: u8 = 1;
+/// Code that the compiler made, such as drop glue, which no file holds.
+const FRAME_GLUE: u8 = 2;
+/// C code, and anything else that is not Ebe's.
+const FRAME_OTHER: u8 = 3;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn dladdr(address: *u8, info: *usize) -> i32;
+}
+
+/// The name, file and line of one address. An unknown part is empty, and the line is 0.
+struct Frame {
+    name: str,
+    /// The symbol `name` was made from.
+    symbol: str,
+    file: str,
+    line: usize,
+    /// The address the function starts at, or 0.
+    start: usize,
+}
+
+/// Where the line table has the code at `address`: the offset of the file name in `table`, its
+/// length and the line. `None` when no record holds the address or the record is damaged.
+fn line_in_table(table: [u8], address: usize) -> Option<(usize, usize, usize)> {
+    let (from, length, offset) = record_for(table, address, 0)?;
+    line_in_payload(table[from..from + length], from, offset)
+}
+
+/// The record of the function that holds `address`: the offset of its payload in `table`, the
+/// length of the payload, and the distance of the address from the start of the function. A
+/// record of 0 bytes of code is that of the function that starts at `begin`.
+fn record_for(table: [u8], address: usize, begin: usize) -> Option<(usize, usize, usize)> {
+    let end = table.len();
+    let mut at = 0;
+    while at <= end && end - at >= RECORD_HEADER {
+        let start = unchecked { (table.ptr().add(at) as *u64).read() } as usize;
+        if start == 0 {
+            // padding that the linker put between two contributions
+            at += 8;
+            continue;
+        }
+        let size = unchecked { (table.ptr().add(at + 8) as *u32).read() } as usize;
+        let length = unchecked { (table.ptr().add(at + 12) as *u32).read() } as usize;
+        let from = at + RECORD_HEADER;
+        if length > end - from {
+            return None;
+        }
+        if size == 0 && start == begin {
+            return Some((from, length, address - start));
+        }
+        if address >= start && address - start < size {
+            return Some((from, length, address - start));
+        }
+        at = from + (length + 7) / 8 * 8;
+    }
+    None
+}
+
+/// The line of the code at `offset` of a function, from its payload, which is at `base` in the
+/// table.
+fn line_in_payload(payload: [u8], base: usize, offset: usize) -> Option<(usize, usize, usize)> {
+    let mut at = 0;
+    let name = read_uleb(payload, &mut at)?;
+    if name > payload.len() - at {
+        return None;
+    }
+    let file = base + at;
+    at += name;
+    let mut code = 0;
+    let mut line: isize = 0;
+    let mut found = 0;
+    while at < payload.len() {
+        code += read_uleb(payload, &mut at)?;
+        let step = read_uleb(payload, &mut at)?;
+        if code > offset {
+            break;
+        }
+        line += if step & 1 == 0 { (step >> 1) as isize } else { -((step >> 1) as isize) - 1 };
+        if line <= 0 {
+            return None;
+        }
+        found = line as usize;
+    }
+    if found == 0 { None } else { Some((file, name, found)) }
+}
+
+/// An unsigned LEB128 number of at most five bytes.
+fn read_uleb(bytes: [u8], at: &mut usize) -> Option<usize> {
+    let mut value = 0;
+    let mut shift = 0;
+    while *at < bytes.len() && shift < 35 {
+        let byte = bytes[*at];
+        *at += 1;
+        value = value | (((byte & 127) as usize) << shift);
+        if byte < 128 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[cfg(apple)]
+extern "C" {
+    fn getsectiondata(header: *u8, segment: *u8, section: *u8, size: *usize) -> *u8;
+}
+
+/// The line table of the loaded program or library whose header is at `image`: where it starts
+/// and how many bytes it is, or zeros.
+#[cfg(apple)]
+fn line_table(image: usize, path: *u8) -> (usize, usize) {
+    let mut size: usize = 0;
+    let start = unchecked { getsectiondata(image as *u8, "__DATA\0".ptr(), "__ebe_lines\0".ptr(), &mut size as *usize) };
+    if start.is_null() { (0, 0) } else { (start as usize, size) }
+}
+
+#[cfg(os = "linux", not(arch = "wasm32"))]
+extern "C" {
+    fn open(path: *u8, flags: i32, ...) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn getauxval(kind: usize) -> usize;
+}
+
+/// The loader does not map the table of sections, so it is read from the file the image was
+/// loaded from. Only calls that are safe in a signal handler are made.
+#[cfg(os = "linux", not(arch = "wasm32"))]
+fn line_table(image: usize, path: *u8) -> (usize, usize) {
+    let mut info: [usize; 4] = [0; 4];
+    // the program's own path may be relative to a directory it has left
+    let own = unchecked { getauxval(3) };
+    let is_program = own != 0 && unchecked { dladdr(own as *u8, info.as_mut_slice().ptr()) } != 0 && info[1] == image;
+    let file = if is_program { "/proc/self/exe\0".ptr() } else { path };
+    if file.is_null() {
+        return (0, 0);
+    }
+    unchecked {
+        let fd = open(file, 0);
+        if fd < 0 {
+            return (0, 0);
+        }
+        let length = lseek(fd, 0, 2);
+        let bytes = if length > 64 { mmap(null(), length as usize, 1, MAP_PRIVATE, fd, 0) } else { -1isize as usize as *u8 };
+        close(fd);
+        if bytes as isize == -1 {
+            return (0, 0);
+        }
+        let (offset, size) = elf_section(slice_from_raw(bytes, length as usize), "ebe_lines");
+        munmap(bytes, length as usize);
+        if size == 0 {
+            return (0, 0);
+        }
+        // a program that is not position independent has its addresses in the file
+        let start = if (image as *u8).add(16).read() == 2 { offset } else { image + offset };
+        // the file may have been replaced since it was loaded
+        if !in_image(start, image) || !in_image(start + size - 1, image) {
+            return (0, 0);
+        }
+        (start, size)
+    }
+}
+
+/// Whether `address` is in the loaded program or library whose header is at `image`. A function
+/// and not a closure: a closure allocates, and this runs while the heap is locked.
+#[cfg(os = "linux", not(arch = "wasm32"))]
+unchecked fn in_image(address: usize, image: usize) -> bool {
+    let mut info: [usize; 4] = [0; 4];
+    dladdr(address as *u8, info.as_mut_slice().ptr()) != 0 && info[1] == image
+}
+
+/// The address and the size of the section `name` of a 64-bit ELF file, or zeros.
+#[cfg(os = "linux", not(arch = "wasm32"))]
+fn elf_section(file: [u8], name: str) -> (usize, usize) {
+    let length = file.len();
+    if length < 64 || file[0] != 127 || file[1] != b'E' || file[4] != 2 {
+        return (0, 0);
+    }
+    unchecked {
+        let base = file.ptr();
+        let headers = (base.add(40) as *u64).read() as usize;
+        let count = (base.add(60) as *u16).read() as usize;
+        let strings = (base.add(62) as *u16).read() as usize;
+        if headers > length || (length - headers) / 64 < count || strings >= count {
+            return (0, 0);
+        }
+        let names = (base.add(headers + strings * 64 + 24) as *u64).read() as usize;
+        let wanted = name.bytes();
+        let mut i = 0;
+        while i < count {
+            let header = base.add(headers + i * 64);
+            let at = names + (header as *u32).read() as usize;
+            if at < length && length - at > wanted.len() {
+                let mut k = 0;
+                while k < wanted.len() && file[at + k] == wanted[k] {
+                    k += 1;
+                }
+                if k == wanted.len() && file[at + k] == 0 {
+                    let address = (header.add(16) as *u64).read() as usize;
+                    return (address, (header.add(32) as *u64).read() as usize);
+                }
+            }
+            i += 1;
+        }
+    }
+    (0, 0)
+}
+
+#[cfg(any(os = "android", arch = "wasm32"))]
+fn line_table(image: usize, path: *u8) -> (usize, usize) {
+    (0, 0)
+}
+
+/// Looks up the return address `address`.
+#[cfg(family = "unix")]
+fn frame_at(address: usize) -> Frame {
+    let mut frame = Frame { name: "", symbol: "", file: "", line: 0, start: 0 };
+    let mut info: [usize; 4] = [0; 4];
+    // The address is where a call returns to, the instruction after the call. A call that
+    // never returns, as the one a panic makes, can be the last instruction of its function,
+    // and the address is then the start of whichever function comes next: the byte before
+    // it is inside the call, in the function that made it.
+    let inside = if address > 0 { address - 1 } else { address };
+    if unchecked { dladdr(inside as *u8, info.as_mut_slice().ptr()) } == 0 {
+        return frame;
+    }
+    frame.start = info[3];
+    let symbol = info[2] as *u8;
+    if !symbol.is_null() {
+        frame.symbol = unchecked { str_from_raw(symbol, strlen(symbol)) };
+        frame.name = source_name(frame.symbol);
+    }
+    let (start, size) = line_table(info[1], info[0] as *u8);
+    if size > 0 {
+        let table = unchecked { slice_from_raw(start as *u8, size) };
+        if let Some((at, length, line)) = line_in_table(table, inside) {
+            frame.file = unchecked { str_from_raw(table.ptr().add(at), length) };
+            frame.line = line;
+        }
+    }
+    frame
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn RtlPcToFileHeader(address: usize, image: *usize) -> usize;
+}
+
+/// Where the header of the loaded program or DLL that holds `address` is, or 0. It takes no
+/// lock that the loader holds.
+#[cfg(os = "windows")]
+fn image_of(address: usize) -> usize {
+    let mut image: usize = 0;
+    unchecked {
+        RtlPcToFileHeader(address, &mut image as *usize);
+    }
+    image
+}
+
+// The headers of a PE image, as it is loaded: the DOS header holds the offset of the NT
+// headers, and the table of sections follows those.
+
+/// The number of sections of the image at `image`, and where their headers start.
+#[cfg(os = "windows")]
+unchecked fn sections_of(image: usize) -> (usize, *u8) {
+    let nt = image + ((image + 0x3C) as *u32).read() as usize;
+    let count = ((nt + 6) as *u16).read() as usize;
+    let optional = ((nt + 20) as *u16).read() as usize;
+    (count, (nt + 24 + optional) as *u8)
+}
+
+/// The bytes of a section header.
+#[cfg(os = "windows")]
+const SECTION_HEADER: usize = 40;
+
+/// The address, size and flags of the section at `header`.
+#[cfg(os = "windows")]
+unchecked fn section_at(image: usize, header: *u8) -> (usize, usize, u32) {
+    let size = (header.add(8) as *u32).read() as usize;
+    let start = image + (header.add(12) as *u32).read() as usize;
+    (start, size, (header.add(36) as *u32).read())
+}
+
+/// Where the line table of the loaded program or DLL at `image` starts, and how many bytes it
+/// is, or zeros.
+#[cfg(os = "windows")]
+fn line_table(image: usize, path: *u8) -> (usize, usize) {
+    unchecked {
+        let (count, headers) = sections_of(image);
+        // the eight bytes of the name `ebelines`
+        let name = ("ebelines".ptr() as *u64).read();
+        for i in 0..count {
+            let header = headers.add(i * SECTION_HEADER);
+            if (header as *u64).read() == name {
+                let (start, size, _) = section_at(image, header);
+                return (start, size);
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Where the function that holds `address` starts, as the unwind tables say, or 0 where it
+/// has none.
+#[cfg(os = "windows", arch = "x86_64")]
+fn function_start(address: usize) -> usize {
+    let mut image: usize = 0;
+    unchecked {
+        let entry = RtlLookupFunctionEntry(address, &mut image as *usize, null::<u8>());
+        if entry.is_null() { 0 } else { image + entry.read() as usize }
+    }
+}
+
+#[cfg(os = "windows", not(arch = "x86_64"))]
+fn function_start(address: usize) -> usize {
+    0
+}
+
+#[cfg(os = "windows")]
+fn frame_at(address: usize) -> Frame {
+    let mut frame = Frame { name: "", symbol: "", file: "", line: 0, start: 0 };
+    // inside the call, not after it: see the other systems
+    let inside = if address > 0 { address - 1 } else { address };
+    let image = image_of(inside);
+    if image == 0 {
+        return frame;
+    }
+    let (start, size) = line_table(image, null::<u8>());
+    if size == 0 {
+        return frame;
+    }
+    let table = unchecked { slice_from_raw(start as *u8, size) };
+    let begin = function_start(inside);
+    let (from, length, offset) = match record_for(table, inside, begin) {
+        Some(found) => found,
+        None => return frame,
+    };
+    let payload = table[from..from + length];
+    let mut at = 0;
+    let name = match read_uleb(payload, &mut at) {
+        Some(name) => name,
+        None => return frame,
+    };
+    if name > payload.len() - at {
+        return frame;
+    }
+    frame.symbol = unchecked { str_from_raw(payload.ptr().add(at), name) };
+    frame.name = source_name(frame.symbol);
+    frame.start = if begin != 0 { begin } else { inside - offset };
+    at += name;
+    if let Some((file, bytes, line)) = line_in_payload(payload[at..], from + at, offset) {
+        frame.file = unchecked { str_from_raw(table.ptr().add(file), bytes) };
+        frame.line = line;
+    }
+    frame
+}
+
+/// Returns the source name for a symbol. `_E<file>_<index>_<name>`, with a hash at the end for an
+/// instance of a generic function, becomes `<name>`. The compiler's `_Eglue_<what>_<hash>` becomes
+/// `<what>`. The suffix `$hot`, which marks the code of a function in a hot-reload build, is
+/// removed. Other symbols do not change.
+fn source_name(symbol: str) -> str {
+    let symbol = match symbol.strip_suffix("$hot") {
+        Some(code) => code,
+        None => symbol,
+    };
+    let bytes = symbol.bytes();
+    let glue = symbol.starts_with("_Eglue_");
+    if !glue && (bytes.len() < 3 || bytes[0] != b'_' || bytes[1] != b'E' || bytes[2] < b'0' || bytes[2] > b'9') {
+        return symbol;
+    }
+    // past the two numbers
+    let mut i = if glue { 7 } else { 2 };
+    let mut numbers = if glue { 2 } else { 0 };
+    while i < bytes.len() && numbers < 2 {
+        while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'_' {
+            i += 1;
+            numbers += 1;
+        } else {
+            return symbol;
+        }
+    }
+    let mut end = bytes.len();
+    // `_` and sixteen hexadecimal digits at the end: the hash of an instance
+    if end >= i + 17 && bytes[end - 17] == b'_' {
+        let mut hex = true;
+        let mut j = end - 16;
+        while j < end {
+            let b = bytes[j];
+            hex = hex && ((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f'));
+            j += 1;
+        }
+        if hex {
+            end = end - 17;
+        }
+    }
+    symbol.slice(i, end)
+}
+
+fn frame_kind(frame: &Frame) -> u8 {
+    if frame.line > 0 {
+        return if frame.file.starts_with("core/") { FRAME_CORE } else { FRAME_USER };
+    }
+    if frame.symbol.starts_with("_Eglue_") {
+        FRAME_GLUE
+    } else if frame.symbol.starts_with("_E") {
+        // a program without a line table: nothing says that this is core's
+        FRAME_USER
+    } else {
+        FRAME_OTHER
+    }
+}
+
+/// The functions that a panic goes through, and those that allocate and free memory with the
+/// debug allocator's own under them. They are in every stack recorded or reported there.
+fn is_runtime_frame(name: str) -> bool {
+    name == "panic_str" || name == "panic_bounds" || name == "panic_range"
+        || name == "panic_overflow"
+}
+
+fn is_allocator_frame(name: str) -> bool {
+    name == "alloc" || name == "grow" || name == "dealloc" || name == "alloc_bytes"
+        || name == "alloc_described" || name == "alloc_zeroed_bytes" || name == "grow_bytes" || name == "dealloc_bytes"
+        || name == "debug_alloc" || name == "debug_grow" || name == "debug_free"
+        || name == "checked_header" || name == "retire_block" || name == "quarantine_block"
+        || name == "leave_quarantine" || name == "written_after_free"
+        || name == "guard_alloc" || name == "register_block"
+}
+
+/// Whether `EBE_BACKTRACE=full` asks for every frame.
+fn every_frame_wanted() -> bool {
+    let value = unchecked { getenv("EBE_BACKTRACE\0".ptr()) };
+    !value.is_null() && unchecked { str_from_raw(value, strlen(value)) } == "full"
+}
+
+/// Which of the frames a report shows, as the range from the first to past the last.
+///
+/// A report starts at the first call from code that is not core's, so that the line that
+/// called into core is read first. It ends at `main`, or in another thread at the last such
+/// call. A stack that is all core's is shown whole. The frames of a C library that failed
+/// while the program's own code called it are kept.
+fn shown_frames(kinds: [u8], runtime: [bool], mains: [bool]) -> (usize, usize) {
+    let count = kinds.len();
+    let mut start = 0;
+    for i in 0..count {
+        if runtime[i] {
+            start = i + 1;
+        }
+    }
+    let mut first = start;
+    let mut inside = false;
+    while first < count && kinds[first] != FRAME_USER {
+        inside = inside || kinds[first] == FRAME_CORE || kinds[first] == FRAME_GLUE;
+        first += 1;
+    }
+    if first < count && inside {
+        start = first;
+    }
+    let mut end = start;
+    for i in start..count {
+        if kinds[i] == FRAME_USER || first == count {
+            end = i + 1;
+        }
+        if mains[i] {
+            return (start, i + 1);
+        }
+    }
+    (start, end)
+}
+
+// What [shown_of] needs to know about one frame, as bits above its kind.
+const FRAME_KIND: u8 = 3;
+/// A function of the allocator, by its name, in code that is not the program's.
+const FRAME_ALLOCATOR: u8 = 4;
+/// A function that a panic goes through, likewise.
+const FRAME_RUNTIME: u8 = 8;
+const FRAME_MAIN: u8 = 16;
+
+/// The most frames a report looks at.
+const REPORT_FRAMES: usize = 64;
+
+fn frame_flags(frame: &Frame) -> u8 {
+    let kind = frame_kind(frame);
+    // a function of the program may have the name of one of the runtime's
+    let cores = frame.line == 0 || kind == FRAME_CORE;
+    let mut flags = kind;
+    if cores && is_allocator_frame(frame.name) {
+        flags = flags | FRAME_ALLOCATOR;
+    }
+    if cores && is_runtime_frame(frame.name) {
+        flags = flags | FRAME_RUNTIME;
+    }
+    // The C entry point ends the program's calls too: a release build can inline the
+    // program's `main` into it.
+    if frame.name == "main" && (kind == FRAME_USER || frame.symbol == "main") {
+        flags = flags | FRAME_MAIN;
+    }
+    flags
+}
+
+/// [shown_frames] of a stack given by the [frame_flags] of its frames, or all of it with
+/// `EBE_BACKTRACE=full`.
+fn shown_of(flags: [u8], full: bool) -> (usize, usize) {
+    let count = flags.len();
+    if full {
+        return (0, count);
+    }
+    let mut kinds: [u8; 64] = [0; 64];
+    let mut runtime: [bool; 64] = [false; 64];
+    let mut mains: [bool; 64] = [false; 64];
+    // allocator frames are at the inner end only
+    let mut inner = true;
+    for i in 0..count {
+        kinds[i] = flags[i] & FRAME_KIND;
+        inner = inner && flags[i] & FRAME_ALLOCATOR != 0;
+        runtime[i] = inner || flags[i] & FRAME_RUNTIME != 0;
+        mains[i] = flags[i] & FRAME_MAIN != 0;
+    }
+    shown_frames(kinds.as_slice()[0..count], runtime.as_slice()[0..count], mains.as_slice()[0..count])
+}
+
+/// Chooses which of the calls `from..to` of a stack name a place: each repeated run of up to
+/// [FOLD_PERIOD] calls counts once, so that a recursion is the same place at any depth.
+/// Repeats are found by function, and the inner run, with its lines, is the one that stays.
+/// Writes the positions of the calls that stay to `kept` and returns how many there are.
+fn fold_calls(starts: [usize], from: usize, to: usize, kept: [mut usize]) -> usize {
+    let mut len = 0;
+    for i in from..to {
+        kept[len] = i;
+        len += 1;
+        let mut period = 1;
+        while period <= FOLD_PERIOD && 2 * period <= len {
+            let mut same = true;
+            for k in 0..period {
+                same = same && starts[kept[len - 1 - k]] == starts[kept[len - 1 - period - k]];
+            }
+            if same {
+                len -= period;
+                period = 1;
+            } else {
+                period += 1;
+            }
+        }
+    }
+    len
+}
+
+/// The number of frames of a captured stack: an address of 0 ends it.
+fn stack_depth(frames: [usize]) -> usize {
+    let mut count = 0;
+    while count < frames.len() && count < REPORT_FRAMES && frames[count] != 0 {
+        count += 1;
+    }
+    count
+}
+
+/// Writes the functions on a stack, one per line, innermost first, from return addresses. An
+/// address of 0 ends the stack. `numbered` puts a number in front of each, as a panic does.
+/// Returns how many it wrote.
+fn write_stack(frames: [usize], numbered: bool) -> usize {
+    write_stack_as(frames, if numbered { STACK_NUMBERED } else { STACK_PLAIN })
+}
+
+const STACK_PLAIN: u8 = 0;
+const STACK_NUMBERED: u8 = 1;
+/// As the leak report shows a stack: further in, with the calls of a recursion written once.
+const STACK_FOLDED: u8 = 2;
+/// As [STACK_FOLDED], below a row of the table of a heap report.
+const STACK_TABLE: u8 = 3;
+
+/// The longest run of calls that is looked for as a repeating part of a recursion.
+const FOLD_PERIOD: usize = 3;
+
+fn write_stack_as(frames: [usize], style: u8) -> usize {
+    let count = stack_depth(frames);
+    let mut flags: [u8; 64] = [0; 64];
+    let mut widths: [usize; 64] = [0; 64];
+    let mut starts: [usize; 64] = [0; 64];
+    let mut lines: [usize; 64] = [0; 64];
+    for i in 0..count {
+        let frame = frame_at(frames[i]);
+        flags[i] = frame_flags(&frame);
+        widths[i] = frame.name.len();
+        starts[i] = if frame.start != 0 { frame.start } else { frames[i] };
+        lines[i] = frame.line;
+    }
+    let (start, end) = shown_of(flags.as_slice()[0..count], every_frame_wanted());
+    let mut width = 0;
+    for i in start..end {
+        if widths[i] > width && widths[i] <= NAME_WIDTH {
+            width = widths[i];
+        }
+    }
+    // the record of an allocation may end before the recursion did
+    let cut = style >= STACK_FOLDED && count == frames.len();
+    let mut at = start;
+    while at < end {
+        let mut period = 1;
+        let mut times = 1;
+        if style >= STACK_FOLDED {
+            let mut p = 1;
+            while p <= FOLD_PERIOD && times == 1 {
+                let mut next = at + p;
+                while next + p <= end && same_calls(starts.as_slice(), lines.as_slice(), at, next, p) {
+                    times += 1;
+                    next += p;
+                }
+                if times > 1 {
+                    period = p;
+                }
+                p += 1;
+            }
+        }
+        let more = cut && at + period * times == count;
+        for i in at..at + period {
+            let frame = frame_at(frames[i]);
+            let mut line = Line::new();
+            if style == STACK_NUMBERED {
+                let number = i - start;
+                line.put(if number < 10 { "   " } else { "  " }).number(number).put(": ");
+            } else {
+                line.put(if style == STACK_TABLE {
+                    "                         "
+                } else if style == STACK_FOLDED {
+                    "      "
+                } else {
+                    "    "
+                });
+            }
+            if frame.name == "" {
+                line.hex(frames[i]);
+            } else {
+                line.put(frame.name);
+            }
+            if frame.line > 0 {
+                let mut used = frame.name.len();
+                while used < width {
+                    line.put(" ");
+                    used += 1;
+                }
+                line.put("  ").put(frame.file).put(":").number(frame.line);
+            }
+            if period == 1 && times > 1 {
+                line.put("  (").number(times).put(if more { " times or more)" } else { " times)" });
+            }
+            line.put("\n");
+            write_whole(2, line.text());
+        }
+        if period > 1 {
+            let mut line = Line::new();
+            line.put("      (the ").number(period).put(" calls above, ").number(times);
+            line.put(if more { " times or more)\n" } else { " times)\n" });
+            write_whole(2, line.text());
+        }
+        at += period * times;
+    }
+    end - start
+}
+
+/// Whether the `count` frames at `a` and at `b` are calls from the same lines of the same
+/// functions.
+fn same_calls(starts: [usize], lines: [usize], a: usize, b: usize, count: usize) -> bool {
+    for i in 0..count {
+        if starts[a + i] != starts[b + i] || lines[a + i] != lines[b + i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Puts the name of the function that contains a return address on `line`, or the address.
+fn put_frame_name(line: &mut Line, address: usize) {
+    let frame = frame_at(address);
+    if frame.name == "" {
+        line.hex(address);
+    } else {
+        line.put(frame.name);
+    }
+}
+
+/// A line of a report, built without allocating. Text that does not fit is cut off.
+struct Line {
+    bytes: [u8; 512],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Line {
+        Line { bytes: [0; 512], len: 0 }
+    }
+
+    fn put(&mut self, text: str) -> &mut Line {
+        for b in text.bytes() {
+            if self.len < 512 {
+                self.bytes[self.len] = b;
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    fn number(&mut self, value: usize) -> &mut Line {
+        let mut digits: [u8; 20] = [0; 20];
+        let mut n = value;
+        let mut count = 0;
+        loop {
+            digits[count] = b'0' + (n % 10) as u8;
+            count += 1;
+            n = n / 10;
+            if n == 0 {
+                break;
+            }
+        }
+        while count > 0 {
+            count -= 1;
+            if self.len < 512 {
+                self.bytes[self.len] = digits[count];
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    fn hex(&mut self, value: usize) -> &mut Line {
+        self.put("0x");
+        let mut shift = 60;
+        let mut started = false;
+        loop {
+            let digit = (value >> shift) & 15;
+            if digit != 0 || started || shift == 0 {
+                started = true;
+                let b = if digit < 10 { b'0' + digit as u8 } else { b'a' + (digit - 10) as u8 };
+                if self.len < 512 {
+                    self.bytes[self.len] = b;
+                    self.len += 1;
+                }
+            }
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+        self
+    }
+
+    fn text(&self) -> [u8] {
+        self.bytes.as_slice()[0..self.len]
+    }
+}

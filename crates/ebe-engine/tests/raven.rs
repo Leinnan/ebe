@@ -1,7 +1,7 @@
 //! The Raven package (`vendor/raven`).
 
-mod common;
 mod c_bindings;
+mod common;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -42,7 +42,10 @@ fn bindings() -> c_bindings::Bindings {
 #[test]
 fn the_bindings_are_generated_from_the_api_description() {
     let bindings = bindings();
-    let files = [("vendor/raven/src/sys/ffi.ebe", &bindings.ffi), ("vendor/raven/src/enums.ebe", &bindings.enums)];
+    let files = [
+        ("vendor/raven/src/sys/ffi.ebe", &bindings.ffi),
+        ("vendor/raven/src/enums.ebe", &bindings.enums),
+    ];
     if std::env::var_os("UPDATE_EXPECT").is_some() {
         for (path, text) in files {
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
@@ -52,15 +55,22 @@ fn the_bindings_are_generated_from_the_api_description() {
         return;
     }
     for (path, text) in files {
-        assert!(read(path) == *text, "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test raven`");
+        assert!(
+            read(path) == *text,
+            "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test raven`"
+        );
     }
 }
 
 /// The functions Raven's headers declare with `RAVEN_API`, by header.
 fn header_functions() -> Vec<(String, String)> {
     let dir = repo("vendor/raven/native/raven/include/raven");
-    let mut files: Vec<PathBuf> =
-        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
     files.sort();
     let mut out = Vec::new();
     for file in files {
@@ -74,7 +84,12 @@ fn header_functions() -> Vec<(String, String)> {
         for line in text.lines() {
             let Some(rest) = line.trim_start().strip_prefix("RAVEN_API ") else { continue };
             let Some(open) = rest.find('(') else { continue };
-            let name: String = rest[..open].trim_end().chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let name: String = rest[..open]
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
             let name: String = name.chars().rev().collect();
             if name.starts_with('R') {
                 out.push((name, header.clone()));
@@ -98,7 +113,8 @@ fn the_bindings_declare_every_function_of_the_headers() {
         .collect();
     assert!(missing.is_empty(), "declared in the headers but not bound: {missing:?}");
     let declared: BTreeSet<&str> = header.iter().map(|(n, _)| n.as_str()).collect();
-    let extra: Vec<&String> = bindings.functions.iter().filter(|n| !declared.contains(n.as_str())).collect();
+    let extra: Vec<&String> =
+        bindings.functions.iter().filter(|n| !declared.contains(n.as_str())).collect();
     assert!(extra.is_empty(), "bound but not declared in a header: {extra:?}");
 }
 
@@ -122,7 +138,10 @@ fn the_manifest_lists_valid_sources_for_each_target() {
             assert!(sources.insert(source), "{name} lists `{source}` twice");
         }
         for source in config.source_cflags.keys() {
-            assert!(sources.contains(source), "{name} gives flags to `{source}` without listing it in `sources`");
+            assert!(
+                sources.contains(source),
+                "{name} gives flags to `{source}` without listing it in `sources`"
+            );
         }
     }
 }
@@ -134,9 +153,15 @@ fn layout_in_c(bindings: &c_bindings::Bindings) -> String {
     c.push_str(&format!("#include <{INCLUDE}>\n"));
     c.push_str("int main(void) {\n");
     for s in &bindings.structs {
-        c.push_str(&format!("    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n", s.name));
+        c.push_str(&format!(
+            "    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n",
+            s.name
+        ));
         for (field, _, member) in &s.fields {
-            c.push_str(&format!("    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n", s.name));
+            c.push_str(&format!(
+                "    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n",
+                s.name
+            ));
         }
     }
     c.push_str("    return 0;\n}\n");
@@ -145,9 +170,14 @@ fn layout_in_c(bindings: &c_bindings::Bindings) -> String {
 
 /// The same, as Ebe sees the declarations in `sys/ffi.ebe`.
 fn layout_in_ebe(bindings: &c_bindings::Bindings) -> String {
-    let mut e = String::from("use core::{alloc, dealloc};\nuse raven::sys;\n\nfn main() {\n    unchecked {\n");
+    let mut e = String::from(
+        "use core::{alloc, dealloc};\nuse raven::sys;\n\nfn main() {\n    unchecked {\n",
+    );
     for s in &bindings.structs {
-        e.push_str(&format!("        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n", s.name));
+        e.push_str(&format!(
+            "        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n",
+            s.name
+        ));
         if s.fields.is_empty() {
             continue;
         }
@@ -193,11 +223,16 @@ fn the_structs_are_laid_out_as_in_c() {
         "[package]\nname = \"layout\"\n\n[dependencies]\nraven = {{ path = '{}' }}\n",
         repo("vendor/raven").display()
     );
-    let ws = common::Workspace::with_manifest(&manifest, &[("src/main.ebe", &layout_in_ebe(&bindings))]);
+    let ws =
+        common::Workspace::with_manifest(&manifest, &[("src/main.ebe", &layout_in_ebe(&bindings))]);
     let ebe = common::run_workspace(&ws);
     assert_eq!(ebe.code, 0, "{}", ebe.stderr);
-    let mismatches: Vec<String> =
-        c.lines().zip(ebe.stdout.lines()).filter(|(a, b)| a != b).map(|(a, b)| format!("C: {a}   Ebe: {b}")).collect();
+    let mismatches: Vec<String> = c
+        .lines()
+        .zip(ebe.stdout.lines())
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| format!("C: {a}   Ebe: {b}"))
+        .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(c.lines().count(), ebe.stdout.lines().count());
 }

@@ -1,4 +1,4 @@
-//! The clipboard, message boxes, URLs, paths, displays and the machine.
+//! The clipboard, message boxes, URLs, paths, displays, machine and power status.
 
 use sdl3::sys;
 
@@ -106,4 +106,57 @@ pub fn cpu_count() -> i32 {
 /// Memory of the machine, in MiB.
 pub fn system_ram() -> i32 {
     unchecked { sys::SDL_GetSystemRAM() }
+}
+
+/// The power supply's state.
+pub enum PowerState {
+    /// SDL cannot determine the current state.
+    Unknown,
+    /// The system is running on battery power.
+    OnBattery,
+    /// The system has no battery.
+    NoBattery,
+    /// The battery is charging.
+    Charging,
+    /// The battery is fully charged.
+    Charged,
+}
+
+/// The system's battery state and any available charge estimates.
+pub struct PowerInfo {
+    /// The current power supply state.
+    pub state: PowerState,
+    /// Seconds of battery life remaining, when SDL can estimate it.
+    pub seconds_remaining: Option<u32>,
+    /// Battery charge from 0 to 100 percent, when SDL can report it.
+    pub percent: Option<u8>,
+}
+
+/// Returns the system's power state and available battery estimates.
+///
+/// The estimates are `None` when SDL cannot report them. `Unknown` is a valid state when the
+/// platform does not provide power information.
+///
+/// Errors when SDL cannot determine the power state.
+pub fn power_info() -> Result<PowerInfo, String> {
+    let mut seconds = -1;
+    let mut percent = -1;
+    let state = unchecked {
+        sys::SDL_GetPowerInfo(&mut seconds as *i32, &mut percent as *i32)
+    };
+    if state == POWERSTATE_ERROR {
+        return Err(error());
+    }
+    let state = match state {
+        POWERSTATE_ON_BATTERY => PowerState::OnBattery,
+        POWERSTATE_NO_BATTERY => PowerState::NoBattery,
+        POWERSTATE_CHARGING => PowerState::Charging,
+        POWERSTATE_CHARGED => PowerState::Charged,
+        _ => PowerState::Unknown,
+    };
+    Ok(PowerInfo {
+        state: state,
+        seconds_remaining: if seconds >= 0 { Some(seconds as u32) } else { None },
+        percent: if percent >= 0 && percent <= 100 { Some(percent as u8) } else { None },
+    })
 }

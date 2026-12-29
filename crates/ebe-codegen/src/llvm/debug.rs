@@ -11,8 +11,8 @@ use inkwell::AddressSpace;
 use inkwell::basic_block::BasicBlock;
 use inkwell::context::Context;
 use inkwell::debug_info::{
-    AsDIScope, DICompileUnit, DIFile, DIFlags, DIFlagsConstants, DIScope, DISubprogram, DIType, DWARFEmissionKind,
-    DWARFSourceLanguage, DebugInfoBuilder,
+    AsDIScope, DICompileUnit, DIFile, DIFlags, DIFlagsConstants, DIScope, DISubprogram, DIType,
+    DWARFEmissionKind, DWARFSourceLanguage, DebugInfoBuilder,
 };
 use inkwell::module::{FlagBehavior, Module};
 use inkwell::values::{FunctionValue, PointerValue};
@@ -45,7 +45,13 @@ pub(super) struct Scope<'cx> {
 }
 
 impl<'cx> Debug<'cx> {
-    pub fn new(cx: &'cx Context, module: &Module<'cx>, name: &str, paths: &SourcePaths, optimized: bool) -> Debug<'cx> {
+    pub fn new(
+        cx: &'cx Context,
+        module: &Module<'cx>,
+        name: &str,
+        paths: &SourcePaths,
+        optimized: bool,
+    ) -> Debug<'cx> {
         let root = paths.package_dir(name).to_string_lossy();
         let (builder, unit) = module.create_debug_info_builder(
             true,
@@ -65,8 +71,16 @@ impl<'cx> Debug<'cx> {
             "",
         );
         let i32_type = cx.i32_type();
-        module.add_basic_value_flag("Debug Info Version", FlagBehavior::Warning, i32_type.const_int(3, false));
-        module.add_basic_value_flag("Dwarf Version", FlagBehavior::Warning, i32_type.const_int(4, false));
+        module.add_basic_value_flag(
+            "Debug Info Version",
+            FlagBehavior::Warning,
+            i32_type.const_int(3, false),
+        );
+        module.add_basic_value_flag(
+            "Dwarf Version",
+            FlagBehavior::Warning,
+            i32_type.const_int(4, false),
+        );
         Debug {
             builder,
             unit,
@@ -90,7 +104,12 @@ impl<'cx> Debug<'cx> {
     }
 
     /// Describe a function, or nothing for one the compiler made, which no file holds.
-    pub fn function(&mut self, function: FunctionValue<'cx>, body: &Body, symbol: &str) -> Option<Scope<'cx>> {
+    pub fn function(
+        &mut self,
+        function: FunctionValue<'cx>,
+        body: &Body,
+        symbol: &str,
+    ) -> Option<Scope<'cx>> {
         if body.lines.starts.is_empty() {
             return None;
         }
@@ -135,9 +154,27 @@ impl<'cx> Debug<'cx> {
             let line = body.lines.line_of(local.span.0);
             let parent = scope.subprogram.as_debug_info_scope();
             let var = if i >= 1 && i <= body.arg_count as usize {
-                self.builder.create_parameter_variable(parent, name, i as u32, scope.file, line, ty, true, DIFlags::ZERO)
+                self.builder.create_parameter_variable(
+                    parent,
+                    name,
+                    i as u32,
+                    scope.file,
+                    line,
+                    ty,
+                    true,
+                    DIFlags::ZERO,
+                )
             } else {
-                self.builder.create_auto_variable(parent, name, scope.file, line, ty, true, DIFlags::ZERO, 0)
+                self.builder.create_auto_variable(
+                    parent,
+                    name,
+                    scope.file,
+                    line,
+                    ty,
+                    true,
+                    DIFlags::ZERO,
+                    0,
+                )
             };
             let at = self.builder.create_debug_location(cx, line, 0, parent, None);
             let expr = self.builder.create_expression(Vec::new());
@@ -166,7 +203,13 @@ impl<'cx> Debug<'cx> {
         offset: u32,
     ) -> inkwell::debug_info::DILocation<'cx> {
         let line = lines.line_of(offset);
-        self.builder.create_debug_location(cx, line, 0, scope.subprogram.as_debug_info_scope(), None)
+        self.builder.create_debug_location(
+            cx,
+            line,
+            0,
+            scope.subprogram.as_debug_info_scope(),
+            None,
+        )
     }
 
     fn scope(&self) -> DIScope<'cx> {
@@ -174,18 +217,36 @@ impl<'cx> Debug<'cx> {
     }
 
     fn base(&self, name: &str, bits: u64, encoding: u32) -> Option<DIType<'cx>> {
-        self.builder.create_basic_type(name, bits, encoding, DIFlags::ZERO).ok().map(|t| t.as_type())
+        self.builder
+            .create_basic_type(name, bits, encoding, DIFlags::ZERO)
+            .ok()
+            .map(|t| t.as_type())
     }
 
     fn member(&self, name: &str, ty: DIType<'cx>, bits: u64, offset: u64) -> DIType<'cx> {
         let file = self.unit.get_file();
-        self.builder.create_member_type(self.scope(), name, file, 0, bits, 0, offset * 8, DIFlags::ZERO, ty).as_type()
+        self.builder
+            .create_member_type(self.scope(), name, file, 0, bits, 0, offset * 8, DIFlags::ZERO, ty)
+            .as_type()
     }
 
     fn structure(&self, name: &str, size: u64, members: &[DIType<'cx>]) -> DIType<'cx> {
         let file = self.unit.get_file();
         self.builder
-            .create_struct_type(self.scope(), name, file, 0, size * 8, 0, DIFlags::ZERO, None, members, 0, None, name)
+            .create_struct_type(
+                self.scope(),
+                name,
+                file,
+                0,
+                size * 8,
+                0,
+                DIFlags::ZERO,
+                None,
+                members,
+                0,
+                None,
+                name,
+            )
             .as_type()
     }
 
@@ -194,11 +255,20 @@ impl<'cx> Debug<'cx> {
             Some(to) => to,
             None => self.base("u8", 8, DW_ATE_UNSIGNED)?,
         };
-        Some(self.builder.create_pointer_type("", to, ptr_size() * 8, 0, AddressSpace::default()).as_type())
+        Some(
+            self.builder
+                .create_pointer_type("", to, ptr_size() * 8, 0, AddressSpace::default())
+                .as_type(),
+        )
     }
 
     /// The description of a type, or `None` for one with nothing to show.
-    fn ty(&mut self, layouts: &mut Layouts, env: &ebe_sema::scope::Env, ty: &Ty) -> Option<DIType<'cx>> {
+    fn ty(
+        &mut self,
+        layouts: &mut Layouts,
+        env: &ebe_sema::scope::Env,
+        ty: &Ty,
+    ) -> Option<DIType<'cx>> {
         if let Some(found) = self.types.get(ty) {
             return *found;
         }
@@ -210,13 +280,18 @@ impl<'cx> Debug<'cx> {
         let name = env.display(ty, &[]);
         let bits = layout.size * 8;
         let described = match ty {
-            Ty::Int(int) => self.base(&name, bits, if int.signed() { DW_ATE_SIGNED } else { DW_ATE_UNSIGNED }),
+            Ty::Int(int) => {
+                self.base(&name, bits, if int.signed() { DW_ATE_SIGNED } else { DW_ATE_UNSIGNED })
+            }
             Ty::Bool => self.base(&name, 8, DW_ATE_BOOLEAN),
             Ty::Char => self.base(&name, 32, DW_ATE_UTF),
             Ty::Float(FloatTy::F32 | FloatTy::F64) => self.base(&name, bits, DW_ATE_FLOAT),
             _ if ty.is_fat_pointer() => {
                 let raw = self.pointer(None)?;
-                let members = [self.member("data", raw, ptr_size() * 8, 0), self.member("vtable", raw, ptr_size() * 8, ptr_size())];
+                let members = [
+                    self.member("data", raw, ptr_size() * 8, 0),
+                    self.member("vtable", raw, ptr_size() * 8, ptr_size()),
+                ];
                 Some(self.structure(&name, layout.size, &members))
             }
             Ty::Ref(inner, _) | Ty::Ptr(inner) => {
@@ -232,7 +307,10 @@ impl<'cx> Debug<'cx> {
                 let elem = self.ty(layouts, env, &elem);
                 let ptr = self.pointer(elem)?;
                 let len = self.ty(layouts, env, &Ty::USIZE)?;
-                let members = [self.member("ptr", ptr, ptr_size() * 8, 0), self.member("len", len, ptr_size() * 8, ptr_size())];
+                let members = [
+                    self.member("ptr", ptr, ptr_size() * 8, 0),
+                    self.member("len", len, ptr_size() * 8, ptr_size()),
+                ];
                 Some(self.structure(&name, layout.size, &members))
             }
             Ty::Array(elem, n) => {
@@ -245,13 +323,21 @@ impl<'cx> Debug<'cx> {
             Ty::Adt(adt, targs) => {
                 let def = env.adt(*adt)?.clone();
                 let offsets = layouts.adt(ty).offsets.clone();
-                let field_members = |this: &mut Self, layouts: &mut Layouts, fields: &[ebe_sema::scope::FieldDef], offsets: &[u64]| {
+                let field_members = |this: &mut Self,
+                                     layouts: &mut Layouts,
+                                     fields: &[ebe_sema::scope::FieldDef],
+                                     offsets: &[u64]| {
                     let mut members = Vec::new();
                     for (i, field) in fields.iter().enumerate() {
                         let field_ty = field.ty.subst(targs);
                         let size = layouts.of(&field_ty).size;
                         if let Some(t) = this.ty(layouts, env, &field_ty) {
-                            members.push(this.member(&field.name, t, size * 8, offsets.get(i).copied().unwrap_or(0)));
+                            members.push(this.member(
+                                &field.name,
+                                t,
+                                size * 8,
+                                offsets.get(i).copied().unwrap_or(0),
+                            ));
                         }
                     }
                     members
@@ -261,14 +347,28 @@ impl<'cx> Debug<'cx> {
                         let members = field_members(self, layouts, fields, &offsets[0]);
                         Some(self.structure(&name, layout.size, &members))
                     }
-                    AdtKind::Enum(variants) if variants.len() > 1 && variants.iter().all(|v| v.fields.is_empty()) => {
+                    AdtKind::Enum(variants)
+                        if variants.len() > 1 && variants.iter().all(|v| v.fields.is_empty()) =>
+                    {
                         let tag = self.base("u32", 32, DW_ATE_UNSIGNED)?;
-                        let enumerators: Vec<_> =
-                            variants.iter().enumerate().map(|(i, v)| self.builder.create_enumerator(&v.name, i as i64, true)).collect();
+                        let enumerators: Vec<_> = variants
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| self.builder.create_enumerator(&v.name, i as i64, true))
+                            .collect();
                         let file = self.unit.get_file();
                         Some(
                             self.builder
-                                .create_enumeration_type(self.scope(), &name, file, 0, TAG_SIZE * 8, 0, &enumerators, tag)
+                                .create_enumeration_type(
+                                    self.scope(),
+                                    &name,
+                                    file,
+                                    0,
+                                    TAG_SIZE * 8,
+                                    0,
+                                    &enumerators,
+                                    tag,
+                                )
                                 .as_type(),
                         )
                     }
@@ -279,8 +379,17 @@ impl<'cx> Debug<'cx> {
                             members.push(self.member("tag", tag, 32, 0));
                         }
                         for (index, variant) in variants.iter().enumerate() {
-                            let inner = field_members(self, layouts, &variant.fields, offsets.get(index).map_or(&[][..], |o| &o[..]));
-                            let inner = self.structure(&format!("{name}::{}", variant.name), layout.size, &inner);
+                            let inner = field_members(
+                                self,
+                                layouts,
+                                &variant.fields,
+                                offsets.get(index).map_or(&[][..], |o| &o[..]),
+                            );
+                            let inner = self.structure(
+                                &format!("{name}::{}", variant.name),
+                                layout.size,
+                                &inner,
+                            );
                             members.push(self.member(&variant.name, inner, layout.size * 8, 0));
                         }
                         Some(self.structure(&name, layout.size, &members))

@@ -86,12 +86,8 @@ pub fn run(action: OpenApiCommand) -> Result<ExitCode, String> {
                     .map_err(|e| format!("could not read `{}`: {e}", baseline.display()))?;
                 let new_src = std::fs::read_to_string(&candidate)
                     .map_err(|e| format!("could not read `{candidate}`: {e}"))?;
-                let old_doc = ebe_openapi::parse_openapi(&old_src)
-                    .map_err(|e| e.message)?
-                    .doc;
-                let new_doc = ebe_openapi::parse_openapi(&new_src)
-                    .map_err(|e| e.message)?
-                    .doc;
+                let old_doc = ebe_openapi::parse_openapi(&old_src).map_err(|e| e.message)?.doc;
+                let new_doc = ebe_openapi::parse_openapi(&new_src).map_err(|e| e.message)?.doc;
                 ebe_openapi::diff_docs(&old_doc, &new_doc)
             };
             if report.changes.is_empty() {

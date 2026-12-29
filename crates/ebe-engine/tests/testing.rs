@@ -65,11 +65,21 @@ fn tests_are_collected_and_run_one_at_a_time() {
     let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
     assert_eq!(
         names(&result.tests),
-        ["a_test_may_return_a_result", "area_of_a_rectangle", "shapes::zero_sized", "values_differ", "wrong_on_purpose"]
+        [
+            "a_test_may_return_a_result",
+            "area_of_a_rectangle",
+            "shapes::zero_sized",
+            "values_differ",
+            "wrong_on_purpose"
+        ]
     );
     assert_eq!(result.tests[1].location, "src/main.ebe:9");
     assert_eq!(result.tests[2].location, "src/shapes/shapes.ebe:5");
-    assert!(exe.ends_with(format!(".ebe/test/dev/cranelift/app-test{}", std::env::consts::EXE_SUFFIX)), "{}", exe.display());
+    assert!(
+        exe.ends_with(format!(".ebe/test/dev/cranelift/app-test{}", std::env::consts::EXE_SUFFIX)),
+        "{}",
+        exe.display()
+    );
 
     let run_test = |index: &str| {
         let out = Command::new(&exe).arg(index).env("EBE_BACKTRACE", "0").output().unwrap();
@@ -102,7 +112,10 @@ fn tests_are_collected_and_run_one_at_a_time() {
 
 #[test]
 fn a_package_without_main_can_be_tested() {
-    let ws = Workspace::new(&[("src/lib.ebe", "pub fn twice(x: i32) -> i32 { x * 2 }\n\n#[test]\nfn doubles() {\n    assert_eq(twice(4), 8);\n}\n")]);
+    let ws = Workspace::new(&[(
+        "src/lib.ebe",
+        "pub fn twice(x: i32) -> i32 { x * 2 }\n\n#[test]\nfn doubles() {\n    assert_eq(twice(4), 8);\n}\n",
+    )]);
     let engine = ws.engine();
     let result = engine.build_tests(BuildOptions::default());
     let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
@@ -141,18 +154,23 @@ fn main() {
 "#,
     );
     let shape = "Error: a test must take nothing or `t: &mut testing::Test`, and return `()` or `Result<(), E>`";
-    assert_contains(&out, ":5: Error: `#[test]` is only allowed on functions outside `impl` and `extern` blocks");
+    assert_contains(
+        &out,
+        ":5: Error: `#[test]` is only allowed on functions outside `impl` and `extern` blocks",
+    );
     assert_contains(&out, &format!(":10: {shape}"));
     assert_contains(&out, &format!(":13: {shape}"));
     assert_contains(&out, &format!(":16: {shape}"));
     assert_contains(&out, ":22: Error: mismatched types: expected `i32`, found `str`");
-    assert_contains(&out, ":23: Error: `assert_eq` needs two values to compare, and can take a message after them");
+    assert_contains(
+        &out,
+        ":23: Error: `assert_eq` needs two values to compare, and can take a message after them",
+    );
 }
 
 #[test]
 fn assert_eq_evaluates_its_arguments_once() {
-    let out = run(
-        r#"
+    let out = run(r#"
 struct Counter { n: i32 }
 
 impl Counter {
@@ -170,8 +188,7 @@ fn main() {
     assert_eq((), ());
     println("{}", c.n);
 }
-"#,
-    );
+"#);
     assert_eq!(out.stdout, "2\n", "stderr: {}", out.stderr);
 }
 
@@ -226,7 +243,10 @@ fn the_runner_stops_slow_tests_and_says_why_tests_failed() {
     assert_eq!((summary.passed, summary.failed), (1, 4), "{}", collect.failures());
     let outcome = |name: &str| collect.outcomes.iter().find(|o| o.name == name).unwrap();
     // reported in the order of the list
-    assert_eq!(collect.outcomes.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), names(&result.tests));
+    assert_eq!(
+        collect.outcomes.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+        names(&result.tests)
+    );
 
     assert_eq!(outcome("passes").status, Status::Passed);
     assert_eq!(outcome("passes").output, "quiet\n");
@@ -234,6 +254,8 @@ fn the_runner_stops_slow_tests_and_says_why_tests_failed() {
     assert_eq!(outcome("exits_with_three").reason.as_deref(), Some("exited with code 3"));
     #[cfg(unix)]
     assert_eq!(outcome("aborts").reason.as_deref(), Some("killed by signal 6 (SIGABRT)"));
+    #[cfg(windows)]
+    assert_eq!(outcome("aborts").reason.as_deref(), Some("exited with code 3"));
     // both streams arrive in the order they were written, and a panic needs no reason
     let interleaves = outcome("interleaves");
     assert_eq!(interleaves.output, "one\ntwo\nthree\nfour\npanic at src/lib.ebe:31: done\n");
@@ -243,8 +265,11 @@ fn the_runner_stops_slow_tests_and_says_why_tests_failed() {
     let mut json = Vec::new();
     let only = RunOptions { filters: vec!["passes".into(), "three".into()], ..options.clone() };
     runner::run(&ws.root, &exe, &result.tests, &only, &mut JsonLines::new(&mut json));
-    let events: Vec<serde_json::Value> =
-        String::from_utf8(json).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let events: Vec<serde_json::Value> = String::from_utf8(json)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(events.len(), 4);
     assert_eq!(events[0]["event"], "started");
     assert_eq!(events[0]["test_count"], 2);
@@ -259,16 +284,20 @@ fn the_runner_stops_slow_tests_and_says_why_tests_failed() {
     assert_eq!((events[3]["passed"].as_u64(), events[3]["failed"].as_u64()), (Some(1), Some(1)));
 
     // the tests a run would choose, without running them
-    let exact = RunOptions { filters: vec!["passes".into(), "hang".into()], exact: true, ..RunOptions::default() };
+    let exact = RunOptions {
+        filters: vec!["passes".into(), "hang".into()],
+        exact: true,
+        ..RunOptions::default()
+    };
     assert_eq!(runner::list(&result.tests, &exact, false), "passes\n");
-    let listed: serde_json::Value = serde_json::from_str(runner::list(&result.tests, &exact, true).trim()).unwrap();
+    let listed: serde_json::Value =
+        serde_json::from_str(runner::list(&result.tests, &exact, true).trim()).unwrap();
     assert_eq!(listed["location"], "src/lib.ebe:6");
 }
 
 #[test]
 fn long_panic_messages_are_not_cut_short() {
-    let out = run(
-        r#"
+    let out = run(r#"
 fn main() {
     let mut long = String::new();
     for _ in 0..300 {
@@ -277,9 +306,12 @@ fn main() {
     long.push_str("end");
     panic("{}", long);
 }
-"#,
+"#);
+    assert!(
+        out.stderr.ends_with("word word end\n"),
+        "{}",
+        &out.stderr[out.stderr.len().saturating_sub(100)..]
     );
-    assert!(out.stderr.ends_with("word word end\n"), "{}", &out.stderr[out.stderr.len().saturating_sub(100)..]);
     assert_eq!(out.stderr.len(), "panic at src/main.ebe:8: ".len() + 300 * 5 + 4);
 }
 
@@ -320,7 +352,10 @@ fn ignored_tests_and_tests_that_must_panic() {
     let window = result.tests.iter().find(|t| t.name == "opens_a_window").unwrap();
     assert_eq!(window.ignore.as_deref(), Some("needs a display"));
     assert_eq!(result.tests.iter().find(|t| t.name == "slow").unwrap().ignore.as_deref(), Some(""));
-    assert_eq!(result.tests.iter().find(|t| t.name == "does_not_panic").unwrap().panics.as_deref(), Some("out of bounds"));
+    assert_eq!(
+        result.tests.iter().find(|t| t.name == "does_not_panic").unwrap().panics.as_deref(),
+        Some("out of bounds")
+    );
 
     let run = |options: RunOptions| {
         let mut collect = Collect::default();
@@ -346,10 +381,12 @@ fn ignored_tests_and_tests_that_must_panic() {
     assert_eq!(outcome("returns_an_error").output, "Error: no\n");
 
     // the ignored ones only, or all of them
-    let (summary, outcomes) = run(RunOptions { ignored: runner::Ignored::Only, ..RunOptions::default() });
+    let (summary, outcomes) =
+        run(RunOptions { ignored: runner::Ignored::Only, ..RunOptions::default() });
     assert_eq!((summary.passed, summary.failed, summary.filtered), (1, 1, 4));
     assert_eq!(outcomes[0].output, "panic at src/lib.ebe:4: no display here\n");
-    let (summary, _) = run(RunOptions { ignored: runner::Ignored::Include, ..RunOptions::default() });
+    let (summary, _) =
+        run(RunOptions { ignored: runner::Ignored::Include, ..RunOptions::default() });
     assert_eq!((summary.passed, summary.failed, summary.ignored), (2, 4, 0));
 }
 
@@ -387,7 +424,214 @@ fn main() {}
 }
 
 // Leaks are looked for where the program's static data is found: macOS and Linux.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+const THREADED: &str = r#"
+use core::testing::Test;
+use core::{process, thread};
+use core::sync::Atomic;
+use core::time::{sleep, Duration};
+
+fn lose() {
+    forget(format("lost {}", 1));
+}
+
+// the process of the test ends long before the thread does
+fn linger() {
+    thread::spawn(|| sleep(Duration::from_secs(20))).detach();
+}
+
+#[test]
+fn alone() {
+    lose();
+}
+
+#[test]
+fn with_a_thread() {
+    linger();
+    lose();
+}
+
+static HOLDING: Atomic<bool> = Atomic::new(false);
+
+/// What a thread that still runs holds is not leaked, on its stack or in a thread-local.
+#[test]
+fn a_thread_holds_memory() {
+    thread::spawn(|| {
+        let held = format("held {}", 1);
+        let boxed = Box::new(7);
+        HOLDING.store(true);
+        sleep(Duration::from_secs(20));
+        println("{} {}", held, boxed);
+    })
+    .detach();
+    while !HOLDING.load() {
+        sleep(Duration::from_millis(1));
+    }
+}
+
+#[test(allow_leaks = "on purpose")]
+fn allowed() {
+    linger();
+    lose();
+}
+
+#[test]
+fn skips(t: &mut Test) {
+    linger();
+    t.skip("not here");
+}
+
+#[test]
+fn exits() {
+    lose();
+    process::exit(0);
+}
+
+#[test]
+fn exits_on_another_thread() {
+    let worker = thread::spawn(|| {
+        lose();
+        process::exit(0);
+    });
+    worker.join();
+}
+"#;
+
+#[test]
+fn a_test_is_checked_for_leaks_while_its_threads_run() {
+    let ws = Workspace::new(&[("src/lib.ebe", THREADED)]);
+    let result = ws.engine().build_tests(BuildOptions::default());
+    let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
+    let mut collect = Collect::default();
+    let summary = runner::run(&ws.root, &exe, &result.tests, &RunOptions::default(), &mut collect);
+    let outcome = |name: &str| collect.outcomes.iter().find(|o| o.name == name).unwrap();
+    for name in ["alone", "with_a_thread", "exits", "exits_on_another_thread"] {
+        let o = outcome(name);
+        assert_eq!(
+            (o.status, o.leaked.map(|l| l.0)),
+            (Status::Failed, Some(1)),
+            "{name}: {}",
+            o.output
+        );
+        assert_eq!(o.output.matches("not referred to").count(), 1, "{name}: {}", o.output);
+        assert!(!o.output.contains("when the program ended"), "{name}: {}", o.output);
+    }
+    for name in ["a_thread_holds_memory", "allowed", "skips"] {
+        let o = outcome(name);
+        assert_eq!((o.status != Status::Failed, o.leaked), (true, None), "{name}: {}", o.output);
+    }
+    assert_eq!(summary.leaks_unchecked, 0, "{}", collect.failures());
+
+    // `--leaks strict` adds what only the stack of a running thread refers to
+    let strict = RunOptions { leaks: runner::Leaks::Strict, ..RunOptions::default() };
+    let mut json = Vec::new();
+    runner::run(&ws.root, &exe, &result.tests, &strict, &mut JsonLines::new(&mut json));
+    let events: Vec<serde_json::Value> = String::from_utf8(json)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let event = |name: &str| events.iter().find(|e| e["name"] == name).unwrap();
+    assert_eq!(event("a_thread_holds_memory")["event"], "ok");
+    assert!(
+        event("a_thread_holds_memory")["possibly_leaked"]["blocks"].as_u64() >= Some(2),
+        "{events:?}"
+    );
+    assert_eq!(event("alone")["event"], "failed");
+    assert_eq!(event("alone")["possibly_leaked"], serde_json::Value::Null);
+    assert_eq!(event("allowed")["possibly_leaked"], serde_json::Value::Null);
+    let suite = events.last().unwrap();
+    assert!(suite["possibly_leaked"].as_u64() >= Some(1), "{suite}");
+
+    let mut pretty = Vec::new();
+    let only = RunOptions { filters: vec!["a_thread_holds_memory".into()], ..strict };
+    let summary = runner::run(
+        &ws.root,
+        &exe,
+        &result.tests,
+        &only,
+        &mut runner::Pretty::new(&mut pretty, false, false),
+    );
+    assert_eq!((summary.passed, summary.failed, summary.possibly_leaked), (1, 0, 1));
+    let pretty = String::from_utf8(pretty).unwrap();
+    assert_contains(&pretty, "test a_thread_holds_memory ... ok, possibly leaked ");
+    assert_contains(&pretty, "possibly leaked: only a stack slot or a register refers to");
+    assert_contains(&pretty, "; 1 possibly leaked;");
+}
+
+/// A thread that blocks every signal cannot be stopped on Linux, so nothing is searched and
+/// the test is marked. Elsewhere every thread can be stopped.
+#[cfg(target_os = "linux")]
+const UNSTOPPABLE: &str = r#"
+use core::sync::Atomic;
+use core::thread;
+use core::time::{sleep, Duration};
+
+extern "C" {
+    fn sigfillset(set: *u64) -> i32;
+    fn pthread_sigmask(how: i32, set: *u64, old: *u64) -> i32;
+}
+
+static BLOCKED: Atomic<bool> = Atomic::new(false);
+
+fn linger() {
+    thread::spawn(|| {
+        let mut all: [u64; 16] = [0; 16];
+        unchecked {
+            sigfillset(all.as_mut_slice().ptr());
+            // SIG_BLOCK
+            pthread_sigmask(0, all.as_mut_slice().ptr(), null());
+        }
+        BLOCKED.store(true);
+        sleep(Duration::from_secs(20));
+    })
+    .detach();
+    while !BLOCKED.load() {
+        sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn with_a_thread_that_cannot_be_stopped() {
+    linger();
+    forget(format("lost {}", 1));
+}
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_that_could_not_be_checked_for_leaks_is_marked() {
+    let ws = Workspace::new(&[("src/lib.ebe", UNSTOPPABLE)]);
+    let result = ws.engine().build_tests(BuildOptions::default());
+    let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
+    let why = "1 thread could not be stopped";
+    let mut pretty = Vec::new();
+    let options = RunOptions::default();
+    let summary = runner::run(
+        &ws.root,
+        &exe,
+        &result.tests,
+        &options,
+        &mut runner::Pretty::new(&mut pretty, false, false),
+    );
+    assert_eq!(summary.leaks_unchecked, 1);
+    let pretty = String::from_utf8(pretty).unwrap();
+    assert_contains(
+        &pretty,
+        &format!("test with_a_thread_that_cannot_be_stopped ... ok (leaks not checked: {why})\n"),
+    );
+    assert_contains(&pretty, "test result: ok. 1 passed; 0 failed; 1 not checked for leaks;");
+    let mut json = Vec::new();
+    runner::run(&ws.root, &exe, &result.tests, &options, &mut JsonLines::new(&mut json));
+    let events: Vec<serde_json::Value> = String::from_utf8(json)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[1]["event"], "ok");
+    assert_eq!(events[1]["leaks_unchecked"], why);
+    assert_eq!(events[2]["leaks_unchecked"], 1);
+}
+
 const LEAKING: &str = r#"
 use core::testing::Test;
 
@@ -426,7 +670,6 @@ fn leaks_and_skips(t: &mut Test) {
 }
 "#;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_passing_test_that_leaks_is_flagged() {
     let ws = Workspace::new(&[("src/lib.ebe", LEAKING)]);
@@ -436,7 +679,13 @@ fn a_passing_test_that_leaks_is_flagged() {
     assert_eq!(allowed.allow_leaks.as_deref(), Some("on purpose"));
     let run = |leaks: runner::Leaks| {
         let mut collect = Collect::default();
-        let summary = runner::run(&ws.root, &exe, &result.tests, &RunOptions { leaks, ..RunOptions::default() }, &mut collect);
+        let summary = runner::run(
+            &ws.root,
+            &exe,
+            &result.tests,
+            &RunOptions { leaks, ..RunOptions::default() },
+            &mut collect,
+        );
         (summary, collect.outcomes)
     };
 
@@ -446,12 +695,18 @@ fn a_passing_test_that_leaks_is_flagged() {
     assert_eq!((summary.passed, summary.failed, summary.skipped, summary.leaked), (3, 1, 1, 1));
     let leaks = outcome("leaks");
     assert_eq!((leaks.status, leaks.leaked), (Status::Passed, Some((2, 20))), "{}", leaks.output);
-    assert_contains(&leaks.output, "2 blocks, 20 bytes, the first allocation #");
-    assert_contains(&leaks.output, "    lose\n    leaks\n");
+    assert_contains(&leaks.output, "  1 block, 10 bytes: 10 x u8\n    the first allocation #");
+    assert_contains(&leaks.output, "      lose   src/lib.ebe:5\n      leaks  src/lib.ebe:17\n");
     // a test that fails, skips or may leak is not looked at
-    for name in ["frees_what_it_allocates", "leaks_on_purpose", "leaks_and_fails", "leaks_and_skips"] {
+    for name in
+        ["frees_what_it_allocates", "leaks_on_purpose", "leaks_and_fails", "leaks_and_skips"]
+    {
         assert_eq!(outcome(name).leaked, None, "{name}: {}", outcome(name).output);
-        assert!(!outcome(name).output.contains("not referred to"), "{name}: {}", outcome(name).output);
+        assert!(
+            !outcome(name).output.contains("not referred to"),
+            "{name}: {}",
+            outcome(name).output
+        );
     }
 
     // a failure, by default
@@ -468,17 +723,34 @@ fn a_passing_test_that_leaks_is_flagged() {
 
     // what people and tools see
     let mut pretty = Vec::new();
-    let only = RunOptions { filters: vec!["leaks".into()], exact: true, leaks: runner::Leaks::Warn, ..RunOptions::default() };
-    runner::run(&ws.root, &exe, &result.tests, &only, &mut runner::Pretty::new(&mut pretty, false, false));
+    let only = RunOptions {
+        filters: vec!["leaks".into()],
+        exact: true,
+        leaks: runner::Leaks::Warn,
+        ..RunOptions::default()
+    };
+    runner::run(
+        &ws.root,
+        &exe,
+        &result.tests,
+        &only,
+        &mut runner::Pretty::new(&mut pretty, false, false),
+    );
     let pretty = String::from_utf8(pretty).unwrap();
     assert_contains(&pretty, "test leaks ... ok, leaked 2 blocks (20 bytes)\n");
     assert_contains(&pretty, "---- leaks ----\nebe: 2 blocks (20 bytes)");
-    assert_contains(&pretty, "warning: the test passed, but left memory allocated that nothing refers to");
+    assert_contains(
+        &pretty,
+        "warning: the test passed, but left memory allocated that nothing refers to",
+    );
     assert_contains(&pretty, "test result: ok. 1 passed; 0 failed; 1 leaked;");
     let mut json = Vec::new();
     runner::run(&ws.root, &exe, &result.tests, &only, &mut JsonLines::new(&mut json));
-    let events: Vec<serde_json::Value> =
-        String::from_utf8(json).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let events: Vec<serde_json::Value> = String::from_utf8(json)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(events[1]["leaked"], serde_json::json!({ "blocks": 2, "bytes": 20 }));
     assert_eq!(events[2]["leaked"], 1);
 }
@@ -529,7 +801,10 @@ fn main(args: Vec<String>) {
 fn test_files_belong_to_their_package_but_not_to_programs() {
     let ws = Workspace::new(&[
         ("src/main.ebe", "use shapes::area;\n\nfn main() {\n    println(\"{}\", area(2, 3));\n}\n"),
-        ("src/shapes/shapes.ebe", "pub struct Rect { pub w: i32, pub h: i32 }\n\npub fn area(w: i32, h: i32) -> i32 { w * h }\n\nfn secret() -> i32 { 7 }\n"),
+        (
+            "src/shapes/shapes.ebe",
+            "pub struct Rect { pub w: i32, pub h: i32 }\n\npub fn area(w: i32, h: i32) -> i32 { w * h }\n\nfn secret() -> i32 { 7 }\n",
+        ),
         (
             "src/shapes/area_test.ebe",
             "struct Fixture { r: Rect }\n\nfn fixture() -> Fixture { Fixture { r: Rect { w: 2, h: 5 } } }\n\n\
@@ -547,9 +822,11 @@ fn test_files_belong_to_their_package_but_not_to_programs() {
     // an error in a test file does not stop the program, only the tests
     ws.write("src/shapes/broken_test.ebe", "#[test]\nfn broken() {\n    let x: i32 = \"no\";\n}\n");
     let program = engine.build();
-    let out = Command::new(program.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &program))))
-        .output()
-        .unwrap();
+    let out = Command::new(
+        program.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &program))),
+    )
+    .output()
+    .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n");
     let tests = engine.build_tests(BuildOptions::default());
     assert!(tests.output.is_none());
@@ -559,16 +836,28 @@ fn test_files_belong_to_their_package_but_not_to_programs() {
 #[test]
 fn only_tests_use_test_code() {
     let ws = Workspace::new(&[
-        ("src/main.ebe", "fn main() {\n    println(\"{}\", helper());\n    inline();\n}\n\n#[test]\nfn inline() {}\n"),
-        ("src/main_test.ebe", "pub fn helper() -> i32 { 1 }\n\npub struct Probe;\n\nimpl Fmt for Probe {\n    fn fmt(&self, w: &mut String) { w.push_str(\"probe\"); }\n}\n"),
+        (
+            "src/main.ebe",
+            "fn main() {\n    println(\"{}\", helper());\n    inline();\n}\n\n#[test]\nfn inline() {}\n",
+        ),
+        (
+            "src/main_test.ebe",
+            "pub fn helper() -> i32 { 1 }\n\npub struct Probe;\n\nimpl Fmt for Probe {\n    fn fmt(&self, w: &mut String) { w.push_str(\"probe\"); }\n}\n",
+        ),
         ("src/shapes/shapes.ebe", "pub struct Rect { pub w: i32 }\n"),
-        ("src/shapes/rect_test.ebe", "impl Fmt for Rect {\n    fn fmt(&self, w: &mut String) { w.push_str(\"rect\"); }\n}\n"),
+        (
+            "src/shapes/rect_test.ebe",
+            "impl Fmt for Rect {\n    fn fmt(&self, w: &mut String) { w.push_str(\"rect\"); }\n}\n",
+        ),
     ]);
     let out = render(&ws.root, &ws.engine().build_tests(BuildOptions::default()));
     let rule = "Error: this is test code, written in a `_test.ebe` file or as a `#[test]`, and only tests can use it";
     assert_contains(&out, &format!("main.ebe:2: {rule}"));
     assert_contains(&out, &format!("main.ebe:3: {rule}"));
-    assert_contains(&out, "rect_test.ebe:1: Error: an impl in a test file must be for a type or of a trait the tests define");
+    assert_contains(
+        &out,
+        "rect_test.ebe:1: Error: an impl in a test file must be for a type or of a trait the tests define",
+    );
     // an impl for a type of the tests is fine
     assert!(!out.contains("main_test.ebe:5:"), "{out}");
 }
@@ -635,10 +924,15 @@ fn tests_with_a_context_report_without_stopping_and_clean_up() {
     let table = outcome("table");
     assert_eq!(table.status, Status::Failed);
     assert_eq!(table.output, "src/lib_test.ebe:9: \"x\" is not a number\nthe table went on\n");
-    let subs: Vec<(String, Status)> = table.subtests.iter().map(|s| (s.name.clone(), s.status)).collect();
+    let subs: Vec<(String, Status)> =
+        table.subtests.iter().map(|s| (s.name.clone(), s.status)).collect();
     assert_eq!(
         subs,
-        [("table/1".into(), Status::Passed), ("table/x".into(), Status::Failed), ("table/2".into(), Status::Passed)]
+        [
+            ("table/1".into(), Status::Passed),
+            ("table/x".into(), Status::Failed),
+            ("table/2".into(), Status::Passed)
+        ]
     );
 
     assert_eq!(outcome("fatal").output, "src/lib_test.ebe:19: cannot go on\ncleaned up\n");
@@ -648,8 +942,15 @@ fn tests_with_a_context_report_without_stopping_and_clean_up() {
 
     // the subtest a panic stopped in fails, and the ones after it never start
     let stopped = outcome("stops_in_a_subtest");
-    let subs: Vec<(String, Status)> = stopped.subtests.iter().map(|s| (s.name.clone(), s.status)).collect();
-    assert_eq!(subs, [("stops_in_a_subtest/first".into(), Status::Passed), ("stops_in_a_subtest/second".into(), Status::Failed)]);
+    let subs: Vec<(String, Status)> =
+        stopped.subtests.iter().map(|s| (s.name.clone(), s.status)).collect();
+    assert_eq!(
+        subs,
+        [
+            ("stops_in_a_subtest/first".into(), Status::Passed),
+            ("stops_in_a_subtest/second".into(), Status::Failed)
+        ]
+    );
 
     // a golden file that is missing, then written, then out of date
     let golden = outcome("golden");
@@ -658,10 +959,16 @@ fn tests_with_a_context_report_without_stopping_and_clean_up() {
     assert_contains(&golden.output, "run `ebe test --update` to write it");
     run(RunOptions { filters: vec!["golden".into()], update: true, ..RunOptions::default() });
     assert_eq!(std::fs::read_to_string(ws.path("src/testdata/out.txt")).unwrap(), "one\ntwo\n");
-    assert_eq!(run(RunOptions { filters: vec!["golden".into()], ..RunOptions::default() })[0].status, Status::Passed);
+    assert_eq!(
+        run(RunOptions { filters: vec!["golden".into()], ..RunOptions::default() })[0].status,
+        Status::Passed
+    );
     ws.write("src/testdata/out.txt", "one\nthree\n");
     let golden = &run(RunOptions { filters: vec!["golden".into()], ..RunOptions::default() })[0];
-    assert_contains(&golden.output.replace('\\', "/"), "src/testdata/out.txt differs from what the test made (- expected, + actual):\n  one\n- three\n+ two\n");
+    assert_contains(
+        &golden.output.replace('\\', "/"),
+        "src/testdata/out.txt differs from what the test made (- expected, + actual):\n  one\n- three\n+ two\n",
+    );
 
     // scratch directories are gone when the test is
     let scratch = outcome("leaves_no_scratch").output;
@@ -694,5 +1001,8 @@ fn a_test_that_writes_after_free_fails() {
     let out = Command::new(&exe).arg("1").output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("ebe: a block of 100 bytes was written to after it was freed"), "{stderr}");
+    assert!(
+        stderr.contains("ebe: a block of 100 bytes was written to after it was freed"),
+        "{stderr}"
+    );
 }

@@ -94,7 +94,7 @@ pub struct DocExample {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocExampleFile {
-    /// From the library's directory: `vendor/raylib/examples/flappy.ebe`, `vendor/engine3d/examples/sled/main.ebe`.
+    /// From the library's directory: `vendor/raylib/examples/flappy.ebe`, `vendor/ebegine/examples/sled/main.ebe`.
     pub path: String,
     pub source: String,
 }
@@ -127,7 +127,9 @@ pub struct DocFile {
     pub generated: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DocKind {
     Struct,
@@ -181,7 +183,8 @@ pub struct DocItem {
     /// A function of a C library, declared in an `extern` block.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_extern: bool,
-    /// A method of a trait that has a body, which an impl need not write.
+    /// A method of a trait that has a body, or a constant of one that has a default, which an
+    /// impl need not write.
     #[serde(default, skip_serializing_if = "is_false")]
     pub provided: bool,
     /// `#[deprecated]`, with its note (empty when it gives none).
@@ -196,7 +199,7 @@ pub struct DocItem {
     /// Variants of an enum.
     pub variants: Vec<DocMember>,
     /// Public methods of a struct, an enum or a built-in type, in the order they are
-    /// written; the methods a trait declares.
+    /// written; the constants and methods a trait declares.
     pub methods: Vec<DocItem>,
     /// The traits a type implements.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

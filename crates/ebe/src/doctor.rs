@@ -70,7 +70,9 @@ fn version_line(program: &str, args: &[&str]) -> Result<String, Failure> {
         let said = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_default();
         return Err(Failure::Broken(said));
     }
-    first_line(&out.stdout).or_else(|| first_line(&out.stderr)).ok_or(Failure::Broken(String::new()))
+    first_line(&out.stdout)
+        .or_else(|| first_line(&out.stderr))
+        .ok_or(Failure::Broken(String::new()))
 }
 
 /// Where Xcode's copy of a tool is, as `xcrun` finds it: other toolchains (the Android NDK)
@@ -181,7 +183,11 @@ fn tools() -> Vec<Tool> {
         args: &["--version"],
         required: false,
         needed_for: "stepping through programs",
-        hint: if cfg!(target_os = "macos") { "install the Xcode command line tools" } else { "install gdb" },
+        hint: if cfg!(target_os = "macos") {
+            "install the Xcode command line tools"
+        } else {
+            "install gdb"
+        },
     });
     tools
 }
@@ -189,12 +195,20 @@ fn tools() -> Vec<Tool> {
 fn check_tool(tool: &Tool) -> Check {
     let problem = match version_line(&tool.program, tool.args) {
         Ok(version) => {
-            let shown = if tool.program == tool.name { version } else { format!("{}: {version}", tool.program) };
+            let shown = if tool.program == tool.name {
+                version
+            } else {
+                format!("{}: {version}", tool.program)
+            };
             return Check { name: tool.name, status: Status::Ok, detail: shown, hint: None };
         }
         Err(Failure::NotFound) => format!("`{}` not found", tool.program),
-        Err(Failure::Broken(said)) if said.is_empty() => format!("`{}` is there but does not run", tool.program),
-        Err(Failure::Broken(said)) => format!("`{}` is there but does not run ({said})", tool.program),
+        Err(Failure::Broken(said)) if said.is_empty() => {
+            format!("`{}` is there but does not run", tool.program)
+        }
+        Err(Failure::Broken(said)) => {
+            format!("`{}` is there but does not run ({said})", tool.program)
+        }
     };
     Check {
         name: tool.name,
@@ -214,7 +228,12 @@ fn own_checks(root: Option<&Path>) -> Vec<Check> {
         hint: None,
     }];
     let home = ebe_engine::deps::ebe_home();
-    checks.push(Check { name: "EBE_HOME", status: Status::Ok, detail: home.display().to_string(), hint: None });
+    checks.push(Check {
+        name: "EBE_HOME",
+        status: Status::Ok,
+        detail: home.display().to_string(),
+        hint: None,
+    });
     checks.push(vendor_check());
     if let Some(root) = root {
         let daemons = ebe_daemon::client::statuses(root);
@@ -233,7 +252,8 @@ fn vendor_check() -> Check {
     match vendor::root() {
         Ok(root) => {
             let count = vendor::packages(&root.dir).len();
-            let mut detail = format!("{count} packages in {}, {}", root.dir.display(), root.origin.describe());
+            let mut detail =
+                format!("{count} packages in {}, {}", root.dir.display(), root.origin.describe());
             // an install brings its packages and its compiler together; say when they differ
             if root.origin == vendor::Origin::Install
                 && let Some(home) = root.dir.parent()
@@ -255,7 +275,9 @@ fn vendor_check() -> Check {
             name: "vendor",
             status: Status::Optional,
             detail: format!("{error}; needed for `vendor = true` dependencies"),
-            hint: Some("install Ebe with the install script, which brings the vendor packages along"),
+            hint: Some(
+                "install Ebe with the install script, which brings the vendor packages along",
+            ),
         },
     }
 }
@@ -270,15 +292,29 @@ fn target_checks() -> Vec<Check> {
     }
     let mut checks = Vec::new();
     // what is missing here is missing for every build the user asked about
-    let found = |name: &'static str, detail: String| Check { name, status: Status::Ok, detail, hint: None };
-    let missing = |name: &'static str, detail: String, hint: Option<&'static str>| Check { name, status: Status::Missing, detail, hint };
-    let optional = |name: &'static str, detail: String, hint: Option<&'static str>| Check { name, status: Status::Optional, detail, hint };
+    let found =
+        |name: &'static str, detail: String| Check { name, status: Status::Ok, detail, hint: None };
+    let missing = |name: &'static str, detail: String, hint: Option<&'static str>| Check {
+        name,
+        status: Status::Missing,
+        detail,
+        hint,
+    };
+    let optional = |name: &'static str, detail: String, hint: Option<&'static str>| Check {
+        name,
+        status: Status::Optional,
+        detail,
+        hint,
+    };
     checks.push(if cfg!(feature = "llvm") {
         found("backend", format!("LLVM, which builds for {}", target.triple()))
     } else {
         missing(
             "backend",
-            format!("this `ebe` was built without the LLVM backend, which builds for {}", target.triple()),
+            format!(
+                "this `ebe` was built without the LLVM backend, which builds for {}",
+                target.triple()
+            ),
             Some("build `ebe` with `--features llvm`"),
         )
     });
@@ -308,13 +344,21 @@ fn target_checks() -> Vec<Check> {
         if target.is_simulator() {
             checks.push(match crate::device::simulators() {
                 Ok(listed) => found("simulator", listed),
-                Err(error) => optional("simulator", format!("{error}; needed for `ebe run` and `ebe test`"), None),
+                Err(error) => optional(
+                    "simulator",
+                    format!("{error}; needed for `ebe run` and `ebe test`"),
+                    None,
+                ),
             });
         } else {
             // what an iPhone asks of an app before it starts it
             checks.push(match ebe_engine::signing::summary() {
                 Ok(listed) => found("ios signing", listed),
-                Err(error) => optional("ios signing", format!("{error}; needed to put an app on an iPhone"), None),
+                Err(error) => optional(
+                    "ios signing",
+                    format!("{error}; needed to put an app on an iPhone"),
+                    None,
+                ),
             });
             checks.push(match crate::device::iphones_known() {
                 Ok(listed) => found("iphone", listed),
@@ -332,25 +376,33 @@ fn target_checks() -> Vec<Check> {
                 Some("install \"Android SDK Build-Tools\" with Android Studio's SDK manager"),
             ),
         });
-        checks.push(match toolchain::android_platform_jar(ebe_engine::bundle::android_target_sdk()) {
-            Some(jar) => found("android platform", jar.display().to_string()),
-            None => optional(
-                "android platform",
-                "not found; an app's Java code and manifest are compiled against one".to_string(),
-                Some("install \"Android SDK Platform\" with Android Studio's SDK manager"),
-            ),
-        });
+        checks.push(
+            match toolchain::android_platform_jar(ebe_engine::bundle::android_target_sdk()) {
+                Some(jar) => found("android platform", jar.display().to_string()),
+                None => optional(
+                    "android platform",
+                    "not found; an app's Java code and manifest are compiled against one"
+                        .to_string(),
+                    Some("install \"Android SDK Platform\" with Android Studio's SDK manager"),
+                ),
+            },
+        );
         checks.push(match toolchain::java_home() {
             Some(home) => found("java", home.display().to_string()),
             None => optional(
                 "java",
-                "no Java development kit found; an app's Java code is compiled with one".to_string(),
+                "no Java development kit found; an app's Java code is compiled with one"
+                    .to_string(),
                 Some("set JAVA_HOME, or install Android Studio, which has one"),
             ),
         });
         checks.push(match crate::device::android_devices() {
             Ok(listed) => found("android device", listed),
-            Err(error) => optional("android device", format!("{error}; needed for `ebe run` and `ebe test`"), None),
+            Err(error) => optional(
+                "android device",
+                format!("{error}; needed for `ebe run` and `ebe test`"),
+                None,
+            ),
         });
     }
     checks

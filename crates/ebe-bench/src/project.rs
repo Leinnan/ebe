@@ -21,7 +21,8 @@ fn with_used_api(text: &str, length: u64) -> Option<String> {
     }
     Some(format!(
         "{}pub fn bench_used() -> [i64; {length}] {{ [0; {length}] }} {}",
-        &text[..start], &text[marker..],
+        &text[..start],
+        &text[marker..],
     ))
 }
 
@@ -32,12 +33,7 @@ pub fn with_body(text: &str, n: u64) -> Option<String> {
     let code = &text[line_start..at];
     let end = code.rfind(|c: char| c.is_ascii_digit())? + 1;
     let start = code[..end].rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
-    Some(format!(
-        "{}{}{n}{}",
-        &text[..line_start],
-        &code[..start],
-        &text[line_start + end..]
-    ))
+    Some(format!("{}{}{n}{}", &text[..line_start], &code[..start], &text[line_start + end..]))
 }
 
 /// `text` with the public function after the API marker replaced by one named after `n`.
@@ -80,16 +76,20 @@ impl Side {
     /// Read the port in `dir`, count its source, and find its edit markers.
     pub fn scan(dir: &Path, lang: Lang) -> Result<Side, String> {
         let mut sources = Vec::new();
-        collect_sources(dir, lang.extension(), &mut sources).map_err(|e| format!("{}: {e}", dir.display()))?;
+        collect_sources(dir, lang.extension(), &mut sources)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
         sources.sort();
         let mut lines = 0;
         let mut body = None;
         let mut api = None;
         let mut used_api = None;
         for path in &sources {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             lines += text.lines().filter(|line| !line.trim().is_empty()).count();
-            for (mark, slot) in [(BODY_MARK, &mut body), (API_MARK, &mut api), (USED_API_MARK, &mut used_api)] {
+            for (mark, slot) in
+                [(BODY_MARK, &mut body), (API_MARK, &mut api), (USED_API_MARK, &mut used_api)]
+            {
                 if text.contains(mark) {
                     if slot.is_some() {
                         return Err(format!("{} has more than one `{mark}` marker", dir.display()));
@@ -104,10 +104,18 @@ impl Side {
             return Err(format!("{}: no number before `{BODY_MARK}`", body.path.display()));
         }
         if with_api(&api.original, 1).is_none() {
-            return Err(format!("{}: `{API_MARK}` must stand on a line of its own", api.path.display()));
+            return Err(format!(
+                "{}: `{API_MARK}` must stand on a line of its own",
+                api.path.display()
+            ));
         }
-        if let Some(mark) = &used_api && with_used_api(&mark.original, 1).is_none() {
-            return Err(format!("{}: expected the called benchmark function before `{USED_API_MARK}`", mark.path.display()));
+        if let Some(mark) = &used_api
+            && with_used_api(&mark.original, 1).is_none()
+        {
+            return Err(format!(
+                "{}: expected the called benchmark function before `{USED_API_MARK}`",
+                mark.path.display()
+            ));
         }
         Ok(Side { dir: dir.to_path_buf(), lines, files: sources.len(), body, api, used_api })
     }
@@ -116,7 +124,10 @@ impl Side {
     pub fn restore(&self) -> Result<(), String> {
         write(&self.body.path, &self.body.original)?;
         write(&self.api.path, &self.api.original)?;
-        if let Some(mark) = &self.used_api && mark.path != self.api.path && mark.path != self.body.path {
+        if let Some(mark) = &self.used_api
+            && mark.path != self.api.path
+            && mark.path != self.body.path
+        {
             write(&mark.path, &mark.original)?;
         }
         Ok(())
@@ -160,7 +171,9 @@ impl Project {
     /// Read a project whose ports are in `root/ebe` and `root/rust`.
     pub fn open(name: &str, root: &Path, generated: bool) -> Result<Project, String> {
         // Git may check the file out with CRLF line endings on Windows
-        let expected = std::fs::read_to_string(root.join("expected.txt")).ok().map(|text| text.replace("\r\n", "\n"));
+        let expected = std::fs::read_to_string(root.join("expected.txt"))
+            .ok()
+            .map(|text| text.replace("\r\n", "\n"));
         Ok(Project {
             name: name.to_string(),
             generated,

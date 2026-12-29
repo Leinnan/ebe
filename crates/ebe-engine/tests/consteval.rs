@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Workspace, errors, render};
+use common::{Workspace, diagnostics, errors, render};
 
 fn run_single(src: &str) -> String {
     let ws = Workspace::single(src);
@@ -132,7 +132,10 @@ const fn bad() -> i32 { runtime_fn() }
 fn main() { let _ = bad(); }
 "#,
     );
-    assert!(diags.contains("cannot call non-const function `runtime_fn` in a constant context"), "{diags}");
+    assert!(
+        diags.contains("cannot call non-const function `runtime_fn` in a constant context"),
+        "{diags}"
+    );
 
     // 2. Capturing runtime local inside const block
     let diags = errors(
@@ -245,4 +248,134 @@ fn main() {
 "#,
     );
     assert_eq!(out, "ok\n");
+}
+
+/// Array lengths that name constants which only running code works out.
+#[test]
+fn lengths_that_running_code_works_out() {
+    let out = run_single(
+        r#"
+struct Fields { bytes: [u8; SIZE], fives: [u8; FIVE as usize] }
+
+const SIZE: usize = size_of::<i64>();
+const FLOATS: usize = 2;
+const BYTES: usize = FLOATS * size_of::<f32>();
+const QUAD: [u8; BYTES * 4] = [0; BYTES * 4];
+
+const fn five() -> i32 {
+    5
+}
+
+const FIVE: i32 = five();
+
+struct Matrix<T> { value: T }
+
+impl<T> Matrix<T> {
+    const SIDE: i32 = 3;
+}
+
+const SIDE: usize = Matrix::<i32>::SIDE as usize;
+
+trait Counted {
+    const COUNT: usize = twice(2);
+}
+
+const fn twice(x: usize) -> usize {
+    x * 2
+}
+
+struct Item;
+
+impl Counted for Item {}
+
+const COUNT: usize = Item::COUNT;
+
+fn main() {
+    let fields = Fields { bytes: [0; SIZE], fives: [0; 5] };
+    let side = [0u8; SIDE];
+    let count = [0u8; COUNT];
+    println("{} {} {} {} {}", fields.bytes.len(), fields.fives.len(), QUAD.len(), side.len(), count.len());
+    match 5 {
+        FIVE => println("five"),
+        _ => println("another"),
+    }
+    const_assert(five() == 5, "not five");
+}
+"#,
+    );
+    assert_eq!(out, "8 5 32 3 4\nfive\n");
+}
+
+/// What the compiler evaluates has no result that does not fit its type, whatever way the
+/// evaluation is reached. There is one error for each mistake.
+#[test]
+fn compile_time_overflow_and_unknown_values_are_errors() {
+    let out = "constant out of range for `i32`";
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "const fn big() -> i32 { 1000 * 1000000000 }\nconst X: i32 = big();\nfn main() {}",
+            &[out],
+        ),
+        ("fn main() { println(\"{}\", const { 1000 * 1000000000 }); }", &[out]),
+        (
+            "struct G<T> { x: T }\nimpl<T> G<T> { const E: i32 = 1000 * 1000000000; }\n\
+             fn main() { println(\"{} {}\", G::<i32>::E, G::<u8>::E); }",
+            &[out],
+        ),
+        ("const fn neg(a: i32) -> i32 { -a }\nconst X: i32 = neg(i32::MIN);\nfn main() {}", &[out]),
+        (
+            "const fn div(a: i32) -> i32 { i32::MIN / a }\nconst X: i32 = div(-1);\nfn main() {}",
+            &[out],
+        ),
+        (
+            "struct C;\nimpl C { const M: i32 = C::N; const N: i32 = C::M; }\nfn main() { println(\"{}\", [0; C::M as usize].len()); }",
+            &["constant `C::M` depends on itself"],
+        ),
+        (
+            "struct S { a: [u8; N] }\nconst N: usize = size_of::<S>();\nfn main() {}",
+            &["cannot determine the type for `size_of`/`align_of` in a constant"],
+        ),
+        (
+            "trait Tr { const BYTES: usize = twice(2); }\nconst fn twice(x: usize) -> usize { x * 2 }\n\
+             struct Flat;\nimpl Tr for Flat {}\nconst QUAD: [u8; Flat::BYTES * 4] = [0; Flat::BYTES * 4];\nfn main() {}",
+            &["the value of `Flat::BYTES` is not known here"],
+        ),
+        (
+            "trait Tr { fn make() -> i32 { 1 } }\nstruct A;\nimpl Tr for A {}\n\
+             fn f<T: Tr + ?Sized>(_x: &T) -> i32 { T::make() }\n\
+             fn main() { let b: Box<dyn Tr> = Box::new(A); println(\"{}\", f(&*b)); }",
+            &["`make` has no `self`"],
+        ),
+    ];
+    for (source, expected) in cases {
+        let found = diagnostics(source);
+        assert_eq!(found.matches(": Error: ").count(), expected.len(), "{source}\n{found}");
+        for expected in *expected {
+            assert!(found.contains(expected), "{source}\n{found}");
+        }
+    }
+}
+
+#[test]
+fn wrapping_methods_wrap_while_compiling() {
+    let out = run_single(
+        r#"
+const fn mix(x: u64) -> u64 {
+    x.wrapping_mul(u64::MAX).wrapping_add(u64::MAX)
+}
+
+const fn over() -> (u8, bool) {
+    250u8.overflowing_add(10)
+}
+
+const MIXED: u64 = mix(3);
+const OVER: (u8, bool) = over();
+
+fn main() {
+    println("{} {} {}", MIXED, OVER.0, OVER.1);
+    println("{}", const { i32::MAX.wrapping_add(1) });
+}
+"#,
+    );
+    assert_eq!(out, "18446744073709551612 4 true\n-2147483648\n");
 }

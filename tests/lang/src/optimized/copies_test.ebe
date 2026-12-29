@@ -1,0 +1,130 @@
+//! Structs copied around small calls. An optimised build puts the calls in their callers
+//! and keeps the fields in registers, which must not change what any of this reads.
+
+#[copy]
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Point {
+    fn swapped(self) -> Point {
+        Point { x: self.y, y: self.x }
+    }
+
+    fn plus(self, other: Point) -> Point {
+        Point { x: self.x + other.x, y: self.y + other.y }
+    }
+
+    fn shift(&mut self, by: i64) {
+        self.x += by;
+        self.y += by;
+    }
+}
+
+#[copy]
+struct Placed {
+    at: Point,
+    weight: i64,
+}
+
+#[copy]
+struct Node {
+    value: i64,
+    next: *Node,
+    tag: i64,
+}
+
+#[copy]
+struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+fn flip<T>(pair: Pair<T>) -> Pair<T> {
+    let Pair { first, second } = pair;
+    Pair { first: second, second: first }
+}
+
+#[test]
+fn a_struct_made_from_itself_reads_every_field_first() {
+    let mut p = Point { x: 1, y: 2 };
+    p = Point { x: p.y, y: p.x };
+    assert_eq(p, Point { x: 2, y: 1 });
+    p = p.swapped();
+    assert_eq(p, Point { x: 1, y: 2 });
+    p = p.plus(p);
+    assert_eq(p, Point { x: 2, y: 4 });
+}
+
+#[test]
+fn a_struct_replaced_by_what_it_points_at_reads_through_the_old_pointer() {
+    let third = Node { value: 3, next: null(), tag: 30 };
+    let second = Node { value: 2, next: &third as *Node, tag: 20 };
+    let mut node = Node { value: 1, next: &second as *Node, tag: 10 };
+    node = unchecked { *node.next };
+    assert_eq(node.value, 2);
+    assert_eq(node.tag, 20);
+    node = unchecked { *node.next };
+    assert_eq(node.value, 3);
+    assert_eq(node.tag, 30);
+}
+
+#[test]
+fn structs_within_structs_are_copied_whole() {
+    let mut placed = Placed { at: Point { x: 1, y: 2 }, weight: 5 };
+    let before = placed;
+    placed.at = placed.at.plus(Point { x: 10, y: 10 });
+    placed.weight += 1;
+    let copy = placed;
+    let at = copy.at;
+    assert_eq(at, Point { x: 11, y: 12 });
+    assert_eq(copy.weight, 6);
+    assert_eq(before.at, Point { x: 1, y: 2 });
+    assert_eq(before.weight, 5);
+}
+
+#[test]
+fn a_struct_whose_address_is_taken_sees_writes_through_it() {
+    let mut p = Point { x: 1, y: 2 };
+    p.shift(10);
+    let q = p;
+    p.shift(10);
+    assert_eq(q, Point { x: 11, y: 12 });
+    assert_eq(p, Point { x: 21, y: 22 });
+}
+
+#[test]
+fn a_generic_struct_keeps_the_types_of_its_fields() {
+    let numbers = flip(Pair { first: 1.5f32, second: 2.5f32 });
+    assert_eq(numbers.first, 2.5);
+    assert_eq(numbers.second, 1.5);
+    let words = flip(Pair { first: "a", second: "bc" });
+    assert_eq(words.first, "bc");
+    assert_eq(words.second, "a");
+}
+
+#[test]
+fn structs_go_into_arrays_and_vectors_and_back() {
+    let mut points = [Point { x: 0, y: 0 }; 4];
+    let mut kept: Vec<Point> = Vec::new();
+    let mut sum = Point { x: 0, y: 0 };
+    for i in 0..4 {
+        let p = Point { x: i, y: i * 2 };
+        points[i as usize] = p.swapped();
+        kept.push(p);
+    }
+    for i in 0..4 {
+        let from_array = points[i];
+        let from_vec = kept[i];
+        sum = sum.plus(from_array).plus(from_vec);
+    }
+    assert_eq(sum, Point { x: 18, y: 18 });
+}
+
+#[test]
+fn an_update_takes_the_other_fields_from_the_base() {
+    let base = Point { x: 7, y: 8 };
+    let moved = Point { x: 0, ..base };
+    assert_eq(moved, Point { x: 0, y: 8 });
+}

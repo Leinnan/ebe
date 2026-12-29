@@ -13,8 +13,8 @@ use ebe_engine::{Engine, Session, Span, View};
 
 pub use fixes::{Fix, ImportCompletion};
 pub use ide::{
-    Completion, CompletionKind, DocumentSymbol, FileEdits, FoldKind, Hover, InlayHint, InlayKind, Location,
-    MODIFIERS, SemanticToken, SignatureHelp, SymbolKind, TokenKind, WorkspaceSymbol,
+    Completion, CompletionKind, DocumentSymbol, FileEdits, FoldKind, Hover, InlayHint, InlayKind,
+    Location, MODIFIERS, SemanticToken, SignatureHelp, SymbolKind, TokenKind, WorkspaceSymbol,
 };
 
 /// IDE query operations on a locked compiler `Session`.

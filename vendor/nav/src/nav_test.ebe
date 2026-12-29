@@ -72,3 +72,55 @@ fn rvo_agents_swap_places_head_on_without_overlapping() {
     assert((agents[0].position - goals[0]).length() < 0.5);
     assert((agents[1].position - goals[1]).length() < 0.5);
 }
+
+/// Whether `point` is inside the polygon `outline`, by the crossings of a line to the right.
+fn inside(outline: [Vec2], point: Vec2) -> bool {
+    let mut odd = false;
+    let mut last = outline[outline.len() - 1];
+    for next in outline.iter() {
+        if (next.y > point.y) != (last.y > point.y) {
+            let x = next.x + (point.y - next.y) / (last.y - next.y) * (last.x - next.x);
+            if x > point.x {
+                odd = !odd;
+            }
+        }
+        last = *next;
+    }
+    odd
+}
+
+#[test]
+fn a_wall_casts_a_shadow() {
+    let mut grid = NavGrid::new(20, 20, 1.0);
+    for y in 8..13 {
+        grid.set_blocked(10, y, true);
+    }
+    let from = Vec2::new(5.5, 10.5);
+    let seen = grid.visibility_polygon(from, 12.0, Vec2::X, 4.0);
+    assert(inside(seen.as_slice(), Vec2::new(9.5, 10.5)), "the floor before the wall");
+    assert(!inside(seen.as_slice(), Vec2::new(13.5, 10.5)), "the floor behind the wall");
+    assert(!inside(seen.as_slice(), Vec2::new(16.0, 12.5)), "the edge of the shadow");
+    assert(inside(seen.as_slice(), Vec2::new(12.0, 16.0)), "past the end of the wall");
+    assert(inside(seen.as_slice(), Vec2::new(5.5, 2.0)), "up the open side");
+}
+
+#[test]
+fn a_narrow_view_leaves_out_what_is_behind() {
+    let grid = NavGrid::new(20, 20, 1.0);
+    let from = Vec2::new(10.0, 10.0);
+    let seen = grid.visibility_polygon(from, 6.0, Vec2::new(0.0, 1.0), 0.5);
+    assert_eq(seen[0], from);
+    assert(inside(seen.as_slice(), Vec2::new(10.0, 14.0)), "ahead");
+    assert(!inside(seen.as_slice(), Vec2::new(10.0, 6.0)), "behind");
+    assert(!inside(seen.as_slice(), Vec2::new(14.0, 11.0)), "to the side");
+    assert(!inside(seen.as_slice(), Vec2::new(10.0, 17.0)), "past the range");
+}
+
+#[test]
+fn a_ray_from_a_blocked_cell_goes_nowhere() {
+    let mut grid = NavGrid::new(8, 8, 2.0);
+    grid.set_blocked(1, 1, true);
+    assert_eq(grid.ray_distance(Vec2::new(3.0, 3.0), Vec2::X, 10.0), 0.0);
+    // to the edge of the grid, 16 wide
+    assert_eq(grid.ray_distance(Vec2::new(5.0, 9.0), Vec2::X, 100.0), 11.0);
+}

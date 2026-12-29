@@ -1,0 +1,128 @@
+// Tests of `heap_snapshot` and of the difference of two snapshots. A test runs in a process
+// of its own, so what else is live does not change between two snapshots.
+
+static KEPT: Vec<Vec<u64>> = Vec::new();
+
+fn kept() -> &mut Vec<Vec<u64>> {
+    unchecked { &mut *(&KEPT as *Vec<Vec<u64>>) }
+}
+
+fn remember() {
+    kept().push(Vec::with_capacity(100));
+}
+
+fn churn() {
+    for i in 0..200 {
+        let text = format("item {}", i);
+        assert(text.len() > 0);
+    }
+}
+
+/// The bytes and blocks that a site named after `function` gained.
+fn gained(growth: &HeapGrowth, function: str) -> (isize, isize) {
+    let (mut blocks, mut bytes) = (0, 0);
+    for i in 0..growth.sites.len() {
+        let site = &growth.sites[i];
+        // there are no names on Windows
+        let mut here = site.frames.len() == 0;
+        for k in 0..site.frames.len() {
+            here = here || site.frames[k].function.as_str() == function;
+        }
+        if here {
+            blocks += site.blocks;
+            bytes += site.bytes;
+        }
+    }
+    (blocks, bytes)
+}
+
+#[test]
+fn a_cache_shows_at_the_top_of_the_difference() {
+    kept().reserve(64);
+    let before = heap_snapshot();
+    // there are no snapshots in a release build, for one
+    if before.skipped.is_some() {
+        return;
+    }
+    for _ in 0..10 {
+        remember();
+    }
+    let after = heap_snapshot();
+    let growth = after.since(&before);
+    assert_eq(growth.blocks, 10);
+    assert_eq(growth.bytes, 8000);
+    assert_eq(growth.sites.len(), 1);
+    assert_eq(growth.sites[0].type_name.as_str(), "u64");
+    assert_eq(gained(&growth, "remember"), (10, 8000));
+    assert_eq(after.bytes - before.bytes, 8000);
+    assert(after.peak_bytes >= after.bytes);
+    assert(after.allocations >= before.allocations + 10);
+    // the other way round, everything shrank
+    let shrunk = before.since(&after);
+    assert_eq(shrunk.bytes, -8000);
+    assert_eq(gained(&shrunk, "remember"), (-10, -8000));
+}
+
+#[test]
+fn what_is_freed_again_is_no_growth() {
+    let before = heap_snapshot();
+    churn();
+    let growth = heap_snapshot().since(&before);
+    assert_eq((growth.blocks, growth.bytes, growth.sites.len()), (0, 0, 0));
+}
+
+#[test]
+fn a_snapshot_counts_no_snapshot() {
+    let first = heap_snapshot();
+    let mut snapshots: Vec<HeapSnapshot> = Vec::with_capacity(8);
+    let before = heap_snapshot();
+    for _ in 0..4 {
+        let taken = heap_snapshot();
+        snapshots.push(taken.clone());
+        snapshots.push(taken);
+    }
+    let growth = heap_snapshot().since(&before);
+    assert_eq((growth.blocks, growth.bytes), (0, 0));
+    let kept_growth = growth.clone();
+    assert_eq(heap_snapshot().since(&before).blocks, 0);
+    assert_eq(kept_growth.sites.len(), 0);
+    if first.skipped.is_none() {
+        // the vector itself is the test's
+        assert_eq(before.since(&first).blocks, 1);
+    }
+}
+
+#[test]
+fn the_totals_are_the_sums_of_the_sites_which_come_largest_first() {
+    let small: Vec<u64> = Vec::with_capacity(10);
+    let large: Vec<u64> = Vec::with_capacity(1000);
+    let snapshot = heap_snapshot();
+    let (mut blocks, mut bytes) = (0, 0);
+    for i in 0..snapshot.sites.len() {
+        blocks += snapshot.sites[i].blocks;
+        bytes += snapshot.sites[i].bytes;
+        assert(i == 0 || snapshot.sites[i - 1].bytes >= snapshot.sites[i].bytes);
+    }
+    assert_eq((blocks, bytes), (snapshot.blocks, snapshot.bytes));
+    if snapshot.skipped.is_none() {
+        assert(snapshot.sites[0].bytes >= 8000);
+        assert(format("{}", snapshot).contains("u64"));
+    } else {
+        assert(format("{}", snapshot).starts_with("no heap snapshot: "));
+    }
+    assert_eq(small.capacity() + large.capacity(), 1010);
+}
+
+#[test]
+fn the_peak_stays_after_the_memory_is_freed() {
+    let before = heap_snapshot();
+    {
+        let large: Vec<u8> = Vec::with_capacity(1 << 20);
+        assert_eq(large.capacity(), 1 << 20);
+    }
+    let after = heap_snapshot();
+    if before.skipped.is_none() {
+        assert(after.peak_bytes >= before.bytes + (1 << 20));
+        assert(after.bytes < before.bytes + (1 << 20));
+    }
+}

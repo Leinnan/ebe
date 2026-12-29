@@ -5,7 +5,12 @@ impl<'a> Checker<'a> {
 
     /// `|params| body`. The body is checked here, in the middle of the function around it,
     /// and later compiled as a function of its own that receives the captured variables.
-    pub(super) fn closure_expr(&mut self, c: &ast::ClosureExpr, span: Span, expected: Option<&Ty>) -> ExprId {
+    pub(super) fn closure_expr(
+        &mut self,
+        c: &ast::ClosureExpr,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> ExprId {
         let hint = expected
             .map(|t| self.shallow(t))
             .and_then(|t| self.env.closure_sig(&t).map(|(p, r)| (p.to_vec(), r.clone())));
@@ -52,7 +57,8 @@ impl<'a> Checker<'a> {
             // nothing says what a closure that never finishes would have returned
             self.infer.unify(&ret, &Ty::Unit);
         }
-        let (captures, writes) = self.closures.pop().map_or_else(Default::default, |cx| (cx.captures, cx.writes));
+        let (captures, writes) =
+            self.closures.pop().map_or_else(Default::default, |cx| (cx.captures, cx.writes));
         self.scopes.pop();
         if !writes.is_empty() {
             self.closure_writes.insert(self.lifted.len() as u32, writes);
@@ -77,12 +83,24 @@ impl<'a> Checker<'a> {
             self.error(span, format!("a function can contain at most {MAX_CLOSURES} closures"));
         }
         // the captured variables travel as a tuple behind a pointer
-        let captured: Vec<Ty> = captures.iter().map(|l| self.locals[*l as usize].ty.clone()).collect();
+        let captured: Vec<Ty> =
+            captures.iter().map(|l| self.locals[*l as usize].ty.clone()).collect();
         let resolver = &self.resolver;
-        let stored = crate::hir::captures_ty(&captured, &|name| resolver.core_type(name)).unwrap_or(Ty::U8);
+        let stored =
+            crate::hir::captures_ty(&captured, &|name| resolver.core_type(name)).unwrap_or(Ty::U8);
         self.infer.unify(&env_ty, &Ty::ptr(stored));
         let index = self.lifted.len() as u32;
-        self.lifted.push(Lifted { root, env, params, captures: captures.clone(), ret: ret.clone(), span });
+        let lifted = Lifted {
+            root,
+            env,
+            params,
+            captures: captures.clone(),
+            ret: ret.clone(),
+            span,
+            once: false,
+            asked: None,
+        };
+        self.lifted.push(lifted);
         let ty = match self.resolver.core_type("Closure") {
             Some(closure) => Ty::Adt(closure, vec![Ty::FnPtr(param_tys, Box::new(ret))]),
             None => Ty::Error,
@@ -105,7 +123,7 @@ impl<'a> Checker<'a> {
             .collect();
         let call = match named {
             ExprKind::VariantCtor { adt, targs, variant } => {
-                ExprKind::Adt { adt, targs, variant: Some(variant), fields: args }
+                ExprKind::Adt { adt, targs, variant, fields: args }
             }
             ExprKind::FnRef(def, targs) => ExprKind::Call { callee: Callee::Fn(def, targs), args },
             other => other,
@@ -128,7 +146,12 @@ impl<'a> Checker<'a> {
 /// Compact a lifted closure into a self-contained `Body` containing only the expressions,
 /// patterns and locals reachable from `closure.root` (plus its env, params and captures),
 /// remapping all `ExprId`, `PatId` and `LocalId` indices.
-pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, index: usize) -> Body {
+pub(super) fn extract_closure_body(
+    parent: &Body,
+    closure: Lifted,
+    ret_ty: Ty,
+    index: usize,
+) -> Body {
     struct Compactor<'a> {
         parent: &'a Body,
         exprs: Vec<Expr>,
@@ -152,7 +175,9 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
             let p = self.parent.pat(old).clone();
             let kind = match p.kind {
                 PatKind::Wild => PatKind::Wild,
-                PatKind::Bind { local, by_ref } => PatKind::Bind { local: self.local(local), by_ref },
+                PatKind::Bind { local, by_ref } => {
+                    PatKind::Bind { local: self.local(local), by_ref }
+                }
                 PatKind::Lit(lit) => PatKind::Lit(lit),
                 PatKind::Adt { adt, variant, fields } => PatKind::Adt {
                     adt,
@@ -175,7 +200,9 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                 ExprKind::Lit(lit) => ExprKind::Lit(lit),
                 ExprKind::Local(l) => ExprKind::Local(self.local(l)),
                 ExprKind::FnRef(id, targs) => ExprKind::FnRef(id, targs),
-                ExprKind::VariantCtor { adt, targs, variant } => ExprKind::VariantCtor { adt, targs, variant },
+                ExprKind::VariantCtor { adt, targs, variant } => {
+                    ExprKind::VariantCtor { adt, targs, variant }
+                }
                 ExprKind::Adt { adt, targs, variant, fields } => ExprKind::Adt {
                     adt,
                     targs,
@@ -192,10 +219,9 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                     stmts: stmts
                         .into_iter()
                         .map(|s| match s {
-                            Stmt::Let { pat, init } => Stmt::Let {
-                                pat: self.pat(pat),
-                                init: init.map(|i| self.expr(i)),
-                            },
+                            Stmt::Let { pat, init } => {
+                                Stmt::Let { pat: self.pat(pat), init: init.map(|i| self.expr(i)) }
+                            }
                             Stmt::Expr(x) => Stmt::Expr(self.expr(x)),
                             Stmt::Defer(x) => Stmt::Defer(self.expr(x)),
                         })
@@ -221,10 +247,9 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                         })
                         .collect(),
                 },
-                ExprKind::While { cond, body } => ExprKind::While {
-                    cond: self.expr(cond),
-                    body: self.expr(body),
-                },
+                ExprKind::While { cond, body } => {
+                    ExprKind::While { cond: self.expr(cond), body: self.expr(body) }
+                }
                 ExprKind::Loop { body } => ExprKind::Loop { body: self.expr(body) },
                 ExprKind::ForRange { var, start, end, inclusive, body } => ExprKind::ForRange {
                     var: self.local(var),
@@ -241,19 +266,18 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                 },
                 ExprKind::Return(v) => ExprKind::Return(v.map(|x| self.expr(x))),
                 ExprKind::ConstData(id) => ExprKind::ConstData(id),
-                ExprKind::Break { depth, value } => ExprKind::Break { depth, value: value.map(|x| self.expr(x)) },
+                ExprKind::Break { depth, value } => {
+                    ExprKind::Break { depth, value: value.map(|x| self.expr(x)) }
+                }
                 ExprKind::Continue { depth } => ExprKind::Continue { depth },
                 ExprKind::Unary(op, x) => ExprKind::Unary(op, self.expr(x)),
                 ExprKind::Binary(op, a, b) => ExprKind::Binary(op, self.expr(a), self.expr(b)),
-                ExprKind::Logic { and, lhs, rhs } => ExprKind::Logic {
-                    and,
-                    lhs: self.expr(lhs),
-                    rhs: self.expr(rhs),
-                },
-                ExprKind::Assign { place, value } => ExprKind::Assign {
-                    place: self.expr(place),
-                    value: self.expr(value),
-                },
+                ExprKind::Logic { and, lhs, rhs } => {
+                    ExprKind::Logic { and, lhs: self.expr(lhs), rhs: self.expr(rhs) }
+                }
+                ExprKind::Assign { place, value } => {
+                    ExprKind::Assign { place: self.expr(place), value: self.expr(value) }
+                }
                 ExprKind::AssignOp { op, place, value, call } => ExprKind::AssignOp {
                     op,
                     place: self.expr(place),
@@ -270,10 +294,9 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                     args: args.into_iter().map(|a| self.expr(a)).collect(),
                 },
                 ExprKind::Field { base, index } => ExprKind::Field { base: self.expr(base), index },
-                ExprKind::Index { base, index } => ExprKind::Index {
-                    base: self.expr(base),
-                    index: self.expr(index),
-                },
+                ExprKind::Index { base, index } => {
+                    ExprKind::Index { base: self.expr(base), index: self.expr(index) }
+                }
                 ExprKind::Closure { index, captures } => ExprKind::Closure {
                     index,
                     captures: captures.into_iter().map(|l| self.local(l)).collect(),
@@ -294,18 +317,18 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                 ExprKind::Static(id) => ExprKind::Static(id),
                 ExprKind::Retag { expr } => ExprKind::Retag { expr: self.expr(expr) },
                 ExprKind::Cast(x) => ExprKind::Cast(self.expr(x)),
-                ExprKind::Try { expr, is_option, wrap } => ExprKind::Try {
-                    expr: self.expr(expr),
-                    is_option,
-                    wrap,
-                },
+                ExprKind::Try { expr, is_option, wrap } => {
+                    ExprKind::Try { expr: self.expr(expr), is_option, wrap }
+                }
                 ExprKind::Format { kind, pieces, args, specs } => ExprKind::Format {
                     kind,
                     pieces,
                     args: args.into_iter().map(|a| self.expr(a)).collect(),
                     specs,
                 },
-                ExprKind::Array(elems) => ExprKind::Array(elems.into_iter().map(|x| self.expr(x)).collect()),
+                ExprKind::Array(elems) => {
+                    ExprKind::Array(elems.into_iter().map(|x| self.expr(x)).collect())
+                }
                 ExprKind::Repeat(val, n) => ExprKind::Repeat(self.expr(val), n),
                 ExprKind::Error => ExprKind::Error,
             };
@@ -328,6 +351,7 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
     for p in closure.params {
         params.push(compactor.local(p));
     }
+    let (once, asked) = (closure.once, closure.asked);
     let captures: Vec<LocalId> = closure.captures.into_iter().map(|c| compactor.local(c)).collect();
     let root = compactor.expr(closure.root);
     Body {
@@ -343,12 +367,18 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
         span: closure.span,
         has_errors: parent.has_errors,
         has_proj: parent.has_proj,
-        closure: Some(ClosureBody { owner: parent.def, env, captures }),
+        closure: Some(ClosureBody { owner: parent.def, env, captures, once, asked }),
+        hidden: Vec::new(),
     }
 }
 
 /// Compact a `const { ... }` block into a self-contained zero-argument `Body` with `def`.
-pub(super) fn extract_const_block_body(parent: &Body, root_expr: ExprId, def: DefId, index: usize) -> Body {
+pub(super) fn extract_const_block_body(
+    parent: &Body,
+    root_expr: ExprId,
+    def: DefId,
+    index: usize,
+) -> Body {
     let ret_ty = parent.expr(root_expr).ty.clone();
     let span = parent.expr(root_expr).span;
     if parent.locals.is_empty() {
@@ -362,7 +392,16 @@ pub(super) fn extract_const_block_body(parent: &Body, root_expr: ExprId, def: De
         });
         let mut b = extract_closure_body(
             &temp_parent,
-            Lifted { env: 0, params: Vec::new(), captures: Vec::new(), root: root_expr, ret: ret_ty.clone(), span },
+            Lifted {
+                env: 0,
+                params: Vec::new(),
+                captures: Vec::new(),
+                root: root_expr,
+                ret: ret_ty.clone(),
+                span,
+                once: false,
+                asked: None,
+            },
             ret_ty,
             index,
         );
@@ -374,7 +413,16 @@ pub(super) fn extract_const_block_body(parent: &Body, root_expr: ExprId, def: De
     }
     let mut b = extract_closure_body(
         parent,
-        Lifted { env: 0, params: Vec::new(), captures: Vec::new(), root: root_expr, ret: ret_ty.clone(), span },
+        Lifted {
+            env: 0,
+            params: Vec::new(),
+            captures: Vec::new(),
+            root: root_expr,
+            ret: ret_ty.clone(),
+            span,
+            once: false,
+            asked: None,
+        },
         ret_ty,
         index,
     );

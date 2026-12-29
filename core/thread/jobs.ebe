@@ -1,0 +1,638 @@
+// The program's shared threads, one fewer than the processors, which run the jobs of
+// [submit] and the parallel loops. A job waited for before a thread took it runs on the
+// waiting thread, so a job may wait for jobs without using up the threads.
+
+use core::sync::{Arc, Atomic, Condvar, Mutex};
+use core::time::{Duration, Instant};
+use core::{Cell, Deque, SendPtr};
+
+/// How soon a waiting job is run, compared with the others that wait.
+#[copy]
+pub enum Priority {
+    /// Something waits for the job now.
+    High,
+    /// The priority of [submit].
+    Normal,
+    /// Work ahead of time, which only runs when no other job waits. With two or more
+    /// threads, one of them never takes such a job, so that a job submitted later does not
+    /// wait for the long ones to end.
+    Low,
+}
+
+// where a job is
+const JOB_WAITING: u8 = 0;
+const JOB_RUNNING: u8 = 1;
+const JOB_DONE: u8 = 2;
+const JOB_CANCELED: u8 = 3;
+
+struct Node {
+    state: Mutex<NodeState>,
+    /// Notified when the job ends, and when the last job it waits for has ended.
+    changed: Condvar,
+    priority: Priority,
+    cancel: Atomic<bool>,
+}
+
+struct NodeState {
+    phase: u8,
+    /// Taken by the thread that runs the job, or dropped when it is canceled.
+    work: Option<send once ||>,
+    /// How many of `dependencies` have not ended.
+    blockers: usize,
+    dependencies: Vec<Arc<Node>>,
+    dependents: Vec<Arc<Node>>,
+    group: Option<Arc<GroupState>>,
+}
+
+struct Queues {
+    high: Deque<Arc<Node>>,
+    normal: Deque<Arc<Node>>,
+    low: Deque<Arc<Node>>,
+    /// How many threads are running a job they took from `low`.
+    low_running: usize,
+    started: bool,
+}
+
+struct Scheduler {
+    queues: Mutex<Queues>,
+    work: Condvar,
+    main: Mutex<Deque<send once ||>>,
+}
+
+static SCHEDULER: Scheduler = Scheduler {
+    queues: Mutex::new(Queues { high: Deque::new(), normal: Deque::new(), low: Deque::new(), low_running: 0, started: false }),
+    work: Condvar::new(),
+    main: Mutex::new(Deque::new()),
+};
+
+/// The job that this thread is running.
+#[thread_local]
+static CURRENT: Cell<Option<Arc<Node>>> = Cell::new(None);
+
+/// How many threads run jobs: one fewer than the processors and at least one, or 0 in a
+/// browser build without threads, where a job runs when it is waited for or by
+/// [run_main_jobs].
+#[cfg(threads)]
+pub fn job_threads() -> usize {
+    (available_parallelism() - 1).max(1)
+}
+
+/// How many threads run jobs: none in a browser build without threads, where a job runs when
+/// it is waited for or by [run_main_jobs].
+#[cfg(not(threads))]
+pub fn job_threads() -> usize {
+    0
+}
+
+fn push(node: Arc<Node>) {
+    let mut queues = SCHEDULER.queues.lock();
+    if !queues.started {
+        queues.started = true;
+        for _i in 0..job_threads() {
+            match Builder::new().name("job").spawn(worker) {
+                Ok(handle) => handle.detach(),
+                // the threads there are, or the waiting thread, run the job
+                Err(_) => break,
+            }
+        }
+    }
+    match node.priority {
+        Priority::High => queues.high.push_back(node),
+        Priority::Normal => queues.normal.push_back(node),
+        Priority::Low => queues.low.push_back(node),
+    }
+    SCHEDULER.work.notify_one();
+}
+
+// the next job for a thread, and whether it came from the low queue
+fn pop(queues: &mut Queues) -> Option<(Arc<Node>, bool)> {
+    if let Some(node) = queues.high.pop_front() {
+        return Some((node, false));
+    }
+    if let Some(node) = queues.normal.pop_front() {
+        return Some((node, false));
+    }
+    if queues.low_running >= job_threads().saturating_sub(1).max(1) {
+        return None;
+    }
+    let node = queues.low.pop_front()?;
+    queues.low_running += 1;
+    Some((node, true))
+}
+
+fn worker() {
+    loop {
+        let (node, low) = {
+            let mut queues = SCHEDULER.queues.lock();
+            loop {
+                if let Some(taken) = pop(&mut *queues) {
+                    break taken;
+                }
+                SCHEDULER.work.wait(&mut queues);
+            }
+        };
+        // nothing to do when a waiting thread ran it first
+        let _ = run_node(&node);
+        if low {
+            SCHEDULER.queues.lock().low_running -= 1;
+            SCHEDULER.work.notify_one();
+        }
+    }
+}
+
+/// Runs the job on this thread, if it is ready and no thread has taken it.
+fn run_node(node: &Arc<Node>) -> bool {
+    let work = {
+        let mut state = node.state.lock();
+        if state.blockers != 0 {
+            return false;
+        }
+        match state.work.take() {
+            Some(work) => {
+                state.phase = JOB_RUNNING;
+                work
+            }
+            None => return false,
+        }
+    };
+    let previous = CURRENT.replace(Some(node.clone()));
+    work();
+    CURRENT.set(previous);
+    finish(node, JOB_DONE);
+    true
+}
+
+/// Ends a job: wakes what waits for it, and releases or cancels the jobs that come after it.
+fn finish(node: &Arc<Node>, phase: u8) {
+    let (dependents, group) = {
+        let mut state = node.state.lock();
+        state.phase = phase;
+        state.dependencies.clear();
+        let mut dependents: Vec<Arc<Node>> = Vec::new();
+        while let Some(dependent) = state.dependents.pop() {
+            dependents.push(dependent);
+        }
+        node.changed.notify_all();
+        (dependents, state.group.take())
+    };
+    if let Some(group) = group {
+        let _ = group.finished.fetch_add(1);
+    }
+    // in the order they were submitted
+    for dependent in dependents.iter().rev() {
+        if phase == JOB_DONE {
+            release(dependent);
+        } else {
+            cancel_node(dependent);
+        }
+    }
+}
+
+/// One of the jobs that `node` waits for has ended.
+fn release(node: &Arc<Node>) {
+    let ready = {
+        let mut state = node.state.lock();
+        state.blockers -= 1;
+        if state.blockers == 0 {
+            node.changed.notify_all();
+        }
+        state.blockers == 0 && state.work.is_some()
+    };
+    if ready {
+        push(node.clone());
+    }
+}
+
+fn cancel_node(node: &Arc<Node>) {
+    node.cancel.store(true);
+    // dropped outside the lock: what the job captured may use other jobs. The lock has a
+    // block of its own, since a closure made in a `let` keeps its temporaries alive
+    let work = {
+        let mut state = node.state.lock();
+        state.work.take()
+    };
+    if work.is_some() {
+        finish(node, JOB_CANCELED);
+    }
+}
+
+/// Waits until the job has ended, running it, or a job it waits for, on this thread when no
+/// thread has taken it.
+fn wait_node(node: &Arc<Node>) {
+    loop {
+        if run_node(node) {
+            return;
+        }
+        let dependencies = {
+            let state = node.state.lock();
+            if state.phase >= JOB_DONE {
+                return;
+            }
+            state.dependencies.clone()
+        };
+        for dependency in dependencies.iter() {
+            wait_node(dependency);
+        }
+        let mut state = node.state.lock();
+        while state.phase < JOB_DONE && (state.blockers > 0 || state.work.is_none()) {
+            node.changed.wait(&mut state);
+        }
+        if state.phase >= JOB_DONE {
+            return;
+        }
+    }
+}
+
+fn enqueue(work: send once ||, priority: Priority, after: [Arc<Node>], group: Option<Arc<GroupState>>) -> Arc<Node> {
+    let mut dependencies: Vec<Arc<Node>> = Vec::new();
+    for dependency in after.iter() {
+        dependencies.push(dependency.clone());
+    }
+    let node = Arc::new(Node {
+        state: Mutex::new(NodeState {
+            phase: JOB_WAITING,
+            work: Some(work),
+            // one more than the dependencies, until they are all registered
+            blockers: after.len() + 1,
+            dependencies,
+            dependents: Vec::new(),
+            group: match &group {
+                Some(group) => Some(group.clone()),
+                None => None,
+            },
+        }),
+        changed: Condvar::new(),
+        priority,
+        cancel: Atomic::new(false),
+    });
+    if let Some(group) = &group {
+        let _ = group.total.fetch_add(1);
+        group.members.lock().push(node.clone());
+        // a cancel that did not see the job in the list is seen here
+        if group.canceled.load() {
+            cancel_node(&node);
+            return node;
+        }
+    }
+    for dependency in after.iter() {
+        let phase = {
+            let mut state = dependency.state.lock();
+            if state.phase < JOB_DONE {
+                state.dependents.push(node.clone());
+            }
+            state.phase
+        };
+        if phase == JOB_DONE {
+            release(&node);
+        } else if phase == JOB_CANCELED {
+            cancel_node(&node);
+        }
+    }
+    release(&node);
+    node
+}
+
+/// A job that was passed to [submit] or [JobBuilder::submit]. A job that is dropped still
+/// runs. Jobs that have not run when `main` returns never do.
+pub struct Job<R> {
+    node: Arc<Node>,
+    result: Arc<Mutex<Option<R>>>,
+}
+
+impl<R: Send> Job<R> {
+    /// Waits until the job has run, and takes its result: `None` if it was canceled before
+    /// it started. When no thread has started the job, this one runs it.
+    pub fn wait(self) -> Option<R> {
+        wait_node(&self.node);
+        self.result.lock().take()
+    }
+
+    /// Whether the job has run or was canceled, so that [Job::wait] returns at once.
+    pub fn is_done(&self) -> bool {
+        self.node.state.lock().phase >= JOB_DONE
+    }
+
+    /// Cancels the job and those submitted to run after it. A job that has not started is
+    /// dropped. One that is running goes on, and [job_canceled] tells it to stop early.
+    pub fn cancel(&self) {
+        cancel_node(&self.node);
+    }
+}
+
+/// Runs a closure on one of the program's shared threads, which are one fewer than the
+/// processors and start with the first job. Use it for work that takes from a fraction of a
+/// millisecond to some seconds, and a [Pool] or [spawn] for work that waits, such as a
+/// server's connections.
+///
+/// ```
+/// use core::thread;
+///
+/// # fn decode(path: str) -> usize { path.len() }
+/// let width = thread::submit(|| decode("title.png"));
+/// let height = thread::submit(|| decode("logo.png"));
+/// width.wait().unwrap() + height.wait().unwrap()     // => 17
+/// ```
+///
+/// A job may submit jobs and wait for them.
+pub fn submit<R: Send>(f: send once || -> R) -> Job<R> {
+    JobBuilder::new().submit(f)
+}
+
+/// The settings of a job: its priority, the jobs it runs after and its group.
+///
+/// ```
+/// use core::sync::{Arc, Mutex};
+/// use core::thread;
+/// use core::thread::{JobBuilder, Priority};
+///
+/// let log = Arc::new(Mutex::new(Vec::new()));
+/// let (first, second) = (log.clone(), log.clone());
+/// let read = thread::submit(|| first.lock().push("read"));
+/// let parse = JobBuilder::new().priority(Priority::High).after(&read).submit(|| second.lock().push("parse"));
+/// parse.wait();
+/// log.lock().as_slice()     // => ["read", "parse"]
+/// ```
+pub struct JobBuilder {
+    priority: Priority,
+    after: Vec<Arc<Node>>,
+    group: Option<Arc<GroupState>>,
+}
+
+impl JobBuilder {
+    /// A job of normal priority that runs as soon as a thread is free.
+    pub fn new() -> JobBuilder {
+        JobBuilder { priority: Priority::Normal, after: Vec::new(), group: None }
+    }
+
+    /// Sets the priority.
+    pub fn priority(mut self, priority: Priority) -> JobBuilder {
+        self.priority = priority;
+        self
+    }
+
+    /// Starts the job only after `job` has run. If `job` is canceled, so is this one. Call
+    /// it once for each job to run after.
+    pub fn after<T: Send>(mut self, job: &Job<T>) -> JobBuilder {
+        self.after.push(job.node.clone());
+        self
+    }
+
+    /// Counts the job in `group`, which can be waited for and canceled as a whole.
+    pub fn group(mut self, group: &JobGroup) -> JobBuilder {
+        self.group = Some(group.state.clone());
+        self
+    }
+
+    /// Submits the job.
+    pub fn submit<R: Send>(self, f: send once || -> R) -> Job<R> {
+        let result: Arc<Mutex<Option<R>>> = Arc::new(Mutex::new(None));
+        let theirs = result.clone();
+        let work: send once || = || {
+            // the call uses `f` up, so what it captured is dropped before the job ends
+            let value = f();
+            *theirs.lock() = Some(value);
+        };
+        let JobBuilder { priority, after, group } = self;
+        let node = enqueue(work, priority, after.as_slice(), group);
+        Job { node, result }
+    }
+}
+
+struct GroupState {
+    total: Atomic<usize>,
+    finished: Atomic<usize>,
+    canceled: Atomic<bool>,
+    members: Mutex<Vec<Arc<Node>>>,
+}
+
+/// Jobs that are counted, waited for and canceled together, such as those that load a
+/// level. A clone is the same group.
+///
+/// ```
+/// use core::thread::{JobBuilder, JobGroup};
+///
+/// let group = JobGroup::new();
+/// for i in 0..8 {
+///     let _ = JobBuilder::new().group(&group).submit(|| i * i);
+/// }
+/// group.wait();
+/// group.progress()     // => 1.0
+/// ```
+pub struct JobGroup {
+    state: Arc<GroupState>,
+}
+
+impl Clone for JobGroup {
+    fn clone(&self) -> JobGroup {
+        JobGroup { state: self.state.clone() }
+    }
+}
+
+impl JobGroup {
+    /// A group with no jobs.
+    pub fn new() -> JobGroup {
+        JobGroup {
+            state: Arc::new(GroupState {
+                total: Atomic::new(0),
+                finished: Atomic::new(0),
+                canceled: Atomic::new(false),
+                members: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// How many jobs were submitted to the group.
+    pub fn total(&self) -> usize {
+        self.state.total.load()
+    }
+
+    /// How many of them have run or were canceled.
+    pub fn finished(&self) -> usize {
+        self.state.finished.load()
+    }
+
+    /// The finished part of the jobs, from 0 to 1. It is 1 for a group with no jobs.
+    pub fn progress(&self) -> f32 {
+        let total = self.total();
+        if total == 0 {
+            return 1.0;
+        }
+        self.finished() as f32 / total as f32
+    }
+
+    /// Whether every job of the group has ended.
+    pub fn is_done(&self) -> bool {
+        self.finished() >= self.total()
+    }
+
+    /// Cancels the group: jobs that have not started are dropped, those submitted to it from
+    /// now on too, and [job_canceled] is `true` in the running ones.
+    pub fn cancel(&self) {
+        self.state.canceled.store(true);
+        let mut at = 0;
+        while let Some(node) = self.member(at) {
+            cancel_node(&node);
+            at += 1;
+        }
+    }
+
+    /// Whether [JobGroup::cancel] was called.
+    pub fn is_canceled(&self) -> bool {
+        self.state.canceled.load()
+    }
+
+    /// Waits until every job of the group has ended, also those that the jobs submit to it
+    /// meanwhile. This thread runs the ones that no thread has taken.
+    pub fn wait(&self) {
+        let mut at = 0;
+        while let Some(node) = self.member(at) {
+            wait_node(&node);
+            at += 1;
+        }
+    }
+
+    fn member(&self, at: usize) -> Option<Arc<Node>> {
+        let members = self.state.members.lock();
+        if at < members.len() { Some(members[at].clone()) } else { None }
+    }
+}
+
+/// Whether the job that this thread is running was canceled, so that a long one can return
+/// early. It is `false` outside a job.
+pub fn job_canceled() -> bool {
+    let current = CURRENT.replace(None);
+    let canceled = match &current {
+        Some(node) => {
+            node.cancel.load()
+                || match &node.state.lock().group {
+                    Some(group) => group.canceled.load(),
+                    None => false,
+                }
+        }
+        None => false,
+    };
+    CURRENT.set(current);
+    canceled
+}
+
+/// Queues a closure for the thread that calls [run_main_jobs], usually the main thread, for
+/// what only that thread may do.
+pub fn on_main_thread(f: send once ||) {
+    SCHEDULER.main.lock().push_back(f);
+}
+
+/// Runs the closures of [on_main_thread] in the order they were queued, until none is left or
+/// `budget` has passed, and returns how many ran. It runs at least one, so that a queue is
+/// emptied however small the budget is. In the browser it also runs waiting jobs.
+///
+/// ```
+/// use core::thread;
+/// use core::time::Duration;
+///
+/// thread::on_main_thread(|| println("uploaded"));
+/// thread::run_main_jobs(Duration::from_millis(2))     // => 1
+/// // Output:
+/// // uploaded
+/// ```
+pub fn run_main_jobs(budget: Duration) -> usize {
+    let start = Instant::now();
+    let mut ran = 0;
+    loop {
+        // not locked while the closure runs, which may queue another
+        let next = {
+            let mut queued = SCHEDULER.main.lock();
+            queued.pop_front()
+        };
+        match next {
+            Some(f) => {
+                f();
+                ran += 1;
+            }
+            None => {
+                if job_threads() != 0 {
+                    break;
+                }
+                let node = {
+                    let mut queues = SCHEDULER.queues.lock();
+                    pop(&mut *queues)
+                };
+                match node {
+                    Some((node, low)) => {
+                        if run_node(&node) {
+                            ran += 1;
+                        }
+                        if low {
+                            SCHEDULER.queues.lock().low_running -= 1;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        if start.elapsed() >= budget {
+            break;
+        }
+    }
+    ran
+}
+
+/// The state that the threads of one parallel loop share.
+struct LoopState {
+    next: Atomic<usize>,
+    done: Atomic<usize>,
+    count: usize,
+    finished: Mutex<bool>,
+    all_done: Condvar,
+}
+
+/// Takes indices and calls the body with them until none is left.
+fn drain_loop(state: &LoopState, body: SendPtr<sync |usize|>) {
+    loop {
+        let at = state.next.fetch_add(1);
+        if at >= state.count {
+            break;
+        }
+        // the caller of the loop waits for this index, so the closure still exists
+        unchecked {
+            (*body.ptr)(at);
+        }
+        if state.done.fetch_add(1) + 1 == state.count {
+            let mut finished = state.finished.lock();
+            *finished = true;
+            state.all_done.notify_all();
+        }
+    }
+}
+
+/// Calls `body` with every number below `count`, each once, on this thread and on up to
+/// `helpers` shared threads, and returns when every call has. It waits only for the calls,
+/// not for the threads to take part, so a loop started inside a job or another loop is
+/// parallel too and cannot deadlock.
+fn shared_loop(count: usize, helpers: usize, body: sync |usize|) {
+    let helpers = helpers.min(job_threads()).min(count.saturating_sub(1));
+    if helpers == 0 {
+        for at in 0..count {
+            body(at);
+        }
+        return;
+    }
+    let state = Arc::new(LoopState {
+        next: Atomic::new(0),
+        done: Atomic::new(0),
+        count,
+        finished: Mutex::new(false),
+        all_done: Condvar::new(),
+    });
+    let pointer = unchecked { &body as *sync |usize| };
+    for _i in 0..helpers {
+        let theirs = state.clone();
+        let body = SendPtr { ptr: pointer };
+        let none: Vec<Arc<Node>> = Vec::new();
+        let _ = enqueue(|| drain_loop(&*theirs, body), Priority::High, none.as_slice(), None);
+    }
+    drain_loop(&*state, SendPtr { ptr: pointer });
+    let mut finished = state.finished.lock();
+    while !*finished {
+        state.all_done.wait(&mut finished);
+    }
+}

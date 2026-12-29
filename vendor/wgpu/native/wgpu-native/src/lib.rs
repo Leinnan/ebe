@@ -497,7 +497,9 @@ struct ErrorScope {
 }
 
 struct ErrorSinkRaw {
-    scopes: Vec<ErrorScope>,
+    // Ebe: a stack of scopes for each thread, as wgpu's own API has. A scope holds back the
+    // errors of the thread that pushed it, so threads that make objects do not see each other's.
+    scopes: std::collections::HashMap<std::thread::ThreadId, Vec<ErrorScope>>,
     uncaptured_handler: UncapturedErrorCallback,
     device_lost_handler: DeviceLostCallback,
     device: Weak<WGPUDeviceImpl>,
@@ -506,7 +508,7 @@ struct ErrorSinkRaw {
 impl ErrorSinkRaw {
     fn new(device_lost_handler: DeviceLostCallback, device: Weak<WGPUDeviceImpl>) -> ErrorSinkRaw {
         ErrorSinkRaw {
-            scopes: Vec::new(),
+            scopes: Default::default(),
             uncaptured_handler: DEFAULT_UNCAPTURED_ERROR_HANDLER,
             device_lost_handler,
             device,
@@ -545,9 +547,8 @@ impl ErrorSinkRaw {
 
         match self
             .scopes
-            .iter_mut()
-            .rev()
-            .find(|scope| scope.filter == filter)
+            .get_mut(&std::thread::current().id())
+            .and_then(|scopes| scopes.iter_mut().rev().find(|scope| scope.filter == filter))
         {
             Some(scope) => {
                 if scope.error.is_none() {
@@ -2719,7 +2720,13 @@ pub unsafe extern "C" fn wgpuDevicePopErrorScope(
     let device = device.as_ref().expect("invalid device");
     let callback = callback_info.callback.expect("invalid callback");
     let mut error_sink = device.error_sink.lock();
-    let scope = error_sink.scopes.pop().unwrap();
+    // Ebe: the calling thread's stack, which is dropped once it is empty
+    let thread = std::thread::current().id();
+    let scopes = error_sink.scopes.get_mut(&thread).unwrap();
+    let scope = scopes.pop().unwrap();
+    if scopes.is_empty() {
+        error_sink.scopes.remove(&thread);
+    }
 
     match scope.error {
         Some(error) => {
@@ -2765,7 +2772,8 @@ pub unsafe extern "C" fn wgpuDevicePushErrorScope(
 ) {
     let device = device.as_ref().expect("invalid device");
     let mut error_sink = device.error_sink.lock();
-    error_sink.scopes.push(ErrorScope {
+    let thread = std::thread::current().id();
+    error_sink.scopes.entry(thread).or_default().push(ErrorScope {
         error: None,
         filter: match filter {
             native::WGPUErrorFilter_Validation => ErrorFilter::Validation,

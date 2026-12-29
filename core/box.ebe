@@ -18,10 +18,44 @@ impl<T> Box<T> {
     /// Moves a value to the heap.
     pub fn new(value: T) -> Box<T> {
         unchecked {
-            let ptr = alloc::<T>(1);
+            let ptr = alloc_described(size_of::<T>(), align_of::<T>(), box_of::<T>) as *T;
             ptr.write(value);
             Box { ptr }
         }
+    }
+
+    /// Gives up the box without dropping the value, and returns the pointer to the value. Use it
+    /// to pass the box to C as a `void *`. [Box::from_raw] takes the box back.
+    ///
+    /// The leak check does not search memory that C code allocated. When only C keeps the
+    /// pointer, call [core::keep_reachable] on it, or the block is reported as leaked.
+    ///
+    /// ```ebe
+    /// use core::keep_reachable;
+    ///
+    /// let data = Box::into_raw(Box::new(7));
+    /// // before the pointer goes to C
+    /// unchecked { keep_reachable(data as *u8); }
+    /// // when C has passed it back
+    /// *unchecked { Box::from_raw(data) }   // => 7
+    /// ```
+    pub fn into_raw(boxed: Box<T>) -> *T {
+        let ptr = boxed.ptr;
+        forget(boxed);
+        ptr
+    }
+
+    /// Makes the box again from a pointer that [Box::into_raw] returned. Dropping the box drops
+    /// the value and frees its memory. This also removes the mark of [core::keep_reachable], so
+    /// the leak check reports the block again when nothing refers to it.
+    ///
+    /// The pointer must come from `into_raw`, and only one box may be made from it.
+    pub unchecked fn from_raw(ptr: *T) -> Box<T> {
+        // a value of size zero has no block
+        if size_of::<T>() != 0 {
+            stop_keeping_reachable(ptr as *u8);
+        }
+        Box { ptr }
     }
 
     /// Returns the value and frees the memory of the box, which is consumed.
@@ -35,13 +69,20 @@ impl<T> Box<T> {
     }
 }
 
+/// Describes the block of a `Box<T>` for the reports of the debug allocator.
+fn box_of<T>() -> (str, str, usize) {
+    ("Box", type_name::<T>(), size_of::<T>())
+}
+
 impl<T: ?Sized> Box<T> {
     /// Returns a reference to the value in the box.
+    #[points_into_self]
     pub fn as_ref(&self) -> &T {
         unchecked { &*self.ptr }
     }
 
     /// Returns a mutable reference to the value in the box.
+    #[points_into_self]
     pub fn as_mut(&mut self) -> &mut T {
         unchecked { &mut *self.ptr }
     }
@@ -49,12 +90,14 @@ impl<T: ?Sized> Box<T> {
 
 impl<T: ?Sized> Deref for Box<T> {
     type Target = T;
+    #[points_into_self]
     fn deref(&self) -> &T {
         unchecked { &*self.ptr }
     }
 }
 
 impl<T: ?Sized> DerefMut for Box<T> {
+    #[points_into_self]
     fn deref_mut(&mut self) -> &mut T {
         unchecked { &mut *self.ptr }
     }
@@ -124,5 +167,16 @@ impl<I: ?Sized + Iterator> Iterator for Box<I> {
     type Item = I::Item;
     fn next(&mut self) -> Option<I::Item> {
         self.as_mut().next()
+    }
+}
+
+/// Moves the value out of a box and frees the box. The compiler calls it where a `once` closure
+/// in a box is called, as in `(*boxed)()`.
+pub fn box_take<T>(boxed: Box<T>) -> T {
+    let ptr = Box::into_raw(boxed);
+    unchecked {
+        let value = ptr.read();
+        dealloc(ptr);
+        value
     }
 }

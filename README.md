@@ -189,8 +189,7 @@ A project uses one with `name = { vendor = true }`.
 | [`raven`](vendor/raven/README.md) | Raven 0.3.1, a small C GUI library, built from source for macOS, Linux, Windows, iOS, Android and the browser. | [`hello`](vendor/raven/examples/hello/main.ebe), a window with controls. [`xml`](vendor/raven/examples/xml/main.ebe) builds its window from a document. |
 | [`imgui`](vendor/imgui/README.md) | Dear ImGui (a C++ library) through generated declarations, with backends on raylib and on GLFW. | [`explorer`](vendor/imgui_glfw/examples/explorer/main.ebe) on GLFW, [`particles`](vendor/imgui_raylib/examples/particles/main.ebe) on raylib |
 | [`sdl3`](vendor/sdl3/README.md) | SDL3, built from source for macOS, Linux, Windows and the browser, with SDL_image, SDL_ttf, SDL_mixer and an ImGui backend. | [`sketch`](vendor/imgui_sdl3/examples/sketch/main.ebe) uses all of them |
-| [`box3d`](vendor/box3d/README.md) | The Box3D physics engine, whose callbacks take structs by value. It steps its worlds on a pool of Ebe threads. | [`physics`](vendor/box3d_raylib/examples/physics/main.ebe) with raylib, [`physics`](vendor/gamekit_sdl/examples/physics/main.ebe) with SDL3 and OpenGL |
-| [`engine3d`](vendor/engine3d/README.md) | A 3D runtime on raylib for games ported from engines such as Bevy: lighting with cascaded shadows, post-processing, instancing, particles, skinning, split screen. | [`sled`](vendor/engine3d/examples/sled/main.ebe), a sled race with Box3D, on the desktop and in the browser |
+| [`box3d`](vendor/box3d/README.md) | The Box3D physics engine, whose callbacks take structs by value. It steps its worlds on a pool of Ebe threads. | [`physics`](vendor/box3d_raylib/examples/physics/main.ebe) with raylib |
 | [`wgpu`](vendor/wgpu/README.md) | WebGPU under one API shaped like Rust's wgpu. On the desktop it is wgpu, built from its Rust source. In a web page it is the browser's own WebGPU. | [`triangle`](vendor/wgpu_sdl3/examples/triangle/main.ebe) in an SDL window |
 | [`ebegine`](vendor/ebegine/README.md) | A game engine on wgpu and SDL3, for the desktop and for browsers with WebGPU: frame loop, input, sound, 2D, text, game UI, lit meshes with shadows, post-processing. [Moving a game to ebegine](docs/ebegine.md) covers porting from raylib. | [`sled`](vendor/ebegine/examples/sled/main.ebe), the sled race |
 | [`tracy`](vendor/tracy/README.md) | The Tracy profiler's client. A program shows its zones, frames and plots in the Tracy GUI while it runs. | [`demo`](vendor/tracy/examples/demo/main.ebe) |
@@ -205,9 +204,6 @@ A project uses one with `name = { vendor = true }`.
 | [`tls`](vendor/tls/) | HTTPS and secure WebSockets over OpenSSL. | [`fetch`](vendor/tls/examples/fetch/) |
 | [`iroh`](vendor/iroh/README.md) | Peer-to-peer QUIC connections dialed by public key, built from iroh's Rust source. | [`echo`](vendor/iroh/examples/echo/) |
 
-The second `physics` example (with SDL3 and OpenGL) uses the packages that a port moves
-to when it leaves raylib (see
-[docs/porting-from-rust-bevy.md](docs/porting-from-rust-bevy.md#on-sdl3-and-opengl)).
 [Porting a game from Rust and Bevy](docs/porting-from-rust-bevy.md) maps Bevy, Avian, glam
 and serde onto these packages. It covers both the vendored ECS and plain structs with
 ordered system calls.

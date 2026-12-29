@@ -12,9 +12,7 @@ use ebe_openapi::{
 };
 
 use crate::consteval::ConstExpr;
-use crate::item_tree::{
-    ApiDecl, Def, SchemaConstraintRef, SchemaTagging, VariantKind,
-};
+use crate::item_tree::{ApiDecl, Def, SchemaConstraintRef, SchemaTagging, VariantKind};
 use crate::scope::{
     AdtDef, AdtKind, ApiBodyDef, ApiDef, ApiParamDef, ApiResponseDef, ApiRouteDef, Env, FieldDef,
     Resolver,
@@ -31,9 +29,13 @@ pub fn recase(name: &str, case: &str) -> String {
     let words = split_words(name);
     match case {
         "snake_case" => words.iter().map(|w| w.to_ascii_lowercase()).collect::<Vec<_>>().join("_"),
-        "SCREAMING_SNAKE_CASE" => words.iter().map(|w| w.to_ascii_uppercase()).collect::<Vec<_>>().join("_"),
+        "SCREAMING_SNAKE_CASE" => {
+            words.iter().map(|w| w.to_ascii_uppercase()).collect::<Vec<_>>().join("_")
+        }
         "kebab-case" => words.iter().map(|w| w.to_ascii_lowercase()).collect::<Vec<_>>().join("-"),
-        "SCREAMING-KEBAB-CASE" => words.iter().map(|w| w.to_ascii_uppercase()).collect::<Vec<_>>().join("-"),
+        "SCREAMING-KEBAB-CASE" => {
+            words.iter().map(|w| w.to_ascii_uppercase()).collect::<Vec<_>>().join("-")
+        }
         "PascalCase" => words.iter().map(|w| capitalize(w)).collect::<String>(),
         "camelCase" => words
             .iter()
@@ -52,7 +54,10 @@ fn split_words(name: &str) -> Vec<String> {
             if !cur.is_empty() {
                 words.push(std::mem::take(&mut cur));
             }
-        } else if ch.is_ascii_uppercase() && !cur.is_empty() && !cur.chars().last().unwrap().is_ascii_uppercase() {
+        } else if ch.is_ascii_uppercase()
+            && !cur.is_empty()
+            && !cur.chars().last().unwrap().is_ascii_uppercase()
+        {
             words.push(std::mem::take(&mut cur));
             cur.push(ch);
         } else {
@@ -76,7 +81,11 @@ fn capitalize(w: &str) -> String {
     out
 }
 
-fn lookup_adt<'a>(env: &'a Env, own_adts: &'a BTreeMap<DefId, AdtDef>, id: DefId) -> Option<&'a AdtDef> {
+fn lookup_adt<'a>(
+    env: &'a Env,
+    own_adts: &'a BTreeMap<DefId, AdtDef>,
+    id: DefId,
+) -> Option<&'a AdtDef> {
     own_adts.get(&id).or_else(|| env.adt(id))
 }
 
@@ -141,7 +150,9 @@ fn eval_constraint_lit(expr: &Option<ConstExpr>) -> Option<Lit> {
         Some(ConstExpr::Lit(l)) => Some(l.clone()),
         Some(ConstExpr::Neg(inner)) => match inner.as_ref() {
             ConstExpr::Lit(Lit::Int(i)) => Some(Lit::Int(-i)),
-            ConstExpr::Lit(Lit::Float(bits)) => Some(Lit::Float((-f64::from_bits(*bits)).to_bits())),
+            ConstExpr::Lit(Lit::Float(bits)) => {
+                Some(Lit::Float((-f64::from_bits(*bits)).to_bits()))
+            }
             _ => None,
         },
         _ => None,
@@ -177,7 +188,10 @@ pub fn check_constraints(
     let mut seen = BTreeSet::new();
     for c in decls {
         if !seen.insert(c.name.as_str()) {
-            diags.push(Diagnostic::error(c.span, format!("duplicate schema constraint `{}`", c.name)));
+            diags.push(Diagnostic::error(
+                c.span,
+                format!("duplicate schema constraint `{}`", c.name),
+            ));
             continue;
         }
         let lit = eval_constraint_lit(&c.value);
@@ -219,7 +233,10 @@ pub fn check_constraints(
                     "exclusive_max" => out.max = Some(NumBound { value: num, exclusive: true }),
                     "multiple_of" => {
                         if num.as_f64() <= 0.0 {
-                            diags.push(Diagnostic::error(c.span, "`multiple_of` must be greater than zero"));
+                            diags.push(Diagnostic::error(
+                                c.span,
+                                "`multiple_of` must be greater than zero",
+                            ));
                         } else {
                             out.multiple_of = Some(num);
                         }
@@ -243,7 +260,10 @@ pub fn check_constraints(
                     continue;
                 };
                 let Ok(u) = u64::try_from(v) else {
-                    diags.push(Diagnostic::error(c.span, format!("`{}` cannot be negative", c.name)));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        format!("`{}` cannot be negative", c.name),
+                    ));
                     continue;
                 };
                 if c.name == "min_len" {
@@ -254,11 +274,17 @@ pub fn check_constraints(
             }
             "pattern" => {
                 if !is_str {
-                    diags.push(Diagnostic::error(c.span, "constraint `pattern` applies only to `String` types"));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        "constraint `pattern` applies only to `String` types",
+                    ));
                     continue;
                 }
                 let Some(Lit::Str(pat)) = lit else {
-                    diags.push(Diagnostic::error(c.span, "constraint `pattern` expects a string literal"));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        "constraint `pattern` expects a string literal",
+                    ));
                     continue;
                 };
                 match nfa::compile(&pat) {
@@ -276,11 +302,17 @@ pub fn check_constraints(
             }
             "format" => {
                 if !is_str {
-                    diags.push(Diagnostic::error(c.span, "constraint `format` applies only to `String` types"));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        "constraint `format` applies only to `String` types",
+                    ));
                     continue;
                 }
                 let Some(Lit::Str(fmt)) = lit else {
-                    diags.push(Diagnostic::error(c.span, "constraint `format` expects a string literal"));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        "constraint `format` expects a string literal",
+                    ));
                     continue;
                 };
                 out.format = Some(fmt);
@@ -301,7 +333,10 @@ pub fn check_constraints(
                     continue;
                 };
                 let Ok(u) = u64::try_from(v) else {
-                    diags.push(Diagnostic::error(c.span, format!("`{}` cannot be negative", c.name)));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        format!("`{}` cannot be negative", c.name),
+                    ));
                     continue;
                 };
                 if c.name == "min_items" {
@@ -312,11 +347,17 @@ pub fn check_constraints(
             }
             "unique" => {
                 if !is_list {
-                    diags.push(Diagnostic::error(c.span, "constraint `unique` applies only to list types"));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        "constraint `unique` applies only to list types",
+                    ));
                     continue;
                 }
                 let Some(Lit::Bool(b)) = lit else {
-                    diags.push(Diagnostic::error(c.span, "constraint `unique` expects `true` or `false`"));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        "constraint `unique` expects `true` or `false`",
+                    ));
                     continue;
                 };
                 out.unique_items = b;
@@ -337,7 +378,10 @@ pub fn check_constraints(
                     continue;
                 };
                 let Ok(u) = u64::try_from(v) else {
-                    diags.push(Diagnostic::error(c.span, format!("`{}` cannot be negative", c.name)));
+                    diags.push(Diagnostic::error(
+                        c.span,
+                        format!("`{}` cannot be negative", c.name),
+                    ));
                     continue;
                 };
                 if c.name == "min_props" {
@@ -456,25 +500,38 @@ fn lit_to_json(lit: &Lit) -> String {
 /// Check whether `ty` can be represented in OpenAPI 3.1 / JSON Schema.
 pub fn schema_blocker(ty: &Ty, env: &Env, own_adts: &BTreeMap<DefId, AdtDef>) -> Option<String> {
     match ty {
-        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit | Ty::Param(_) | Ty::Error => None,
+        Ty::Int(_)
+        | Ty::Float(_)
+        | Ty::Bool
+        | Ty::Char
+        | Ty::Str
+        | Ty::Unit
+        | Ty::Param(_)
+        | Ty::Error => None,
         Ty::Ptr(_) => Some("raw pointers cannot be represented in an OpenAPI schema".to_string()),
-        Ty::FnPtr(..) => Some("function pointers cannot be represented in an OpenAPI schema".to_string()),
-        Ty::Dyn(_) => Some("trait objects (`dyn`) cannot be represented in an OpenAPI schema".to_string()),
+        Ty::FnPtr(..) => {
+            Some("function pointers cannot be represented in an OpenAPI schema".to_string())
+        }
+        Ty::Dyn(_) => {
+            Some("trait objects (`dyn`) cannot be represented in an OpenAPI schema".to_string())
+        }
         Ty::Ref(inner, _) => schema_blocker(inner, env, own_adts),
         Ty::Array(elem, _) | Ty::Slice(elem, _) => schema_blocker(elem, env, own_adts),
         Ty::Never | Ty::Infer(_) | Ty::Proj(_) => None,
+        Ty::Opaque(_) => {
+            Some("an `impl Trait` type cannot be represented in an OpenAPI schema".to_string())
+        }
         Ty::Adt(id, args) => {
             if env.closure_sig(ty).is_some() {
                 return Some("closures cannot be represented in an OpenAPI schema".to_string());
             }
-                if env.core_type("Map") == Some(*id) || env.core_type("SortedMap") == Some(*id) {
+            if env.core_type("Map") == Some(*id) || env.core_type("SortedMap") == Some(*id) {
                 if let Some(k) = args.first()
                     && !is_string_ty(k, env)
                     && !matches!(k, Ty::Param(_))
                 {
                     return Some(
-                        "OpenAPI object maps require string keys (`Map<String, V>`)"
-                            .to_string(),
+                        "OpenAPI object maps require string keys (`Map<String, V>`)".to_string(),
                     );
                 }
                 if let Some(v) = args.get(1) {
@@ -511,10 +568,7 @@ pub fn schema_blocker(ty: &Ty, env: &Env, own_adts: &BTreeMap<DefId, AdtDef>) ->
             }
             if let Some(adt) = lookup_adt(env, own_adts, *id) {
                 if !adt.reflect {
-                    return Some(format!(
-                        "`{}` is not marked `#[reflect]` or `schema`",
-                        adt.name
-                    ));
+                    return Some(format!("`{}` is not marked `#[reflect]` or `schema`", adt.name));
                 }
                 for a in args {
                     if let Some(err) = schema_blocker(a, env, own_adts) {
@@ -553,7 +607,10 @@ pub fn check_schema_adt(
                 if !f.skip && !seen_wire.insert(f.wire_name.as_str()) {
                     diags.push(Diagnostic::error(
                         span,
-                        format!("schema `{}` has duplicate wire property name `{}`", adt.name, f.wire_name),
+                        format!(
+                            "schema `{}` has duplicate wire property name `{}`",
+                            adt.name, f.wire_name
+                        ),
                     ));
                 }
             }
@@ -564,7 +621,10 @@ pub fn check_schema_adt(
                 if !seen_wire.insert(v.wire_name.as_str()) {
                     diags.push(Diagnostic::error(
                         span,
-                        format!("schema enum `{}` has duplicate wire variant name `{}`", adt.name, v.wire_name),
+                        format!(
+                            "schema enum `{}` has duplicate wire variant name `{}`",
+                            adt.name, v.wire_name
+                        ),
                     ));
                 }
                 if let SchemaTagging::Internal { tag } = &meta.tagging {
@@ -594,7 +654,10 @@ pub fn check_schema_adt(
                     if let Some(reason) = schema_blocker(&f.ty, env, own_adts) {
                         diags.push(Diagnostic::error(
                             span,
-                            format!("schema enum `{}::{}` field `{}`: {reason}", adt.name, v.name, f.name),
+                            format!(
+                                "schema enum `{}::{}` field `{}`: {reason}",
+                                adt.name, v.name, f.name
+                            ),
                         ));
                     }
                 }
@@ -656,11 +719,8 @@ pub fn check_and_build_api(
                     .first()
                     .map(|(k, _)| k.clone())
                     .unwrap_or_else(|| "bearer".to_string());
-                let bearer_format = sec
-                    .options
-                    .iter()
-                    .find(|(k, _)| k == "format")
-                    .and_then(|(_, v)| v.clone());
+                let bearer_format =
+                    sec.options.iter().find(|(k, _)| k == "format").and_then(|(_, v)| v.clone());
                 SecuritySchemeIr::Http { scheme, bearer_format, description: sec.doc.clone() }
             }
             "api_key" => {
@@ -756,10 +816,16 @@ pub fn check_and_build_api(
             match p.kind.as_str() {
                 "body" => {
                     if body.is_some() {
-                        diags.push(Diagnostic::error(p.span, "an operation may declare at most one `body` parameter"));
+                        diags.push(Diagnostic::error(
+                            p.span,
+                            "an operation may declare at most one `body` parameter",
+                        ));
                     }
                     if let Some(reason) = schema_blocker(&ty, env, own_adts) {
-                        diags.push(Diagnostic::error(p.span, format!("request body type: {reason}")));
+                        diags.push(Diagnostic::error(
+                            p.span,
+                            format!("request body type: {reason}"),
+                        ));
                     }
                     body = Some(ApiBodyDef { ty, required: !is_opt, constraints, span: p.span });
                 }
@@ -781,7 +847,10 @@ pub fn check_and_build_api(
                         if !path_vars.contains(&wire_name) {
                             diags.push(Diagnostic::error(
                                 p.span,
-                                format!("path parameter `{wire_name}` does not appear in route `{}`", r.path),
+                                format!(
+                                    "path parameter `{wire_name}` does not appear in route `{}`",
+                                    r.path
+                                ),
                             ));
                         }
                         declared_path_params.insert(wire_name.clone());
@@ -841,14 +910,21 @@ pub fn check_and_build_api(
             } else {
                 diags.push(Diagnostic::error(
                     resp.status_span,
-                    format!("invalid HTTP status `{}`; expected 100..599 or `default`", resp.status),
+                    format!(
+                        "invalid HTTP status `{}`; expected 100..599 or `default`",
+                        resp.status
+                    ),
                 ));
                 continue;
             };
             if !seen_statuses.insert(status) {
                 diags.push(Diagnostic::error(
                     resp.status_span,
-                    format!("duplicate response status `{}` in operation `{}`", status.as_key(), r.op_id),
+                    format!(
+                        "duplicate response status `{}` in operation `{}`",
+                        status.as_key(),
+                        r.op_id
+                    ),
                 ));
                 continue;
             }
@@ -860,7 +936,10 @@ pub fn check_and_build_api(
                 ));
             }
             if let Some(reason) = schema_blocker(&ty, env, own_adts) {
-                diags.push(Diagnostic::error(resp.span, format!("response `{}` type: {reason}", status.as_key())));
+                diags.push(Diagnostic::error(
+                    resp.span,
+                    format!("response `{}` type: {reason}", status.as_key()),
+                ));
             }
             responses.push(ApiResponseDef { status, ty, span: resp.span });
         }
@@ -922,7 +1001,9 @@ pub fn check_conforms_to(
     let Some(target) = target_api else {
         diags.push(Diagnostic::error(
             span,
-            format!("`#[conforms_to({target_name})]` could not find an `api` named `{target_name}`"),
+            format!(
+                "`#[conforms_to({target_name})]` could not find an `api` named `{target_name}`"
+            ),
         ));
         return;
     };
@@ -994,7 +1075,8 @@ pub fn export_api_doc_with_own(
             .map(|resp| ResponseIr {
                 status: resp.status,
                 ty: cx.lower_ty(&resp.ty),
-                content_type: (!matches!(resp.ty, Ty::Unit)).then(|| "application/json".to_string()),
+                content_type: (!matches!(resp.ty, Ty::Unit))
+                    .then(|| "application/json".to_string()),
                 description: None,
                 span: resp.span,
             })
@@ -1034,7 +1116,8 @@ pub fn export_api_doc_with_own(
 /// Export a single resolved Ebe type as a standalone JSON Schema 2020-12 root + `$defs`.
 pub fn export_type_schema(env: &Env, ty: &Ty) -> (SchemaTypeIr, BTreeMap<String, NamedSchemaIr>) {
     let empty = BTreeMap::new();
-    let mut cx = ExportCx { env, own_adts: &empty, schemas: BTreeMap::new(), visiting: BTreeSet::new() };
+    let mut cx =
+        ExportCx { env, own_adts: &empty, schemas: BTreeMap::new(), visiting: BTreeSet::new() };
     let root = cx.lower_ty(ty);
     (root, cx.schemas)
 }
@@ -1097,7 +1180,8 @@ impl<'a> ExportCx<'a> {
                     lowered.nullable = true;
                     return lowered;
                 }
-                if (self.env.core_type("Vec") == Some(*id) || self.env.core_type("Deque") == Some(*id))
+                if (self.env.core_type("Vec") == Some(*id)
+                    || self.env.core_type("Deque") == Some(*id))
                     && let Some(elem) = args.first()
                 {
                     return SchemaTypeIr::plain(SchemaKindIr::Array {
@@ -1105,7 +1189,8 @@ impl<'a> ExportCx<'a> {
                         fixed_len: None,
                     });
                 }
-                if (self.env.core_type("Set") == Some(*id) || self.env.core_type("SortedSet") == Some(*id))
+                if (self.env.core_type("Set") == Some(*id)
+                    || self.env.core_type("SortedSet") == Some(*id))
                     && let Some(elem) = args.first()
                 {
                     let mut st = SchemaTypeIr::plain(SchemaKindIr::Array {
@@ -1115,10 +1200,13 @@ impl<'a> ExportCx<'a> {
                     st.constraints.unique_items = true;
                     return st;
                 }
-                if (self.env.core_type("Map") == Some(*id) || self.env.core_type("SortedMap") == Some(*id))
+                if (self.env.core_type("Map") == Some(*id)
+                    || self.env.core_type("SortedMap") == Some(*id))
                     && let Some(val) = args.get(1)
                 {
-                    return SchemaTypeIr::plain(SchemaKindIr::Map { values: Box::new(self.lower_ty(val)) });
+                    return SchemaTypeIr::plain(SchemaKindIr::Map {
+                        values: Box::new(self.lower_ty(val)),
+                    });
                 }
                 if (1..=8).any(|n| self.env.core_type(&format!("Tuple{n}")) == Some(*id)) {
                     let items = args.iter().map(|a| self.lower_ty(a)).collect();
@@ -1129,6 +1217,25 @@ impl<'a> ExportCx<'a> {
                     return SchemaTypeIr::plain(SchemaKindIr::Scalar(ScalarKindIr::JsonValue));
                 };
                 let comp_name = component_name(adt, args, self.env);
+                // a tuple struct is written as its value, or as a tuple of its values
+                if adt.tuple {
+                    if !self.visiting.insert(comp_name.clone()) {
+                        return SchemaTypeIr::plain(SchemaKindIr::Scalar(ScalarKindIr::JsonValue));
+                    }
+                    let mut items: Vec<SchemaTypeIr> = adt
+                        .struct_fields()
+                        .iter()
+                        .map(|f| self.lower_ty(&f.ty.subst(args)))
+                        .collect();
+                    self.visiting.remove(&comp_name);
+                    return match items.pop() {
+                        Some(only) if items.is_empty() => only,
+                        last => {
+                            items.extend(last);
+                            SchemaTypeIr::plain(SchemaKindIr::Tuple { items })
+                        }
+                    };
+                }
                 if self.visiting.contains(&comp_name) {
                     return SchemaTypeIr::plain(SchemaKindIr::Ref { name: comp_name, boxed: true });
                 }
@@ -1177,7 +1284,9 @@ impl<'a> ExportCx<'a> {
                 let tagging = match meta.tagging {
                     SchemaTagging::External => EnumTaggingIr::External,
                     SchemaTagging::Internal { tag } => EnumTaggingIr::Internal { tag },
-                    SchemaTagging::Adjacent { tag, content } => EnumTaggingIr::Adjacent { tag, content },
+                    SchemaTagging::Adjacent { tag, content } => {
+                        EnumTaggingIr::Adjacent { tag, content }
+                    }
                     SchemaTagging::Untagged => EnumTaggingIr::Untagged,
                 };
                 let lowered_variants = variants
@@ -1194,7 +1303,11 @@ impl<'a> ExportCx<'a> {
                         };
                         VariantIr {
                             name: v.name.clone(),
-                            wire_name: if v.wire_name.is_empty() { v.name.clone() } else { v.wire_name.clone() },
+                            wire_name: if v.wire_name.is_empty() {
+                                v.name.clone()
+                            } else {
+                                v.wire_name.clone()
+                            },
                             payload,
                             doc: v.doc.clone(),
                             deprecated: v.deprecated.clone(),
@@ -1202,7 +1315,11 @@ impl<'a> ExportCx<'a> {
                         }
                     })
                     .collect();
-                SchemaKindIr::Enum { tagging, variants: lowered_variants, rename_all: meta.rename_all }
+                SchemaKindIr::Enum {
+                    tagging,
+                    variants: lowered_variants,
+                    rename_all: meta.rename_all,
+                }
             }
         };
 
@@ -1219,13 +1336,19 @@ impl<'a> ExportCx<'a> {
     fn lower_field(&mut self, f: &FieldDef, args: &[Ty]) -> FieldIr {
         let resolved = f.ty.subst(args);
         let (presence, inner_ty) = match &resolved {
-            Ty::Adt(id, targs) if self.env.core_type("Option") == Some(*id) && !targs.is_empty() => {
+            Ty::Adt(id, targs)
+                if self.env.core_type("Option") == Some(*id) && !targs.is_empty() =>
+            {
                 (PresenceIr::Optional, &targs[0])
             }
-            Ty::Adt(id, targs) if self.env.schema_type("Nullable") == Some(*id) && !targs.is_empty() => {
+            Ty::Adt(id, targs)
+                if self.env.schema_type("Nullable") == Some(*id) && !targs.is_empty() =>
+            {
                 (PresenceIr::RequiredNullable, &targs[0])
             }
-            Ty::Adt(id, targs) if self.env.schema_type("Patch") == Some(*id) && !targs.is_empty() => {
+            Ty::Adt(id, targs)
+                if self.env.schema_type("Patch") == Some(*id) && !targs.is_empty() =>
+            {
                 (PresenceIr::Patch, &targs[0])
             }
             other => (PresenceIr::Required, other),
@@ -1254,31 +1377,59 @@ fn component_name(adt: &AdtDef, args: &[Ty], env: &Env) -> String {
     if args.is_empty() {
         return adt.name.clone();
     }
-    let suffix: Vec<String> = args
-        .iter()
-        .map(|a| ebe_openapi::parse::to_pascal_ident(&env.display(a, &[])))
-        .collect();
+    let suffix: Vec<String> =
+        args.iter().map(|a| ebe_openapi::parse::to_pascal_ident(&env.display(a, &[]))).collect();
     format!("{}_{}", adt.name, suffix.join("_"))
 }
 
 fn merge_constraints(dst: &mut ConstraintIr, src: &ConstraintIr) {
-    if src.min.is_some() { dst.min = src.min; }
-    if src.max.is_some() { dst.max = src.max; }
-    if src.multiple_of.is_some() { dst.multiple_of = src.multiple_of; }
-    if src.min_len.is_some() { dst.min_len = src.min_len; }
-    if src.max_len.is_some() { dst.max_len = src.max_len; }
+    if src.min.is_some() {
+        dst.min = src.min;
+    }
+    if src.max.is_some() {
+        dst.max = src.max;
+    }
+    if src.multiple_of.is_some() {
+        dst.multiple_of = src.multiple_of;
+    }
+    if src.min_len.is_some() {
+        dst.min_len = src.min_len;
+    }
+    if src.max_len.is_some() {
+        dst.max_len = src.max_len;
+    }
     if src.pattern.is_some() {
         dst.pattern = src.pattern.clone();
         dst.pattern_nfa = src.pattern_nfa.clone();
     }
-    if src.format.is_some() { dst.format = src.format.clone(); }
-    if src.min_items.is_some() { dst.min_items = src.min_items; }
-    if src.max_items.is_some() { dst.max_items = src.max_items; }
-    if src.unique_items { dst.unique_items = true; }
-    if src.min_props.is_some() { dst.min_props = src.min_props; }
-    if src.max_props.is_some() { dst.max_props = src.max_props; }
-    if src.read_only { dst.read_only = true; }
-    if src.write_only { dst.write_only = true; }
-    if src.default_json.is_some() { dst.default_json = src.default_json.clone(); }
-    if src.example_json.is_some() { dst.example_json = src.example_json.clone(); }
+    if src.format.is_some() {
+        dst.format = src.format.clone();
+    }
+    if src.min_items.is_some() {
+        dst.min_items = src.min_items;
+    }
+    if src.max_items.is_some() {
+        dst.max_items = src.max_items;
+    }
+    if src.unique_items {
+        dst.unique_items = true;
+    }
+    if src.min_props.is_some() {
+        dst.min_props = src.min_props;
+    }
+    if src.max_props.is_some() {
+        dst.max_props = src.max_props;
+    }
+    if src.read_only {
+        dst.read_only = true;
+    }
+    if src.write_only {
+        dst.write_only = true;
+    }
+    if src.default_json.is_some() {
+        dst.default_json = src.default_json.clone();
+    }
+    if src.example_json.is_some() {
+        dst.example_json = src.example_json.clone();
+    }
 }

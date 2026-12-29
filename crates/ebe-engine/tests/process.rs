@@ -54,8 +54,7 @@ fn main_with_another_return_type_is_an_error() {
 
 #[test]
 fn exit_writes_out_what_was_printed() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::process;
 
 fn main() {
@@ -64,15 +63,13 @@ fn main() {
     print("last");
     process::exit(7);
 }
-"#,
-    );
+"#);
     assert_eq!((out.stdout.as_str(), out.code), ("no newline and the rest\nlast", 7));
 }
 
 #[test]
 fn println_and_stdout_keep_their_order() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::io;
 use core::io::Write;
 
@@ -85,24 +82,21 @@ fn main() {
     eprintln("to stderr");
     println("5");
 }
-"#,
-    );
+"#);
     assert_eq!(out.stdout, "1 2 3\n4\n5\n");
     assert_eq!(out.stderr, "to stderr\n");
 }
 
 #[test]
 fn a_panic_comes_after_what_was_printed() {
-    let out = run(
-        r#"
+    let out = run(r#"
 fn main() {
     println("first");
     print("second");
     let items: Vec<i32> = Vec::new();
     println("{}", items[3]);
 }
-"#,
-    );
+"#);
     assert_eq!(out.stdout, "first\nsecond");
     assert!(out.stderr.starts_with("panic at"), "{}", out.stderr);
     assert_ne!(out.code, 0);
@@ -110,8 +104,7 @@ fn main() {
 
 #[test]
 fn a_panic_calls_the_hook_once_before_it_aborts() {
-    let out = run(
-        r#"
+    let out = run(r#"
 fn note(message: str, location: str) {
     eprintln("hook: {} at {}", message, location);
     panic("inside the hook");
@@ -121,8 +114,7 @@ fn main() {
     core::set_panic_hook(note);
     panic("the first {}", 1);
 }
-"#,
-    );
+"#);
     let first = out.stderr.find("panic at src/main.ebe:9: the first 1\n").expect(&out.stderr);
     let hook = out.stderr.find("hook: the first 1 at src/main.ebe:9\n").expect(&out.stderr);
     let second = out.stderr.find("panic at src/main.ebe:4: inside the hook\n").expect(&out.stderr);
@@ -136,8 +128,7 @@ fn main() {
 fn lines_from_two_threads_do_not_mix() {
     // Standard output goes into a pipe that a thread of the program reads and checks, so
     // that what the test sees does not depend on how the threads took turns.
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::io;
 use core::io::{BufRead, BufReader, Read, Write};
 use core::os::Fd;
@@ -210,8 +201,7 @@ fn main() {
 }
 
 fn drop_end(_end: Fd) {}
-"#,
-    );
+"#);
     assert_eq!(out.stdout, "4000 whole lines, 0 mixed\n", "{}", out.stderr);
 }
 
@@ -241,8 +231,7 @@ fn main() {
 #[cfg(windows)]
 #[test]
 fn commands_on_windows() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::env;
 use core::fs;
 use core::io;
@@ -313,8 +302,7 @@ fn main(args: Vec<String>) -> Result<(), io::Error> {
     println("{}", Command::new(".\\echo.cmd").arg("a&b").read().err().unwrap().kind == ErrorKind::InvalidInput);
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(
         out.stdout,
@@ -336,8 +324,7 @@ fn main(args: Vec<String>) -> Result<(), io::Error> {
 #[cfg(unix)]
 #[test]
 fn commands() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::fs;
 use core::fs::{File, TempDir};
 use core::io;
@@ -447,8 +434,7 @@ fn main() -> Result<(), io::Error> {
 }
 
 fn drop_it<T>(_value: T) {}
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, EXPECTED_COMMANDS);
 }

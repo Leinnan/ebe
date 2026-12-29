@@ -24,6 +24,7 @@ pub struct Writer {
     central: Vec<u8>,
     count: usize,
     level: u32,
+    align: u32,
 }
 
 /// Unix permissions as the external attributes of the central directory: `rw-r--r--` for
@@ -33,6 +34,9 @@ const DIR_ATTRIBUTES: u32 = 0o40755 << 16 | 0x10;
 
 /// 1980-01-01 in MS-DOS's form, the earliest date a zip archive can hold.
 const DOS_DATE: u32 = 0x21;
+
+// the extra field that Android's tools pad entries with
+const ALIGNMENT_FIELD: u32 = 0xd935;
 
 fn put16(out: &mut Vec<u8>, v: u32) {
     out.push(v as u8);
@@ -47,12 +51,31 @@ fn put32(out: &mut Vec<u8>, v: u32) {
 impl Writer {
     /// An empty archive, which compresses at [core::compress::DEFAULT_LEVEL].
     pub fn new() -> Writer {
-        Writer { out: Vec::new(), central: Vec::new(), count: 0, level: compress::DEFAULT_LEVEL }
+        Writer { out: Vec::new(), central: Vec::new(), count: 0, level: compress::DEFAULT_LEVEL, align: 1 }
     }
 
     /// Compresses the entries added from now on at `level`, 1 to 9.
     pub fn set_level(&mut self, level: u32) {
         self.level = level.max(1).min(9);
+    }
+
+    /// Starts the bytes of each [Method::Stored] entry added from now on at a multiple of
+    /// `bytes` from the start of the archive, so that a program can map the file and read
+    /// them in place. The space goes in the entry's local header, which readers skip.
+    ///
+    /// ```ebe
+    /// use core::zip;
+    ///
+    /// let mut writer = zip::Writer::new();
+    /// writer.set_alignment(16);
+    /// writer.add("table", [1u8, 2, 3, 4].as_slice(), zip::Method::Stored)?;
+    /// let archive = zip::Archive::new(writer.finish()?)?;
+    /// let (start, len) = archive.data_range(0)?;
+    /// assert_eq(start % 16, 0);
+    /// len                                    // => 4
+    /// ```
+    pub fn set_alignment(&mut self, bytes: u16) {
+        self.align = if bytes == 0 { 1 } else { bytes as u32 };
     }
 
     /// Adds a file named `name` (a path with `/` between the parts) holding `bytes`, kept by
@@ -97,6 +120,22 @@ impl Writer {
             }
         }
         let needed = if method == 8 || attributes == DIR_ATTRIBUTES { 20 } else { 10 };
+        // the extra field that moves the data of a stored entry to where it was asked for:
+        // a record of an id, its length and zeros, so at least 4 bytes
+        let mut padding = 0usize;
+        if method == 0 && self.align > 1 && attributes != DIR_ATTRIBUTES {
+            let align = self.align as usize;
+            let past = (offset + 30 + name.len()) % align;
+            if past != 0 {
+                padding = align - past;
+                while padding < 4 {
+                    padding += align;
+                }
+            }
+        }
+        if offset as u64 + 30 + name.len() as u64 + padding as u64 + data.len() as u64 > 0xffffffff {
+            return fail(format("`{}` would take the archive past 4 GiB", name));
+        }
         // the local header
         put32(&mut self.out, 0x04034b50);
         put16(&mut self.out, needed);
@@ -108,8 +147,13 @@ impl Writer {
         put32(&mut self.out, data.len() as u32);
         put32(&mut self.out, size as u32);
         put16(&mut self.out, name.len() as u32);
-        put16(&mut self.out, 0);
+        put16(&mut self.out, padding as u32);
         self.out.extend_from_slice(name.bytes());
+        if padding > 0 {
+            put16(&mut self.out, ALIGNMENT_FIELD);
+            put16(&mut self.out, (padding - 4) as u32);
+            self.out.resize(self.out.len() + padding - 4, 0);
+        }
         self.out.extend_from_slice(data);
         // its record in the central directory, made by a Unix system
         put32(&mut self.central, 0x02014b50);
@@ -136,7 +180,7 @@ impl Writer {
 
     /// The archive's bytes, with its central directory at the end.
     pub fn finish(self) -> Result<Vec<u8>, Error> {
-        let Writer { out, central, count, level: _ } = self;
+        let Writer { out, central, count, level: _, align: _ } = self;
         let mut out = out;
         let offset = out.len();
         if offset as u64 + central.len() as u64 + 22 > 0xffffffff {

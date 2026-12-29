@@ -139,14 +139,35 @@ fn target_or_host(target: Option<String>) -> util::Result<String> {
 
 fn run(cli: Cli) -> util::Result<()> {
     match cli.command {
-        Cmd::Dist { target, channel, llvm, llvm_release, no_llvm, out, allow_missing_notices, skip_smoke, any_glibc } => {
+        Cmd::Dist {
+            target,
+            channel,
+            llvm,
+            llvm_release,
+            no_llvm,
+            out,
+            allow_missing_notices,
+            skip_smoke,
+            any_glibc,
+        } => {
             let llvm = match (llvm, llvm_release, no_llvm) {
                 (Some(prefix), _, _) => dist::Llvm::Prefix(absolute(&prefix)),
                 (_, Some(tag), _) => dist::Llvm::Release(tag),
                 (_, _, true) => dist::Llvm::None,
-                _ => return Err("say which LLVM to link: --llvm <prefix>, --llvm-release <tag>, or --no-llvm".to_string()),
+                _ => return Err(
+                    "say which LLVM to link: --llvm <prefix>, --llvm-release <tag>, or --no-llvm"
+                        .to_string(),
+                ),
             };
-            let file = dist::dist(dist::Options { target, channel, llvm, out: absolute(&out), allow_missing_notices, skip_smoke, any_glibc })?;
+            let file = dist::dist(dist::Options {
+                target,
+                channel,
+                llvm,
+                out: absolute(&out),
+                allow_missing_notices,
+                skip_smoke,
+                any_glibc,
+            })?;
             println!("{}", file.display());
         }
         Cmd::Checksums { dir } => {
@@ -168,7 +189,9 @@ fn run(cli: Cli) -> util::Result<()> {
                 println!("macOS: {major}.{minor}");
             }
         }
-        Cmd::VendorLicenses => print!("{}", licenses::vendor_index(&util::repo_root().join("vendor"))?),
+        Cmd::VendorLicenses => {
+            print!("{}", licenses::vendor_index(&util::repo_root().join("vendor"))?)
+        }
         Cmd::Llvm { command } => match command {
             LlvmCmd::Build { out, work, jobs } => {
                 let target = util::host_triple()?;
@@ -181,7 +204,9 @@ fn run(cli: Cli) -> util::Result<()> {
                 let target = target_or_host(target)?;
                 println!("{}", llvm::fetch(&tag, &target, &absolute(&out))?.display());
             }
-            LlvmCmd::Name { target } => println!("{}", llvm::archive_name(&target_or_host(target)?)),
+            LlvmCmd::Name { target } => {
+                println!("{}", llvm::archive_name(&target_or_host(target)?))
+            }
         },
         Cmd::SiteDemos { ebe, out } => {
             let out = absolute(&out);
@@ -206,14 +231,19 @@ fn test_install(dir: &Path) -> util::Result<()> {
     let install = || -> util::Result<()> {
         let mut command = if cfg!(windows) {
             let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(root.join("packaging").join("install.ps1"));
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(root.join("packaging").join("install.ps1"));
             c
         } else {
             let mut c = Command::new("sh");
             c.arg(root.join("packaging").join("install.sh"));
             c
         };
-        command.env("EBE_DIST_URL", &url).env("EBE_HOME", &home).env_remove("EBE_VERSION").env_remove("EBE_CHANNEL");
+        command
+            .env("EBE_DIST_URL", &url)
+            .env("EBE_HOME", &home)
+            .env_remove("EBE_VERSION")
+            .env_remove("EBE_CHANNEL");
         // a test run leaves the user's PATH alone
         command.env("EBE_NO_MODIFY_PATH", "1");
         util::run(&mut command)
@@ -223,7 +253,8 @@ fn test_install(dir: &Path) -> util::Result<()> {
     install()?;
     let ebe = home.join("bin").join(if cfg!(windows) { "ebe.exe" } else { "ebe" });
     let version = util::output(Command::new(&ebe).arg("--version"))?;
-    let doctor = util::output(Command::new(&ebe).arg("doctor").env_remove("EBE_VENDOR").current_dir(&home))?;
+    let doctor =
+        util::output(Command::new(&ebe).arg("doctor").env_remove("EBE_VENDOR").current_dir(&home))?;
     if !doctor.contains("installed with this `ebe`") {
         return Err(format!("the installed `ebe` does not find its vendor packages:\n{doctor}"));
     }

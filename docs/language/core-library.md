@@ -38,7 +38,7 @@ them.
 | [`core::math3d`](/api/core/math3d/) | Vectors, quaternions, matrices and transforms for 3D graphics. |
 | [`core::rand`](/api/core/rand/) | Random numbers. |
 | [`core::thread`](/api/core/thread/) | Threads, thread pools and parallel loops. |
-| [`core::sync`](/api/core/sync/) | Atomics, `Arc`, locks and channels. |
+| [`core::sync`](/api/core/sync/) | Atomics, `Arc`, `Weak`, locks and channels. |
 | [`core::reflect`](/api/core/reflect/) | Descriptions of types, read while the program runs. |
 | [`core::json`](/api/core/json/), [`core::ron`](/api/core/ron/), [`core::toml`](/api/core/toml/), [`core::csv`](/api/core/csv/), [`core::msgpack`](/api/core/msgpack/) | Data formats for `#[reflect]` types. |
 | [`core::os`](/api/core/os/) | `errno`, C strings and file descriptors, for code that calls the system directly. |
@@ -168,7 +168,8 @@ These types and traits are also in the root package `core`.
 `is_err_and`.
 
 `Box<T>` has `new`, `into_inner`, `as_ref` and `as_mut`, and the value it holds can be used
-through it. `Deref` and `DerefMut` have the methods `deref` and `deref_mut`.
+through it. `Box::into_raw` and `Box::from_raw` pass a box to C and take it back (see
+[memory that C holds](debugging-memory.md#memory-that-c-holds)). `Deref` and `DerefMut` have the methods `deref` and `deref_mut`.
 
 ### Iterators
 
@@ -178,6 +179,10 @@ through it. `Deref` and `DerefMut` have the methods `deref` and `deref_mut`.
 and `peekable`. The methods that consume an iterator are `fold`, `each`, `find`,
 `position`, `any`, `all`, `count`, `collect`, `partition`, `last`, `nth`, `min`, `max`,
 `min_by_key`, `max_by_key`, `min_by`, `max_by`, `sum`, `sum_from` and `product`.
+
+`sum` and `product` also accept references to a copy type, so `v.iter().sum()` on a
+`Vec<i32>` returns an `i32` (see
+[Sums and products](generics-and-traits.md#sums-and-products)).
 
 `rev` works on ranges and on the `iter()` of a `Vec` or a slice. `core::unzip(pairs)` splits
 an iterator of pairs into two collections.
@@ -211,6 +216,12 @@ and `rev`.
   unchecked.
 * `core::SendPtr<T>` is a raw pointer that may cross between threads, on the programmer's
   promise that this is safe.
+* `core::leak(value)` moves a value into memory that lives as long as the program, and
+  returns a `&mut` to it (see [memory that stays allocated on
+  purpose](debugging-memory.md#memory-that-stays-allocated-on-purpose)).
+* `core::heap_snapshot()` returns the live memory by allocation site, and
+  `later.since(&earlier)` returns what grew (see [find memory that
+  grows](debugging-memory.md#find-memory-that-grows)).
 * `core::trim_heap()` releases memory that was freed in bulk back to the system.
 
 ## Numbers
@@ -1259,8 +1270,8 @@ Failures are an `io::Error` with a kind, such as `ConnectionRefused`, `AddressIn
 (`127.0.0.1:8080: connection refused`). Writing to a connection that the other side has
 closed returns such an error, and does not end the program.
 
-Sockets are `Send`. Pass a connection to a thread with `spawn_with`, or to a pool with
-`run_with`, which give it to the closure as an argument.
+Sockets are `Send`. A closure passed to `thread::spawn` or `Pool::run` can capture a
+connection and give it away. `spawn_with` and `run_with` pass it as an argument instead.
 
 `examples/server` is a small server built this way.
 
@@ -1576,12 +1587,18 @@ CRC-32:
 * `core::thread`: `spawn`, `spawn_with`, `Builder` (`new`, `name`, `stack_size`, and
   `spawn`, which returns a `Result`), `JoinHandle` (`join`, `detach`, `is_finished`),
   `yield_now`, `current_id`, `current_name` and `available_parallelism`.
+* Jobs on the shared threads: `submit`, `JobBuilder` (`new`, `priority`, `after`, `group`,
+  `submit`), `Job` (`wait`, `is_done`, `cancel`), `JobGroup` (`new`, `total`, `finished`,
+  `progress`, `is_done`, `wait`, `cancel`, `is_cancelled`), `Priority`, `job_cancelled`,
+  `job_threads`, `on_main_thread` and `run_main_jobs`. The parallel loops are `par_map`,
+  `par_for_each` and `par_chunks_mut`.
 * Pools: `Pool` (`new`, `for_all_processors`, `run`, `run_with`, `submit`, `threads`,
-  `for_each`, `chunks_mut`) and `Task` (`wait`, `is_done`). The parallel loops are
-  `par_map`, `par_for_each` and `par_chunks_mut`.
+  `for_each`, `chunks_mut`) and `Task` (`wait`, `is_done`).
 * `Atomic<T>`: `new`, `load`, `store`, `swap`, `compare_exchange`, `fetch_add`, `fetch_sub`,
   `fetch_and`, `fetch_or`, `fetch_xor` and `into_inner`.
-* `Arc<T>`: `new`, `clone`, `share`, `strong_count`, `ptr_eq` and `as_ref`.
+* `Arc<T>`: `new`, `new_cyclic`, `clone`, `share`, `downgrade`, `strong_count`,
+  `weak_count`, `ptr_eq` and `as_ref`.
+* `Weak<T>`: `new`, `upgrade`, `clone`, `share` and `ptr_eq`.
 * Locks: `Mutex<T>` (`new`, `lock`, `try_lock`, `with`, `into_inner`), `RwLock<T>` (`new`,
   `read`, `write`, `into_inner`), `Condvar` (`new`, `wait`, `wait_timeout`, `notify_one`,
   `notify_all`) and `Once` (`new`, `call`, `is_done`).

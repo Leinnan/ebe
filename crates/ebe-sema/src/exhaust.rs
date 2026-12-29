@@ -136,7 +136,8 @@ fn useful(env: &Env, matrix: &[Vec<P>], row: &[P], tys: &[Ty]) -> bool {
                 })
                 .collect();
             let sig = signature(env, &ty);
-            let complete = sig.as_ref().is_some_and(|s| !s.is_empty() && s.iter().all(|c| used.contains(&c)));
+            let complete =
+                sig.as_ref().is_some_and(|s| !s.is_empty() && s.iter().all(|c| used.contains(&c)));
             if complete {
                 sig.unwrap().iter().any(|ctor| {
                     let mut ftys = field_types(env, &ty, ctor);
@@ -252,10 +253,16 @@ fn arms_for(env: &Env, scrut_ty: &Ty, matrix: &[Vec<P>], tys: &[Ty]) -> Vec<Stri
                 let Some(variant) = adt.variants().get(*i as usize) else { continue };
                 // the variants of `Option` and `Result` need no type before them
                 let prelude = matches!(variant.name.as_str(), "Some" | "None" | "Ok" | "Err");
-                let path = if prelude { variant.name.clone() } else { format!("{}::{}", adt.name, variant.name) };
+                let path = if prelude {
+                    variant.name.clone()
+                } else {
+                    format!("{}::{}", adt.name, variant.name)
+                };
                 match variant.kind {
                     crate::item_tree::VariantKind::Unit => path,
-                    crate::item_tree::VariantKind::Tuple => format!("{path}({})", vec!["_"; arity].join(", ")),
+                    crate::item_tree::VariantKind::Tuple => {
+                        format!("{path}({})", vec!["_"; arity].join(", "))
+                    }
                     crate::item_tree::VariantKind::Record => format!("{path} {{ .. }}"),
                 }
             }

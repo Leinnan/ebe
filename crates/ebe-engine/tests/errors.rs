@@ -71,6 +71,38 @@ fn main() {
 }
 
 #[test]
+fn only_a_string_compares_with_a_str() {
+    let out = errors(
+        r#"
+struct Name { text: String }
+impl AsStr for Name {
+    fn as_str(&self) -> str { self.text.as_str() }
+}
+
+fn main() {
+    let name = Name { text: String::from("a") };
+    let _a = name == "a";
+    let owned = String::from("a");
+    let _b = &owned == "a";
+    let _c = owned == &"a";
+    let _d = Some(String::from("a")) == Some("a");
+    let _e = owned == 1;
+    let _f = owned + "a";
+}
+"#,
+    );
+    assert_contains(&out, ":9: Error: mismatched operand types: `Name` and `str`");
+    assert_contains(&out, ":11: Error: mismatched operand types: `&String` and `str`");
+    assert_contains(&out, ":12: Error: mismatched operand types: `String` and `&str`");
+    assert_contains(
+        &out,
+        ":13: Error: mismatched operand types: `Option<String>` and `Option<str>`",
+    );
+    assert_contains(&out, ":14: Error: mismatched operand types: `String` and `");
+    assert_contains(&out, ":15: Error: ");
+}
+
+#[test]
 fn match_exhaustiveness_and_question_mark() {
     let out = errors(
         r#"
@@ -103,7 +135,10 @@ fn main() {
     );
     assert_contains(&out, ":7: Error: non-exhaustive patterns: `Blue` is not covered");
     assert_contains(&out, ":16: Error: `?` cannot convert `E1` into `E2`");
-    assert_contains(&out, ":21: Error: `?` on a `Result` can only be used in a function that returns `Result`");
+    assert_contains(
+        &out,
+        ":21: Error: `?` on a `Result` can only be used in a function that returns `Result`",
+    );
     assert_contains(&out, ":25: Warning: unused `Result`");
 }
 
@@ -148,7 +183,10 @@ fn main() {
     assert_contains(&out, ":26: Warning: unused result of `grow`: it is the new length");
     assert_contains(&out, ":27: Warning: unused `Token`");
     assert_contains(&out, ":19: Error: `#[inline]` takes nothing, or `never`");
-    assert_contains(&out, ":22: Error: `#[must_use]` is only allowed on functions, structs and enums");
+    assert_contains(
+        &out,
+        ":22: Error: `#[must_use]` is only allowed on functions, structs and enums",
+    );
     for line in [":28:", ":29:", ":30:", ":31:", ":32:"] {
         assert!(!out.contains(&format!("{line} Warning")), "{line} should not warn:\n{out}");
     }
@@ -177,8 +215,14 @@ fn main() {
 "#,
     );
     assert_contains(&out, ":5: Error: `#[optimize]` takes `speed`, `size` or `none`");
-    assert_contains(&out, ":9: Error: a function with `#[optimize(none)]` is never inlined: leave out `#[inline]`");
-    assert_contains(&out, ":12: Error: `#[optimize]` is only allowed on functions outside `extern` blocks");
+    assert_contains(
+        &out,
+        ":9: Error: a function with `#[optimize(none)]` is never inlined: leave out `#[inline]`",
+    );
+    assert_contains(
+        &out,
+        ":12: Error: `#[optimize]` is only allowed on functions outside `extern` blocks",
+    );
     assert!(!out.contains(":2:"), "{out}");
 }
 
@@ -195,7 +239,7 @@ fn area(w: i32, h: i32) -> i32 { w * h }
 struct Old { v: i32 }
 
 impl Old {
-    fn make() -> Old { Old { v: size(1, 1) } }
+    #[allow(dead-code)] fn make() -> Old { Old { v: size(1, 1) } }
 }
 
 #[deprecated]
@@ -239,7 +283,10 @@ fn main() {
 "#,
     );
     assert_contains(&out, "Error: `#[copy]` type `Bad` has a field that is not copy: `v`");
-    assert_contains(&out, ":11: Error: dereferencing a raw pointer is only allowed inside an `unchecked` block");
+    assert_contains(
+        &out,
+        ":11: Error: dereferencing a raw pointer is only allowed inside an `unchecked` block",
+    );
     assert_contains(&out, "unterminated string literal");
 }
 
@@ -254,7 +301,10 @@ fn take(w: &Wrapper) -> Vec<i32> { w.inner }
 fn main() {}
 "#,
     );
-    assert_contains(&out, ":4: Error: cannot move a value of type `Vec<i32>` out of borrowed content");
+    assert_contains(
+        &out,
+        ":4: Error: cannot move a value of type `Vec<i32>` out of borrowed content",
+    );
 }
 
 #[test]
@@ -305,7 +355,11 @@ fn main() {}
         (21, "empty", ": struct `Empty` has no fields"),
         (22, "text", ": field `s` of struct `Text` cannot be passed to C by value"),
         (23, "outer", ": field `inner` of struct `Outer` cannot be passed to C by value"),
-        (24, "no_elements", ": field `items` of struct `NoElements` cannot be passed to C by value"),
+        (
+            24,
+            "no_elements",
+            ": field `items` of struct `NoElements` cannot be passed to C by value",
+        ),
         (25, "kind", ""),
         (26, "string", ""),
         (27, "slice", ""),
@@ -319,7 +373,8 @@ fn main() {}
             ),
         );
     }
-    let general = "must return a number, `bool`, pointer, `#[copy]` struct of such types or nothing";
+    let general =
+        "must return a number, `bool`, pointer, `#[copy]` struct of such types or nothing";
     for (line, name, reason) in [
         (30, "ret_plain", ": struct `Plain` is not marked `#[copy]`"),
         (31, "ret_string", ": struct `String` is not marked `#[copy]`"),
@@ -365,9 +420,14 @@ fn main() {}
     let general = "must be a number, `bool`, pointer, reference or `#[copy]` struct of such types";
     let callable = "a function called from C can only take and return numbers, `bool`, pointers, \
                     references and `#[copy]` structs of such types";
-    for (line, name) in
-        [(10, "text"), (11, "owned"), (12, "closure"), (13, "result"), (14, "by_value"), (15, "nested")]
-    {
+    for (line, name) in [
+        (10, "text"),
+        (11, "owned"),
+        (12, "closure"),
+        (13, "result"),
+        (14, "by_value"),
+        (15, "nested"),
+    ] {
         assert_contains(
             &out,
             &format!(

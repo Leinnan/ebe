@@ -27,6 +27,17 @@ and read its bytes back (`wgpuDevicePipelineCacheDataEbe`); `src/sys/pipeline_ca
 declares them. On a new version, carry the change over (search for `Ebe:`), or drop it once
 wgpu-native has caches of its own.
 
+A second change, also marked `Ebe:`: each thread has its own stack of error scopes, in
+`ErrorSinkRaw`, as in wgpu's Rust API. In wgpu-native 29.0.1.1 one stack is shared, so a
+thread that creates objects catches the errors of the others. Drop the change once
+wgpu-native keeps them per thread.
+
+A third change, marked `Ebe:` in `src/conv.rs`: the sizes of the memory blocks that buffers and
+textures are placed in. wgpu's default, 128 to 256 MiB, costs a program on integrated graphics
+tens of milliseconds at startup and again in the frame that needs the next block, because the
+driver zeroes all of a block. The device asks for 32 to 128 MiB, and for wgpu's smallest on
+Android.
+
 Nothing else is changed. `rust-toolchain.toml` is left out on purpose: it pins a Rust version, and
 a program that links the Rust libraries of several packages (this one and `vendor/iroh`, say)
 needs them all built by one toolchain, the one on the machine. `Cargo.toml` has a

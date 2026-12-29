@@ -66,14 +66,24 @@ struct DiagramEdge<'a> {
 }
 
 fn call_diagram(graph: &WorkspaceGraph) -> CallDiagram<'_> {
-    let through: HashSet<&str> = graph.call_edges.iter().filter(|e| e.kind.followed())
+    let through: HashSet<&str> = graph
+        .call_edges
+        .iter()
+        .filter(|e| e.kind.followed())
         .flat_map(|e| [e.from.as_str(), e.to.as_str()])
         .collect();
-    let nodes: Vec<&SymbolNode> = graph.symbols.iter().filter(|sym| !sym.is_test && match sym.kind {
-        SymbolKind::Fn | SymbolKind::Method | SymbolKind::ExternFn => true,
-        SymbolKind::Static => through.contains(sym.id.as_str()),
-        _ => false,
-    }).collect();
+    let nodes: Vec<&SymbolNode> = graph
+        .symbols
+        .iter()
+        .filter(|sym| {
+            !sym.is_test
+                && match sym.kind {
+                    SymbolKind::Fn | SymbolKind::Method | SymbolKind::ExternFn => true,
+                    SymbolKind::Static => through.contains(sym.id.as_str()),
+                    _ => false,
+                }
+        })
+        .collect();
     let declared: HashSet<&str> = nodes.iter().map(|sym| sym.id.as_str()).collect();
     let mut indirect: BTreeMap<&str, usize> = BTreeMap::new();
     let mut edges: BTreeMap<(&str, &str), (usize, bool)> = BTreeMap::new();
@@ -81,7 +91,10 @@ fn call_diagram(graph: &WorkspaceGraph) -> CallDiagram<'_> {
         if edge.kind == CallKind::ClosureOrDyn {
             *indirect.entry(edge.from.as_str()).or_default() += 1;
         }
-        if !edge.kind.followed() || !declared.contains(edge.from.as_str()) || !declared.contains(edge.to.as_str()) {
+        if !edge.kind.followed()
+            || !declared.contains(edge.from.as_str())
+            || !declared.contains(edge.to.as_str())
+        {
             continue;
         }
         let certain = edge.kind.written_call() && !edge.kind.dispatched();
@@ -90,8 +103,14 @@ fn call_diagram(graph: &WorkspaceGraph) -> CallDiagram<'_> {
         entry.1 &= !certain;
     }
     CallDiagram {
-        nodes: nodes.into_iter().map(|sym| (sym, indirect.get(sym.id.as_str()).copied().unwrap_or(0))).collect(),
-        edges: edges.into_iter().map(|((from, to), (sites, dashed))| DiagramEdge { from, to, sites, dashed }).collect(),
+        nodes: nodes
+            .into_iter()
+            .map(|sym| (sym, indirect.get(sym.id.as_str()).copied().unwrap_or(0)))
+            .collect(),
+        edges: edges
+            .into_iter()
+            .map(|((from, to), (sites, dashed))| DiagramEdge { from, to, sites, dashed })
+            .collect(),
     }
 }
 
@@ -103,12 +122,8 @@ pub fn to_mermaid(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
             out.push_str("flowchart TD\n");
             for pkg in &graph.packages {
                 let id = mermaid_id(&pkg.path);
-                let label = format!(
-                    "{} ({} files, {} syms)",
-                    pkg_name(&pkg.path),
-                    pkg.files,
-                    pkg.symbols
-                );
+                let label =
+                    format!("{} ({} files, {} syms)", pkg_name(&pkg.path), pkg.files, pkg.symbols);
                 out.push_str(&format!("    {id}[\"{}\"]\n", escape_label(&label)));
                 if pkg.in_cycle {
                     out.push_str(&format!("    style {id} stroke:#e11d48,stroke-width:2px\n"));
@@ -152,7 +167,10 @@ pub fn to_mermaid(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
             for sym in &graph.symbols {
                 if matches!(sym.kind, SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait) {
                     let id = mermaid_id(&sym.id);
-                    out.push_str(&format!("    class {id}[\"{}\"]\n", escape_label(&sym.qualified)));
+                    out.push_str(&format!(
+                        "    class {id}[\"{}\"]\n",
+                        escape_label(&sym.qualified)
+                    ));
                 }
             }
             for edge in &graph.type_edges {
@@ -178,7 +196,9 @@ pub fn to_mermaid(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
 
 /// Graphviz DOT export for packages, calls, or types.
 pub fn to_dot(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
-    let mut out = String::from("digraph ebe_inspect {\n    rankdir=TB;\n    node [shape=box, fontname=\"Helvetica\"];\n");
+    let mut out = String::from(
+        "digraph ebe_inspect {\n    rankdir=TB;\n    node [shape=box, fontname=\"Helvetica\"];\n",
+    );
     match level {
         DiagramLevel::Packages => {
             for pkg in &graph.packages {
@@ -234,7 +254,11 @@ pub fn to_dot(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
                 if edge.dashed {
                     attributes.push("style=dashed".to_string());
                 }
-                let attributes = if attributes.is_empty() { String::new() } else { format!(" [{}]", attributes.join(" ")) };
+                let attributes = if attributes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", attributes.join(" "))
+                };
                 out.push_str(&format!(
                     "    \"{}\" -> \"{}\"{attributes};\n",
                     escape_label(edge.from),
@@ -255,7 +279,9 @@ pub fn to_dot(graph: &WorkspaceGraph, level: DiagramLevel) -> String {
             for edge in &graph.type_edges {
                 if matches!(
                     edge.kind,
-                    TypeEdgeKind::FieldContains | TypeEdgeKind::VariantContains | TypeEdgeKind::TraitImpl
+                    TypeEdgeKind::FieldContains
+                        | TypeEdgeKind::VariantContains
+                        | TypeEdgeKind::TraitImpl
                 ) {
                     out.push_str(&format!(
                         "    \"{}\" -> \"{}\" [label=\"{}\"];\n",
@@ -289,18 +315,14 @@ pub fn to_scip_json(graph: &WorkspaceGraph) -> String {
         }));
     }
     for occ in &graph.occurrences {
-        let scip_sym = format!("scip-ebe local {} {} .", graph.name, occ.symbol_id.replace("::", "/"));
+        let scip_sym =
+            format!("scip-ebe local {} {} .", graph.name, occ.symbol_id.replace("::", "/"));
         let entry = docs_map.entry(occ.file.as_str()).or_default();
         // SCIP range uses 0-based lines/columns: [start_line, start_col, end_line, end_col]
         let range = if occ.line == occ.end_line {
             vec![occ.line.saturating_sub(1), occ.col, occ.end_col]
         } else {
-            vec![
-                occ.line.saturating_sub(1),
-                occ.col,
-                occ.end_line.saturating_sub(1),
-                occ.end_col,
-            ]
+            vec![occ.line.saturating_sub(1), occ.col, occ.end_line.saturating_sub(1), occ.end_col]
         };
         entry.0.push(serde_json::json!({
             "range": range,
@@ -407,11 +429,8 @@ pub fn diff_to_markdown(diff: &SemanticDiff) -> String {
         "Base commit `{}`, saved revision `{}`, scope `{:?}`. Impact follows direct calls and calls through traits, to every impl, in both snapshots ({} indirect call sites of closures and function pointers across both snapshots are not followed).\n\n",
         diff.base_commit.as_deref().unwrap_or(&diff.base_ref), diff.head_revision, diff.scope, diff.unresolved_calls
     ));
-    let meaningful: Vec<_> = diff
-        .symbol_changes
-        .iter()
-        .filter(|c| c.change != ChangeKind::CosmeticOnly)
-        .collect();
+    let meaningful: Vec<_> =
+        diff.symbol_changes.iter().filter(|c| c.change != ChangeKind::CosmeticOnly).collect();
     out.push_str(&format!(
         "- **Changed symbols**: {} ({} cosmetic-only collapsed)\n- **Blast radius (unchanged callers affected)**: {}\n- **New package edges**: {} | **Removed**: {}\n- **New rule violations**: {}\n\n",
         meaningful.len(),
@@ -434,7 +453,13 @@ pub fn diff_to_markdown(diff: &SemanticDiff) -> String {
         out.push_str("## Suggested Review Order\n\n");
         out.push_str("Priority: 1 for each changed symbol, 5 for each changed signature, 10 for each symbol that adds `unchecked` code, 15 for each new rule violation, 2 for each unchanged function that reaches the change.\n\n");
         for (i, cl) in diff.review_clusters.iter().enumerate() {
-            out.push_str(&format!("{}. **{}** — {} (priority {})\n", i + 1, cl.title, cl.reasons.join(", "), cl.priority));
+            out.push_str(&format!(
+                "{}. **{}** — {} (priority {})\n",
+                i + 1,
+                cl.title,
+                cl.reasons.join(", "),
+                cl.priority
+            ));
             for sym in &cl.symbols {
                 out.push_str(&format!("   - `{sym}`\n"));
             }
@@ -443,7 +468,9 @@ pub fn diff_to_markdown(diff: &SemanticDiff) -> String {
     }
 
     if !meaningful.is_empty() {
-        out.push_str("## Symbol Changes\n\n| Change | Symbol | Location | Notes |\n|---|---|---|---|\n");
+        out.push_str(
+            "## Symbol Changes\n\n| Change | Symbol | Location | Notes |\n|---|---|---|---|\n",
+        );
         for ch in &meaningful {
             let tag = match ch.change {
                 ChangeKind::Added => "Added",

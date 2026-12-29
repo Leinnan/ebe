@@ -1,0 +1,226 @@
+//! Loading a level or a screen over several frames.
+//!
+//! A [Loading] is a list of items that is built once and then polled each frame. An item is
+//! either a job, whose work runs on the threads of `core::thread` and whose result the main
+//! thread then commits (creates GPU objects from it, or stores it), or a step, which runs on the
+//! main thread. Jobs start as soon as they are added and run side by side. Commits and steps
+//! run in the order in which they were added, within a time budget for each frame.
+//!
+//! `C` is what the commits change, for example the game's state.
+//!
+//! ```ebe
+//! use ebegine::load::Loading;
+//! use core::time::Duration;
+//!
+//! let mut loading: Loading<Vec<usize>> = Loading::new();
+//! loading.job("title", || Ok("Ebe".len()), |sizes, size| {
+//!     sizes.push(size);
+//!     Ok(())
+//! });
+//! loading.step("total", |sizes| {
+//!     let total: usize = sizes.iter().sum();
+//!     sizes.push(total);
+//!     Ok(())
+//! });
+//!
+//! let mut sizes = Vec::new();
+//! // each frame, until it returns true
+//! while !loading.poll(&mut sizes, Duration::from_millis(4))? {}
+//! assert_eq(sizes.as_slice(), [3usize, 3].as_slice());
+//! ```
+//!
+//! A screen of [game::ScreenStack] holds a `Loading` of the next screen, polls it in its
+//! `update`, and returns [game::ScreenAction::Replace] once `poll` returns `true`. To load the
+//! next level while the current one runs, make its list with [Loading::ahead].
+
+use core::thread::{JobBuilder, JobGroup, Priority};
+use core::time::{Duration, Instant, sleep};
+
+/// A list of jobs and main-thread steps that loads something over several frames.
+pub struct Loading<C> {
+    items: Deque<Item<C>>,
+    priority: Priority,
+    // two units for a job (prepared and committed) and one for a step
+    units: usize,
+    committed: usize,
+    failed: Option<String>,
+}
+
+struct Item<C> {
+    name: String,
+    work: Work<C>,
+}
+
+enum Work<C> {
+    Job { group: JobGroup, commit: once |&mut C| -> Result<(), String> },
+    Step(once |&mut C| -> Result<(), String>),
+    Until(|&mut C| -> Result<bool, String>),
+}
+
+impl<C> Loading<C> {
+    /// Makes an empty list whose jobs run at normal priority.
+    pub fn new() -> Loading<C> {
+        Loading { items: Deque::new(), priority: Priority::Normal, units: 0, committed: 0, failed: None }
+    }
+
+    /// Makes an empty list whose jobs run at low priority ([core::thread::Priority::Low]), to
+    /// load ahead of time without delaying other work.
+    pub fn ahead() -> Loading<C> {
+        Loading { items: Deque::new(), priority: Priority::Low, units: 0, committed: 0, failed: None }
+    }
+
+    /// Adds a job. `prepare` starts on a job thread at once: read files and decode them there.
+    /// `commit` receives its result on the thread that calls [Loading::poll]: create GPU objects
+    /// there. `name` appears in errors.
+    pub fn job<T: Send>(&mut self, name: str, prepare: send once || -> Result<T, String>, commit: once |&mut C, T| -> Result<(), String>) {
+        let group = JobGroup::new();
+        let job = JobBuilder::new().priority(self.priority).group(&group).submit(prepare);
+        let finish: once |&mut C| -> Result<(), String> = |target: &mut C| {
+            match job.wait() {
+                Some(Ok(value)) => commit(target, value),
+                Some(Err(why)) => Err(why),
+                None => Err(String::from("the job was canceled")),
+            }
+        };
+        self.units += 2;
+        self.items.push_back(Item { name: String::from(name), work: Work::Job { group, commit: finish } });
+    }
+
+    /// Adds a step that runs on the thread that calls [Loading::poll], after the items added
+    /// before it.
+    pub fn step(&mut self, name: str, run: once |&mut C| -> Result<(), String>) {
+        self.units += 1;
+        self.items.push_back(Item { name: String::from(name), work: Work::Step(run) });
+    }
+
+    /// Adds a wait: each [Loading::poll] that reaches it calls `ready` once, and the items
+    /// after it start when `ready` returns `true`. Use it for work that other code does, such as
+    /// the compilation of pipelines ([ebegine::gpu::Gpu::pipelines_pending]).
+    pub fn until(&mut self, name: str, ready: |&mut C| -> Result<bool, String>) {
+        self.units += 1;
+        self.items.push_back(Item { name: String::from(name), work: Work::Until(ready) });
+    }
+
+    /// Commits the items that are ready, in order, until `budget` has passed or the next item is
+    /// not ready. One ready item runs even if the budget is zero. Returns `true` once every
+    /// item has been committed.
+    ///
+    /// An item that fails ends the load: the other jobs are canceled, and this call and the
+    /// later ones return the error, prefixed with the name of the item.
+    pub fn poll(&mut self, target: &mut C, budget: Duration) -> Result<bool, String> {
+        let started = Instant::now();
+        loop {
+            if !self.commit_next(target, false)? || started.elapsed() >= budget {
+                return self.result();
+            }
+        }
+    }
+
+    /// Commits every item now and waits for the jobs that have not ended. This thread runs the
+    /// jobs that no thread has started.
+    pub fn finish(&mut self, target: &mut C) -> Result<(), String> {
+        while !self.result()? {
+            if !self.commit_next(target, true)? {
+                sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the part of the load that is done, from 0 to 1. A job counts half when it has
+    /// run and half when it is committed. An empty list is done.
+    pub fn progress(&self) -> f32 {
+        if self.units == 0 {
+            return 1.0;
+        }
+        let mut done = self.committed;
+        for item in self.items.iter() {
+            if let Work::Job { group, .. } = &item.work {
+                if group.is_done() {
+                    done += 1;
+                }
+            }
+        }
+        done as f32 / self.units as f32
+    }
+
+    /// Returns whether every item has been committed.
+    pub fn is_done(&self) -> bool {
+        self.failed.is_none() && self.items.is_empty()
+    }
+
+    /// Cancels the jobs that have not started and drops the items. A dropped `Loading` does the
+    /// same.
+    pub fn cancel(&mut self) {
+        for item in self.items.iter() {
+            if let Work::Job { group, .. } = &item.work {
+                group.cancel();
+            }
+        }
+        self.items.clear();
+        self.units = self.committed;
+    }
+
+    fn result(&self) -> Result<bool, String> {
+        match &self.failed {
+            Some(why) => Err(why.clone()),
+            None => Ok(self.items.is_empty()),
+        }
+    }
+
+    // commits the first item if it is ready, or if `wait` is set and it is a job
+    fn commit_next(&mut self, target: &mut C, wait: bool) -> Result<bool, String> {
+        if self.failed.is_some() {
+            return Ok(false);
+        }
+        let Some(item) = self.items.pop_front() else { return Ok(false) };
+        let Item { name, work } = item;
+        let (units, done) = match work {
+            Work::Job { group, commit } => {
+                if !wait && !prepared(&group) {
+                    self.items.push_front(Item { name, work: Work::Job { group, commit } });
+                    return Ok(false);
+                }
+                (2, commit(target))
+            }
+            Work::Step(run) => (1, run(target)),
+            Work::Until(ready) => match ready(target) {
+                Ok(true) => (1, Ok(())),
+                Ok(false) => {
+                    self.items.push_front(Item { name, work: Work::Until(ready) });
+                    return Ok(false);
+                }
+                Err(why) => (1, Err(why)),
+            },
+        };
+        match done {
+            Ok(_) => {
+                self.committed += units;
+                Ok(true)
+            }
+            Err(why) => {
+                let why = format("{}: {}", name, why);
+                self.cancel();
+                self.failed = Some(why.clone());
+                Err(why)
+            }
+        }
+    }
+}
+
+impl<C> Drop for Loading<C> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(threads)]
+fn prepared(group: &JobGroup) -> bool {
+    group.is_done()
+}
+
+// without threads the job runs when the commit waits for it
+#[cfg(not(threads))]
+fn prepared(_group: &JobGroup) -> bool {
+    true
+}

@@ -1,0 +1,146 @@
+//! What is kept between runs: the settings, and what the player has done.
+
+use core::reflect;
+use ebegine::kit::Store;
+use game::{Level, Mode};
+
+/// Whether the touch controls are on the screen.
+#[reflect]
+#[copy]
+pub enum TouchMode {
+    /// On a phone.
+    Auto,
+    On,
+    Off,
+}
+
+impl TouchMode {
+    pub fn name(self) -> str {
+        match self {
+            TouchMode::Auto => "automatic",
+            TouchMode::On => "on",
+            TouchMode::Off => "off",
+        }
+    }
+
+    pub fn next(self) -> TouchMode {
+        match self {
+            TouchMode::Auto => TouchMode::On,
+            TouchMode::On => TouchMode::Off,
+            TouchMode::Off => TouchMode::Auto,
+        }
+    }
+}
+
+/// How much work goes into the picture of a match.
+#[reflect]
+#[copy]
+pub enum Quality {
+    /// High on a computer, medium on a phone and in a browser.
+    Auto,
+    High,
+    Medium,
+    Low,
+}
+
+impl Quality {
+    pub fn name(self) -> str {
+        match self {
+            Quality::Auto => "automatic",
+            Quality::High => "high",
+            Quality::Medium => "medium",
+            Quality::Low => "low",
+        }
+    }
+
+    pub fn next(self) -> Quality {
+        match self {
+            Quality::Auto => Quality::High,
+            Quality::High => Quality::Medium,
+            Quality::Medium => Quality::Low,
+            Quality::Low => Quality::Auto,
+        }
+    }
+}
+
+/// The steps a volume has, from silence to full.
+pub const VOLUME_STEPS: i32 = 4;
+
+#[reflect]
+#[copy]
+pub struct Settings {
+    /// Of the music, from 0 to [VOLUME_STEPS].
+    pub music: i32,
+    pub effects: i32,
+    pub touch: TouchMode,
+    pub fullscreen: bool,
+    pub quality: Quality,
+}
+
+impl Settings {
+    pub fn new() -> Settings {
+        Settings { music: 2, effects: VOLUME_STEPS, touch: TouchMode::Auto, fullscreen: false, quality: Quality::Auto }
+    }
+}
+
+#[reflect]
+#[copy]
+pub struct Progress {
+    pub training_done: bool,
+    pub station_done: bool,
+    /// The seconds of the quickest mission of each kind; 0 before one is won.
+    pub training_best: f32,
+    pub station_best: f32,
+    pub deathmatch_wins: i32,
+    pub team_wins: i32,
+}
+
+impl Progress {
+    pub fn new() -> Progress {
+        Progress { training_done: false, station_done: false, training_best: 0.0, station_best: 0.0, deathmatch_wins: 0, team_wins: 0 }
+    }
+
+    /// Takes in a match that ended. `won` says whether the player's side came out on top.
+    pub fn record(&mut self, mode: Mode, level: Option<Level>, won: bool, seconds: f32) {
+        if !won {
+            return;
+        }
+        let quicker = |best: f32| if best > 0.0 { best.min(seconds) } else { seconds };
+        match level {
+            Some(Level::Training) => {
+                self.training_done = true;
+                self.training_best = quicker(self.training_best);
+            }
+            Some(Level::Station) => {
+                self.station_done = true;
+                self.station_best = quicker(self.station_best);
+            }
+            None => match mode {
+                Mode::Deathmatch => self.deathmatch_wins += 1,
+                Mode::TeamDeathmatch => self.team_wins += 1,
+                Mode::Elimination | Mode::Mission => {}
+            },
+        }
+    }
+}
+
+pub fn load_settings(store: &mut Store) -> Settings {
+    store.load::<Settings>("settings").unwrap_or(Settings::new())
+}
+
+pub fn load_progress(store: &mut Store) -> Progress {
+    store.load::<Progress>("progress").unwrap_or(Progress::new())
+}
+
+/// Saves the settings. A store that cannot be written to is told of and played on without.
+pub fn save_settings(store: &mut Store, settings: &Settings) {
+    if let Err(_) = store.save("settings", settings) {
+        eprintln("outpost: the settings could not be saved");
+    }
+}
+
+pub fn save_progress(store: &mut Store, progress: &Progress) {
+    if let Err(_) = store.save("progress", progress) {
+        eprintln("outpost: the progress could not be saved");
+    }
+}

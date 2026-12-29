@@ -1,8 +1,8 @@
 //! The SDL packages (`vendor/sdl3`, `vendor/sdl3_image`, `vendor/sdl3_ttf`,
 //! `vendor/sdl3_mixer`, `vendor/imgui_sdl3`).
 
-mod common;
 mod c_bindings;
+mod common;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -29,7 +29,10 @@ fn sdl3_config() -> Config<'static> {
         renames: &[("SDLK_", "KEY_"), ("SDL_", "")],
         // `SDL_Keymod` is a `Uint16` and joystick hats are `Uint8`s
         constant_types: &[("SDL_KMOD_", "u16"), ("SDL_HAT_", "u8")],
-        not_bound: &[("SDL_main", "the program's own function, which SDL_main.h asks for on some systems")],
+        not_bound: &[(
+            "SDL_main",
+            "the program's own function, which SDL_main.h asks for on some systems",
+        )],
         test: "sdl3",
         ..Default::default()
     }
@@ -37,7 +40,12 @@ fn sdl3_config() -> Config<'static> {
 
 /// How SDL_image, SDL_ttf and SDL_mixer become their packages; their functions take SDL's
 /// types, which `vendor/sdl3` declares.
-fn satellite_config<'a>(package: &'a str, title: &'a str, renames: &'a [(&'a str, &'a str)], sdl3_api: &'a str) -> Config<'a> {
+fn satellite_config<'a>(
+    package: &'a str,
+    title: &'a str,
+    renames: &'a [(&'a str, &'a str)],
+    sdl3_api: &'a str,
+) -> Config<'a> {
     // `TTF_FontStyleFlags` is a `Uint32`
     Config {
         package,
@@ -55,13 +63,45 @@ fn all_bindings() -> Vec<(&'static str, c_bindings::Bindings)> {
     let sdl3_api = read("vendor/sdl3/native/api/sdl3_api.json");
     let configs = [
         ("sdl3", sdl3_config()),
-        ("sdl3_image", satellite_config("sdl3_image", "SDL_image 3.4.8", &[("IMG_", ""), ("SDL_IMAGE_", "")], &sdl3_api)),
-        ("sdl3_ttf", satellite_config("sdl3_ttf", "SDL_ttf 3.2.2", &[("TTF_", ""), ("SDL_TTF_", "")], &sdl3_api)),
-        ("sdl3_mixer", satellite_config("sdl3_mixer", "SDL_mixer 3.2.4", &[("MIX_", ""), ("SDL_MIXER_", "")], &sdl3_api)),
+        (
+            "sdl3_image",
+            satellite_config(
+                "sdl3_image",
+                "SDL_image 3.4.8",
+                &[("IMG_", ""), ("SDL_IMAGE_", "")],
+                &sdl3_api,
+            ),
+        ),
+        (
+            "sdl3_ttf",
+            satellite_config(
+                "sdl3_ttf",
+                "SDL_ttf 3.2.2",
+                &[("TTF_", ""), ("SDL_TTF_", "")],
+                &sdl3_api,
+            ),
+        ),
+        (
+            "sdl3_mixer",
+            satellite_config(
+                "sdl3_mixer",
+                "SDL_mixer 3.2.4",
+                &[("MIX_", ""), ("SDL_MIXER_", "")],
+                &sdl3_api,
+            ),
+        ),
     ];
     configs
         .into_iter()
-        .map(|(package, config)| (package, c_bindings::generate(&read(&format!("vendor/{package}/native/api/{package}_api.json")), &config)))
+        .map(|(package, config)| {
+            (
+                package,
+                c_bindings::generate(
+                    &read(&format!("vendor/{package}/native/api/{package}_api.json")),
+                    &config,
+                ),
+            )
+        })
         .collect()
 }
 
@@ -72,7 +112,10 @@ fn the_bindings_are_generated_from_the_api_descriptions() {
     for (package, bindings) in all_bindings() {
         // SDL's inline functions are left out, not given symbols
         assert!(bindings.inline.is_none());
-        let files = [(format!("vendor/{package}/src/sys/ffi.ebe"), &bindings.ffi), (format!("vendor/{package}/src/enums.ebe"), &bindings.enums)];
+        let files = [
+            (format!("vendor/{package}/src/sys/ffi.ebe"), &bindings.ffi),
+            (format!("vendor/{package}/src/enums.ebe"), &bindings.enums),
+        ];
         if std::env::var_os("UPDATE_EXPECT").is_some() {
             for (path, text) in files {
                 let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
@@ -82,7 +125,10 @@ fn the_bindings_are_generated_from_the_api_descriptions() {
             continue;
         }
         for (path, text) in files {
-            assert!(read(&path) == *text, "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test sdl3`");
+            assert!(
+                read(&path) == *text,
+                "{path} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-engine --test sdl3`"
+            );
         }
     }
 }
@@ -90,7 +136,8 @@ fn the_bindings_are_generated_from_the_api_descriptions() {
 /// The functions an SDL header declares with `extern SDL_DECLSPEC`, by header.
 fn header_functions(dir: &str, skip_prefix: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(repo(dir)).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(repo(dir)).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
     files.sort();
     for file in files {
         let header = file.file_name().unwrap().to_string_lossy().to_string();
@@ -104,8 +151,13 @@ fn header_functions(dir: &str, skip_prefix: &str) -> Vec<(String, String)> {
             let end = rest.find(';').unwrap();
             // the name follows `SDLCALL`; attributes such as `SDL_ALLOC_SIZE(1)` may come before
             let decl = &rest[..end];
-            let after = &decl[decl.find("SDLCALL").expect("a function without SDLCALL") + "SDLCALL".len()..];
-            let name: String = after.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let after = &decl
+                [decl.find("SDLCALL").expect("a function without SDLCALL") + "SDLCALL".len()..];
+            let name: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
             out.push((name, header.clone()));
             rest = &rest[end..];
         }
@@ -159,21 +211,54 @@ fn the_bindings_declare_every_function_of_the_headers() {
             }
             missing.push(format!("{name} ({file})"));
         }
-        assert!(missing.is_empty(), "{package}: declared in the headers but not bound: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "{package}: declared in the headers but not bound: {missing:?}"
+        );
         let declared: BTreeSet<&str> = header.iter().map(|(n, _)| n.as_str()).collect();
-        let extra: Vec<&String> = bindings.functions.iter().filter(|n| !declared.contains(n.as_str())).collect();
-        assert!(extra.is_empty(), "{package}: bound but not declared with `extern SDL_DECLSPEC`: {extra:?}");
+        let extra: Vec<&String> =
+            bindings.functions.iter().filter(|n| !declared.contains(n.as_str())).collect();
+        assert!(
+            extra.is_empty(),
+            "{package}: bound but not declared with `extern SDL_DECLSPEC`: {extra:?}"
+        );
         assert!(bindings.skipped.len() < 40, "{package}: {:?}", bindings.skipped);
     }
 }
 
 /// The macros SDL defines for the system it is compiled on, which are no part of its API.
 const PLATFORM_MACROS: &[&str] = &[
-    "SDL_PLATFORM_", "SDL_PRI", "SDL_SCN", "SDL_LINE", "SDL_FILE", "SDL_FUNCTION", "SDL_BYTEORDER",
-    "SDL_FLOATWORDORDER", "SDL_LIL_ENDIAN", "SDL_BIG_ENDIAN", "SDL_ASSERT_LEVEL", "SDL_DEFAULT_ASSERT_LEVEL",
-    "SDL_SIZE_MAX", "SDL_MAIN_", "SDL_HAS_", "SDL_DISABLE_", "SDL_NULL_WHILE_LOOP_CONDITION", "SDL_WIKI_",
-    "SDL_ALTIVEC", "SDL_NEON", "SDL_SSE", "SDL_AVX", "SDL_MMX", "SDL_LSX", "SDL_LASX", "SDL_TARGETING",
-    "SDL_NOLONGLONG", "SDL_THREAD_ANNOTATION", "SDL_DYNAMIC_API", "SDL_BEGIN_", "SDL_END_",
+    "SDL_PLATFORM_",
+    "SDL_PRI",
+    "SDL_SCN",
+    "SDL_LINE",
+    "SDL_FILE",
+    "SDL_FUNCTION",
+    "SDL_BYTEORDER",
+    "SDL_FLOATWORDORDER",
+    "SDL_LIL_ENDIAN",
+    "SDL_BIG_ENDIAN",
+    "SDL_ASSERT_LEVEL",
+    "SDL_DEFAULT_ASSERT_LEVEL",
+    "SDL_SIZE_MAX",
+    "SDL_MAIN_",
+    "SDL_HAS_",
+    "SDL_DISABLE_",
+    "SDL_NULL_WHILE_LOOP_CONDITION",
+    "SDL_WIKI_",
+    "SDL_ALTIVEC",
+    "SDL_NEON",
+    "SDL_SSE",
+    "SDL_AVX",
+    "SDL_MMX",
+    "SDL_LSX",
+    "SDL_LASX",
+    "SDL_TARGETING",
+    "SDL_NOLONGLONG",
+    "SDL_THREAD_ANNOTATION",
+    "SDL_DYNAMIC_API",
+    "SDL_BEGIN_",
+    "SDL_END_",
     // `(size_t)-1` and the like, whose width is the system's
     "SDL_ICONV_",
 ];
@@ -191,7 +276,12 @@ fn dump_api() {
     let sdl_include = repo("vendor/sdl3/native/SDL/include");
     let satellites: [(&str, &str, &[&str], &[&str]); 3] = [
         ("sdl3_image", "SDL_image/include", &["SDL3_image/SDL_image.h"], &["IMG_", "SDL_IMAGE_"]),
-        ("sdl3_ttf", "SDL_ttf/include", &["SDL3_ttf/SDL_ttf.h", "SDL3_ttf/SDL_textengine.h"], &["TTF_", "SDL_TTF_"]),
+        (
+            "sdl3_ttf",
+            "SDL_ttf/include",
+            &["SDL3_ttf/SDL_ttf.h", "SDL3_ttf/SDL_textengine.h"],
+            &["TTF_", "SDL_TTF_"],
+        ),
         ("sdl3_mixer", "SDL_mixer/include", &["SDL3_mixer/SDL_mixer.h"], &["MIX_", "SDL_MIXER_"]),
     ];
     let mut jobs = vec![(
@@ -211,8 +301,16 @@ fn dump_api() {
         let own = repo(&format!("vendor/{package}/native/{include}"));
         let headers = vec![own.join(includes[0].split('/').next().unwrap())];
         let search = vec![own, sdl_include.clone()];
-        let lib =
-            dump::Library { includes, search, headers, prefixes, platform: &[], prologue: SDL_PROLOGUE, marker: "SDLCALL ", init_marker: "" };
+        let lib = dump::Library {
+            includes,
+            search,
+            headers,
+            prefixes,
+            platform: &[],
+            prologue: SDL_PROLOGUE,
+            marker: "SDLCALL ",
+            init_marker: "",
+        };
         jobs.push((package, lib));
     }
     for (package, lib) in jobs {
@@ -228,7 +326,10 @@ fn dump_api() {
 fn manifest(name: &str, packages: &[&str]) -> String {
     let mut text = format!("[package]\nname = \"{name}\"\n\n[dependencies]\n");
     for package in packages {
-        text.push_str(&format!("{package} = {{ path = '{}' }}\n", repo(&format!("vendor/{package}")).display()));
+        text.push_str(&format!(
+            "{package} = {{ path = '{}' }}\n",
+            repo(&format!("vendor/{package}")).display()
+        ));
     }
     text
 }
@@ -236,15 +337,22 @@ fn manifest(name: &str, packages: &[&str]) -> String {
 /// A C program that prints the size and alignment of every struct the bindings lay out, and
 /// the offset of every field.
 fn layout_in_c(includes: &[&str], bindings: &c_bindings::Bindings) -> String {
-    let mut c = String::from("#include <stdio.h>\n#include <stddef.h>\n#define SDL_MAIN_HANDLED 1\n");
+    let mut c =
+        String::from("#include <stdio.h>\n#include <stddef.h>\n#define SDL_MAIN_HANDLED 1\n");
     for include in includes {
         c.push_str(&format!("#include <{include}>\n"));
     }
     c.push_str("int main(void) {\n");
     for s in &bindings.structs {
-        c.push_str(&format!("    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n", s.name));
+        c.push_str(&format!(
+            "    printf(\"{0} %zu %zu\\n\", sizeof({0}), _Alignof({0}));\n",
+            s.name
+        ));
         for (field, _, member) in &s.fields {
-            c.push_str(&format!("    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n", s.name));
+            c.push_str(&format!(
+                "    printf(\"{0}.{field} %zu\\n\", offsetof({0}, {member}));\n",
+                s.name
+            ));
         }
     }
     c.push_str("    return 0;\n}\n");
@@ -260,7 +368,10 @@ fn layout_in_ebe(package: &str, bindings: &c_bindings::Bindings) -> String {
     }
     e.push_str("\nfn main() {\n    unchecked {\n");
     for s in &bindings.structs {
-        e.push_str(&format!("        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n", s.name));
+        e.push_str(&format!(
+            "        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n",
+            s.name
+        ));
         if s.fields.is_empty() {
             continue;
         }
@@ -275,7 +386,13 @@ fn layout_in_ebe(package: &str, bindings: &c_bindings::Bindings) -> String {
 }
 
 /// Compares the layout C gives the structs of `package` with Ebe's.
-fn check_layout(package: &str, packages: &[&str], includes: &[&str], search: &[PathBuf], bindings: &c_bindings::Bindings) {
+fn check_layout(
+    package: &str,
+    packages: &[&str],
+    includes: &[&str],
+    search: &[PathBuf],
+    bindings: &c_bindings::Bindings,
+) {
     let dir = std::env::temp_dir().join(format!("ebe-{package}-layout-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("layout.c");
@@ -292,11 +409,18 @@ fn check_layout(package: &str, packages: &[&str], includes: &[&str], search: &[P
     let _ = std::fs::remove_dir_all(&dir);
     let c = String::from_utf8_lossy(&c.stdout).replace("\r\n", "\n");
 
-    let ws = common::Workspace::with_manifest(&manifest("layout", packages), &[("src/main.ebe", &layout_in_ebe(package, bindings))]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("layout", packages),
+        &[("src/main.ebe", &layout_in_ebe(package, bindings))],
+    );
     let ebe = common::run_workspace(&ws);
     assert_eq!(ebe.code, 0, "{}", ebe.stderr);
-    let mismatches: Vec<String> =
-        c.lines().zip(ebe.stdout.lines()).filter(|(a, b)| a != b).map(|(a, b)| format!("C: {a}   Ebe: {b}")).collect();
+    let mismatches: Vec<String> = c
+        .lines()
+        .zip(ebe.stdout.lines())
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| format!("C: {a}   Ebe: {b}"))
+        .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(c.lines().count(), ebe.stdout.lines().count());
 }
@@ -311,8 +435,13 @@ fn the_structs_are_laid_out_as_in_c() {
     for (package, bindings) in all_bindings() {
         let (includes, own): (&[&str], Option<&str>) = match package {
             "sdl3" => (&["SDL3/SDL.h", "SDL3/SDL_main.h", "SDL3/SDL_vulkan.h"], None),
-            "sdl3_image" => (&["SDL3_image/SDL_image.h"], Some("vendor/sdl3_image/native/SDL_image/include")),
-            "sdl3_ttf" => (&["SDL3_ttf/SDL_ttf.h", "SDL3_ttf/SDL_textengine.h"], Some("vendor/sdl3_ttf/native/SDL_ttf/include")),
+            "sdl3_image" => {
+                (&["SDL3_image/SDL_image.h"], Some("vendor/sdl3_image/native/SDL_image/include"))
+            }
+            "sdl3_ttf" => (
+                &["SDL3_ttf/SDL_ttf.h", "SDL3_ttf/SDL_textengine.h"],
+                Some("vendor/sdl3_ttf/native/SDL_ttf/include"),
+            ),
             _ => (&["SDL3_mixer/SDL_mixer.h"], Some("vendor/sdl3_mixer/native/SDL_mixer/include")),
         };
         if bindings.structs.is_empty() {
@@ -320,7 +449,8 @@ fn the_structs_are_laid_out_as_in_c() {
         }
         let mut search = vec![sdl_include.clone()];
         search.extend(own.map(repo));
-        let packages: Vec<&str> = if package == "sdl3" { vec!["sdl3"] } else { vec!["sdl3", package] };
+        let packages: Vec<&str> =
+            if package == "sdl3" { vec!["sdl3"] } else { vec!["sdl3", package] };
         check_layout(package, &packages, includes, &search, &bindings);
     }
 }
@@ -332,11 +462,16 @@ fn the_manifests_list_sources_that_exist() {
         let manifest = read(&format!("vendor/{package}/ebe.toml"));
         let mut count = 0;
         for line in manifest.lines().map(str::trim) {
-            let Some(source) = line.strip_prefix('"').and_then(|l| l.split('"').next()) else { continue };
+            let Some(source) = line.strip_prefix('"').and_then(|l| l.split('"').next()) else {
+                continue;
+            };
             if !(source.ends_with(".c") || source.ends_with(".cpp") || source.ends_with(".m")) {
                 continue;
             }
-            assert!(repo(&format!("vendor/{package}")).join(source).is_file(), "vendor/{package} lists {source}");
+            assert!(
+                repo(&format!("vendor/{package}")).join(source).is_file(),
+                "vendor/{package} lists {source}"
+            );
             count += 1;
         }
         assert!(count >= 4, "{package}: {count} sources");
@@ -370,14 +505,26 @@ fn driver_macros_are_features_of_sdl3() {
     collect(manifest.native.as_ref().unwrap(), &mut named);
     assert!(named.len() >= 20, "{} drivers", named.len());
     for name in named {
-        assert!(manifest.features.contains_key(&name), "feature `{name}` has defines but is not declared");
+        assert!(
+            manifest.features.contains_key(&name),
+            "feature `{name}` has defines but is not declared"
+        );
     }
     // iOS' BLE gamepad backend is a feature: neither macro may be unconditional in the header.
     let ios = manifest.native.as_ref().unwrap().ios.as_ref().unwrap();
-    assert_eq!(ios.feature_defines.get("bluetooth"), Some(&vec!["SDL_JOYSTICK_HIDAPI=1".to_string()]));
-    assert_eq!(ios.feature_defines_off.get("bluetooth"), Some(&vec!["SDL_HIDAPI_DISABLED=1".to_string()]));
+    assert_eq!(
+        ios.feature_defines.get("bluetooth"),
+        Some(&vec!["SDL_JOYSTICK_HIDAPI=1".to_string()])
+    );
+    assert_eq!(
+        ios.feature_defines_off.get("bluetooth"),
+        Some(&vec!["SDL_HIDAPI_DISABLED=1".to_string()])
+    );
     assert_eq!(ios.feature_frameworks.get("bluetooth"), Some(&vec!["CoreBluetooth".to_string()]));
-    assert!(manifest.features.contains_key("bluetooth"), "the iOS bluetooth feature must be declared");
+    assert!(
+        manifest.features.contains_key("bluetooth"),
+        "the iOS bluetooth feature must be declared"
+    );
     let ios_header = read("vendor/sdl3/native/config/ios/SDL_build_config.h");
     assert!(
         !ios_header.lines().any(|l| l.starts_with("#define SDL_JOYSTICK_HIDAPI")
@@ -523,11 +670,15 @@ fn main(args: Vec<String>) {
 #[ignore = "builds SDL from source"]
 fn the_packages_work_without_a_display() {
     let packages = ["sdl3", "sdl3_image", "sdl3_ttf", "sdl3_mixer", "imgui", "imgui_sdl3"];
-    let ws = common::Workspace::with_manifest(&manifest("headless", &packages), &[("src/main.ebe", HEADLESS)]);
+    let ws = common::Workspace::with_manifest(
+        &manifest("headless", &packages),
+        &[("src/main.ebe", HEADLESS)],
+    );
     let scratch = std::env::temp_dir().join(format!("ebe-sdl-headless-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let font = repo("vendor/imgui_sdl3/examples/sketch/assets/DroidSans.ttf");
-    let out = common::run_workspace_with(&ws, &[scratch.to_str().unwrap(), font.to_str().unwrap()], "");
+    let out =
+        common::run_workspace_with(&ws, &[scratch.to_str().unwrap(), font.to_str().unwrap()], "");
     let _ = std::fs::remove_dir_all(&scratch);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     let expected = "versions (3, 4, 20) (3, 4, 8) (3, 2, 2) (3, 2, 4)\n\

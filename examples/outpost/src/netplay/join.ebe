@@ -1,0 +1,278 @@
+//! A client of a match on another machine. It keeps a mirror of the match's [Sim], which the
+//! screen shows as it shows a match of its own. Its soldier walks at once, as the server is
+//! expected to move it, and is put right when the server says otherwise.
+
+use bots::Brain;
+use core::math3d::Vec2;
+use core::net::SocketAddr;
+use game::{DT, Event, Fall, Grenade, Intent, Mode, Outcome, Place, Rank, Sim, Tally, yard};
+use netcode::{Client, Delivery, FixedTicks, InputSender, PeerId, Reader, Tick, TickSync, Transport, UdpTransport, Writer};
+use netcode_world::{NetClient, NetClientEvent};
+use world::{Cursor, Entity};
+
+pub struct Joined {
+    pub sim: Sim,
+    /// The client's own soldier, once the server has given it one.
+    pub player: Entity,
+    /// Who fell on the last tick.
+    pub falls: Vec<Fall>,
+    /// How every soldier stands, those out of view among them.
+    pub ranks: Vec<Rank>,
+    /// The slot of each soldier that is in view.
+    pub slots: Vec<(Entity, u8)>,
+    net: NetClient,
+    ticks: FixedTicks,
+    sync: TickSync,
+    sender: InputSender<Intent>,
+    started: bool,
+    /// The client's own slot, once the server has said it.
+    pub slot: Option<u8>,
+    now: f64,
+    /// Why the connection ended, once it has.
+    lost: Option<String>,
+    welcomes: Cursor,
+    news: Cursor,
+    /// Plays the soldier, when nobody does.
+    bot: Option<Brain>,
+    autopilot: Option<u64>,
+    /// Where the soldier really is, while it is drawn elsewhere.
+    held: Option<Place>,
+}
+
+impl Joined {
+    /// A client of the server that `transport` knows as `server`.
+    pub fn new(transport: Box<dyn Transport>, server: PeerId) -> Joined {
+        let client = Client::new(transport, server, protocol().config(), "player".bytes(), 0.0);
+        let mut net = NetClient::new(client, protocol(), DT as f64, SNAPSHOT_EVERY as f64 * DT as f64);
+        // a soldier that was moved across the floor is shown there at once
+        net.set_correction(0.1, 3.0);
+        Joined {
+            sim: Sim::mirror(yard(), Mode::TeamDeathmatch),
+            player: Entity::placeholder(),
+            falls: Vec::new(),
+            ranks: Vec::new(),
+            slots: Vec::new(),
+            net,
+            ticks: FixedTicks::new(1.0 / DT as f64),
+            sync: TickSync::new(2.0),
+            sender: InputSender::new(1, 6),
+            started: false,
+            slot: None,
+            now: 0.0,
+            lost: None,
+            welcomes: Cursor::new(),
+            news: Cursor::new(),
+            bot: None,
+            autopilot: None,
+            held: None,
+        }
+    }
+
+    /// A client of the game at `address`, over UDP.
+    pub fn open(address: SocketAddr) -> Result<Joined, String> {
+        let mut udp = match UdpTransport::bind("0.0.0.0", 0) {
+            Ok(udp) => udp,
+            Err(why) => return Err(format("No network: {}", why)),
+        };
+        let server = udp.peer(address);
+        Ok(Joined::new(Box::new(udp), server))
+    }
+
+    /// Leaves the soldier to a bot.
+    pub fn set_autopilot(&mut self, seed: u64) {
+        self.autopilot = Some(seed);
+    }
+
+    /// Whether the server has given the client a soldier and said how the match stands.
+    pub fn is_in(&self) -> bool {
+        self.started && self.sim.place(self.player).is_some()
+    }
+
+    /// Why the connection ended, once it has.
+    pub fn lost(&self) -> Option<str> {
+        match &self.lost {
+            Some(why) => Some(why.as_str()),
+            None => None,
+        }
+    }
+
+    /// The corrections the server has made to what was predicted.
+    pub fn rollbacks(&self) -> u32 {
+        self.net.rollbacks()
+    }
+
+    /// Runs one tick, with the player's `intent`.
+    pub fn update(&mut self, intent: Intent) {
+        self.now += DT as f64;
+        self.net.update(&mut self.sim.world, self.now);
+        for event in self.net.events().into_iter() {
+            match event {
+                NetClientEvent::Disconnected(reason) => self.lost = Some(format("{}", reason)),
+                NetClientEvent::Raw(bytes) => {
+                    let mut r = Reader::new(bytes.as_slice());
+                    if let Ok(lead) = r.read_f32() {
+                        if self.started {
+                            self.sync.report(lead as f64);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for welcome in self.sim.world.read::<Welcome>(&mut self.welcomes) {
+            self.slot = Some(welcome.slot);
+            self.sim.mode = welcome.mode;
+        }
+        let mut events: Vec<Event> = Vec::new();
+        let mut fallen: Vec<Fall> = Vec::new();
+        for news in self.sim.world.read::<News>(&mut self.news) {
+            for event in news.events.iter() {
+                events.push(*event);
+            }
+            for fall in news.falls.iter() {
+                fallen.push(*fall);
+            }
+        }
+        self.falls = fallen;
+        self.refresh();
+        self.predict(intent);
+        self.net.interpolate(&mut self.sim.world, self.now);
+        self.net.flush(self.now);
+        self.sim.events = events;
+    }
+
+    /// Leaves the server.
+    pub fn leave(&mut self) {
+        self.net.disconnect(self.now);
+        self.net.flush(self.now);
+    }
+
+    /// Puts the client's soldier where it is to be drawn, which after a correction is on the
+    /// way there. Call [Joined::after_draw] before the next tick.
+    pub fn before_draw(&mut self) {
+        let Some(shown) = self.net.visual::<Place>(&self.sim.world, self.player, self.now) else { return };
+        self.held = self.sim.place(self.player);
+        self.sim.world.insert(self.player, shown);
+    }
+
+    pub fn after_draw(&mut self) {
+        if let Some(place) = self.held {
+            self.sim.world.insert(self.player, place);
+        }
+        self.held = None;
+    }
+
+    // makes the mirror's soldiers, grenades and score those that the server has sent
+    fn refresh(&mut self) {
+        let entities = self.net.entities();
+        let mut board = Board { tick: 0, blue: 0, red: 0, winner: None, scores: Vec::new(), grenades: Vec::new() };
+        for one in entities.iter() {
+            let sent = self.sim.world.edit_component::<Board, Board>(one.0, |b| -> Board {
+                let scores = b.scores.iter().map(|s| *s).collect();
+                let grenades = b.grenades.iter().map(|g| *g).collect();
+                Board { tick: b.tick, blue: b.blue, red: b.red, winner: b.winner, scores, grenades }
+            });
+            if let Some(sent) = sent {
+                board = sent;
+            }
+        }
+        self.sim.tick = board.tick;
+        self.sim.team_kills = [board.blue, board.red];
+        let mut found: Vec<(u8, Entity)> = Vec::new();
+        for one in entities.iter() {
+            let (local, role) = (one.0, one.1);
+            if let Some(slot) = self.sim.world.component::<Slot>(local) {
+                found.push((slot.number, local));
+                if role.is_predicted() {
+                    self.player = local;
+                }
+            }
+        }
+        found.sort_by_key(|f| f.0);
+        let mut soldiers: Vec<(Entity, Tally)> = Vec::new();
+        for one in found.iter() {
+            let score = board.scores.get(one.0 as usize).map_or(Score { kills: 0, deaths: 0 }, |s| *s);
+            soldiers.push((one.1, Tally { kills: score.kills, deaths: score.deaths }));
+        }
+        self.sim.adopt(soldiers.as_slice());
+        self.slots = found.iter().map(|f| (f.1, f.0)).collect();
+        let mut ranks: Vec<Rank> = Vec::new();
+        for i in 0..board.scores.len() {
+            // two teams take turns at the slots; otherwise each soldier is a side of its own
+            let team = match self.sim.mode {
+                Mode::Deathmatch => i as u8,
+                Mode::Elimination | Mode::TeamDeathmatch | Mode::Mission => (i % 2) as u8,
+            };
+            ranks.push(Rank { slot: i as u8, team, kills: board.scores[i].kills, deaths: board.scores[i].deaths });
+        }
+        self.ranks = ranks;
+        self.sim.grenades = board.grenades.iter().map(|at| Grenade { by: Entity::placeholder(), at: *at, velocity: Vec2::ZERO, fuse: 0.0 }).collect();
+        let mut best = 0;
+        for i in 0..board.scores.len() {
+            if Some(i as u8) != self.slot {
+                best = best.max(board.scores[i].kills);
+            }
+        }
+        let outcome = board.winner.map(|w| match w {
+            Winner::Team(team) => Outcome::Team(team),
+            Winner::Slot(slot) => Outcome::Soldier(if Some(slot) == self.slot { self.player } else { Entity::placeholder() }),
+            Winner::Draw => Outcome::Draw,
+        });
+        self.sim.hear_standing(outcome, best);
+    }
+
+    // runs this client's ticks ahead of the server's, and again those it was wrong about
+    fn predict(&mut self, intent: Intent) {
+        if !self.started {
+            let Some(tick) = self.net.newest_tick() else { return };
+            let rtt = match self.net.client().stats() {
+                Some(s) if s.rtt > 0.0 => s.rtt,
+                _ => 0.1,
+            };
+            self.ticks.set_tick(TickSync::start_tick(tick, rtt, DT as f64, self.sync.target()));
+            self.started = true;
+        }
+        if self.sim.place(self.player).is_none() {
+            return;
+        }
+        if let Some(from) = self.net.take_rollback() {
+            let mut tick = from + 1;
+            while tick < self.ticks.tick() {
+                self.walk(tick);
+                tick += 1;
+            }
+        }
+        let jump = self.sync.jump();
+        if jump != 0 {
+            self.ticks.set_tick((self.ticks.tick() as i64 + jump as i64) as Tick);
+        }
+        let mut intent = intent;
+        if let Some(seed) = self.autopilot {
+            if self.bot.is_none() {
+                self.bot = Some(Brain::new(self.player, seed));
+            }
+            if let Some(bot) = &mut self.bot {
+                bot.me = self.player;
+                intent = bot.think(&mut self.sim);
+            }
+        }
+        if let Some(item) = intent.buy {
+            let _ = self.net.send_message(Buy { item });
+        }
+        self.ticks.add_time(DT as f64 * self.sync.time_scale());
+        while let Some(tick) = self.ticks.next() {
+            self.sender.push(tick, intent);
+            self.walk(tick);
+            let mut w = Writer::new();
+            self.sender.write(&mut w);
+            let _ = self.net.send_raw(Delivery::Unreliable, w.bytes());
+        }
+    }
+
+    fn walk(&mut self, tick: Tick) {
+        if let Some(intent) = self.sender.get(tick) {
+            self.sim.walk_ahead(self.player, intent);
+        }
+        self.net.record(&self.sim.world, tick);
+    }
+}

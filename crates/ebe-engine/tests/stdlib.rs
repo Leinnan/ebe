@@ -30,8 +30,7 @@ fn main(args: Vec<String>) {
         "",
     );
     assert_eq!(
-        out.stdout,
-        "4\n1: first\n2: second arg\n3: ünïcode\nSome(from the environment) None\n",
+        out.stdout, "4\n1: first\n2: second arg\n3: ünïcode\nSome(from the environment) None\n",
         "stderr: {}",
         out.stderr
     );
@@ -101,7 +100,10 @@ fn main() {
 fn failures_say_where_they_happened() {
     let panics = [
         ("fn main() {\n    panic(\"boom {}\", 1);\n}\n", "panic at src/main.ebe:2: boom 1\n"),
-        ("fn main() {\n\n    assert(1 + 1 == 3, \"math\");\n}\n", "panic at src/main.ebe:3: math\n"),
+        (
+            "fn main() {\n\n    assert(1 + 1 == 3, \"math\");\n}\n",
+            "panic at src/main.ebe:3: math\n",
+        ),
         ("fn main() {\n    assert(false);\n}\n", "panic at src/main.ebe:2: assertion failed\n"),
         (
             "fn main() {\n    let v: Vec<i32> = Vec::new();\n    println(\"{}\", v[3]);\n}\n",
@@ -139,7 +141,10 @@ fn main() {
     );
     assert_contains(&out, ":4: Error: mismatched types: expected `&mut String`, found `&String`");
     assert_contains(&out, ":5: Error: `format_into` needs the `&mut String` to append to");
-    assert_contains(&out, ":7: Error: format string has 2 placeholder(s) but 1 argument(s) were supplied");
+    assert_contains(
+        &out,
+        ":7: Error: format string has 2 placeholder(s) but 1 argument(s) were supplied",
+    );
 }
 
 #[test]
@@ -165,7 +170,10 @@ fn main() {}
 "#,
     );
     // `windows` and `unix` stand for `family = ".."`
-    assert_contains(&out, ":2: Error: unknown `os` `\"beos\"`; it is one of `\"macos\"`, `\"linux\"`, `\"windows\"`");
+    assert_contains(
+        &out,
+        ":2: Error: unknown `os` `\"beos\"`; it is one of `\"macos\"`, `\"linux\"`, `\"windows\"`",
+    );
     assert_eq!(out.matches("Error").count(), 1, "{out}");
 }
 
@@ -191,8 +199,7 @@ fn main() {
 
 #[test]
 fn a_stdout_handle_is_flushed_at_exit_and_leaves_stdout_open() {
-    let out = run(
-        r#"
+    let out = run(r#"
 use core::io;
 use core::io::Write;
 
@@ -207,8 +214,7 @@ fn main() -> Result<(), io::Error> {
     out.write_str("buffered\n")?;
     Ok(())
 }
-"#,
-    );
+"#);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout, "flushed\nstill open\nbuffered\n");
 }
@@ -314,10 +320,22 @@ fn the_order_of_a_map_follows_the_seed_of_the_run() {
 #[test]
 fn a_float_range_refuses_bounds_it_cannot_use() {
     let programs = [
-        ("r.range_f64(5.0, 1.0)", "`Rng::range_f64` needs finite bounds with `low <= high`, got 5.0..1.0"),
-        ("r.range_f64(0.0, f64::INFINITY)", "`Rng::range_f64` needs finite bounds with `low <= high`, got 0.0..inf"),
-        ("r.range_f32(0.0, f32::INFINITY)", "`Rng::range_f32` needs finite bounds with `low <= high`, got 0.0..inf"),
-        ("r.range_f32(f32::NAN, 1.0)", "`Rng::range_f32` needs finite bounds with `low <= high`, got NaN..1.0"),
+        (
+            "r.range_f64(5.0, 1.0)",
+            "`Rng::range_f64` needs finite bounds with `low <= high`, got 5.0..1.0",
+        ),
+        (
+            "r.range_f64(0.0, f64::INFINITY)",
+            "`Rng::range_f64` needs finite bounds with `low <= high`, got 0.0..inf",
+        ),
+        (
+            "r.range_f32(0.0, f32::INFINITY)",
+            "`Rng::range_f32` needs finite bounds with `low <= high`, got 0.0..inf",
+        ),
+        (
+            "r.range_f32(f32::NAN, 1.0)",
+            "`Rng::range_f32` needs finite bounds with `low <= high`, got NaN..1.0",
+        ),
     ];
     for (call, message) in programs {
         let out = run(&format!(
@@ -352,11 +370,13 @@ fn main(args: Vec<String>) {
 "#,
     );
     let result = ws.engine().build();
-    let exe = result.output.clone().unwrap_or_else(|| panic!("{}", common::render(&ws.root, &result)));
+    let exe =
+        result.output.clone().unwrap_or_else(|| panic!("{}", common::render(&ws.root, &result)));
     // a descriptor opened for reading: every write to it fails
     let closed = || Stdio::from(std::fs::File::open(&exe).unwrap());
     let run = |args: &[&str], stdout: Stdio| {
-        let out = Command::new(&exe).args(args).stdout(stdout).env("EBE_LEAKS", "0").output().unwrap();
+        let out =
+            Command::new(&exe).args(args).stdout(stdout).env("EBE_LEAKS", "0").output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string())
     };
     let said = "failed: true\nebe: could not write to standard output\n".to_string();

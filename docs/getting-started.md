@@ -154,8 +154,10 @@ Hello, Ebe!
   running three seconds later. On Windows it ends the program at once.
 - Ctrl-C stops the program and the watch.
 - `--clear` clears the terminal before each build.
-- Arguments after `--` go to the program. `--release`, `--profile`, `--backend` and `--bin`
-  work as they do for `ebe run`.
+- Arguments after `--` go to the program. `--release`, `--profile`, `--backend`, `--bin`,
+  [`--leaks`](language/debugging-memory.md#failing-a-program-that-leaks) and
+  [`--heap`](language/debugging-memory.md#find-memory-that-grows) work as they do
+  for `ebe run`.
 
 The daemon does the watching. It uses the same file-system notifications that keep an
 editor's diagnostics up to date, so a watch does not poll. In VS Code, the command
@@ -309,6 +311,8 @@ where each dependency comes from, and the commit each Git dependency is pinned t
 | `--examples` | Builds all of the package's examples (`ebe build` only). |
 | `--format json` | Prints the diagnostics as JSON (`ebe build` and `ebe check`). See [Diagnostics for tools](#diagnostics-for-tools). |
 | `--timings` | Prints how long each stage of the compiler took. |
+| `--leaks <level>` | Sets what a [memory leak](language/debugging-memory.md#failing-a-program-that-leaks) does to the program (`ebe run` and `ebe watch`). |
+| `--heap` | [Reports the live memory](language/debugging-memory.md#find-memory-that-grows) by allocation site when the program ends (`ebe run` and `ebe watch`). |
 
 The default build writes `.ebe/build/<name>`. Builds with another profile or backend write
 `.ebe/build-variants/<profile>/<backend>/<name>`, so a release build and a development
@@ -414,8 +418,14 @@ diagnostic, then one object with the totals:
 {"type":"result","errors":1,"warnings":0,"output":null}
 ```
 
-The `code` field identifies the kind of problem, for the diagnostics that a tool may want to
-act on. The language server sends the same codes, together with the data a quick fix needs.
+The `code` field identifies the kind of problem. Every warning has a code, and so do the
+errors that a tool may want to act on. The `severity` field of a warning that
+[`[lints]`](language/tests-and-docs.md#lint-levels-lints) denies is `error`. The language
+server sends the same codes, together with the data a quick fix needs.
+
+A diagnostic with a mechanical fix also has a `fix` field. It is a list of replacements, each
+with a `span` and the `replacement` text. Apply them from the last to the first, so that the
+earlier offsets stay valid.
 
 | Code | Diagnostic |
 |---|---|
@@ -425,13 +435,16 @@ act on. The language server sends the same codes, together with the data a quick
 | `unused-variable`, `unused-import` | Nothing reads the variable, or uses the import. |
 | `non-exhaustive` | A `match` does not cover every value. |
 | `unreachable` | Code or a pattern that can never run. |
+| `unused-result` | A `#[must_use]` value, such as a `Result`, is dropped. |
+| `deprecated` | A use of a `#[deprecated]` item. |
 | `mismatched-types` | A value of one type where another is expected. |
 | `no-method` | The type has no method of that name. |
 | `private` | An item, method or field that is not public where it is used. |
 | `avoidable-padding` | A struct that another order of its fields would make at least a tenth smaller. The order is in the diagnostic's data. |
 | `large-enum-variant` | An enum whose largest variant needs 200 bytes more than the next largest. |
+| `not-in-ebe` | [Syntax of Rust or another language](language/formatting-and-limits.md#syntax-that-does-not-exist) that Ebe does not have. |
 
-Other diagnostics have no code (`null`).
+Other errors have no code (`null`).
 
 ## Example projects
 
@@ -485,20 +498,38 @@ read CodeView) and for the browser get no debug information yet.
 ### Panics and backtraces
 
 A panic prints the place where it happened. In a development build it also prints a
-backtrace: the functions the panic happened in, innermost first. `EBE_BACKTRACE=0` leaves
-the backtrace out, and `EBE_BACKTRACE=1` prints it in a `--release` build too:
+backtrace: the calls that led to the panic, innermost first, each with its file and line.
+`EBE_BACKTRACE=0` leaves the backtrace out, and `EBE_BACKTRACE=1` prints it in a
+`--release` build too:
 
 ```text
 $ ebe run
 panic at src/main.ebe:2: index out of bounds: the length is 1 but the index is 5
 stack backtrace:
-   0: inner
-   1: middle
-   2: main
+   0: inner   src/main.ebe:2
+   1: middle  src/main.ebe:8
+   2: main    src/main.ebe:12
 ```
 
-A release build has inlined some functions into others, so its backtrace lists fewer
-functions.
+The backtrace starts at the first function that is not in the core library, `core`. So
+a panic inside `Option::unwrap` starts at the line that called it. It ends at `main`, or in
+a thread at the thread's first function of your program. Calls of `core` in between stay,
+such as `sort_by` calling a closure. `EBE_BACKTRACE=full` shows every frame.
+
+Heap errors, stack overflows and [leak reports](language/debugging-memory.md#leak-reports)
+show their stacks the same way. A path starts with `src/`, `core/` or the name of a
+dependency, as in the location of a panic.
+
+The files and lines come from a table in the program. Only a development build on macOS,
+Linux or Windows that Cranelift made has the table. The following builds print function names only:
+
+* a `--release` build, and a profile that inherits from `release`;
+* a build with `--backend llvm`;
+* a build with `EBE_DEBUG_INFO=0`.
+
+A release build has names only. Optimized code, in a release build or in a package built
+with `opt = "speed"`, can have functions inlined into their callers, so its backtrace can
+list fewer functions.
 
 To run your own code when the program panics, for example to save a crash report for the
 next run to find, register a function with `core::set_panic_hook(hook)`. After the panic

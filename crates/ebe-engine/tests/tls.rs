@@ -27,7 +27,8 @@ fn run_tls(main: &str) -> common::Output {
 
 #[test]
 fn connections_are_encrypted_and_certificates_checked() {
-    let out = run_tls(r#"
+    let out = run_tls(
+        r#"
 use core::io;
 use core::io::{BufRead, BufReader, Read, Write};
 use core::net::{TcpListener, TcpStream};
@@ -107,7 +108,8 @@ fn main() -> Result<(), io::Error> {
     println("{}", server.join());
     Ok(())
 }
-"#);
+"#,
+    );
     assert_eq!(
         out.stdout,
         "TLSv1.3\nsecure by name\nsecure by number\n\
@@ -122,7 +124,8 @@ fn main() -> Result<(), io::Error> {
 
 #[test]
 fn https_and_wss_go_through_the_connector() {
-    let out = run_tls(r#"
+    let out = run_tls(
+        r#"
 use core::http;
 use core::http::{Client, Limits, Request, Response};
 use core::http::ws;
@@ -185,7 +188,8 @@ fn main() -> Result<(), http::Error> {
     socket.close(ws::NORMAL, "")?;
     Ok(())
 }
-"#);
+"#,
+    );
     assert_eq!(
         out.stdout,
         "200 https GET /page?a=1\nhttps POST /form\n\
@@ -204,7 +208,8 @@ fn https_on_the_internet() {
         eprintln!("skipped: set EBE_NET_TESTS=1 to run");
         return;
     }
-    let out = run_tls(r#"
+    let out = run_tls(
+        r#"
 use core::http;
 use core::http::Client;
 use tls;
@@ -220,6 +225,7 @@ fn main() -> Result<(), http::Error> {
     }
     Ok(())
 }
-"#);
+"#,
+    );
     assert_eq!(out.stdout, "200 true\nrefused\n", "{}", out.stderr);
 }

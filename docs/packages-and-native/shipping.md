@@ -170,6 +170,30 @@ On Wayland a window has no icon. The desktop entry named after the program's `id
 `ebe bundle` writes, provides the icon, and `sdl3::use_app_metadata` sets `id` as the
 window's app id. `vendor/raylib/examples/flappy` does all of this.
 
+## Cooking assets (`[assets]`)
+
+Cooking is making a program's files ready for loading before the program runs, such as
+compressing textures into the GPU's block format. `[assets] cook` names an example of the
+package that does it:
+
+```toml
+[assets]
+cook = "cook"                      # examples/cook.ebe
+
+[dev-dependencies]
+ebegine_bake = { vendor = true }   # linked into examples, not into the program
+```
+
+`ebe run` and `ebe bundle` run that example first, in the project's directory, with one
+argument for the system they build for: `desktop`, `ios`, `android` or `web`. The example
+runs on the machine that builds, also for a phone. When it fails, the command fails.
+`ebe run --example` does not cook.
+
+The example is an ordinary program, so it decides what to make and where. It should skip
+the files that have not changed, as `ebegine_bake` does, because it runs before every
+`ebe run`. `examples/loading` is a complete case. [Loading assets](../ebegine.md#loading-assets)
+describes the files ebegine reads.
+
 ## `ebe bundle`
 
 `ebe bundle` builds the programs and lays each one out the way its system installs
@@ -432,6 +456,37 @@ A browser build runs in its own daemon (see
 and puts its programs in `.ebe/web/`. It keeps a separate stage cache and separate native
 archives, so switching between the browser and the host does not compile everything again.
 
-Threads, processes, sockets, signals, terminals and `io::Poller` are not available in the
-browser. These packages are available: `vendor/raylib`, `vendor/sdl3` and the packages built
+Processes, sockets, signals, terminals and `io::Poller` are not available in the browser.
+Threads are available in a build that asks for them
+([threads in the browser](#threads-in-the-browser)). These packages are available: `vendor/raylib`, `vendor/sdl3` and the packages built
 on them (both draw with WebGL), `vendor/raven` (WebGL 2) and `vendor/wgpu` (WebGPU).
+
+### Threads in the browser
+
+A browser build has one thread unless the program's `ebe.toml` asks for more:
+
+```toml
+[native.emscripten]
+threads = true
+```
+
+Emscripten then runs each thread in a _web worker_, and the workers share the program's
+memory. Jobs, parallel loops and `thread::spawn` work as on other systems, and
+`#[cfg(threads)]` holds. The build goes to `.ebe/web-threads/`.
+
+The page must be _cross-origin isolated_, or the browser gives it no shared memory. The
+server of the page has to send these headers, as `ebe run` does:
+
+```text
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+- The workers start before `main`, one for each processor. A thread beyond that number
+  starts only once the program has let the browser run, so joining it at once never returns.
+- The browser's main thread must not wait long: it spins while it waits, and the page does
+  not react.
+- WebGPU objects belong to the thread that made the device. Create textures, buffers and
+  pipelines on the main thread, and use jobs for reading and decoding.
+- A package with `[native.cargo]` cannot be built this way, because Rust's standard library
+  for the browser has no shared memory.

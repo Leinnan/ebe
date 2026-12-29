@@ -31,8 +31,16 @@ pub enum Stage {
 }
 
 impl Stage {
-    const ALL: [Stage; 8] =
-        [Stage::Idle, Stage::Scan, Stage::Parse, Stage::Check, Stage::Native, Stage::Plan, Stage::Codegen, Stage::Link];
+    const ALL: [Stage; 8] = [
+        Stage::Idle,
+        Stage::Scan,
+        Stage::Parse,
+        Stage::Check,
+        Stage::Native,
+        Stage::Plan,
+        Stage::Codegen,
+        Stage::Link,
+    ];
 
     fn from_index(index: u8) -> Stage {
         Self::ALL.get(index as usize).copied().unwrap_or_default()
@@ -189,7 +197,13 @@ mod tests {
         assert_ne!(progress.version(), before);
         assert_eq!(
             progress.snapshot(),
-            Snapshot { stage: Stage::Codegen, done: 2, total: 3, detail: "app".into(), queued: false }
+            Snapshot {
+                stage: Stage::Codegen,
+                done: 2,
+                total: 3,
+                detail: "app".into(),
+                queued: false
+            }
         );
         // the next stage starts from nothing
         progress.begin(Stage::Link, 0);
@@ -210,7 +224,13 @@ mod tests {
         assert_ne!(waiting.version(), before);
         assert_eq!(
             waiting.snapshot(),
-            Snapshot { stage: Stage::Native, done: 1, total: 250, detail: String::new(), queued: true }
+            Snapshot {
+                stage: Stage::Native,
+                done: 1,
+                total: 250,
+                detail: String::new(),
+                queued: true
+            }
         );
         // between that build and this one's turn there is only the waiting to show
         drop(occupied);

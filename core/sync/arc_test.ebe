@@ -1,5 +1,8 @@
 // Tests of `Arc` on one thread; `core/thread/arc_test.ebe` shares one between threads.
 
+use core::{check_leaks, leak_checkpoint, leaks_since};
+use core::simd::F32x4;
+
 static ARC_DROPS: Mutex<Vec<str>> = Mutex::new(Vec::new());
 
 /// What was dropped so far, in order.
@@ -72,4 +75,239 @@ fn an_arc_holds_a_trait_object() {
 fn an_arc_compares_and_prints_as_what_it_holds() {
     assert(Arc::new(5) == Arc::new(5));
     assert_eq(format("{}", Arc::new(String::from("printed as what it holds"))), "printed as what it holds");
+}
+
+#[test]
+fn a_weak_upgrades_while_an_arc_is_left() {
+    let first = Arc::new(ArcNoisy { name: "seen" });
+    let weak = first.downgrade();
+    let other = weak.clone();
+    let third = other.share();
+    assert_eq((first.strong_count(), first.weak_count()), (1, 3));
+    assert(weak.ptr_eq(&third));
+    let second = weak.upgrade().unwrap();
+    assert(second.ptr_eq(&first));
+    assert_eq(second.name, "seen");
+    assert_eq(first.strong_count(), 2);
+    arc_release(first);
+    assert(third.upgrade().is_some());
+    assert_eq(arc_drops(), "[]");
+    arc_release(second);
+    assert_eq(arc_drops(), "[seen]");
+    assert(weak.upgrade().is_none());
+    assert(third.upgrade().is_none());
+    arc_release(weak);
+    arc_release(other);
+    arc_release(third);
+    assert_eq(arc_drops(), "[seen]");
+}
+
+#[test]
+fn a_new_weak_never_upgrades() {
+    let never: Weak<ArcNoisy> = Weak::new();
+    assert(never.upgrade().is_none());
+    assert(never.clone().upgrade().is_none());
+    assert(never.ptr_eq(&Weak::new()));
+    let value = Arc::new(ArcNoisy { name: "other" });
+    assert(!never.ptr_eq(&value.downgrade()));
+    assert_eq(value.weak_count(), 0);
+}
+
+#[inline(never)]
+fn downgrade_and_drop_all() {
+    let strong = Arc::new(String::from("freed with its last reference"));
+    let weak = strong.downgrade();
+    let second = weak.clone();
+    arc_release(strong);
+    arc_release(weak);
+    arc_release(second);
+}
+
+#[inline(never)]
+fn weak_last_dropped_first() {
+    let strong = Arc::new(String::from("freed with its last owner"));
+    arc_release(strong.downgrade());
+    arc_release(strong);
+}
+
+#[inline(never)]
+fn keep_only_a_weak() {
+    let strong = Arc::new([7u64; 4]);
+    forget(strong.downgrade());
+}
+
+#[test]
+fn the_last_reference_of_either_kind_frees_the_block() {
+    let from = leak_checkpoint();
+    downgrade_and_drop_all();
+    weak_last_dropped_first();
+    assert_eq(leaks_since(from), (0, 0));
+}
+
+#[test(allow_leaks = "it forgets a Weak, to see that it keeps the block")]
+fn a_weak_keeps_the_block_of_a_dropped_value() {
+    let from = leak_checkpoint();
+    keep_only_a_weak();
+    let report = check_leaks(from);
+    if report.skipped.is_none() {
+        assert_eq(report.lost.blocks + report.possible.blocks, 1);
+        assert_eq(report.lost.bytes + report.possible.bytes, 48);
+    }
+}
+
+/// A value that holds the only pointer to a block and forgets it when dropped.
+struct ArcForgetful {
+    held: *u64,
+}
+
+#[inline(never)]
+fn drop_a_value_that_forgets() -> Weak<ArcForgetful> {
+    let value = Arc::new(ArcForgetful { held: Box::into_raw(Box::new(9u64)) });
+    value.downgrade()
+}
+
+#[test(allow_leaks = "it loses a block, which the dropped value must not keep")]
+fn what_is_left_of_a_dropped_value_keeps_nothing() {
+    let from = leak_checkpoint();
+    let weak = drop_a_value_that_forgets();
+    let report = check_leaks(from);
+    if report.skipped.is_none() {
+        // the block of the `Arc` is referred to from the stack, and the `Box` from nowhere
+        assert_eq(report.lost.bytes, 8);
+    }
+    assert(weak.upgrade().is_none());
+}
+
+#[test]
+fn a_weak_of_a_trait_object() {
+    let never: Weak<dyn Shape> = Weak::<Circle>::new();
+    assert(never.upgrade().is_none());
+    let circle = Arc::new(Circle { r: 1.0 });
+    let thin: Weak<Circle> = circle.downgrade();
+    let shape: Arc<dyn Shape> = circle;
+    let wide: Weak<dyn Shape> = shape.downgrade();
+    let converted: Weak<dyn Shape> = thin;
+    assert(wide.ptr_eq(&converted));
+    assert_eq(converted.clone().upgrade().unwrap().area(), 3.0);
+    assert_eq(shape.weak_count(), 2);
+    arc_release(shape);
+    assert_eq(arc_drops(), "[circle]");
+    assert(wide.upgrade().is_none());
+    assert(converted.upgrade().is_none());
+}
+
+struct ArcEmpty {}
+
+impl Drop for ArcEmpty {
+    fn drop(&mut self) {
+        ARC_DROPS.lock().push("empty");
+    }
+}
+
+#[test]
+fn values_of_every_size_and_alignment() {
+    let empty = Arc::new(ArcEmpty {});
+    let weak = empty.downgrade();
+    assert(weak.upgrade().is_some());
+    arc_release(empty);
+    assert(weak.upgrade().is_none());
+    assert_eq(arc_drops(), "[empty]");
+
+    let byte = Arc::new(5u8);
+    assert_eq(*byte.downgrade().upgrade().unwrap(), 5);
+
+    let wide = Arc::new(F32x4::new(1.0, 2.0, 3.0, 4.0));
+    let again = wide.downgrade().upgrade().unwrap();
+    assert_eq(unchecked { wide.as_ref() as *F32x4 as usize % align_of::<F32x4>() }, 0);
+    assert_eq(again.reduce_sum(), 10.0);
+}
+
+#[test(allow_leaks = "it forgets an Arc of nothing, to count it")]
+fn an_arc_of_nothing_is_referred_to() {
+    let from = leak_checkpoint();
+    let held = Arc::new(());
+    let report = check_leaks(from);
+    if report.skipped.is_none() {
+        assert_eq(report.lost.blocks, 0);
+    }
+    forget(held);
+}
+
+struct ArcTree {
+    name: str,
+    parent: Mutex<Weak<ArcTree>>,
+    children: Mutex<Vec<Arc<ArcTree>>>,
+}
+
+impl Drop for ArcTree {
+    fn drop(&mut self) {
+        ARC_DROPS.lock().push(self.name);
+    }
+}
+
+fn arc_tree(name: str) -> Arc<ArcTree> {
+    Arc::new(ArcTree { name, parent: Mutex::new(Weak::new()), children: Mutex::new(Vec::new()) })
+}
+
+#[test]
+fn a_tree_with_parent_links_is_dropped() {
+    {
+        let root = arc_tree("root");
+        let leaf = arc_tree("leaf");
+        *leaf.parent.lock() = root.downgrade();
+        root.children.lock().push(leaf.clone());
+        assert_eq(leaf.parent.lock().upgrade().unwrap().name, "root");
+        assert_eq((root.strong_count(), root.weak_count()), (1, 1));
+        arc_release(root);
+        assert_eq(arc_drops(), "[root]");
+        assert(leaf.parent.lock().upgrade().is_none());
+    }
+    assert_eq(arc_drops(), "[root, leaf]");
+}
+
+struct ArcSelf {
+    me: Weak<ArcSelf>,
+    seen: bool,
+}
+
+impl Drop for ArcSelf {
+    fn drop(&mut self) {
+        // the last owner is gone, so this does not bring the value back
+        assert(self.me.upgrade().is_none());
+        ARC_DROPS.lock().push("self");
+    }
+}
+
+#[test]
+fn new_cyclic_gives_a_value_a_weak_reference_to_itself() {
+    let kept: Arc<Mutex<Vec<Weak<ArcSelf>>>> = Arc::new(Mutex::new(Vec::new()));
+    let keep = kept.clone();
+    let value = Arc::new_cyclic(|me: &Weak<ArcSelf>| {
+        assert(me.upgrade().is_none());
+        keep.lock().push(me.clone());
+        ArcSelf { me: me.clone(), seen: me.clone().upgrade().is_some() }
+    });
+    assert(!value.seen);
+    assert_eq((value.strong_count(), value.weak_count()), (1, 2));
+    assert(value.me.upgrade().unwrap().ptr_eq(&value));
+    assert(kept.lock()[0].upgrade().is_some());
+    arc_release(value);
+    assert_eq(arc_drops(), "[self]");
+    assert(kept.lock()[0].upgrade().is_none());
+}
+
+struct ArcChild {
+    parent: Weak<ArcParent>,
+}
+
+struct ArcParent {
+    child: ArcChild,
+}
+
+#[test]
+fn a_weak_prints_without_its_value() {
+    let parent = Arc::new_cyclic(|me: &Weak<ArcParent>| ArcParent { child: ArcChild { parent: me.clone() } });
+    assert_eq(format("{}", parent.child.parent), "(Weak)");
+    assert_eq(format("{:?}", parent.child.parent), "(Weak)");
+    assert_eq(format("{:?}", parent), "ArcParent { child: ArcChild { parent: (Weak) } }");
 }

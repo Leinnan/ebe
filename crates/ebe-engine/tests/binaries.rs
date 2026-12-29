@@ -12,8 +12,14 @@ fn project() -> Workspace {
         MANIFEST,
         &[
             ("src/main.ebe", "use shared;\nfn main() { println(\"game {}\", shared::greet()); }\n"),
-            ("src/shared/shared.ebe", "pub fn greet() -> str { \"hi\" }\npub fn number() -> i32 { 3 }\n"),
-            ("src/tools/editor/editor.ebe", "use shared;\nfn main() { println(\"editor {}\", shared::number()); }\n"),
+            (
+                "src/shared/shared.ebe",
+                "pub fn greet() -> str { \"hi\" }\npub fn number() -> i32 { 3 }\n",
+            ),
+            (
+                "src/tools/editor/editor.ebe",
+                "use shared;\nfn main() { println(\"editor {}\", shared::number()); }\n",
+            ),
         ],
     )
 }
@@ -80,7 +86,10 @@ fn editing_one_program_relinks_only_it() {
     assert!(engine.build().error.is_none());
     assert_eq!(engine.counters().links, 0);
 
-    ws.write("src/tools/editor/editor.ebe", "use shared;\nfn main() { println(\"editor {}!\", shared::number()); }\n");
+    ws.write(
+        "src/tools/editor/editor.ebe",
+        "use shared;\nfn main() { println(\"editor {}!\", shared::number()); }\n",
+    );
     engine.reset_counters();
     let result = engine.build();
     assert_eq!(engine.counters().links, 1, "{:?}", engine.counters());
@@ -88,7 +97,10 @@ fn editing_one_program_relinks_only_it() {
     assert_eq!(stdout(&result.outputs[0].1), "game hi\n");
 
     // a change both use is compiled for each, and each keeps its own objects
-    ws.write("src/shared/shared.ebe", "pub fn greet() -> str { \"hello\" }\npub fn number() -> i32 { 4 }\n");
+    ws.write(
+        "src/shared/shared.ebe",
+        "pub fn greet() -> str { \"hello\" }\npub fn number() -> i32 { 4 }\n",
+    );
     let result = engine.build();
     assert_eq!(stdout(&result.outputs[0].1), "game hello\n");
     assert_eq!(stdout(&result.outputs[1].1), "editor 4!\n");
@@ -112,11 +124,16 @@ fn a_program_cannot_be_imported() {
 fn mistakes_in_bin_are_reported() {
     let ws = project();
     let engine = ws.engine();
-    ws.write("ebe.toml", "[package]\nname = \"game\"\n\n[bin.editor]\npackage = \"tools/missing\"\n");
+    ws.write(
+        "ebe.toml",
+        "[package]\nname = \"game\"\n\n[bin.editor]\npackage = \"tools/missing\"\n",
+    );
     let result = engine.build();
     assert_eq!(
         result.error.as_deref(),
-        Some("`[bin.editor]` in ebe.toml names package `tools/missing`, which is not a directory of `src/`")
+        Some(
+            "`[bin.editor]` in ebe.toml names package `tools/missing`, which is not a directory of `src/`"
+        )
     );
 
     ws.write("src/lonely/lonely.ebe", "fn helper() {}\n");
@@ -124,7 +141,9 @@ fn mistakes_in_bin_are_reported() {
     let result = engine.build();
     assert_eq!(
         result.error.as_deref(),
-        Some("no `main` function found in package `lonely`; add `fn main() { ... }` to a file in `src/lonely/`")
+        Some(
+            "no `main` function found in package `lonely`; add `fn main() { ... }` to a file in `src/lonely/`"
+        )
     );
 
     ws.write("ebe.toml", "[package]\nname = \"game\"\n\n[bin.a]\npackage = \"shared\"\n\n[bin.b]\npackage = \"shared\"\n");

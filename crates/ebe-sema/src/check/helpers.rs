@@ -15,13 +15,23 @@ impl<'a> Checker<'a> {
 
     /// How many loops out from the innermost the one a `break` or `continue` names is: the
     /// innermost without a label, else the nearest with that label.
-    pub(super) fn loop_named(&mut self, label: Option<String>, word: &str, span: Span) -> Option<u32> {
+    pub(super) fn loop_named(
+        &mut self,
+        label: Option<String>,
+        word: &str,
+        span: Span,
+    ) -> Option<u32> {
         if self.loops.is_empty() {
             self.error(span, format!("`{word}` outside of a loop"));
             return None;
         }
         let Some(label) = label else { return Some(0) };
-        match self.loops.iter().rev().position(|frame| frame.label.as_deref() == Some(label.as_str())) {
+        match self
+            .loops
+            .iter()
+            .rev()
+            .position(|frame| frame.label.as_deref() == Some(label.as_str()))
+        {
             Some(depth) => Some(depth as u32),
             None => {
                 self.error(span, format!("no loop around this is labelled `'{label}`"));
@@ -117,6 +127,7 @@ impl<'a> Checker<'a> {
             bounds: &self.assumed,
             assoc: &self.self_assoc,
             holes: false,
+            opaques: None,
         };
         crate::consteval::eval_with(
             expr,
@@ -125,15 +136,32 @@ impl<'a> Checker<'a> {
                 [name] if self.lookup_local_const(name).is_some() => {
                     Ok(self.lookup_local_const(name).unwrap().1.clone())
                 }
+                [first, _]
+                    if self.sig.generics.contains(first)
+                        || (first == "Self" && matches!(self_ty, Some(Ty::Param(_)))) =>
+                {
+                    Err(format!(
+                        "`{}` depends on a type parameter, so it is not known here; read it inside \
+                         `const {{ .. }}`",
+                        path.join("::")
+                    ))
+                }
                 [first, name] if first == "Self" => {
-                    if let Some(Ty::Adt(adt, _)) = self_ty {
-                        let id = self
-                            .resolver
-                            .assoc_const_of(*adt, name)
-                            .ok_or_else(|| format!("cannot find constant `Self::{name}`"))?;
+                    if let Some(ty @ Ty::Adt(adt, _)) = self_ty {
+                        let id = match self.resolver.assoc_const_of(*adt, name) {
+                            Some(id) => id,
+                            None => match crate::scope::head_key(ty) {
+                                Some(head) => {
+                                    self.resolver.trait_const_of(&head, "Self", name)?.ok_or_else(
+                                        || format!("cannot find constant `Self::{name}`"),
+                                    )?
+                                }
+                                None => return Err(format!("cannot find constant `Self::{name}`")),
+                            },
+                        };
                         env.const_sig(id)
-                            .map(|c| c.value.clone())
-                            .ok_or_else(|| format!("`Self::{name}` is not a constant"))
+                            .and_then(|c| c.value.clone())
+                            .ok_or_else(|| format!("the value of `Self::{name}` is not known here"))
                     } else {
                         self.resolver.const_value(path)
                     }
@@ -144,7 +172,10 @@ impl<'a> Checker<'a> {
                 let mut diags = Vec::new();
                 let ty = self.resolver.resolve_type(ty_ref, &cx, &mut diags);
                 if !diags.is_empty() || matches!(ty, Ty::Error) || ty.has_param() {
-                    return Err("cannot determine the type layout for `size_of`/`align_of` in a constant".into());
+                    return Err(
+                        "cannot determine the type layout for `size_of`/`align_of` in a constant"
+                            .into(),
+                    );
                 }
                 let l = layouts.of(&ty);
                 Ok(if size { l.size } else { l.align })
@@ -163,6 +194,7 @@ impl<'a> Checker<'a> {
             bounds: &self.assumed,
             assoc: &self.self_assoc,
             holes: true,
+            opaques: None,
         };
         let ty = self.resolver.resolve_type(&tr, &cx, &mut self.diags);
         let ty = self.fill_holes(ty);
@@ -172,7 +204,9 @@ impl<'a> Checker<'a> {
     fn subst_local_consts_in_type(&self, tr: &mut crate::item_tree::TypeRef) {
         use crate::item_tree::TypeRef;
         match tr {
-            TypeRef::Path { args, .. } => args.iter_mut().for_each(|a| self.subst_local_consts_in_type(a)),
+            TypeRef::Path { args, .. } => {
+                args.iter_mut().for_each(|a| self.subst_local_consts_in_type(a))
+            }
             TypeRef::Array(elem, len, _) => {
                 self.subst_local_consts_in_type(elem);
                 if let Some(ce) = len {
@@ -186,10 +220,18 @@ impl<'a> Checker<'a> {
                 params.iter_mut().for_each(|p| self.subst_local_consts_in_type(p));
                 self.subst_local_consts_in_type(ret);
             }
-            TypeRef::Tuple(items, _) => items.iter_mut().for_each(|t| self.subst_local_consts_in_type(t)),
+            TypeRef::Tuple(items, _) => {
+                items.iter_mut().for_each(|t| self.subst_local_consts_in_type(t))
+            }
             TypeRef::Dyn(bound) => {
                 bound.args.iter_mut().for_each(|t| self.subst_local_consts_in_type(t));
                 bound.assoc.iter_mut().for_each(|(_, t)| self.subst_local_consts_in_type(t));
+            }
+            TypeRef::Impl(bounds, _) => {
+                for bound in bounds {
+                    bound.args.iter_mut().for_each(|t| self.subst_local_consts_in_type(t));
+                    bound.assoc.iter_mut().for_each(|(_, t)| self.subst_local_consts_in_type(t));
+                }
             }
             TypeRef::Unit | TypeRef::Never | TypeRef::Infer(_) | TypeRef::Error => {}
         }
@@ -203,7 +245,10 @@ impl<'a> Checker<'a> {
                     *expr = ConstExpr::Lit(lit.clone());
                 }
             }
-            ConstExpr::Neg(e) | ConstExpr::Not(e) | ConstExpr::Cast(e, _) | ConstExpr::Field(e, _) => {
+            ConstExpr::Neg(e)
+            | ConstExpr::Not(e)
+            | ConstExpr::Cast(e, _)
+            | ConstExpr::Field(e, _) => {
                 self.subst_local_consts_in_expr(e);
             }
             ConstExpr::Binary(_, a, b)
@@ -218,7 +263,9 @@ impl<'a> Checker<'a> {
                 self.subst_local_consts_in_expr(then_br);
                 self.subst_local_consts_in_expr(else_br);
             }
-            ConstExpr::Tuple(items) | ConstExpr::Array(items) | ConstExpr::Call { args: items, .. } => {
+            ConstExpr::Tuple(items)
+            | ConstExpr::Array(items)
+            | ConstExpr::Call { args: items, .. } => {
                 items.iter_mut().for_each(|e| self.subst_local_consts_in_expr(e));
             }
             ConstExpr::Struct { fields, base, .. } => {
@@ -227,7 +274,10 @@ impl<'a> Checker<'a> {
                     self.subst_local_consts_in_expr(b);
                 }
             }
-            ConstExpr::Lit(_) | ConstExpr::Path(_) | ConstExpr::SizeOf(_) | ConstExpr::AlignOf(_) => {}
+            ConstExpr::Lit(_)
+            | ConstExpr::Path(_)
+            | ConstExpr::SizeOf(_)
+            | ConstExpr::AlignOf(_) => {}
         }
     }
 
@@ -284,9 +334,10 @@ impl<'a> Checker<'a> {
         let e = self.shallow(expected);
         let a = self.shallow(&self.ty(id));
         if let (Ty::Ref(et, false), Ty::Ref(at, true)) = (&e, &a)
-            && self.infer.unify(et, at) {
-                return;
-            }
+            && self.infer.unify(et, at)
+        {
+            return;
+        }
         if self.coerce_closure(&e, &a, id) {
             return;
         }
@@ -312,18 +363,37 @@ impl<'a> Checker<'a> {
         }
         // a view that can be written through can be read through
         if let (Ty::Slice(et, false), Ty::Slice(at, true)) = (&e, &a)
-            && self.infer.unify(et, at) {
-                return;
-            }
+            && self.infer.unify(et, at)
+        {
+            return;
+        }
         // a pointer to a value where a pointer to a `dyn` value is expected
         if self.unsize(&e, &a, id) {
             return;
         }
         if !self.infer.unify(&e, &a) {
-            let mut msg =
-                format!("mismatched types: expected `{}`, found `{}`", self.show(&e), self.show(&a));
+            let mut msg = format!(
+                "mismatched types: expected `{}`, found `{}`",
+                self.show(&e),
+                self.show(&a)
+            );
             // what a closure captured is looked at where it is written, not later
-            if let (Some(wanted), Some(found)) = (self.env.closure_kind(&e), self.env.closure_kind(&a))
+            if let (Some(wanted), Some(found)) =
+                (self.env.closure_kind(&e), self.env.closure_kind(&a))
+                && found.is_once()
+                && !wanted.is_once()
+            {
+                match &self.argument_of {
+                    Some(asked) => msg.push_str(&format!(
+                        "; this closure can be called one time only, and {asked}, which may call it \
+                         more than once"
+                    )),
+                    None => msg.push_str(
+                        "; a `once` closure can be called one time only, and this type allows more calls",
+                    ),
+                }
+            } else if let (Some(wanted), Some(found)) =
+                (self.env.closure_kind(&e), self.env.closure_kind(&a))
                 && !found.serves_as(wanted)
             {
                 let word = wanted.prefix().trim_end();
@@ -332,10 +402,47 @@ impl<'a> Checker<'a> {
                      type where it is made"
                 ));
             }
-            let data = DiagData { name: None, span: None, items: vec![self.show(&e), self.show(&a)] };
+            msg.extend(self.supertrait_hint(&e, &a));
+            msg.push_str(&self.hides_hint(&e, &a));
+            let mut data =
+                DiagData { items: vec![self.show(&e), self.show(&a)], ..Default::default() };
+            if let Some(borrow) = self.borrowed_view(&e, &a, id) {
+                msg.push_str("; a slice is a view already: leave out the `&`");
+                let start = self.espan(borrow).0;
+                data.edits = vec![((start, start + 1), String::new())];
+            }
             let at = self.espan(id);
-            self.diags.push(Diagnostic::error(at, msg).with_code(Code::MismatchedTypes).with_data(data));
+            self.diags
+                .push(Diagnostic::error(at, msg).with_code(Code::MismatchedTypes).with_data(data));
         }
+    }
+
+    /// The `&` expression that is all that keeps `actual` from being `expected`: one in front
+    /// of a `str` or a slice, which refer to their elements without it. It may be the value
+    /// itself or one that a variant or a struct was made with.
+    fn borrowed_view(&mut self, expected: &Ty, actual: &Ty, id: ExprId) -> Option<ExprId> {
+        if let ExprKind::Block { tail: Some(tail), .. } = self.exprs[id as usize].kind {
+            return self.borrowed_view(expected, actual, tail);
+        }
+        if let Ty::Ref(to, _) = actual
+            && matches!(expected, Ty::Str | Ty::Slice(..))
+            && self.shallow(to) == *expected
+        {
+            return matches!(self.exprs[id as usize].kind, ExprKind::Ref { .. }).then_some(id);
+        }
+        let (Ty::Adt(want, wanted), Ty::Adt(got, found)) = (expected, actual) else { return None };
+        let fields = match &self.exprs[id as usize].kind {
+            ExprKind::Adt { fields, .. } if want == got => fields.clone(),
+            _ => return None,
+        };
+        let mut differ = wanted
+            .iter()
+            .zip(found)
+            .map(|(w, f)| (self.shallow(w), self.shallow(f)))
+            .filter(|(w, f)| w != f);
+        let ((wanted, found), None) = (differ.next()?, differ.next()) else { return None };
+        let field = fields.into_iter().find(|f| self.shallow(&self.ty(*f)) == found)?;
+        self.borrowed_view(&wanted, &found, field)
     }
 
     /// A closure where one of another kind is expected. A closure written right here is
@@ -344,19 +451,45 @@ impl<'a> Checker<'a> {
     /// Returns whether this was such a case.
     pub(super) fn coerce_closure(&mut self, expected: &Ty, actual: &Ty, id: ExprId) -> bool {
         let env = self.env;
-        let (Some(wanted), Some(found)) = (env.closure_kind(expected), env.closure_kind(actual)) else {
+        let (Some(wanted), Some(found)) = (env.closure_kind(expected), env.closure_kind(actual))
+        else {
             return false;
         };
         if wanted == found {
             return false;
         }
-        let (Ty::Adt(wanted_id, wanted_sig), Ty::Adt(_, found_sig)) = (expected, actual) else { return false };
-        let (wanted_id, wanted_sig, found_sig) = (*wanted_id, wanted_sig.clone(), found_sig.clone());
+        let (Ty::Adt(wanted_id, wanted_sig), Ty::Adt(_, found_sig)) = (expected, actual) else {
+            return false;
+        };
+        let (wanted_id, wanted_sig, found_sig) =
+            (*wanted_id, wanted_sig.clone(), found_sig.clone());
         let span = self.espan(id);
         let same_sig = |this: &mut Self| match (wanted_sig.first(), found_sig.first()) {
             (Some(w), Some(f)) => this.infer.unify(w, f),
             _ => false,
         };
+        // the closures at the ends of a block, an `if` or a `match` are written where the
+        // whole is expected
+        let ends: Vec<ExprId> = match &self.exprs[id as usize].kind {
+            ExprKind::Block { tail: Some(tail), .. } => vec![*tail],
+            ExprKind::If { then, els: Some(els), .. } => vec![*then, *els],
+            ExprKind::Match { arms, .. } => arms.iter().map(|arm| arm.body).collect(),
+            _ => Vec::new(),
+        };
+        if !ends.is_empty() {
+            if !same_sig(self) {
+                return false;
+            }
+            let whole = Ty::Adt(wanted_id, found_sig.clone());
+            for end in ends {
+                let ty = self.shallow(&self.ty(end));
+                if ty != Ty::Never {
+                    self.coerce(&whole, end);
+                }
+            }
+            self.exprs[id as usize].ty = whole;
+            return true;
+        }
         // written here as a plain closure: it is what is asked for
         if found == ClosureKind::Plain
             && let ExprKind::Closure { index, captures } = self.exprs[id as usize].kind.clone()
@@ -365,10 +498,15 @@ impl<'a> Checker<'a> {
                 return false;
             }
             self.exprs[id as usize].ty = Ty::Adt(wanted_id, found_sig);
-            let word = wanted.prefix().trim_end();
+            if let Some(lifted) = self.lifted.get_mut(index as usize) {
+                lifted.once = wanted.is_once();
+            }
+            // the word that asks something of the captured variables
+            let word = wanted.prefix().trim_end().trim_end_matches(" once");
             let markers: &[Marker] = match wanted {
                 ClosureKind::Sync => &[Marker::Send, Marker::Sync],
-                _ => &[Marker::Send],
+                ClosureKind::Send | ClosureKind::SendOnce => &[Marker::Send],
+                ClosureKind::Plain | ClosureKind::Once => &[],
             };
             for local in &captures {
                 let (ty, name) = {
@@ -385,7 +523,9 @@ impl<'a> Checker<'a> {
                 }
             }
             if wanted == ClosureKind::Sync {
-                for (local, at, what) in self.closure_writes.get(&index).cloned().unwrap_or_default() {
+                for (local, at, what) in
+                    self.closure_writes.get(&index).cloned().unwrap_or_default()
+                {
                     let name = self.locals[local as usize].name.clone();
                     self.error(
                         at,
@@ -426,22 +566,33 @@ impl<'a> Checker<'a> {
         };
         let Ty::Dyn(d) = self.shallow(target) else { return false };
         let source = self.infer.default_literal(source);
-        if matches!(source, Ty::Dyn(_) | Ty::Infer(_) | Ty::Error) {
-            return false;
+        match &source {
+            Ty::Infer(_) | Ty::Error => return false,
+            // a `dyn` value of the same trait has the type it has, or the wrong one
+            Ty::Dyn(s) if s.trait_ref.trait_id == d.trait_ref.trait_id || !self.upcast(s, &d) => {
+                return false;
+            }
+            _ => {}
         }
         let shown = self.show(&Ty::Dyn(d.clone()));
         if let Some(why) = traits::dyn_violation(env, &d) {
             let name = env.trait_def(d.trait_ref.trait_id).map_or("?", |t| t.name.as_str());
             self.error(self.espan(id), format!("`{name}` cannot be used as `{shown}`: {why}"));
         }
-        // what is behind the pointer has to be what the `dyn` type says
-        let bound = Bound {
-            ty: source,
-            trait_ref: d.trait_ref.clone(),
-            assoc_eq: d.assoc.iter().cloned().enumerate().map(|(i, t)| (i as u32, t)).collect(),
-        };
-        let origin = BoundOrigin::Text(format!(", which it has to for a `{shown}`"));
-        self.obligations.push(Obligation::Bound { bound, span: self.espan(id), origin });
+        // what is behind the pointer has to be what the `dyn` type says. A `dyn` value of a
+        // subtrait was checked when it was made.
+        if !matches!(source, Ty::Dyn(_)) {
+            let bound = Bound {
+                ty: source,
+                trait_ref: d.trait_ref.clone(),
+                assoc_eq: d.assoc.iter().cloned().enumerate().map(|(i, t)| (i as u32, t)).collect(),
+            };
+            let origin = BoundOrigin::Text(format!(", which it has to for a `{shown}`"));
+            // what the `dyn` type says of an associated type takes part in inference
+            self.add_goal(&bound);
+            self.solve_goals();
+            self.obligations.push(Obligation::Bound { bound, span: self.espan(id), origin });
+        }
         // the pointer as it was moves aside; this expression is now the wider one
         let span = self.espan(id);
         let inner = self.exprs[id as usize].clone();
@@ -458,8 +609,75 @@ impl<'a> Checker<'a> {
         if let Some(slot) = self.trait_calls.iter_mut().find(|c| **c == id) {
             *slot = moved;
         }
-        self.exprs[id as usize] = Expr { kind: ExprKind::Unsize { expr: moved }, ty: expected.clone(), span };
+        self.exprs[id as usize] =
+            Expr { kind: ExprKind::Unsize { expr: moved }, ty: expected.clone(), span };
         true
+    }
+
+    /// Whether the trait of `target` is a supertrait of that of `source`. The type arguments
+    /// of the supertrait that fits are then those of `target`.
+    fn upcast(&mut self, source: &DynTy, target: &DynTy) -> bool {
+        let env = self.env;
+        let Ty::Dyn(source) = self.infer.resolve(&Ty::Dyn(Box::new(source.clone()))) else {
+            return false;
+        };
+        let same = |this: &mut Self, sup: &DynTy| {
+            let pairs = sup.trait_ref.args.iter().zip(&target.trait_ref.args);
+            pairs.fold(true, |fits, (a, b)| fits && this.infer.unify(a, b))
+        };
+        let mut fits = Vec::new();
+        for sup in traits::upcast_targets(env, &source) {
+            if sup.trait_ref.trait_id == target.trait_ref.trait_id {
+                let snapshot = self.infer.snapshot();
+                if same(self, &sup) {
+                    fits.push(sup);
+                }
+                self.infer.restore(snapshot);
+            }
+        }
+        // with two supertraits that fit, the type arguments have to be written
+        fits.len() == 1 && same(self, &fits[0])
+    }
+
+    /// What to add to a type mismatch between pointers to `dyn` values of two traits, when
+    /// the conversion to a supertrait could not be made.
+    fn supertrait_hint(&mut self, expected: &Ty, actual: &Ty) -> Option<String> {
+        let env = self.env;
+        let behind = |ty: &Ty| match ty {
+            Ty::Ref(inner, _) | Ty::Ptr(inner) => Some((**inner).clone()),
+            Ty::Adt(id, args) if env.adt(*id).is_some_and(|def| def.is_owning_pointer()) => {
+                args.first().cloned()
+            }
+            _ => None,
+        };
+        let (Ty::Dyn(target), Ty::Dyn(source)) =
+            (self.shallow(&behind(expected)?), self.shallow(&behind(actual)?))
+        else {
+            return None;
+        };
+        let wanted = target.trait_ref.trait_id;
+        if source.trait_ref.trait_id == wanted {
+            return None;
+        }
+        let reached =
+            traits::dyn_traits(env, &source).iter().filter(|t| t.trait_id == wanted).count();
+        let name = |id| env.trait_def(id).map_or("?", |t| t.name.as_str());
+        let (from, to) = (name(source.trait_ref.trait_id), name(wanted));
+        match reached {
+            0 => {}
+            1 => return None,
+            _ => {
+                return Some(format!(
+                    "; `{from}` has more than one supertrait `{to}`, so write its type arguments"
+                ));
+            }
+        }
+        let held = self.show(&Ty::Dyn(source.clone()));
+        let value = self.show(&Ty::Dyn(target.clone()));
+        Some(format!(
+            "; `{to}` is not a supertrait of `{from}`, and a `{held}` value does not keep its type. Make the \
+             `{value}` value from the value of the known type, or add a method to `{from}` that returns it"
+        ))
     }
 
     /// Whether a trait in scope gives values of type `ty` a method named `name`. Nothing is
@@ -513,7 +731,10 @@ impl<'a> Checker<'a> {
         // A branch that points at a number whose type is still that of a literal
         // (`let n = 8;` then `&n`): when the two branches cannot be of one type, the
         // number is of the type it would be in the end.
-        if self.branch_target.is_some() && full_a != full_b && (full_a.has_infer() || full_b.has_infer()) {
+        if self.branch_target.is_some()
+            && full_a != full_b
+            && (full_a.has_infer() || full_b.has_infer())
+        {
             let snapshot = self.infer.snapshot();
             let meet = self.infer.unify(&ta, &tb);
             self.infer.restore(snapshot);
@@ -521,7 +742,9 @@ impl<'a> Checker<'a> {
                 for ty in [&ta, &tb] {
                     let pointee = match ty {
                         Ty::Ref(inner, _) | Ty::Ptr(inner) => Some(&**inner),
-                        Ty::Adt(id, args) if self.env.adt(*id).is_some_and(|def| def.is_owning_pointer()) => {
+                        Ty::Adt(id, args)
+                            if self.env.adt(*id).is_some_and(|def| def.is_owning_pointer()) =>
+                        {
                             args.first()
                         }
                         _ => None,
@@ -552,12 +775,22 @@ impl<'a> Checker<'a> {
             }
         }
         if !self.infer.unify(&ta, &tb) {
-            let msg = format!(
+            let mut msg = format!(
                 "{what} have incompatible types: `{}` and `{}`",
                 self.show(&ta),
                 self.show(&tb)
             );
+            msg.push_str(&self.hides_hint(&ta, &tb));
+            // two types where the function can only return one
+            let boxed = self.either_needs_box(&ta, &tb);
+            let note = boxed
+                .is_some()
+                .then(|| (self.espan(a), format!("here it is `{}`", self.show(&ta))));
+            msg.extend(boxed);
             self.error(self.espan(b), msg);
+            if let (Some((at, text)), Some(last)) = (note, self.diags.last_mut()) {
+                last.notes.push((at, text));
+            }
         }
         ta
     }
@@ -589,6 +822,32 @@ impl<'a> Checker<'a> {
         id
     }
 
+    /// The operands of a comparison between a `String` and a `str`, which compares their
+    /// text, with the references taken off. Both have to be behind as many references, as
+    /// two values of one type are. Only the core `String` takes part: another type with an
+    /// `AsStr` impl may have its own idea of equality. Nothing is unified, so a type that is
+    /// still unknown is inferred from the other side as for any comparison.
+    pub(super) fn text_operands(&mut self, lhs: ExprId, rhs: ExprId) -> Option<(ExprId, ExprId)> {
+        let peel = |this: &Self, mut ty: Ty| {
+            let mut depth = 0;
+            loop {
+                match this.shallow(&ty) {
+                    Ty::Ref(inner, _) => (ty, depth) = (*inner, depth + 1),
+                    base => return (base, depth),
+                }
+            }
+        };
+        let (left, left_depth) = peel(self, self.ty(lhs));
+        let (right, right_depth) = peel(self, self.ty(rhs));
+        if left != Ty::Str && right != Ty::Str {
+            return None;
+        }
+        let string = self.env.core_type("String")?;
+        let is_string = |t: &Ty| matches!(t, Ty::Adt(id, _) if *id == string);
+        let text = (left == Ty::Str && is_string(&right)) || (is_string(&left) && right == Ty::Str);
+        (text && left_depth == right_depth).then(|| (self.strip_refs(lhs), self.strip_refs(rhs)))
+    }
+
     /// A single-level reference to the value denoted by `id`.
     pub(super) fn autoref(&mut self, mut id: ExprId, mutable: bool) -> ExprId {
         loop {
@@ -612,12 +871,22 @@ impl<'a> Checker<'a> {
             if reading {
                 match &self.exprs[cur as usize].kind {
                     ExprKind::Field { base, .. } => cur = *base,
-                    ExprKind::Deref(inner) if !self.index_calls.contains_key(&cur) && !self.pointer_derefs.contains_key(&cur) => {
+                    ExprKind::Deref(inner)
+                        if !self.index_calls.contains_key(&cur)
+                            && !self.pointer_derefs.contains_key(&cur) =>
+                    {
                         match self.shallow(&self.ty(*inner)) {
-                            Ty::Ref(_, false) if !matches!(self.exprs[*inner as usize].kind, ExprKind::Static(_)) => {
+                            Ty::Ref(_, false)
+                                if !matches!(
+                                    self.exprs[*inner as usize].kind,
+                                    ExprKind::Static(_)
+                                ) =>
+                            {
                                 self.error(
                                     self.espan(id),
-                                    format!("cannot {what} data behind a `&` reference; use `&mut`"),
+                                    format!(
+                                        "cannot {what} data behind a `&` reference; use `&mut`"
+                                    ),
                                 );
                                 return;
                             }
@@ -645,13 +914,17 @@ impl<'a> Checker<'a> {
                     self.mutated.insert(*l);
                     let local = &self.locals[*l as usize];
                     if !local.mutable {
-                        let msg = format!(
-                            "cannot {what} `{}`: it is not declared `mut`",
-                            local.name
-                        );
-                        let data = DiagData { name: Some(local.name.clone()), span: Some(local.span), items: Vec::new() };
+                        let msg =
+                            format!("cannot {what} `{}`: it is not declared `mut`", local.name);
+                        let data = DiagData {
+                            name: Some(local.name.clone()),
+                            span: Some(local.span),
+                            ..Default::default()
+                        };
                         let at = self.espan(id);
-                        self.diags.push(Diagnostic::error(at, msg).with_code(Code::NotMut).with_data(data));
+                        self.diags.push(
+                            Diagnostic::error(at, msg).with_code(Code::NotMut).with_data(data),
+                        );
                     }
                     return;
                 }
@@ -741,7 +1014,12 @@ impl<'a> Checker<'a> {
     /// Turn the `Index::index` call behind `a[i]` into `IndexMut::index_mut`, which gives
     /// a reference the element can be written through; likewise `Deref::deref` into
     /// `DerefMut::deref_mut`.
-    pub(super) fn reach_mutably(&mut self, call: ExprId, at: ExprId, (trait_name, method): (&str, &str)) -> bool {
+    pub(super) fn reach_mutably(
+        &mut self,
+        call: ExprId,
+        at: ExprId,
+        (trait_name, method): (&str, &str),
+    ) -> bool {
         let env = self.env;
         let writer = self
             .resolver
@@ -763,7 +1041,7 @@ impl<'a> Checker<'a> {
     /// Whether a value of type `ty` stands for another value it gives access to: whether
     /// the type implements `Deref`. Nothing is settled by asking.
     pub(super) fn derefs(&mut self, ty: &Ty) -> bool {
-        if !matches!(ty, Ty::Adt(..) | Ty::Param(_) | Ty::Proj(_)) {
+        if !matches!(ty, Ty::Adt(..) | Ty::Param(_) | Ty::Proj(_) | Ty::Opaque(_)) {
             return false;
         }
         let cacheable = !ty.has_infer();
@@ -789,9 +1067,9 @@ impl<'a> Checker<'a> {
                 }
                 found
             }
-            Ty::Param(_) | Ty::Proj(_) => {
-                self.assumed.iter().any(|b| b.ty == *ty && b.trait_ref.trait_id == deref)
-            }
+            Ty::Param(_) | Ty::Proj(_) | Ty::Opaque(_) => traits::bounds_on(env, &self.assumed, ty)
+                .iter()
+                .any(|b| b.trait_ref.trait_id == deref),
             _ => false,
         };
         if cacheable {
@@ -817,7 +1095,8 @@ impl<'a> Checker<'a> {
         {
             let held = targs[0].clone();
             let holder = self.strip_refs(value);
-            let pointer = self.alloc(ExprKind::Field { base: holder, index: 0 }, Ty::ptr(held.clone()), span);
+            let pointer =
+                self.alloc(ExprKind::Field { base: holder, index: 0 }, Ty::ptr(held.clone()), span);
             let target = self.alloc(ExprKind::Deref(pointer), held, span);
             self.pointer_derefs.insert(target, holder);
             return target;
@@ -865,16 +1144,22 @@ impl<'a> Checker<'a> {
             .and_then(|t| env.trait_def(t))
             .and_then(|t| t.methods.get(method).copied());
         let Some(sig) = decl.and_then(|d| env.fn_sig(d)) else {
-            self.error(span, format!("internal error: the core library has no `{trait_name}::{method}`"));
+            self.error(
+                span,
+                format!("internal error: the core library has no `{trait_name}::{method}`"),
+            );
             return self.err(span);
         };
         // a type parameter has an operator only when a bound gives it one; saying so here
         // spares the errors that would follow from a result of unknown type
-        if matches!(self_ty, Ty::Param(_) | Ty::Proj(_))
+        if matches!(self_ty, Ty::Param(_) | Ty::Proj(_) | Ty::Opaque(_))
             && let Some(trait_id) = sig.trait_decl
-            && !self.assumed.iter().any(|b| b.ty == self_ty && b.trait_ref.trait_id == trait_id)
+            && !traits::bounds_on(env, &self.assumed, &self_ty)
+                .iter()
+                .any(|b| b.trait_ref.trait_id == trait_id)
         {
-            let others: Vec<String> = args.iter().skip(1).map(|a| self.show(&self.ty(*a))).collect();
+            let others: Vec<String> =
+                args.iter().skip(1).map(|a| self.show(&self.ty(*a))).collect();
             let wanted = if sig.impl_arity > 1 && !others.is_empty() {
                 format!("{trait_name}<{}>", others.join(", "))
             } else {
@@ -887,7 +1172,7 @@ impl<'a> Checker<'a> {
             );
             return self.err(span);
         }
-        let mut head = vec![self_ty];
+        let mut head = vec![self_ty.clone()];
         head.extend((1..sig.impl_arity).map(|_| self.fresh()));
         let targs = self.instantiate(sig, &head, &None, span);
         for (i, arg) in args.iter().enumerate() {
@@ -898,12 +1183,99 @@ impl<'a> Checker<'a> {
             self.settle_trait_call(sig, &targs);
         }
         self.settle_assoc(sig, &targs);
-        let ret = self.sig_ty(sig, &sig.ret, &targs);
         self.require_bounds(sig, &targs, span);
+        self.solve_goals();
+        let ret = self.sig_ty(sig, &sig.ret, &targs);
+        let first = args.first().copied();
         let args = if keep_args { args } else { Vec::new() };
-        let call = self.alloc(ExprKind::Call { callee: Callee::Fn(sig.id, targs), args }, ret, span);
+        let call =
+            self.alloc(ExprKind::Call { callee: Callee::Fn(sig.id, targs), args }, ret, span);
         self.trait_calls.push(call);
+        // A type with no impl at all is reported with the other calls, at the end. What the
+        // operator gives is unknown then, so that nothing is said of what is done with it.
+        if sig.trait_decl.is_some_and(|t| self.has_no_impl(t, &self_ty)) {
+            if let Some(hint) =
+                first.and_then(|first| self.reference_operand(trait_name, &self_ty, first))
+            {
+                self.operator_hints.insert(call, hint);
+            }
+            return self.err(span);
+        }
         call
+    }
+
+    /// Whether no impl of the trait is for a type of this shape.
+    fn has_no_impl(&self, trait_id: DefId, ty: &Ty) -> bool {
+        if matches!(
+            ty,
+            Ty::Infer(_)
+                | Ty::Param(_)
+                | Ty::Proj(_)
+                | Ty::Opaque(_)
+                | Ty::Dyn(..)
+                | Ty::Error
+                | Ty::Never
+        ) {
+            return false;
+        }
+        let viewer = self.env.owner_of(self.file);
+        crate::scope::head_key(ty)
+            .is_none_or(|head| self.env.impls_for(trait_id, &head, viewer).is_empty())
+    }
+
+    /// For an operator on a reference to what has the operator: the dereference to write.
+    fn reference_operand(&self, trait_name: &str, ty: &Ty, operand: ExprId) -> Option<String> {
+        let mut inner = ty.clone();
+        let mut stars = String::new();
+        while let Ty::Ref(to, _) = inner {
+            inner = self.shallow(&to);
+            stars.push('*');
+        }
+        let trait_id = self.resolver.core_type(trait_name)?;
+        let has = self.builtin_arithmetic(&inner) || !self.has_no_impl(trait_id, &inner);
+        has.then(|| self.dereference(stars, operand))
+    }
+
+    /// The `*`s that `stars` are, in front of `operand` as it is written.
+    fn dereference(&self, stars: String, operand: ExprId) -> String {
+        let name = |id: ExprId| match self.exprs[id as usize].kind {
+            ExprKind::Local(l) => Some(self.locals[l as usize].name.clone()),
+            _ => None,
+        };
+        let written = match self.exprs[operand as usize].kind {
+            ExprKind::Deref(of) => name(of).map(|n| format!("*{n}")),
+            _ => name(operand),
+        };
+        match written {
+            Some(written) => format!(": write `{stars}{written}`"),
+            None => format!(": read through the reference with `{stars}`"),
+        }
+    }
+
+    /// An operator that only numbers, or also `bool`, have, on a reference to one: the one
+    /// error for it. Returns whether it was one.
+    pub(super) fn reference_to_builtin(
+        &mut self,
+        operand: ExprId,
+        boolean: bool,
+        span: Span,
+    ) -> bool {
+        let found = self.shallow(&self.ty(operand));
+        let mut inner = found.clone();
+        let mut stars = String::new();
+        while let Ty::Ref(to, _) = inner {
+            inner = self.shallow(&to);
+            stars.push('*');
+        }
+        let has = matches!(inner, Ty::Int(_) | Ty::Infer(_)) || boolean && inner == Ty::Bool;
+        if stars.is_empty() || !has {
+            return false;
+        }
+        let needs = if boolean { "an integer or `bool`" } else { "an integer" };
+        let hint = self.dereference(stars, operand);
+        let message = format!("this operator needs {needs}, found `{}`{hint}", self.show(&found));
+        self.error(span, message);
+        true
     }
 
     /// The trait and method an arithmetic operator stands for on a type that is not a
@@ -921,13 +1293,27 @@ impl<'a> Checker<'a> {
 
     /// The number type, `ty` itself or one an open literal can become, whose impl of the
     /// operator trait `trait_name` takes a value of the struct or enum `other`.
-    pub(super) fn number_with_operator(&self, trait_name: &str, ty: &Ty, other: DefId) -> Option<Ty> {
+    pub(super) fn number_with_operator(
+        &self,
+        trait_name: &str,
+        ty: &Ty,
+        other: DefId,
+    ) -> Option<Ty> {
         use crate::infer::VarKind;
         let candidates: Vec<Ty> = match (self.shallow(ty), self.infer.open_kind(ty)) {
             (t @ (Ty::Int(_) | Ty::Float(_)), _) => vec![t],
             (_, Some(VarKind::Float)) => vec![Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)],
             (_, Some(VarKind::Int)) => [
-                IntTy::I32, IntTy::I64, IntTy::U32, IntTy::U64, IntTy::Isize, IntTy::Usize, IntTy::I8, IntTy::I16, IntTy::U8, IntTy::U16,
+                IntTy::I32,
+                IntTy::I64,
+                IntTy::U32,
+                IntTy::U64,
+                IntTy::Isize,
+                IntTy::Usize,
+                IntTy::I8,
+                IntTy::I16,
+                IntTy::U8,
+                IntTy::U16,
             ]
             .into_iter()
             .map(Ty::Int)
@@ -939,9 +1325,9 @@ impl<'a> Checker<'a> {
         let viewer = env.owner_of(self.file);
         candidates.into_iter().find(|t| {
             let Some(head) = crate::scope::head_key(t) else { return false };
-            env.impls_for(trait_id, &head, viewer)
-                .iter()
-                .any(|imp| matches!(imp.trait_ref.args.first(), Some(Ty::Adt(id, _)) if *id == other))
+            env.impls_for(trait_id, &head, viewer).iter().any(
+                |imp| matches!(imp.trait_ref.args.first(), Some(Ty::Adt(id, _)) if *id == other),
+            )
         })
     }
 
@@ -979,5 +1365,4 @@ impl<'a> Checker<'a> {
             _ => None,
         }
     }
-
 }

@@ -209,6 +209,21 @@ void ebe_sdl3_haptic(int strength)
     }
 }
 
+// The Wi-Fi of many phones drops what is not addressed to the phone alone, to save power,
+// unless an app holds a multicast lock.
+void ebe_sdl3_android_multicast_lock(bool held)
+{
+    JNIEnv *env;
+    jobject activity;
+    jmethodID method = activity_method(&env, &activity, "ebeMulticastLock", "(Z)V");
+    if (method) {
+        (*env)->CallVoidMethod(env, activity, method, (jboolean)held);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+}
+
 // The system's accessibility settings: bit 1 animations off, 4 bold text, 8 a screen
 // reader exploring by touch. -1 when they cannot be asked for.
 int ebe_sdl3_accessibility(void)

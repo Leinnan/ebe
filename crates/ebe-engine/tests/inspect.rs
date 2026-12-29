@@ -10,8 +10,8 @@ use std::process::Command;
 use common::{Workspace, render};
 use ebe_engine::{Backend, BuildOptions, Instrument, View};
 use ebe_inspect_model::{
-    CallKind, CfgEdgeKind, ChangeKind, EntryKind, ErrorFlowKind, InspectScope, OwnershipKind, SliceDirection,
-    SymbolKind, TypeEdgeKind,
+    CallKind, CfgEdgeKind, ChangeKind, EntryKind, ErrorFlowKind, InspectScope, OwnershipKind,
+    SliceDirection, SymbolKind, TypeEdgeKind,
 };
 
 #[test]
@@ -96,7 +96,9 @@ pub fn show(x: &logic::Item) {
     assert_eq!(graph.name, "app");
     assert_eq!(graph.packages.len(), 3);
     assert!(graph.metrics.cycle_count >= 1, "expected cycle between logic and ui");
-    assert!(graph.package_edges.iter().any(|e| e.from == "logic" && e.to == "ui" && e.violates_rule));
+    assert!(
+        graph.package_edges.iter().any(|e| e.from == "logic" && e.to == "ui" && e.violates_rule)
+    );
 
     // Verify rule violations: cycle, deny rule, and complexity > 2 on `make_item`.
     assert!(graph.violations.iter().any(|v| v.rule == "no_package_cycles"));
@@ -112,7 +114,9 @@ pub fn show(x: &logic::Item) {
     }));
 
     // Verify symbols and SCIP occurrences.
-    assert!(graph.symbols.iter().any(|s| s.name == "Tag" && s.kind == SymbolKind::Struct && s.is_copy));
+    assert!(
+        graph.symbols.iter().any(|s| s.name == "Tag" && s.kind == SymbolKind::Struct && s.is_copy)
+    );
     assert!(!graph.occurrences.is_empty());
 }
 
@@ -177,7 +181,11 @@ fn main() {
 
     // Error propagation graph: `parse_positive` constructs Err, `compute` propagates `?`, `main` handles.
     let ef = engine.inspect_error_flow(View::Disk, InspectScope::Project);
-    assert!(ef.edges.iter().any(|e| e.kind == ErrorFlowKind::Constructs && e.from.contains("parse_positive")));
+    assert!(
+        ef.edges
+            .iter()
+            .any(|e| e.kind == ErrorFlowKind::Constructs && e.from.contains("parse_positive"))
+    );
     assert!(
         ef.edges.iter().any(|e| {
             e.kind == ErrorFlowKind::Propagates
@@ -189,9 +197,7 @@ fn main() {
     );
     assert!(
         ef.edges.iter().any(|e| {
-            e.kind == ErrorFlowKind::Handles
-                && e.from.contains("compute")
-                && e.to.contains("main")
+            e.kind == ErrorFlowKind::Handles && e.from.contains("compute") && e.to.contains("main")
         }),
         "edges={:?}",
         ef.edges
@@ -245,8 +251,16 @@ fn main() {
     let head_g = head_ws.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     let diff = ebe_engine::inspect_diff::diff_graphs(&base_g, &head_g, "base", "head");
 
-    assert!(diff.symbol_changes.iter().any(|c| c.name_matches("helper") && c.change == ChangeKind::BehaviorChanged));
-    assert!(diff.symbol_changes.iter().any(|c| c.name_matches("cosmetic") && c.change == ChangeKind::CosmeticOnly));
+    assert!(
+        diff.symbol_changes
+            .iter()
+            .any(|c| c.name_matches("helper") && c.change == ChangeKind::BehaviorChanged)
+    );
+    assert!(
+        diff.symbol_changes
+            .iter()
+            .any(|c| c.name_matches("cosmetic") && c.change == ChangeKind::CosmeticOnly)
+    );
     assert_eq!(diff.cosmetic_collapsed, 1);
     assert!(diff.blast_radius.iter().any(|b| b.qualified.contains("middle") && b.distance == 1));
     assert!(diff.blast_radius.iter().any(|b| b.qualified.contains("main") && b.distance == 2));
@@ -296,11 +310,8 @@ pub fn step(x: i64) -> i64 {
     }
     for backend in backends {
         let engine = ws.engine();
-        let options = BuildOptions {
-            backend,
-            instrument: Instrument::Trace,
-            ..BuildOptions::default()
-        };
+        let options =
+            BuildOptions { backend, instrument: Instrument::Trace, ..BuildOptions::default() };
         let built = engine.build_with(options);
         assert!(built.error.is_none(), "build failed ({backend:?}): {:?}", built.error);
         let rendered = render(&ws.root, &built);
@@ -320,14 +331,18 @@ pub fn step(x: i64) -> i64 {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "56");
 
-        let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {}).expect("load trace");
+        let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {})
+            .expect("load trace");
         let report = trace.report(1000);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(report.total_events, 26, "every call and return of main, 4 steps and 8 leaves");
         assert!(!report.flame.is_empty());
         assert!(!report.sequence.is_empty(), "expected root -> work package sequence");
         assert!(
-            report.dynamic_edges.iter().any(|e| e.from.contains("step") && e.to.contains("leaf") && e.calls == 8),
+            report
+                .dynamic_edges
+                .iter()
+                .any(|e| e.from.contains("step") && e.to.contains("leaf") && e.calls == 8),
             "dynamic_edges={:?}",
             report.dynamic_edges
         );
@@ -340,12 +355,18 @@ pub fn step(x: i64) -> i64 {
         assert!(json.contains("\"traceEvents\""));
         assert!(json.contains("\"leaf\""));
         let mut proto = Vec::new();
-        assert_eq!(ebe_engine::trace::perfetto::write_perfetto(&trace_file, &map, &mut proto).unwrap(), 26);
+        assert_eq!(
+            ebe_engine::trace::perfetto::write_perfetto(&trace_file, &map, &mut proto).unwrap(),
+            26
+        );
     }
 }
 
 /// Build `main` with call tracing and run it with `env`; the trace and its map.
-fn traced_run(ws: &Workspace, env: &[(&str, &str)]) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
+fn traced_run(
+    ws: &Workspace,
+    env: &[(&str, &str)],
+) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
     traced_run_with_backend(ws, env, Backend::Cranelift)
 }
 
@@ -355,7 +376,11 @@ fn traced_run_with_backend(
     backend: Backend,
 ) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
     let engine = ws.engine();
-    let built = engine.build_with(BuildOptions { backend, instrument: Instrument::Trace, ..BuildOptions::default() });
+    let built = engine.build_with(BuildOptions {
+        backend,
+        instrument: Instrument::Trace,
+        ..BuildOptions::default()
+    });
     assert!(built.error.is_none(), "build failed: {:?}", built.error);
     let rendered = render(&ws.root, &built);
     assert!(rendered.is_empty(), "{rendered}");
@@ -400,7 +425,8 @@ fn main() {
     )]);
     let (out, trace_file, map_path) = traced_run(&ws, &[]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {}).expect("load trace");
+    let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {})
+        .expect("load trace");
     let report = trace.report(1000);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     // main, two closures, three spins and 90000 leaves: each a call and a return
@@ -420,7 +446,8 @@ fn main() {
     assert!(size <= 20000, "{size} bytes");
     let rec = ebe_engine::trace::format::scan(&trace_file).unwrap();
     assert!(rec.ends[0].capped);
-    let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {}).expect("load capped trace");
+    let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {})
+        .expect("load capped trace");
     let report = trace.report(1000);
     assert!(report.recording.capped);
     assert!(report.total_events > 0 && report.total_events < 2 * 90_000);
@@ -450,15 +477,23 @@ fn main() {
     )]);
     let (out, trace_file, map_path) = traced_run(&ws, &[]);
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
-    let report = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {}).unwrap().report(100);
+    let report = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {})
+        .unwrap()
+        .report(100);
     assert!(!report.recording.unfinished, "{:?}", report.warnings);
     // nothing returned: the calls are shown ending with the recording
-    assert!(report.warnings.iter().any(|w| w.contains("had not returned")), "{:?}", report.warnings);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("had not returned")),
+        "{:?}",
+        report.warnings
+    );
     assert_eq!(report.functions.iter().find(|f| f.name == "deep").map(|f| f.calls), Some(6));
 
     let (out, trace_file, map_path) = traced_run(&ws, &[("PANIC", "1")]);
     assert!(!out.status.success());
-    let report = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {}).unwrap().report(100);
+    let report = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {})
+        .unwrap()
+        .report(100);
     assert!(!report.recording.unfinished, "{:?}", report.warnings);
     assert_eq!(report.functions.iter().find(|f| f.name == "deep").map(|f| f.calls), Some(6));
 }
@@ -466,12 +501,19 @@ fn main() {
 #[test]
 fn runtime_trace_leaves_out_excluded_functions() {
     let ws = Workspace::new(&[
-        ("src/main.ebe", "use noise;\n\nfn main() {\n    println(\"{}\", noise::hash(3) + noise::smooth(4));\n}\n"),
-        ("src/noise/noise.ebe", "pub fn hash(x: u64) -> u64 {\n    x * 31\n}\n\npub fn smooth(x: u64) -> u64 {\n    hash(x) + 1\n}\n"),
+        (
+            "src/main.ebe",
+            "use noise;\n\nfn main() {\n    println(\"{}\", noise::hash(3) + noise::smooth(4));\n}\n",
+        ),
+        (
+            "src/noise/noise.ebe",
+            "pub fn hash(x: u64) -> u64 {\n    x * 31\n}\n\npub fn smooth(x: u64) -> u64 {\n    hash(x) + 1\n}\n",
+        ),
     ]);
     let engine = ws.engine();
     engine.set_trace_exclude(vec!["noise::hash".into()]);
-    let built = engine.build_with(BuildOptions { instrument: Instrument::Trace, ..BuildOptions::default() });
+    let built = engine
+        .build_with(BuildOptions { instrument: Instrument::Trace, ..BuildOptions::default() });
     assert!(built.error.is_none(), "build failed: {:?}", built.error);
     let exe = built.output.expect("exe");
     let map_path = exe.parent().unwrap().join(ebe_engine::trace::MAP_FILE);
@@ -479,9 +521,15 @@ fn runtime_trace_leaves_out_excluded_functions() {
     assert_eq!(map.excluded, ["noise::hash"]);
     assert!(map.functions.iter().all(|f| f.name != "hash"));
     let trace_file = ws.path("run.ebetrace");
-    let out = Command::new(&exe).current_dir(&ws.root).env("EBE_TRACE_FILE", &trace_file).output().unwrap();
+    let out = Command::new(&exe)
+        .current_dir(&ws.root)
+        .env("EBE_TRACE_FILE", &trace_file)
+        .output()
+        .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "218");
-    let report = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {}).unwrap().report(100);
+    let report = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {})
+        .unwrap()
+        .report(100);
     let names: Vec<&str> = report.functions.iter().map(|f| f.name.as_str()).collect();
     assert!(names.contains(&"smooth") && !names.contains(&"hash"), "{names:?}");
 }
@@ -502,19 +550,34 @@ fn main() { unchecked { discard(); } println("{}", values()); }
     let project = Workspace::new(&[("src/main.ebe", source)]);
     let engine = project.engine();
     let offset = source.find("= x;").unwrap() as u32 + 2;
-    let slice = engine.inspect_slice(View::Disk, "src/main.ebe", offset, SliceDirection::Backward).unwrap();
+    let slice =
+        engine.inspect_slice(View::Disk, "src/main.ebe", offset, SliceDirection::Backward).unwrap();
     assert_eq!(slice.target_name, "x");
     assert!(slice.focus_spans.iter().any(|span| span.start_line == 4));
     assert!(slice.focus_spans.iter().all(|span| span.end_line < 7));
-    assert!(engine.inspect_slice(View::Disk, "src/main.ebe", offset - 1, SliceDirection::Both).is_err());
+    assert!(
+        engine.inspect_slice(View::Disk, "src/main.ebe", offset - 1, SliceDirection::Both).is_err()
+    );
     let errors = engine.inspect_error_flow(View::Disk, InspectScope::Project);
-    assert!(errors.edges.iter().any(|edge| edge.to.ends_with("::discard") && edge.kind == ErrorFlowKind::Discards));
+    assert!(
+        errors
+            .edges
+            .iter()
+            .any(|edge| edge.to.ends_with("::discard") && edge.kind == ErrorFlowKind::Discards)
+    );
 
     let graph = engine.inspect_graph(View::Disk, InspectScope::Project, true);
     let main = graph.symbols.iter().find(|symbol| symbol.name == "main").unwrap();
     assert_eq!(main.unchecked_blocks, 1);
     assert!(!main.unchecked_declaration);
-    assert_eq!(graph.occurrences.iter().filter(|occ| occ.symbol_id == main.id && occ.is_definition).count(), 1);
+    assert_eq!(
+        graph
+            .occurrences
+            .iter()
+            .filter(|occ| occ.symbol_id == main.id && occ.is_definition)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -533,7 +596,12 @@ fn package_cycle_marks_only_edges_within_the_same_component() {
     assert_eq!(graph.metrics.cycle_count, 2);
     assert_eq!(graph.violations.len(), 4);
     assert!(graph.violations.iter().all(|v| v.file.is_some() && v.line.is_some()));
-    assert!(graph.package_edges.iter().any(|edge| edge.from == "bravo" && edge.to == "charlie" && !edge.in_cycle));
+    assert!(
+        graph
+            .package_edges
+            .iter()
+            .any(|edge| edge.from == "bravo" && edge.to == "charlie" && !edge.in_cycle)
+    );
 }
 
 const SHAPES: &str = r#"trait Shape {
@@ -604,7 +672,11 @@ fn trait_impl_methods_are_named_by_their_type_and_trait() {
     // A new impl in front of the others: the methods that were there keep their ids, and
     // the diff is the new type and its method.
     let tri = "struct Tri {\n    b: i64,\n}\n\nimpl Shape for Tri {\n    fn area(&self) -> i64 {\n        self.b\n    }\n}\n\n";
-    let head_ws = Workspace::single(&SHAPES.replacen("struct Circle {", &format!("{tri}struct Circle {{"), 1));
+    let head_ws = Workspace::single(&SHAPES.replacen(
+        "struct Circle {",
+        &format!("{tri}struct Circle {{"),
+        1,
+    ));
     let head = head_ws.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     assert_eq!(
         methods(&head),
@@ -622,7 +694,10 @@ fn trait_impl_methods_are_named_by_their_type_and_trait() {
         .filter(|c| c.change != ChangeKind::CosmeticOnly)
         .map(|c| (c.id.as_str(), c.change))
         .collect();
-    assert_eq!(changes, [("root::Tri", ChangeKind::Added), ("root::Tri::Shape::area", ChangeKind::Added)]);
+    assert_eq!(
+        changes,
+        [("root::Tri", ChangeKind::Added), ("root::Tri::Shape::area", ChangeKind::Added)]
+    );
     assert!(diff.blast_radius.is_empty(), "{:?}", diff.blast_radius);
 }
 
@@ -793,7 +868,9 @@ fn calls_through_traits_and_dyn_lead_to_the_impls() {
     let edges: Vec<(&str, &str, CallKind, u32)> = graph
         .call_edges
         .iter()
-        .filter(|e| e.from.starts_with("root::") && (e.to.starts_with("root::") || e.to == "<indirect>"))
+        .filter(|e| {
+            e.from.starts_with("root::") && (e.to.starts_with("root::") || e.to == "<indirect>")
+        })
         .map(|e| (e.from.as_str(), e.to.as_str(), e.kind, e.line))
         .collect();
     let expected = [
@@ -818,11 +895,14 @@ fn calls_through_traits_and_dyn_lead_to_the_impls() {
         "only the closure call is indirect: {edges:#?}"
     );
     // an impl is not a call: the trait's method is called from three places
-    let fan = |id: &str| graph.symbols.iter().find(|s| s.id == id).map(|s| (s.fan_in, s.fan_out)).unwrap();
+    let fan = |id: &str| {
+        graph.symbols.iter().find(|s| s.id == id).map(|s| (s.fan_in, s.fan_out)).unwrap()
+    };
     assert_eq!(fan("root::Shape::area"), (3, 0));
     assert_eq!(fan("root::Square::Shape::area"), (0, 1));
 
-    let outline = engine.inspect_call_outline(View::Disk, "dyn_area", InspectScope::Project).unwrap();
+    let outline =
+        engine.inspect_call_outline(View::Disk, "dyn_area", InspectScope::Project).unwrap();
     assert!(
         matches!(
             &outline.nodes[..],
@@ -839,17 +919,26 @@ fn calls_through_traits_and_dyn_lead_to_the_impls() {
 #[test]
 fn a_changed_impl_method_affects_the_callers_of_the_trait_method() {
     let base_ws = Workspace::single(DISPATCH);
-    let head_ws = Workspace::single(&DISPATCH.replace("square_area(self.side)", "square_area(self.side) + circle_area(0)"));
+    let head_ws = Workspace::single(
+        &DISPATCH.replace("square_area(self.side)", "square_area(self.side) + circle_area(0)"),
+    );
     let base = base_ws.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     let head = head_ws.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     let diff = ebe_engine::inspect_diff::diff_graphs(&base, &head, "base", "head");
-    let changes: Vec<(&str, ChangeKind)> = diff.symbol_changes.iter().map(|c| (c.id.as_str(), c.change)).collect();
+    let changes: Vec<(&str, ChangeKind)> =
+        diff.symbol_changes.iter().map(|c| (c.id.as_str(), c.change)).collect();
     assert_eq!(changes, [("root::Square::Shape::area", ChangeKind::BehaviorChanged)]);
-    let radius: Vec<(&str, usize)> = diff.blast_radius.iter().map(|b| (b.symbol_id.as_str(), b.distance)).collect();
+    let radius: Vec<(&str, usize)> =
+        diff.blast_radius.iter().map(|b| (b.symbol_id.as_str(), b.distance)).collect();
     // the method the trait declares is on the way, and is not itself listed
     assert_eq!(
         radius,
-        [("root::boxed_area", 2), ("root::dyn_area", 2), ("root::static_area", 2), ("root::main", 3)]
+        [
+            ("root::boxed_area", 2),
+            ("root::dyn_area", 2),
+            ("root::static_area", 2),
+            ("root::main", 3)
+        ]
     );
     let via = &diff.blast_radius.iter().find(|b| b.symbol_id == "root::static_area").unwrap().via;
     assert_eq!(via, &["root::Square::Shape::area", "root::Shape::area", "root::static_area"]);
@@ -909,15 +998,22 @@ fn main() {
     let graph = engine.inspect_graph(View::Disk, InspectScope::Project, false);
 
     // The root package's `main` is the primary entry even though `bench::main` sorts first.
-    let entries: Vec<(&str, bool)> = graph.entry_points.iter().map(|e| (e.symbol_id.as_str(), e.primary)).collect();
+    let entries: Vec<(&str, bool)> =
+        graph.entry_points.iter().map(|e| (e.symbol_id.as_str(), e.primary)).collect();
     assert_eq!(entries, [("root::main", true), ("bench::main", false)]);
     assert!(matches!(&graph.entry_points[1].kind, EntryKind::Bin { name } if name == "bench"));
     let entry = |id: &str| graph.symbols.iter().find(|s| s.id == id).map(|s| s.is_entry);
-    assert_eq!(entry("tool::main"), Some(false), "a package the manifest does not run is no program");
+    assert_eq!(
+        entry("tool::main"),
+        Some(false),
+        "a package the manifest does not run is no program"
+    );
     assert_eq!(entry("bench::main"), Some(true));
 
     let edges = |to: &str| -> Vec<(u32, u8, bool, bool)> {
-        graph.call_edges.iter()
+        graph
+            .call_edges
+            .iter()
             .filter(|e| e.from == "root::main" && e.to == to)
             .map(|e| (e.line, e.loop_depth, e.conditional, e.in_closure))
             .collect()
@@ -925,8 +1021,14 @@ fn main() {
     // `setup()` in the `for` iterable runs once; `step` in the loop body, the closure and the
     // `while` loop; `draw` in branches, a match arm and unconditionally at the end.
     assert_eq!(edges("root::setup"), [(18, 0, false, false), (19, 0, false, false)]);
-    assert_eq!(edges("root::step"), [(20, 1, false, false), (27, 0, false, true), (29, 1, false, false)]);
-    assert_eq!(edges("root::draw"), [(22, 1, true, false), (24, 1, true, false), (32, 0, true, false), (35, 0, false, false)]);
+    assert_eq!(
+        edges("root::step"),
+        [(20, 1, false, false), (27, 0, false, true), (29, 1, false, false)]
+    );
+    assert_eq!(
+        edges("root::draw"),
+        [(22, 1, true, false), (24, 1, true, false), (32, 0, true, false), (35, 0, false, false)]
+    );
     let step = graph.symbols.iter().find(|s| s.id == "root::step").unwrap();
     assert_eq!(step.fan_in, 1, "the closure's call counts as one from `main`");
 
@@ -960,8 +1062,11 @@ fn render_outline(nodes: &[ebe_inspect_model::OutlineNode]) -> String {
     fn walk(nodes: &[ebe_inspect_model::OutlineNode], depth: usize, out: &mut String) {
         for node in nodes {
             let label = match &node.kind {
-                OutlineKind::Call { target, call_kind, .. } if *call_kind == ebe_inspect_model::CallKind::Direct =>
-                    target.rsplit("::").next().unwrap().to_string(),
+                OutlineKind::Call { target, call_kind, .. }
+                    if *call_kind == ebe_inspect_model::CallKind::Direct =>
+                {
+                    target.rsplit("::").next().unwrap().to_string()
+                }
                 OutlineKind::Call { .. } => continue,
                 OutlineKind::Loop { header, .. } => format!("loop {header}"),
                 OutlineKind::If { cond } => format!("if {cond}"),
@@ -981,16 +1086,20 @@ fn render_outline(nodes: &[ebe_inspect_model::OutlineNode]) -> String {
 
 #[test]
 fn a_change_inside_a_closure_changes_the_function_it_is_written_in() {
-    let source = |op: &str| format!(
-        "fn apply(x: i64, f: |i64| -> i64) -> i64 {{\n    f(x)\n}}\n\nfn main() {{\n    let y = apply(2, |x| x {op} 1);\n    let _ = y;\n}}\n"
-    );
+    let source = |op: &str| {
+        format!(
+            "fn apply(x: i64, f: |i64| -> i64) -> i64 {{\n    f(x)\n}}\n\nfn main() {{\n    let y = apply(2, |x| x {op} 1);\n    let _ = y;\n}}\n"
+        )
+    };
     let base = Workspace::new(&[("src/main.ebe", &source("+"))]);
     let head = Workspace::new(&[("src/main.ebe", &source("-"))]);
     let base_g = base.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     let head_g = head.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     let diff = ebe_engine::inspect_diff::diff_graphs(&base_g, &head_g, "base", "head");
     assert!(
-        diff.symbol_changes.iter().any(|c| c.name_matches("main") && c.change == ChangeKind::BehaviorChanged),
+        diff.symbol_changes
+            .iter()
+            .any(|c| c.name_matches("main") && c.change == ChangeKind::BehaviorChanged),
         "{:?}",
         diff.symbol_changes
     );
@@ -1044,12 +1153,21 @@ fn main() {
 fn diff_of(base: &Workspace, head: &Workspace) -> ebe_inspect_model::SemanticDiff {
     let base_g = base.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     let head_g = head.engine().inspect_graph(View::Disk, InspectScope::Project, false);
-    assert!(base_g.analysis.complete && head_g.analysis.complete, "{:?} {:?}", base_g.analysis, head_g.analysis);
+    assert!(
+        base_g.analysis.complete && head_g.analysis.complete,
+        "{:?} {:?}",
+        base_g.analysis,
+        head_g.analysis
+    );
     ebe_engine::inspect_diff::diff_graphs(&base_g, &head_g, "base", "head")
 }
 
 fn meaningful(diff: &ebe_inspect_model::SemanticDiff) -> Vec<(&str, ChangeKind)> {
-    diff.symbol_changes.iter().filter(|c| c.change != ChangeKind::CosmeticOnly).map(|c| (c.id.as_str(), c.change)).collect()
+    diff.symbol_changes
+        .iter()
+        .filter(|c| c.change != ChangeKind::CosmeticOnly)
+        .map(|c| (c.id.as_str(), c.change))
+        .collect()
 }
 
 #[test]
@@ -1074,15 +1192,21 @@ fn lines_added_above_and_inside_functions_that_can_panic_change_nothing() {
     assert_eq!(diff.cosmetic_collapsed, 4);
 
     // what a function does is still compared
-    let changed = Workspace::single(&PANIC_SITES.replace("a % b", "a / b").replace("assert(n > 0,", "assert(n > 1,"));
+    let changed = Workspace::single(
+        &PANIC_SITES.replace("a % b", "a / b").replace("assert(n > 0,", "assert(n > 1,"),
+    );
     let diff = diff_of(&base, &changed);
     assert_eq!(
         meaningful(&diff),
-        [("root::checked", ChangeKind::BehaviorChanged), ("root::rem", ChangeKind::BehaviorChanged)]
+        [
+            ("root::checked", ChangeKind::BehaviorChanged),
+            ("root::rem", ChangeKind::BehaviorChanged)
+        ]
     );
     // and so is a string that only looks like the place of a panic
     let text = "fn where_() -> str {\n    \"src/main.ebe:7\"\n}\n\nfn main() {\n    println(\"{}\", where_());\n}\n";
-    let diff = diff_of(&Workspace::single(text), &Workspace::single(&text.replace("ebe:7", "ebe:8")));
+    let diff =
+        diff_of(&Workspace::single(text), &Workspace::single(&text.replace("ebe:7", "ebe:8")));
     assert_eq!(meaningful(&diff), [("root::where_", ChangeKind::BehaviorChanged)]);
 }
 
@@ -1105,7 +1229,10 @@ fn a_function_moved_within_its_package_or_its_file_is_not_a_change() {
     assert_eq!(diff.blast_radius, []);
 
     // moved and changed is a change, of the function alone
-    let changed = Workspace::new(&[("src/main.ebe", rest), ("src/helper.ebe", &helper.replace("x / 2", "x / 3"))]);
+    let changed = Workspace::new(&[
+        ("src/main.ebe", rest),
+        ("src/helper.ebe", &helper.replace("x / 2", "x / 3")),
+    ]);
     let diff = diff_of(&base, &changed);
     assert_eq!(meaningful(&diff), [("root::helper", ChangeKind::BehaviorChanged)]);
     let radius: Vec<&str> = diff.blast_radius.iter().map(|b| b.symbol_id.as_str()).collect();
@@ -1193,21 +1320,36 @@ fn main() {
         let frames: Vec<_> = trace.frames().filter(|f| f.stream_id == gameplay.id).collect();
         assert_eq!(frames.iter().map(|f| f.number).collect::<Vec<_>>(), [1, 2, 3, 4, 6]);
         let base = frames[0].memory.unwrap();
-        assert_eq!((base.allocated_bytes, base.allocations, base.peak_bytes), (0, 0, base.live_bytes));
+        assert_eq!(
+            (base.allocated_bytes, base.allocations, base.peak_bytes),
+            (0, 0, base.live_bytes)
+        );
         let measured = frames[1].memory.unwrap();
-        assert_eq!((measured.live_bytes, measured.peak_bytes), (base.live_bytes - 19, base.live_bytes + 67));
+        assert_eq!(
+            (measured.live_bytes, measured.peak_bytes),
+            (base.live_bytes - 19, base.live_bytes + 67)
+        );
         assert_eq!((measured.allocated_bytes, measured.allocations), (98, 3));
         assert!(!frames[2].complete && frames[2].memory.is_none());
         let resumed = frames[3].memory.unwrap();
-        assert_eq!((resumed.live_bytes, resumed.allocated_bytes, resumed.allocations), (base.live_bytes + 4, 0, 0));
+        assert_eq!(
+            (resumed.live_bytes, resumed.allocated_bytes, resumed.allocations),
+            (base.live_bytes + 4, 0, 0)
+        );
         assert!(!frames[4].complete && frames[4].memory.is_none());
         let step = trace.frames().find(|f| f.stream_id == simulation.id).unwrap();
         let step_memory = step.memory.unwrap();
-        assert_eq!((step_memory.live_bytes, step_memory.peak_bytes), (base.live_bytes - 16, base.live_bytes + 67));
+        assert_eq!(
+            (step_memory.live_bytes, step_memory.peak_bytes),
+            (base.live_bytes - 16, base.live_bytes + 67)
+        );
         assert_eq!((step_memory.allocated_bytes, step_memory.allocations), (67, 2));
 
         let regions: Vec<_> = trace.regions().collect();
-        assert_eq!(regions.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Startup", "Playing", "Update", "Playing", "During pause"]);
+        assert_eq!(
+            regions.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["Startup", "Playing", "Update", "Playing", "During pause"]
+        );
         assert!(regions[0].streams.is_empty());
         assert_eq!(regions[1].streams.len(), 2);
         assert!(!regions[1].complete);
@@ -1218,9 +1360,20 @@ fn main() {
         assert_eq!(gameplay.stats.complete_frames, 3);
         assert_eq!(gameplay.stats.median_memory.unwrap().live_bytes, base.live_bytes);
 
-        let page = trace.frame_page(0, gameplay.id, Some(regions[1].id), ebe_engine::trace::TracePageQuery {
-            from: 0, to: u64::MAX, minimum_ns: 0, offset: 1, limit: 1,
-        }).unwrap();
+        let page = trace
+            .frame_page(
+                0,
+                gameplay.id,
+                Some(regions[1].id),
+                ebe_engine::trace::TracePageQuery {
+                    from: 0,
+                    to: u64::MAX,
+                    minimum_ns: 0,
+                    offset: 1,
+                    limit: 1,
+                },
+            )
+            .unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].number, 3);
     }
@@ -1344,19 +1497,41 @@ fn drops_function_values_and_static_initializers_are_edges() {
     }
     // the initializer's calls are the static's
     assert!(
-        graph.call_edges.iter().any(|e| e.from == "root::LIMIT" && e.to == "root::init_limit" && e.kind == CallKind::Direct),
+        graph.call_edges.iter().any(|e| e.from == "root::LIMIT"
+            && e.to == "root::init_limit"
+            && e.kind == CallKind::Direct),
         "{:#?}",
         graph.call_edges.iter().filter(|e| e.from == "root::LIMIT").collect::<Vec<_>>()
     );
     // each of them is followed, and only `never_used` has nothing coming in
-    assert!([CallKind::ImplicitDrop, CallKind::FnValue, CallKind::StaticUse].iter().all(|kind| kind.followed()));
-    let fan_in = |id: &str| graph.symbols.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}")).fan_in;
+    assert!(
+        [CallKind::ImplicitDrop, CallKind::FnValue, CallKind::StaticUse]
+            .iter()
+            .all(|kind| kind.followed())
+    );
+    let fan_in = |id: &str| {
+        graph.symbols.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}")).fan_in
+    };
     assert_eq!(
-        ["root::drop_hook", "root::Guard::Drop::drop", "root::double", "root::init_limit", "root::never_used", "root::main"].map(fan_in),
+        [
+            "root::drop_hook",
+            "root::Guard::Drop::drop",
+            "root::double",
+            "root::init_limit",
+            "root::never_used",
+            "root::main"
+        ]
+        .map(fan_in),
         [1, 2, 1, 1, 0, 0]
     );
     // a drop is not a call that is written: the outline of `main` has none of these
-    assert!(graph.call_edges.iter().filter(|e| e.kind == CallKind::ImplicitDrop).all(|e| !e.kind.written_call()));
+    assert!(
+        graph
+            .call_edges
+            .iter()
+            .filter(|e| e.kind == CallKind::ImplicitDrop)
+            .all(|e| !e.kind.written_call())
+    );
 }
 
 const DECISIONS: &str = r#"// three guard clauses with early returns: 3 decisions
@@ -1429,7 +1604,14 @@ fn complexity_counts_the_decisions_however_the_function_returns() {
     );
     let graph = ws.engine().inspect_graph(View::Disk, InspectScope::Project, false);
     assert!(graph.analysis.complete, "{:?}", graph.analysis);
-    let cc = |name: &str| graph.symbols.iter().find(|s| s.qualified == name).unwrap_or_else(|| panic!("no {name}")).cyclomatic;
+    let cc = |name: &str| {
+        graph
+            .symbols
+            .iter()
+            .find(|s| s.qualified == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .cyclomatic
+    };
     assert_eq!(
         ["guards", "chain", "parse", "tries", "checked", "main"].map(cc),
         [4, 4, 2, 3, 1, 2],
@@ -1444,7 +1626,12 @@ fn complexity_counts_the_decisions_however_the_function_returns() {
         .collect();
     flagged.sort_unstable();
     assert_eq!(flagged, ["chain", "guards", "kinds", "tries"], "{:#?}", graph.violations);
-    let guards = graph.metrics.hotspots.iter().find(|h| h.qualified == "guards").expect("guards is a hotspot");
+    let guards = graph
+        .metrics
+        .hotspots
+        .iter()
+        .find(|h| h.qualified == "guards")
+        .expect("guards is a hotspot");
     assert_eq!((guards.cyclomatic, guards.fan_in), (4, 1));
     assert_eq!(guards.score, ebe_inspect_model::HotspotEntry::score_of(4, 1, guards.lines));
 }
@@ -1456,11 +1643,17 @@ fn deny_rules_name_the_root_package_and_report_a_side_that_matches_nothing() {
         ("src/ui/ui.ebe", "pub fn show() -> i64 {\n    1\n}\n"),
     ];
     let rule = |from: &str, to: &str| {
-        let manifest = format!("[package]\nname = \"app\"\n\n[[inspect.rules.deny]]\nfrom = \"{from}\"\nto = \"{to}\"\n");
+        let manifest = format!(
+            "[package]\nname = \"app\"\n\n[[inspect.rules.deny]]\nfrom = \"{from}\"\nto = \"{to}\"\n"
+        );
         let ws = Workspace::with_manifest(&manifest, &files);
         let graph = ws.engine().inspect_graph(View::Disk, InspectScope::Project, false);
         assert!(graph.analysis.complete, "{:?}", graph.analysis);
-        graph.violations.iter().map(|v| (v.message.clone(), v.file.clone(), v.line)).collect::<Vec<_>>()
+        graph
+            .violations
+            .iter()
+            .map(|v| (v.message.clone(), v.file.clone(), v.line))
+            .collect::<Vec<_>>()
     };
     // the root package is `root`, as every message names it, and still `""`
     for from in ["root", ""] {
@@ -1470,11 +1663,16 @@ fn deny_rules_name_the_root_package_and_report_a_side_that_matches_nothing() {
         assert_eq!((found[0].1.as_deref(), found[0].2), (Some("src/main.ebe"), Some(1)));
     }
     // a name no package has can never be violated: that is reported, not passed
-    for (from, to, side, pattern) in [("main", "ui", "from", "main"), ("uii", "ui", "from", "uii"), ("ui", "storage/**", "to", "storage/**")] {
+    for (from, to, side, pattern) in [
+        ("main", "ui", "from", "main"),
+        ("uii", "ui", "from", "uii"),
+        ("ui", "storage/**", "to", "storage/**"),
+    ] {
         let found = rule(from, to);
         assert_eq!(found.len(), 1, "{from} -> {to}: {found:?}");
         assert!(
-            found[0].0.starts_with(&format!("`{side} = \"{pattern}\"` matches no package")) && found[0].0.contains("`root`"),
+            found[0].0.starts_with(&format!("`{side} = \"{pattern}\"` matches no package"))
+                && found[0].0.contains("`root`"),
             "{found:?}"
         );
         assert_eq!(found[0].1.as_deref(), Some("ebe.toml"));
@@ -1547,8 +1745,11 @@ fn error_flow_counts_functions_and_has_only_what_is_written() {
     let engine = ws.engine();
     let flow = engine.inspect_error_flow(View::Disk, InspectScope::Project);
     assert!(flow.diagnostics.is_empty(), "{:?}", flow.diagnostics);
-    let edges: Vec<(&str, &str, ErrorFlowKind, &str, Option<&str>)> =
-        flow.edges.iter().map(|e| (e.from.as_str(), e.to.as_str(), e.kind, e.error_type.as_str(), e.into.as_deref())).collect();
+    let edges: Vec<(&str, &str, ErrorFlowKind, &str, Option<&str>)> = flow
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str(), e.kind, e.error_type.as_str(), e.into.as_deref()))
+        .collect();
     // `load` passes a `ParseError` on as a `StoreError`: the edge says both. The `?`
     // constructs nothing in `load`, and the `for` over `Countdown` handles no error.
     let mut expected = vec![
@@ -1567,19 +1768,35 @@ fn error_flow_counts_functions_and_has_only_what_is_written() {
     // code with errors: the flow says that it is not whole
     let broken = Workspace::single(&ERRORS.replace("Ok(v + 1)", "Ok(missing + 1)"));
     let flow = broken.engine().inspect_error_flow(View::Disk, InspectScope::Project);
-    assert!(flow.diagnostics.iter().any(|d| d.file == "src/main.ebe" && d.message.contains("missing")), "{:?}", flow.diagnostics);
+    assert!(
+        flow.diagnostics.iter().any(|d| d.file == "src/main.ebe" && d.message.contains("missing")),
+        "{:?}",
+        flow.diagnostics
+    );
 }
 
 #[test]
 fn review_clusters_have_titles_of_their_own_and_say_why_they_rank() {
     let files = |one: &str, two: &str, sig: &str| {
         vec![
-            ("src/main.ebe".to_string(), format!("use alpha;\n\nfn first() -> i64 {{\n    {one}\n}}\n\nfn second() -> i64 {{\n    {two}\n}}\n\nfn scaled() -> i64 {{\n    alpha::scale(2{sig})\n}}\n\nfn main() {{\n    println(\"{{}}\", first() + second() + scaled());\n}}\n")),
-            ("src/alpha/alpha.ebe".to_string(), format!("pub fn scale(x: i64{}) -> i64 {{\n    x * 2\n}}\n", if sig.is_empty() { "" } else { ", by: i64" })),
+            (
+                "src/main.ebe".to_string(),
+                format!(
+                    "use alpha;\n\nfn first() -> i64 {{\n    {one}\n}}\n\nfn second() -> i64 {{\n    {two}\n}}\n\nfn scaled() -> i64 {{\n    alpha::scale(2{sig})\n}}\n\nfn main() {{\n    println(\"{{}}\", first() + second() + scaled());\n}}\n"
+                ),
+            ),
+            (
+                "src/alpha/alpha.ebe".to_string(),
+                format!(
+                    "pub fn scale(x: i64{}) -> i64 {{\n    x * 2\n}}\n",
+                    if sig.is_empty() { "" } else { ", by: i64" }
+                ),
+            ),
         ]
     };
     let workspace = |files: Vec<(String, String)>| {
-        let borrowed: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        let borrowed: Vec<(&str, &str)> =
+            files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
         Workspace::new(&borrowed)
     };
     let diff = diff_of(&workspace(files("1", "2", "")), &workspace(files("10", "20", ", 3")));
@@ -1590,7 +1807,11 @@ fn review_clusters_have_titles_of_their_own_and_say_why_they_rank() {
     assert!(titles.contains(&"root: first") && titles.contains(&"root: second"), "{titles:?}");
     // the order is by priority, and each cluster says what its priority is made of
     assert!(diff.review_clusters.windows(2).all(|pair| pair[0].priority >= pair[1].priority));
-    assert!(diff.review_clusters.iter().all(|c| !c.reasons.is_empty()), "{:#?}", diff.review_clusters);
+    assert!(
+        diff.review_clusters.iter().all(|c| !c.reasons.is_empty()),
+        "{:#?}",
+        diff.review_clusters
+    );
     let lead = &diff.review_clusters[0];
     assert!(lead.symbols.iter().any(|id| id == "alpha::scale"), "{lead:?}");
     assert!(lead.reasons.iter().any(|r| r == "1 signature changed"), "{lead:?}");
@@ -1629,11 +1850,19 @@ fn main() {
     let engine = ws.engine();
     let graph = engine.inspect_graph(View::Disk, InspectScope::Project, false);
     let edges = |to: &str| -> Vec<(u32, CallKind, bool)> {
-        graph.call_edges.iter().filter(|e| e.from == "root::main" && e.to == to).map(|e| (e.line, e.kind, e.in_closure)).collect()
+        graph
+            .call_edges
+            .iter()
+            .filter(|e| e.from == "root::main" && e.to == to)
+            .map(|e| (e.line, e.kind, e.in_closure))
+            .collect()
     };
     // `triple` where a closure is taken and `double` where a function pointer is: both are
     // passed. Only the closure written on line 20 calls `triple`.
-    assert_eq!(edges("root::triple"), [(18, CallKind::FnValue, false), (20, CallKind::Direct, true)]);
+    assert_eq!(
+        edges("root::triple"),
+        [(18, CallKind::FnValue, false), (20, CallKind::Direct, true)]
+    );
     assert_eq!(edges("root::double"), [(19, CallKind::FnValue, false)]);
 
     let outline = engine.inspect_call_outline(View::Disk, "main", InspectScope::Project).unwrap();
@@ -1687,8 +1916,12 @@ fn main() {
 "#,
     )]);
     let graph = ws.engine().inspect_graph(View::Disk, InspectScope::Project, false);
-    let signature = |id: &str| graph.symbols.iter().find(|s| s.id == id).map(|s| s.signature.clone()).unwrap();
-    assert_eq!(signature("root::AppError"), "enum AppError { Parse(ParseError), Missing { name: String, line: i64 }, Unknown }");
+    let signature =
+        |id: &str| graph.symbols.iter().find(|s| s.id == id).map(|s| s.signature.clone()).unwrap();
+    assert_eq!(
+        signature("root::AppError"),
+        "enum AppError { Parse(ParseError), Missing { name: String, line: i64 }, Unknown }"
+    );
     assert_eq!(signature("root::Level"), "enum Level { Low, High = 10, Higher }");
 }
 
@@ -1747,25 +1980,47 @@ fn main() {
     )]);
     let (out, trace_file, map_path) = traced_run(&ws, &[]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {}).expect("load trace");
+    let trace = ebe_engine::trace::Trace::open(&trace_file, Some(&map_path), |_, _| {})
+        .expect("load trace");
     let report = trace.report(1000);
     let mut names: Vec<&str> = report.functions.iter().map(|f| f.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(
         names,
-        ["Circle::Shape::area", "Rect::Shape::area", "Rect::grown", "Shape::twice<Circle>", "again", "largest<f64>", "largest<i32>", "main"],
+        [
+            "Circle::Shape::area",
+            "Rect::Shape::area",
+            "Rect::grown",
+            "Shape::twice<Circle>",
+            "again",
+            "largest<f64>",
+            "largest<i32>",
+            "main"
+        ],
         "the two `area`s and the two `largest`s are told apart",
     );
     // every end of an edge is a function of the table, so a viewer can name it
     for edge in &report.dynamic_edges {
         for end in [&edge.from, &edge.to] {
-            assert!(report.functions.iter().any(|f| &f.symbol_id == end), "{end} is not in the functions table");
+            assert!(
+                report.functions.iter().any(|f| &f.symbol_id == end),
+                "{end} is not in the functions table"
+            );
         }
     }
     // 40 calls of `again` inside one another take no longer than the first of them
     let again = report.functions.iter().find(|f| f.name == "again").unwrap();
-    let recursive = report.dynamic_edges.iter().find(|e| e.from == again.symbol_id && e.to == again.symbol_id).unwrap();
+    let recursive = report
+        .dynamic_edges
+        .iter()
+        .find(|e| e.from == again.symbol_id && e.to == again.symbol_id)
+        .unwrap();
     assert_eq!(recursive.calls, 40);
-    assert!(recursive.total_ns <= again.inclusive_ns, "{} > {}", recursive.total_ns, again.inclusive_ns);
+    assert!(
+        recursive.total_ns <= again.inclusive_ns,
+        "{} > {}",
+        recursive.total_ns,
+        again.inclusive_ns
+    );
     assert!(recursive.total_ns <= report.total_ns);
 }

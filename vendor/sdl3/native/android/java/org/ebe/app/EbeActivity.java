@@ -18,6 +18,27 @@ public class EbeActivity extends SDLActivity {
         return "ebe_android_main";
     }
 
+    /**
+     * SDL chooses the orientations from the window's shape, which would let a resizable
+     * window turn every way and undo `orientations` of `[metadata]`. Those are in the
+     * manifest, so they stand unless the program names others (`SDL_HINT_ORIENTATIONS`).
+     */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        if (hint == null || hint.length() == 0) {
+            try {
+                int declared = getPackageManager().getActivityInfo(getComponentName(), 0).screenOrientation;
+                if (declared != android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                        && declared != android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                    return;
+                }
+            } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+                // SDL's choice, then
+            }
+        }
+        super.setOrientationBis(w, h, resizable, hint);
+    }
+
     /** What `ebe run --target android -- ..` passes: `am start --es arg0 .. --es arg1 ..`. */
     @Override
     protected String[] getArguments() {
@@ -75,6 +96,33 @@ public class EbeActivity extends SDLActivity {
                 vibrator.vibrate(android.os.VibrationEffect.createPredefined(effect));
             } else {
                 vibrator.vibrate(strength <= 0 ? 10 : strength == 1 ? 20 : 40);
+            }
+        } catch (Exception e) {
+            // no permission
+        }
+    }
+
+    private android.net.wifi.WifiManager.MulticastLock multicast;
+
+    /**
+     * Takes or gives back the Wi-Fi's multicast lock (`sdl3::receive_broadcasts`). Needs
+     * the CHANGE_WIFI_MULTICAST_STATE permission; without it, nothing happens.
+     */
+    public void ebeMulticastLock(boolean held) {
+        try {
+            if (multicast == null) {
+                android.net.wifi.WifiManager wifi =
+                    (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wifi == null) {
+                    return;
+                }
+                multicast = wifi.createMulticastLock("ebe");
+                multicast.setReferenceCounted(false);
+            }
+            if (held) {
+                multicast.acquire();
+            } else if (multicast.isHeld()) {
+                multicast.release();
             }
         } catch (Exception e) {
             // no permission

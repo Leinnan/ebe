@@ -38,10 +38,7 @@ fn packages_and_visibility() {
     let out = run_workspace(&ws);
     assert_eq!(out.stdout, "7 Point { x: 0, y: 0 } 1\n");
 
-    ws.write(
-        "src/main.ebe",
-        "use geometry;\nfn main() { println(\"{}\", geometry::abs(1)); }\n",
-    );
+    ws.write("src/main.ebe", "use geometry;\nfn main() { println(\"{}\", geometry::abs(1)); }\n");
     let result = ws.engine().build();
     let text = render(&ws.root, &result);
     assert!(text.contains("`abs` is private to package `geometry`"), "{text}");
@@ -53,7 +50,10 @@ fn incremental_rebuilds() {
     let engine = ws.engine();
     assert!(engine.build().output.is_some());
     let first = engine.counters();
-    assert!(first.parse > 2 && first.checked > 2 && first.objects >= 2 && first.links == 1, "{first:?}");
+    assert!(
+        first.parse > 2 && first.checked > 2 && first.objects >= 2 && first.links == 1,
+        "{first:?}"
+    );
 
     // nothing changed: nothing is recomputed
     engine.reset_counters();
@@ -72,7 +72,12 @@ fn incremental_rebuilds() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "7 Point { x: 0, y: 0 } 2\n");
 
     // changing a type definition invalidates the package and its dependents, but not core
-    ws.write("src/geometry/point.ebe", &GEOMETRY.replace("pub y: i32 }", "pub y: i32, pub z: i32 }").replace("y: 0 }", "y: 0, z: 0 }"));
+    ws.write(
+        "src/geometry/point.ebe",
+        &GEOMETRY
+            .replace("pub y: i32 }", "pub y: i32, pub z: i32 }")
+            .replace("y: 0 }", "y: 0, z: 0 }"),
+    );
     ws.write("src/main.ebe", &MAIN.replace("y: -4 }", "y: -4, z: 9 }"));
     engine.reset_counters();
     let result = engine.build();
@@ -105,7 +110,8 @@ fn cache_survives_restart() {
 
 #[test]
 fn an_unchanged_project_after_a_restart_is_answered_without_planning() {
-    let ws = Workspace::new(&[("src/main.ebe", "fn main() { let unused = 1; println(\"memo\"); }\n")]);
+    let ws =
+        Workspace::new(&[("src/main.ebe", "fn main() { let unused = 1; println(\"memo\"); }\n")]);
     let first = {
         let engine = ws.engine();
         let result = engine.build();
@@ -143,7 +149,8 @@ fn an_unchanged_project_after_a_restart_is_answered_without_planning() {
 
 #[test]
 fn an_unchanged_project_is_answered_without_planning_again() {
-    let ws = Workspace::new(&[("src/main.ebe", "fn main() { let unused = 1; println(\"warm\"); }\n")]);
+    let ws =
+        Workspace::new(&[("src/main.ebe", "fn main() { let unused = 1; println(\"warm\"); }\n")]);
     let engine = ws.engine();
     let first = engine.build();
     assert!(first.output.is_some(), "{}", render(&ws.root, &first));
@@ -168,7 +175,10 @@ fn an_unchanged_project_is_answered_without_planning_again() {
     std::fs::remove_file(&output).unwrap();
     engine.reset_counters();
     let result = engine.build();
-    assert_eq!(std::process::Command::new(result.output.unwrap()).output().unwrap().stdout, b"warm changed\n");
+    assert_eq!(
+        std::process::Command::new(result.output.unwrap()).output().unwrap().stdout,
+        b"warm changed\n"
+    );
     assert_eq!(engine.counters().links, 1);
 }
 
@@ -324,7 +334,9 @@ fn interface_edits_follow_uses_and_definition_ids() {
     // Insert a definition before sides(): the others keep their IDs (an ID is made from what
     // a definition is, not where it is), so nothing that uses them is compiled again.
     let shifted = format!("pub fn first() -> i32 {{ 0 }}\n{resized}");
-    for (source, work, expected) in [(&appended, 1, b"4\n"), (&resized, 2, b"8\n"), (&shifted, 1, b"8\n")] {
+    for (source, work, expected) in
+        [(&appended, 1, b"4\n"), (&resized, 2, b"8\n"), (&shifted, 1, b"8\n")]
+    {
         ws.write("src/shapes/shapes.ebe", source);
         engine.reset_counters();
         let result = engine.build();
@@ -366,7 +378,9 @@ fn main() { println("{}", Point { x: 7 }.read()); }
 
     let unsaved = [(ws.path("src/shapes/point.ebe"), initial.into())].into();
     let editor = engine.with_editor(&unsaved, |session| session.diagnostics());
-    assert!(editor[&ws.path("src/main.ebe")].iter().any(|d| d.message.contains("no method `read`")));
+    assert!(
+        editor[&ws.path("src/main.ebe")].iter().any(|d| d.message.contains("no method `read`"))
+    );
     assert!(engine.diagnostics(View::Disk).values().all(Vec::is_empty));
     assert!(engine.build().output.is_some());
 }
@@ -408,8 +422,12 @@ fn same_size_edits_with_preserved_mtime_rebuild_warm_and_after_restart() {
     };
     let edit = |text: &str| {
         ws.write("src/main.ebe", text);
-        File::options().write(true).open(&path).unwrap()
-            .set_times(FileTimes::new().set_modified(time)).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(time))
+            .unwrap();
     };
     let engine = ws.engine();
     check_output(&engine, "first\n");
@@ -453,7 +471,9 @@ fn changed_nested_c_layout_and_reflection_match_a_clean_build() {
 
     const MANIFEST: &str = "[package]\nname = \"app\"\n[native]\nsources = [\"echo.c\"]\n";
     const SOURCES: &[(&str, &str)] = &[
-        ("src/main.ebe", r#"
+        (
+            "src/main.ebe",
+            r#"
 use bridge;
 use core::reflect::TypeInfo;
 
@@ -465,12 +485,18 @@ fn main() {
     println("{} {} {} {}", bridge::first(&value), measured_size(),
         describe(&value).size, bridge::WIDTH);
 }
-"#),
-        ("src/measure.ebe", r#"
+"#,
+        ),
+        (
+            "src/measure.ebe",
+            r#"
 use bridge;
 fn measured_size() -> usize { size_of::<bridge::Outer>() }
-"#),
-        ("src/bridge/bridge.ebe", r#"
+"#,
+        ),
+        (
+            "src/bridge/bridge.ebe",
+            r#"
 use layout;
 pub const WIDTH: usize = layout::WIDTH;
 #[copy]
@@ -479,8 +505,11 @@ pub struct Outer { inner: layout::Inner }
 
 pub fn make() -> Outer { Outer { inner: layout::make() } }
 pub fn first(value: &Outer) -> i32 { layout::first(&value.inner) }
-"#),
-        ("src/layout/layout.ebe", r#"
+"#,
+        ),
+        (
+            "src/layout/layout.ebe",
+            r#"
 use limits;
 pub const WIDTH: usize = limits::WIDTH;
 #[copy]
@@ -489,16 +518,20 @@ pub struct Inner { slots: [i32; WIDTH] }
 
 pub fn make() -> Inner { Inner { slots: [42; WIDTH] } }
 pub fn first(value: &Inner) -> i32 { value.slots[0] }
-"#),
+"#,
+        ),
     ];
     fn edit(ws: &Workspace, width: u32) {
         ws.write("src/limits/width.ebe", &format!("pub const WIDTH: usize = {width};\n"));
-        ws.write("echo.c", &format!(
-            "#include <stdint.h>\n\
+        ws.write(
+            "echo.c",
+            &format!(
+                "#include <stdint.h>\n\
              typedef struct {{ int32_t slots[{width}]; }} Inner;\n\
              typedef struct {{ Inner inner; }} Outer;\n\
              Outer c_echo(Outer input) {{ input.inner.slots[0] += {width}; return input; }}\n"
-        ));
+            ),
+        );
     }
     let run = |ws: &Workspace, engine: &Engine, options| {
         let result = engine.build_with(options);
@@ -510,11 +543,23 @@ pub fn first(value: &Inner) -> i32 { value.slots[0] }
     };
 
     let options = [
-        BuildOptions { backend: Backend::Cranelift, profile: BuildProfile::Dev, ..BuildOptions::default() },
+        BuildOptions {
+            backend: Backend::Cranelift,
+            profile: BuildProfile::Dev,
+            ..BuildOptions::default()
+        },
         #[cfg(feature = "llvm")]
-        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Dev, ..BuildOptions::default() },
+        BuildOptions {
+            backend: Backend::Llvm,
+            profile: BuildProfile::Dev,
+            ..BuildOptions::default()
+        },
         #[cfg(feature = "llvm")]
-        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Release, ..BuildOptions::default() },
+        BuildOptions {
+            backend: Backend::Llvm,
+            profile: BuildProfile::Release,
+            ..BuildOptions::default()
+        },
     ];
     let ws = Workspace::with_manifest(MANIFEST, SOURCES);
     edit(&ws, 2);

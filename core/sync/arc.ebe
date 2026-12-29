@@ -1,10 +1,17 @@
 //! `Arc<T>`: a value with several owners, on any thread, dropped when the last of them is.
+//! `Weak<T>`: a reference to such a value that does not own it.
 
-use core::{alloc, dealloc};
+use core::{alloc_described, dealloc, scrub};
 
-/// The room in front of the value, where the number of owners is kept. Two words, so
-/// that the value behind it is aligned for any type.
+/// The room in front of the value: the number of `Arc`s, then the number of `Weak`s. The
+/// `Arc`s together count as one `Weak`, which the last of them drops, so the block is freed
+/// by whoever takes the second number to zero. Two words, so that the value behind them is
+/// aligned for any type.
 const HEADER: usize = 16;
+
+/// The offset of the address in a `Weak` from the address of the value. The leak report
+/// recognizes a weak reference by it (`mem_report.ebe`) and does not report a cycle that one breaks.
+const WEAK_TAG: usize = 1;
 
 /// A pointer to a value on the heap with shared ownership, counted atomically. `clone` creates
 /// another owner, which costs one atomic operation and does not copy the value. The value is
@@ -14,6 +21,9 @@ const HEADER: usize = 16;
 /// You read the value through an `Arc` as you do through a `Box`. You cannot change it, because
 /// other owners may be reading it at the same time. Put a `Mutex` or an `Atomic` inside the `Arc`
 /// for data that has to change.
+///
+/// Two values that own each other through `Arc`s are never dropped. Make one of the two
+/// references a [Weak], with [Arc::downgrade].
 ///
 /// ```
 /// use core::sync::Arc;
@@ -38,14 +48,78 @@ pub struct Arc<T: ?Sized> {
     ptr: *T,
 }
 
+/// The size of the block of an `Arc<T>`. There are at least two bytes behind the header,
+/// so that the address of an `Arc` and that of a `Weak` are both inside the block, where
+/// the leak check looks for them.
+fn block_size<T>() -> usize {
+    HEADER + if size_of::<T>() < 2 { 2 } else { size_of::<T>() }
+}
+
+/// Describes the block of an `Arc<T>` for the reports of the debug allocator.
+fn shared_of<T>() -> (str, str, usize) {
+    ("Arc", type_name::<T>(), block_size::<T>())
+}
+
+/// A block with `owners` `Arc`s and one `Weak`, and the address of its value, which is not
+/// written yet.
+unchecked fn shared_block<T>(owners: usize) -> *T {
+    let block = alloc_described(block_size::<T>(), 1, shared_of::<T>);
+    (block as *usize).write(owners);
+    (block as *usize).add(1).write(1);
+    block.add(HEADER) as *T
+}
+
+/// Returns `ptr` moved to `address`. A pointer to a `dyn` value keeps its method table,
+/// which is why this is not a cast from the address.
+unchecked fn at_address<T: ?Sized>(ptr: *T, address: usize) -> *T {
+    let mut moved = ptr;
+    (&mut moved as **T as *usize).write(address);
+    moved
+}
+
+/// Drops one `Weak` of the block that starts with `counts`, and frees the block with the
+/// last one.
+unchecked fn release_weak(counts: *usize) {
+    if atomic_sub(counts.add(1), 1) == 1 {
+        dealloc(counts);
+    }
+}
+
 impl<T> Arc<T> {
     /// Moves a value to the heap, with this `Arc` as its first owner.
     pub fn new(value: T) -> Arc<T> {
         unchecked {
-            let block = alloc::<u8>(HEADER + size_of::<T>());
-            (block as *usize).write(1);
-            let ptr = block.add(HEADER) as *T;
+            let ptr = shared_block::<T>(1);
             ptr.write(value);
+            Arc { ptr }
+        }
+    }
+
+    /// Moves to the heap a value that holds a [Weak] reference to itself, and returns the
+    /// first `Arc` that owns it. `value` receives the `Weak` and returns the value.
+    ///
+    /// The value does not exist while `value` runs, so [Weak::upgrade] returns `None`
+    /// there. Clone the `Weak` to keep it. It upgrades after `new_cyclic` returns.
+    ///
+    /// ```ebe
+    /// use core::sync::{Arc, Weak};
+    ///
+    /// struct Node {
+    ///     me: Weak<Node>,
+    /// }
+    ///
+    /// let node = Arc::new_cyclic(|me: &Weak<Node>| Node { me: me.clone() });
+    /// node.me.upgrade().is_some()   // => true
+    /// node.strong_count()           // => 1
+    /// ```
+    pub fn new_cyclic(value: once |&Weak<T>| -> T) -> Arc<T> {
+        unchecked {
+            let ptr = shared_block::<T>(0);
+            let weak: Weak<T> = Weak { ptr: at_address(ptr, ptr as usize + WEAK_TAG) };
+            ptr.write(value(&weak));
+            atomic_store((ptr as *u8).offset(0 - (HEADER as isize)) as *usize, 1);
+            // it is the one `Weak` that the `Arc`s hold together
+            forget(weak);
             Arc { ptr }
         }
     }
@@ -63,6 +137,32 @@ impl<T: ?Sized> Arc<T> {
             atomic_add(self.owners(), 1);
         }
         Arc { ptr: self.ptr }
+    }
+
+    /// Returns a [Weak] reference to the value, which does not own it.
+    ///
+    /// ```ebe
+    /// use core::sync::Arc;
+    ///
+    /// let name = Arc::new(String::from("Mira"));
+    /// let weak = name.downgrade();
+    /// weak.upgrade().is_some()   // => true
+    /// drop_it(name);
+    /// weak.upgrade().is_some()   // => false
+    /// # fn drop_it(_name: Arc<String>) {}
+    /// ```
+    pub fn downgrade(&self) -> Weak<T> {
+        unchecked {
+            atomic_add(self.owners().add(1), 1);
+            Weak { ptr: at_address(self.ptr, self.ptr as *u8 as usize + WEAK_TAG) }
+        }
+    }
+
+    /// How many [Weak] references the value has at the moment. Other threads may be making
+    /// and dropping them as this is read.
+    pub fn weak_count(&self) -> usize {
+        // without the one that the `Arc`s hold together
+        unchecked { atomic_load(self.owners().add(1)) - 1 }
     }
 
     /// How many owners the value has at the moment. Other threads may be making and
@@ -101,7 +201,13 @@ impl<T: ?Sized> Drop for Arc<T> {
             let owners = self.owners();
             if atomic_sub(owners, 1) == 1 {
                 drop_in_place(self.ptr);
-                dealloc(owners);
+                // no other `Weak`: none can be made any more, and nothing else sees the block
+                if atomic_load(owners.add(1)) == 1 {
+                    dealloc(owners);
+                } else {
+                    scrub(owners as *u8, HEADER);
+                    release_weak(owners);
+                }
             }
         }
     }
@@ -138,5 +244,129 @@ impl<T: ?Sized> Arc<T> {
     /// Formats the value for `{:?}`. The compiler calls this method.
     fn fmt_debug(&self, out: &mut String) {
         debug_into(self.as_ref(), out);
+    }
+}
+
+/// A reference to the value of an [Arc] that does not own it. [Arc::downgrade] makes one,
+/// and [Weak::upgrade] returns an `Arc` while the value is alive.
+///
+/// A `Weak` does not keep the value alive. The value is dropped with its last `Arc`. The
+/// memory of the block is freed when the last `Weak` is dropped too.
+///
+/// Use a `Weak` for a reference that would close a cycle, such as the link from a child to
+/// its parent. Two values that own each other through `Arc`s are never dropped.
+///
+/// ```ebe
+/// use core::sync::{Arc, Weak};
+///
+/// struct Folder {
+///     name: str,
+/// }
+///
+/// struct File {
+///     folder: Weak<Folder>,
+/// }
+///
+/// fn folder_name(file: &File) -> str {
+///     match file.folder.upgrade() {
+///         Some(folder) => folder.name,
+///         None => "gone",
+///     }
+/// }
+///
+/// let folder = Arc::new(Folder { name: "docs" });
+/// let file = File { folder: folder.downgrade() };
+/// folder_name(&file)   // => "docs"
+/// drop_it(folder);
+/// folder_name(&file)   // => "gone"
+/// # fn drop_it(_folder: Arc<Folder>) {}
+/// ```
+pub struct Weak<T: ?Sized> {
+    /// The address of the value plus [WEAK_TAG], or null for [Weak::new].
+    ptr: *T,
+}
+
+impl<T> Weak<T> {
+    /// Returns a `Weak` that refers to no value. [Weak::upgrade] always returns `None` for it.
+    /// Does not allocate.
+    pub fn new() -> Weak<T> {
+        unchecked { Weak { ptr: null::<T>() } }
+    }
+}
+
+impl<T: ?Sized> Weak<T> {
+    /// Returns a new owner of the value, or `None` when the last `Arc` has been dropped.
+    pub fn upgrade(&self) -> Option<Arc<T>> {
+        let address = self.ptr as *u8 as usize;
+        if address == 0 {
+            return None;
+        }
+        unchecked {
+            let owners = (address - WEAK_TAG - HEADER) as *usize;
+            let mut count = atomic_load(owners);
+            // a count of 0 stays 0: the value is being dropped, or has been
+            while count != 0 {
+                let found = atomic_cas(owners, count, count + 1);
+                if found == count {
+                    return Some(Arc { ptr: at_address(self.ptr, address - WEAK_TAG) });
+                }
+                count = found;
+            }
+        }
+        None
+    }
+
+    /// Another `Weak` reference to the same value.
+    pub fn share(&self) -> Weak<T> {
+        let address = self.ptr as *u8 as usize;
+        if address != 0 {
+            unchecked {
+                atomic_add(((address - WEAK_TAG - HEADER) as *usize).add(1), 1);
+            }
+        }
+        Weak { ptr: self.ptr }
+    }
+
+    /// Whether two `Weak`s refer to the same value. Two results of [Weak::new] are equal.
+    pub fn ptr_eq(&self, other: &Weak<T>) -> bool {
+        unchecked { self.ptr as *u8 == other.ptr as *u8 }
+    }
+}
+
+impl<T: ?Sized> Clone for Weak<T> {
+    fn clone(&self) -> Weak<T> {
+        self.share()
+    }
+}
+
+impl<T: ?Sized> Drop for Weak<T> {
+    fn drop(&mut self) {
+        let address = self.ptr as *u8 as usize;
+        if address != 0 {
+            unchecked {
+                release_weak((address - WEAK_TAG - HEADER) as *usize);
+            }
+        }
+    }
+}
+
+// A `Weak` upgrades to an `Arc` on whichever thread it is on, so it asks what an `Arc` asks.
+
+unchecked impl<T: ?Sized + Send + Sync> Send for Weak<T> {}
+
+unchecked impl<T: ?Sized + Send + Sync> Sync for Weak<T> {}
+
+// A `Weak` prints as `(Weak)` and never as its value, which may refer back to what holds it.
+
+impl<T: ?Sized> Fmt for Weak<T> {
+    fn fmt(&self, out: &mut String) {
+        out.push_str("(Weak)");
+    }
+}
+
+impl<T: ?Sized> Weak<T> {
+    /// Formats the reference for `{:?}`. The compiler calls this method.
+    fn fmt_debug(&self, out: &mut String) {
+        out.push_str("(Weak)");
     }
 }

@@ -35,23 +35,15 @@ impl<'a> Project<'a> {
             .write(true)
             .open(&path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        lock.lock()
-            .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-        let project = Self {
-            root,
-            state,
-            _lock: lock,
-        };
+        lock.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+        let project = Self { root, state, _lock: lock };
         project.recover()?;
         Ok(project)
     }
 
     pub fn recover_pending(root: &'a Path) -> Result<(), String> {
         let journal = root.join(".ebe").join(JOURNAL);
-        if journal
-            .try_exists()
-            .map_err(|e| format!("cannot inspect {}: {e}", journal.display()))?
-        {
+        if journal.try_exists().map_err(|e| format!("cannot inspect {}: {e}", journal.display()))? {
             Self::open(root)?;
         }
         Ok(())
@@ -88,10 +80,7 @@ impl<'a> Project<'a> {
         let previous_lock = read_optional(&lock_path)?;
         let old = match &previous_lock {
             Some(text) => Lock::parse(&lock_path, text)?,
-            None => Lock {
-                version: 1,
-                packages: Vec::new(),
-            },
+            None => Lock { version: 1, packages: Vec::new() },
         };
         let (new, _) = resolve_project(self.root, &parsed, &old, options, selection, git)?;
         let change = lock_change(&old, &new, options)?;
@@ -111,14 +100,9 @@ impl<'a> Project<'a> {
 
         let staged_manifest = self.stage("dependencies-manifest.tmp", manifest)?;
         if let Change::Replace(text) = change {
-            let staged_lock = text
-                .as_deref()
-                .map(|text| self.stage("dependencies-pin.tmp", text))
-                .transpose()?;
-            let pending = PendingEdit {
-                manifest: manifest.to_string(),
-                previous_lock,
-            };
+            let staged_lock =
+                text.as_deref().map(|text| self.stage("dependencies-pin.tmp", text)).transpose()?;
+            let pending = PendingEdit { manifest: manifest.to_string(), previous_lock };
             let journal = toml::to_string(&pending).map_err(|e| e.to_string())?;
             let staged_journal = self.stage("dependencies-journal.tmp", &journal)?;
             install(&staged_journal, &self.journal())?;
@@ -149,9 +133,7 @@ impl<'a> Project<'a> {
     }
 
     fn write_lock(&self, text: Option<&str>) -> Result<(), String> {
-        let staged = text
-            .map(|text| self.stage("dependencies-pin.tmp", text))
-            .transpose()?;
+        let staged = text.map(|text| self.stage("dependencies-pin.tmp", text)).transpose()?;
         publish_lock(staged.as_deref(), &self.root.join(LOCKFILE))
     }
 
@@ -187,11 +169,7 @@ fn lock_change(old: &Lock, new: &Lock, options: &SyncOptions) -> Result<Change, 
             "{LOCKFILE} is not up to date with ebe.toml, and `--locked` keeps it as it is"
         ));
     }
-    let pins = if new.packages.is_empty() {
-        None
-    } else {
-        Some(new.render()?)
-    };
+    let pins = if new.packages.is_empty() { None } else { Some(new.render()?) };
     Ok(Change::Replace(pins))
 }
 

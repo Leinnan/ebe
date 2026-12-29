@@ -147,6 +147,10 @@ fn collect(root: &SyntaxNode) -> (Vec<Tok>, bool) {
 }
 
 fn needs_space(p: &Tok, t: &Tok) -> bool {
+    // the `-` inside a name, as in `#[allow(unused-variable)]`, and not the sign of a number
+    if t.kind == MINUS && t.parent == ATTR && !matches!(p.kind, EQ | COMMA | L_PAREN) {
+        return false;
+    }
     if t.kind == COMMENT || p.kind == COMMENT {
         return true;
     }
@@ -155,7 +159,9 @@ fn needs_space(p: &Tok, t: &Tok) -> bool {
     if maybe(p) {
         return false;
     }
-    if matches!(t.kind, COMMA | SEMI | R_PAREN | R_BRACK | QUESTION | DOT | COLON2 | COLON) && !maybe(t) {
+    if matches!(t.kind, COMMA | SEMI | R_PAREN | R_BRACK | QUESTION | DOT | COLON2 | COLON)
+        && !maybe(t)
+    {
         return false;
     }
     match p.kind {
@@ -209,11 +215,12 @@ fn needs_space(p: &Tok, t: &Tok) -> bool {
         // call and parameter lists hug the name; `if (`, `= (`, `+ (` keep their space
         return !matches!(
             p.kind,
-            IDENT | R_PAREN | R_BRACK | SELF_KW | SELF_TYPE_KW | FN_KW | GT | QUESTION
+            IDENT | R_PAREN | R_BRACK | SELF_KW | SELF_TYPE_KW | FN_KW | QUESTION
         );
     }
     if t.kind == L_BRACK {
-        return !(t.parent == INDEX_EXPR && matches!(p.kind, IDENT | R_PAREN | R_BRACK | SELF_KW));
+        // the bracket of an index hugs what it indexes, such as `x[0]`, `t.1[0]` and `f()?[0]`
+        return t.parent != INDEX_EXPR;
     }
     true
 }
@@ -230,10 +237,11 @@ pub fn format(root: &SyntaxNode) -> String {
         if is_open(t.kind) {
             stack.push(i);
         } else if is_close(t.kind)
-            && let Some(open) = stack.pop() {
-                partner[open] = i;
-                partner[i] = open;
-            }
+            && let Some(open) = stack.pop()
+        {
+            partner[open] = i;
+            partner[i] = open;
+        }
     }
     // From the innermost outwards: a group that holds one that spans lines spans them too,
     // whether the lines are the author's or the formatter's own. Judged from the source
@@ -403,6 +411,18 @@ fn main() -> Result<(), AppError> {
     }
 
     #[test]
+    fn a_parenthesis_after_a_comparison_keeps_its_space() {
+        let src = "fn f() {\n    let a = 1 > (2) as i32;\n    let b = x >> (y + 1);\n    let c = x >= (y);\n    let d = Vec::<i32>(z);\n}\n";
+        assert_eq!(fmt(src), src);
+    }
+
+    #[test]
+    fn an_index_hugs_what_it_indexes() {
+        let src = "fn f() {\n    let a = t.1[0];\n    let b = g()?[0];\n    let c = [1, 2][0];\n    let d = \"ab\"[0..1];\n    let e = [t.0, [t.1[0]]];\n}\n";
+        assert_eq!(fmt(src), src);
+    }
+
+    #[test]
     fn keeps_comments_and_line_breaks() {
         let src = "\
 // leading comment
@@ -536,14 +556,17 @@ fn total<T: Shape<i32>>(d: &dyn Named, b: Box<dyn Iterator<Item = T>>) -> T::Out
 
     #[test]
     fn references_to_references() {
-        assert_eq!(fmt("fn f(){let a=& &x;let b=&& mut x;let c=a & &b;let d=a&&&b;}\n"), "\
+        assert_eq!(
+            fmt("fn f(){let a=& &x;let b=&& mut x;let c=a & &b;let d=a&&&b;}\n"),
+            "\
 fn f() {
     let a = &&x;
     let b = &&mut x;
     let c = a & &b;
     let d = a && &b;
 }
-");
+"
+        );
         assert_eq!(fmt("fn g(a:& & T,b:&& T,c:& &&T){}\n"), "fn g(a: &&T, b: &&T, c: &&&T) {}\n");
     }
 
@@ -618,7 +641,10 @@ fn f() {
                         continue;
                     }
                     breaks += piece.contains('\n') as usize;
-                    let keep = after_line_comment || !piece.contains('\n') || (variant == 1 && breaks % 2 == 0) || variant == 2;
+                    let keep = after_line_comment
+                        || !piece.contains('\n')
+                        || (variant == 1 && breaks % 2 == 0)
+                        || variant == 2;
                     changed.push_str(if keep { piece } else { " " });
                 }
                 assert_eq!(significant(&src), significant(&changed), "{}", file.display());
@@ -626,15 +652,28 @@ fn f() {
                 assert!(parsed.errors.is_empty(), "{}: {:?}", file.display(), parsed.errors);
                 let once = format(&parsed.syntax());
                 let reparsed = ebe_syntax::parse(&once);
-                assert!(reparsed.errors.is_empty(), "{}: formatting broke the syntax", file.display());
+                assert!(
+                    reparsed.errors.is_empty(),
+                    "{}: formatting broke the syntax",
+                    file.display()
+                );
                 assert_eq!(significant(&src), significant(&once), "{}", file.display());
                 let twice = format(&reparsed.syntax());
                 if twice != once {
                     let at = once.lines().zip(twice.lines()).position(|(a, b)| a != b).unwrap_or(0);
-                    let show = |text: &str| text.lines().skip(at.saturating_sub(3)).take(8).collect::<Vec<_>>().join("\n");
+                    let show = |text: &str| {
+                        text.lines()
+                            .skip(at.saturating_sub(3))
+                            .take(8)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
                     panic!(
                         "{} (variant {variant}) changes when formatted a second time, at line {}:\n{}\n--- then ---\n{}",
-                        file.display(), at + 1, show(&once), show(&twice)
+                        file.display(),
+                        at + 1,
+                        show(&once),
+                        show(&twice)
                     );
                 }
             }
@@ -646,7 +685,9 @@ fn f() {
     /// Blocks written on one line, inside each other: the outer ones open with the inner.
     #[test]
     fn nested_one_line_blocks_open_in_one_run() {
-        assert_eq!(fmt("fn main() {\n    for i in 0..3 { if i == 1 { continue; } }\n}\n"), "\
+        assert_eq!(
+            fmt("fn main() {\n    for i in 0..3 { if i == 1 { continue; } }\n}\n"),
+            "\
 fn main() {
     for i in 0..3 {
         if i == 1 {
@@ -654,8 +695,11 @@ fn main() {
         }
     }
 }
-");
-        assert_eq!(fmt("fn main() { while a { for i in 0..3 { if i == 1 { continue; } } } }\n"), "\
+"
+        );
+        assert_eq!(
+            fmt("fn main() { while a { for i in 0..3 { if i == 1 { continue; } } } }\n"),
+            "\
 fn main() {
     while a {
         for i in 0..3 {
@@ -665,8 +709,11 @@ fn main() {
         }
     }
 }
-");
-        assert_eq!(fmt("fn f(q: i32) {\n    match q { 1 => a(), 2 => { b(); }, _ => {} }\n}\n"), "\
+"
+        );
+        assert_eq!(
+            fmt("fn f(q: i32) {\n    match q { 1 => a(), 2 => { b(); }, _ => {} }\n}\n"),
+            "\
 fn f(q: i32) {
     match q {
         1 => a(), 2 => {
@@ -674,8 +721,11 @@ fn f(q: i32) {
         }, _ => {}
     }
 }
-");
-        assert_eq!(fmt("fn f(q: i32) { loop { match q { 1 => if c { d(); }, _ => {} } } }\n"), "\
+"
+        );
+        assert_eq!(
+            fmt("fn f(q: i32) { loop { match q { 1 => if c { d(); }, _ => {} } } }\n"),
+            "\
 fn f(q: i32) {
     loop {
         match q {
@@ -685,23 +735,30 @@ fn f(q: i32) {
         }
     }
 }
-");
+"
+        );
         // a block with no statement stays on its line, and so does what is around it
-        assert_eq!(fmt("fn f() { let v = xs.map(|x| { x + 1 }); g(|| { h() }, [S { a: 1 }]) }\n"), "\
+        assert_eq!(
+            fmt("fn f() { let v = xs.map(|x| { x + 1 }); g(|| { h() }, [S { a: 1 }]) }\n"),
+            "\
 fn f() {
     let v = xs.map(|x| { x + 1 });
     g(|| { h() }, [S { a: 1 }])
 }
-");
+"
+        );
         // a call that holds a block with statements spans lines from the first run on
-        assert_eq!(fmt("fn f() { run(1, || { a(); b() }, 2); }\n"), "\
+        assert_eq!(
+            fmt("fn f() { run(1, || { a(); b() }, 2); }\n"),
+            "\
 fn f() {
     run(1, || {
         a();
         b()
     }, 2);
 }
-");
+"
+        );
     }
 
     /// The byte order mark a file may start with is not written back.
@@ -749,6 +806,29 @@ extern \"C\" {
 }
 ";
         assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn the_names_in_allow_keep_their_hyphens() {
+        let src = "#[allow(unused - variable,unneeded-mut,reason=\"a - b\")]\nfn f() {\n#[allow(large-enum-variant)] let x=1;\n}\n#[range(-1,-2)]\nstruct S;\n";
+        let out = fmt(src);
+        assert!(
+            out.starts_with(
+                "#[allow(unused-variable, unneeded-mut, reason = \"a - b\")]\nfn f() {\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("#[allow(large-enum-variant)] let x = 1;"), "{out}");
+        assert!(out.contains("#[range(-1, -2)]"), "{out}");
+    }
+
+    #[test]
+    fn allow_on_the_value_of_a_block_stays_where_it_is() {
+        let src = "fn f() -> i32 { #[allow(deprecated)] old() }\nfn g(b: bool) -> i32 {\n    #[allow(unused-variable)]\n    if b {\n        3\n    } else {\n        4\n    }\n}\nfn h() -> i32 {\n    let a = 1;\n    #[allow(deprecated)] a + old()\n}\n";
+        assert_eq!(fmt(src), fmt(&fmt(src)));
+        assert_eq!(fmt(src).replace("\n\n", "\n"), src);
+        let loose = "fn h()->i32{let a=1;\n#[allow(deprecated)]\n\n  a+old()}\n";
+        assert_eq!(fmt(loose), fmt(&fmt(loose)));
     }
 
     #[test]
@@ -876,6 +956,18 @@ fn main() {
 fn spawn(f: send || -> i32, g: sync |&i32| -> bool, h: send |Vec<i32>|) {}
 fn send(sync: i32) {
     send | sync;
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn closure_types_that_are_called_once() {
+        let src = "fn run(f:once||,g:send   once|i32|->i32,h:Vec<once||->bool>){}\nfn once(x:i32){once|x;}\n";
+        let expected = "\
+fn run(f: once ||, g: send once |i32| -> i32, h: Vec<once || -> bool>) {}
+fn once(x: i32) {
+    once | x;
 }
 ";
         assert_eq!(fmt(src), expected);

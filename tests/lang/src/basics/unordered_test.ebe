@@ -1,0 +1,388 @@
+//! `<`, `<=`, `>` and `>=` on values that hold a NaN: every operator, over a table of floats,
+//! against a reference written by hand on the fields.
+
+use core::{min, max, clamp};
+
+/// The reference's answers for the two sides of a comparison.
+const LESS: i32 = -1;
+const EQUAL: i32 = 0;
+const GREATER: i32 = 1;
+const UNORDERED: i32 = 2;
+
+fn values() -> [f64; 8] {
+    [f64::NAN, -f64::NAN, -f64::INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY]
+}
+
+/// Two floats as a value that holds them orders them: by value, `-0.0` before `0.0`.
+fn float(a: f64, b: f64) -> i32 {
+    if a.is_nan() || b.is_nan() {
+        return UNORDERED;
+    }
+    if a < b {
+        return LESS;
+    }
+    if a > b {
+        return GREATER;
+    }
+    // the two zeros are told apart by the infinity that they divide into
+    if 1.0 / a < 1.0 / b {
+        LESS
+    } else if 1.0 / a > 1.0 / b {
+        GREATER
+    } else {
+        EQUAL
+    }
+}
+
+fn int(a: i32, b: i32) -> i32 {
+    if a < b { LESS } else if a > b { GREATER } else { EQUAL }
+}
+
+/// The first field that is not equal decides.
+fn then(first: i32, second: i32) -> i32 {
+    if first != EQUAL { first } else { second }
+}
+
+#[track_caller]
+fn check(found: [bool; 4], expected: i32) {
+    assert_eq(found[0], expected == LESS);
+    assert_eq(found[1], expected == LESS || expected == EQUAL);
+    assert_eq(found[2], expected == GREATER);
+    assert_eq(found[3], expected == GREATER || expected == EQUAL);
+}
+
+#[copy]
+struct Floats {
+    x: f64,
+    y: f64,
+}
+
+#[copy]
+struct Narrow {
+    x: f32,
+    n: i32,
+}
+
+#[copy]
+struct Late {
+    n: i32,
+    x: f64,
+}
+
+#[copy]
+struct Nested {
+    inner: Late,
+    y: f64,
+}
+
+struct Generic<T> {
+    held: T,
+    n: i32,
+}
+
+#[copy]
+enum Shape {
+    Empty,
+    One(f64),
+    Two(f64, f64),
+    Count(i32),
+}
+
+enum Tree {
+    Node(Box<Tree>, Box<Tree>),
+    Leaf(f64),
+}
+
+/// Its own order, which is total: what the impl says stays as it is.
+#[copy]
+struct Total {
+    v: f64,
+}
+
+impl Ord for Total {
+    fn cmp(&self, other: &Total) -> Ordering {
+        self.v.cmp(&other.v)
+    }
+}
+
+/// Its own order, which calls a NaN level with everything.
+#[copy]
+struct Indifferent {
+    v: f64,
+}
+
+impl Ord for Indifferent {
+    fn cmp(&self, other: &Indifferent) -> Ordering {
+        if self.v < other.v {
+            Ordering::Less
+        } else if self.v > other.v {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+fn operators<T: Ord>(a: T, b: T) -> [bool; 4] {
+    [a < b, a <= b, a > b, a >= b]
+}
+
+fn in_a_closure<T: Ord>(a: &T, b: &T) -> [bool; 4] {
+    let compare = || [*a < *b, *a <= *b, *a > *b, *a >= *b];
+    compare()
+}
+
+fn pairs<T: Ord>(a: T, b: T) -> [bool; 4] {
+    operators((a, 0), (b, 0))
+}
+
+fn unordered_pair() -> impl Ord {
+    (f64::NAN, 1)
+}
+
+#[test]
+fn bare_floats() {
+    for a in values() {
+        for b in values() {
+            assert_eq(a < b, !a.is_nan() && !b.is_nan() && float(a, b) == LESS && a != b);
+            assert_eq(a <= b, !a.is_nan() && !b.is_nan() && (float(a, b) == LESS || a == b));
+            assert_eq(a > b, !a.is_nan() && !b.is_nan() && float(a, b) == GREATER && a != b);
+            assert_eq(a >= b, !a.is_nan() && !b.is_nan() && (float(a, b) == GREATER || a == b));
+        }
+    }
+}
+
+#[test]
+fn floats_that_a_type_holds() {
+    for a in values() {
+        for b in values() {
+            let e = float(a, b);
+            check([&a < &b, &a <= &b, &a > &b, &a >= &b], e);
+            let (x, y) = ((0, a), (0, b));
+            check([x < y, x <= y, x > y, x >= y], e);
+            check(operators(a, b), e);
+            check(in_a_closure(&a, &b), e);
+            check(pairs(a, b), e);
+            check([[a] < [b], [a] <= [b], [a] > [b], [a] >= [b]], e);
+            check([Some(a) < Some(b), Some(a) <= Some(b), Some(a) > Some(b), Some(a) >= Some(b)], e);
+            let (x, y): (Result<f64, i32>, Result<f64, i32>) = (Ok(a), Ok(b));
+            check([x < y, x <= y, x > y, x >= y], e);
+            let (x, y): (Result<i32, f64>, Result<i32, f64>) = (Err(a), Err(b));
+            check([x < y, x <= y, x > y, x >= y], e);
+            let (x, y) = (Box::new(a), Box::new(b));
+            check([x < y, x <= y, x > y, x >= y], e);
+            let (x, y) = (Reverse::new(a), Reverse::new(b));
+            check([x < y, x <= y, x > y, x >= y], float(b, a));
+            let (x, y) = (Narrow { x: a as f32, n: 1 }, Narrow { x: b as f32, n: 2 });
+            check([x < y, x <= y, x > y, x >= y], then(e, LESS));
+            check(operators(x, y), then(e, LESS));
+            let (x, y) = (Generic { held: a, n: 1 }, Generic { held: b, n: 1 });
+            check([x < y, x <= y, x > y, x >= y], e);
+            check(operators(&x, &y), e);
+        }
+    }
+}
+
+#[test]
+fn the_first_field_that_is_not_equal_decides() {
+    for a in values() {
+        for b in values() {
+            for c in values() {
+                for d in values() {
+                    let e = then(float(a, c), float(b, d));
+                    let (x, y) = (Floats { x: a, y: b }, Floats { x: c, y: d });
+                    check([x < y, x <= y, x > y, x >= y], e);
+                    check(operators(x, y), e);
+                    assert_eq(x == y, a == c && b == d);
+                    assert_eq(x != y, !(a == c && b == d));
+                    check([(a, b) < (c, d), (a, b) <= (c, d), (a, b) > (c, d), (a, b) >= (c, d)], e);
+                    check([[a, b] < [c, d], [a, b] <= [c, d], [a, b] > [c, d], [a, b] >= [c, d]], e);
+                    let (x, y) = (Shape::Two(a, b), Shape::Two(c, d));
+                    check([x < y, x <= y, x > y, x >= y], e);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_field_after_another() {
+    for a in values() {
+        for b in values() {
+            for m in [1, 2] {
+                for n in [1, 2] {
+                    let (x, y) = (Late { n: m, x: a }, Late { n, x: b });
+                    let e = then(int(m, n), float(a, b));
+                    check([x < y, x <= y, x > y, x >= y], e);
+                    let (x, y) = (Nested { inner: x, y: 0.0 }, Nested { inner: y, y: 0.0 });
+                    check([x < y, x <= y, x > y, x >= y], e);
+                    let (x, y) = ((Some((m, a)), 'a'), (Some((n, b)), 'a'));
+                    check([x < y, x <= y, x > y, x >= y], e);
+                    let (x, y) = ((String::from("s"), m, a), (String::from("s"), n, b));
+                    check([x < y, x <= y, x > y, x >= y], e);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn variants_are_ordered_before_their_fields() {
+    let shapes = [
+        Shape::Empty, Shape::One(f64::NAN), Shape::One(1.0), Shape::Two(f64::NAN, 1.0),
+        Shape::Count(1),
+    ];
+    let order = [0, 1, 1, 2, 3];
+    for i in 0..shapes.len() {
+        for j in 0..shapes.len() {
+            let (a, b) = (shapes[i], shapes[j]);
+            let expected = if order[i] != order[j] {
+                int(order[i], order[j])
+            } else {
+                match (a, b) {
+                    (Shape::One(x), Shape::One(y)) => float(x, y),
+                    (Shape::Two(x, _), Shape::Two(y, _)) => float(x, y),
+                    _ => EQUAL,
+                }
+            };
+            check([a < b, a <= b, a > b, a >= b], expected);
+            check(operators(a, b), expected);
+        }
+    }
+    let (none, nan): (Option<f64>, Option<f64>) = (None, Some(f64::NAN));
+    check([nan < none, nan <= none, nan > none, nan >= none], LESS);
+    let (ok, err): (Result<f64, f64>, Result<f64, f64>) = (Ok(f64::NAN), Err(f64::NAN));
+    check([ok < err, ok <= err, ok > err, ok >= err], LESS);
+}
+
+fn vector(items: [f64]) -> Vec<f64> {
+    let mut v: Vec<f64> = Vec::new();
+    for x in items {
+        v.push(x);
+    }
+    v
+}
+
+#[test]
+fn slices_vectors_and_boxes() {
+    let nan = f64::NAN;
+    for a in values() {
+        for b in values() {
+            // a prefix comes first, and an element decides before the length does
+            let longer = [b, 0.0];
+            let short = [a];
+            let e = then(float(a, b), LESS);
+            let (x, y) = (short.as_slice(), longer.as_slice());
+            check([x < y, x <= y, x > y, x >= y], e);
+            check(operators(x, y), e);
+            let (x, y) = (vector(short.as_slice()), vector(longer.as_slice()));
+            check([x < y, x <= y, x > y, x >= y], e);
+            check(operators(&x, &y), e);
+            let (x, y) = ((x, 1), (y, 1));
+            check([x < y, x <= y, x > y, x >= y], e);
+            let (x, y) = (Box::new(Floats { x: a, y: 1.0 }), Box::new(Floats { x: b, y: 1.0 }));
+            check([x < y, x <= y, x > y, x >= y], float(a, b));
+            let (x, y) = (Some(Box::new([a])), Some(Box::new([b])));
+            check([x < y, x <= y, x > y, x >= y], float(a, b));
+            let mut x: Vec<Vec<f64>> = Vec::new();
+            x.push(vector(short.as_slice()));
+            let mut y: Vec<Vec<f64>> = Vec::new();
+            y.push(vector([b].as_slice()));
+            check([x < y, x <= y, x > y, x >= y], float(a, b));
+            let (x, y) = (Tree::Leaf(a), Tree::Leaf(b));
+            check([x < y, x <= y, x > y, x >= y], float(a, b));
+            let x = Tree::Node(Box::new(Tree::Leaf(a)), Box::new(Tree::Leaf(1.0)));
+            let y = Tree::Node(Box::new(Tree::Leaf(b)), Box::new(Tree::Leaf(1.0)));
+            check([x < y, x <= y, x > y, x >= y], float(a, b));
+        }
+    }
+    let empty: Vec<f64> = Vec::new();
+    check(operators(&empty, &vector([nan].as_slice())), LESS);
+    check(operators(&empty, &empty), EQUAL);
+    check(operators(unordered_pair(), unordered_pair()), UNORDERED);
+    check([unordered_pair() < unordered_pair(), unordered_pair() <= unordered_pair(), unordered_pair() > unordered_pair(), unordered_pair() >= unordered_pair()], UNORDERED);
+}
+
+#[test]
+fn an_ord_impl_keeps_its_meaning() {
+    for a in values() {
+        for b in values() {
+            let total = match a.cmp(&b) {
+                Ordering::Less => LESS,
+                Ordering::Equal => EQUAL,
+                Ordering::Greater => GREATER,
+            };
+            // `cmp` on the floats of a tuple is total too
+            let (x, y) = ((a, 1), (b, 1));
+            assert(x.cmp(&y) == a.cmp(&b));
+            let (x, y) = (Total { v: a }, Total { v: b });
+            check([x < y, x <= y, x > y, x >= y], total);
+            check(operators(x, y), total);
+            check([(x, 1) < (y, 1), (x, 1) <= (y, 1), (x, 1) > (y, 1), (x, 1) >= (y, 1)], total);
+            check([(1.0, x) < (1.0, y), (1.0, x) <= (1.0, y), (1.0, x) > (1.0, y), (1.0, x) >= (1.0, y)], total);
+            let level = if a < b { LESS } else if a > b { GREATER } else { EQUAL };
+            let (x, y) = (Indifferent { v: a }, Indifferent { v: b });
+            check([x < y, x <= y, x > y, x >= y], level);
+            check(operators((x, 1.0), (y, 1.0)), level);
+        }
+    }
+}
+
+#[test]
+fn types_without_floats_are_ordered_as_before() {
+    for a in [1, 2, 3] {
+        for b in [1, 2, 3] {
+            check(operators(a, b), int(a, b));
+            check(operators((a, 'x'), (b, 'x')), int(a, b));
+            check([(a, 1) < (b, 1), (a, 1) <= (b, 1), (a, 1) > (b, 1), (a, 1) >= (b, 1)], int(a, b));
+        }
+    }
+}
+
+fn shown(v: &Vec<f64>) -> String {
+    format("{}", v)
+}
+
+#[test]
+fn sorting_and_picking_stay_total() {
+    let nan = f64::NAN;
+    let mut v = vector([1.0, nan, -nan, -0.0, 0.0, f64::INFINITY, -f64::INFINITY].as_slice());
+    v.sort();
+    assert_eq(shown(&v), "[NaN, -inf, -0.0, 0.0, 1.0, inf, NaN]");
+    assert(v.is_sorted());
+    assert_eq(v.as_slice().binary_search(&nan), Ok(6));
+    // `min`, `max` and `clamp` put a NaN after infinity
+    assert_eq(min(nan, 1.0), 1.0);
+    assert(max(nan, 1.0).is_nan());
+    assert_eq(clamp(nan, 0.0, 1.0), 1.0);
+    assert_eq(min((nan, 1), (1.0, 2)).1, 2);
+    assert_eq(max((nan, 1), (1.0, 2)).1, 1);
+    let mut pairs: Vec<(f64, i32)> = Vec::new();
+    for (i, x) in [(0, nan), (1, 1.0), (2, -1.0)] {
+        pairs.push((x, i));
+    }
+    pairs.sort();
+    assert_eq(format("{}", pairs), "[(-1.0, 2), (1.0, 1), (NaN, 0)]");
+    let mut sorted: SortedMap<f64, i32> = SortedMap::new();
+    sorted.insert(nan, 1);
+    sorted.insert(1.0, 2);
+    assert_eq(sorted.get(&nan), Some(&1));
+}
+
+const BELOW: bool = f64::NAN < 1.0;
+const AT_MOST: bool = f64::NAN <= f64::NAN;
+const ABOVE: bool = f64::NAN > 1.0;
+const AT_LEAST: bool = f64::NAN >= f64::NAN;
+
+const fn folded(a: f64, b: f64) -> (bool, bool, bool, bool) {
+    (a < b, a <= b, a > b, a >= b)
+}
+
+const FOLDED: (bool, bool, bool, bool) = folded(f64::NAN, f64::NAN);
+
+#[test]
+fn constants() {
+    check([BELOW, AT_MOST, ABOVE, AT_LEAST], UNORDERED);
+    let (lt, le, gt, ge) = FOLDED;
+    check([lt, le, gt, ge], UNORDERED);
+}

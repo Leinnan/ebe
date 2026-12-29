@@ -14,7 +14,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::configuration::{Configuration, compiler_build, lifecycle_lock};
+#[cfg(unix)]
+use crate::configuration::still_at;
+use crate::configuration::{
+    Configuration, compiler_build, lifecycle_lock, remove_stale_endpoint_files,
+};
 use crate::proto::{Channel, Hello, HelloReply, ProgressFrame, Request, Response, WireDiagnostic};
 use crate::transport::{self, Gate, Listener, StdStream, Stream};
 
@@ -41,7 +45,8 @@ impl Shared {
 }
 
 fn idle_timeout() -> Duration {
-    let secs = std::env::var("EBE_DAEMON_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(900);
+    let secs =
+        std::env::var("EBE_DAEMON_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(900);
     Duration::from_secs(secs)
 }
 
@@ -70,7 +75,11 @@ fn lock_path(root: &Path, build_id: &str) -> PathBuf {
 
 /// Clean can detach the directory while a process is waiting to lock it. A lock
 /// on that detached inode conveys no ownership of the current workspace.
-pub(crate) fn try_lock_workspace(root: &Path, build_id: &str, create: bool) -> Result<WorkspaceLock, String> {
+pub(crate) fn try_lock_workspace(
+    root: &Path,
+    build_id: &str,
+    create: bool,
+) -> Result<WorkspaceLock, String> {
     let dir = ebe_engine::state_dir(root, build_id);
     if create {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -104,15 +113,10 @@ fn same_lock(lock: File, _path: &Path) -> Result<WorkspaceLock, String> {
 
 #[cfg(unix)]
 fn same_lock(lock: File, path: &Path) -> Result<WorkspaceLock, String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let held = lock.metadata().map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    match fs::metadata(path) {
-        Ok(current) if (held.dev(), held.ino()) == (current.dev(), current.ino()) => {
-            Ok(WorkspaceLock::Held(lock))
-        }
-        Ok(_) => Ok(WorkspaceLock::Busy),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorkspaceLock::Missing),
-        Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
+    match still_at(&lock, path).map_err(|e| format!("cannot stat {}: {e}", path.display()))? {
+        Some(true) => Ok(WorkspaceLock::Held(lock)),
+        Some(false) => Ok(WorkspaceLock::Busy),
+        None => Ok(WorkspaceLock::Missing),
     }
 }
 
@@ -125,8 +129,12 @@ fn same_lock(lock: File, path: &Path) -> Result<WorkspaceLock, String> {
 pub struct DaemonInfo {
     /// The process that holds the workspace lock.
     pub pid: u32,
-    /// The socket (Unix) or endpoint file (Windows) the daemon bound.
+    /// The socket (Unix) or endpoint file (Windows) the daemon binds.
     pub endpoint: PathBuf,
+    /// Whether the daemon listens there now: not while it opens its workspace, and not once
+    /// it has begun to stop. One that says it listens and cannot be connected to is lost.
+    #[serde(default)]
+    pub listening: bool,
 }
 
 /// The file in which the daemon of a compiler build records itself.
@@ -146,18 +154,25 @@ pub fn read_daemon_info(root: &Path, build_id: &str) -> Option<DaemonInfo> {
 /// workspace lock.
 struct InfoFile {
     path: PathBuf,
+    endpoint: PathBuf,
 }
 
 impl InfoFile {
-    /// Write the record of this process, under another name and renamed so that a client
-    /// never reads half of it.
+    /// Write the record of this process, which does not listen yet.
     fn write(root: &Path, build_id: &str, endpoint: &Path) -> Option<InfoFile> {
-        let path = info_path(root, build_id);
-        let info = DaemonInfo { pid: std::process::id(), endpoint: endpoint.to_owned() };
-        let text = serde_json::to_string(&info).ok()?;
-        let partial = path.with_extension("partial");
-        fs::write(&partial, text).and_then(|()| fs::rename(&partial, &path)).ok()?;
-        Some(InfoFile { path })
+        let file = InfoFile { path: info_path(root, build_id), endpoint: endpoint.to_owned() };
+        file.store(false).ok()?;
+        Some(file)
+    }
+
+    /// Write the record under another name and rename it, so that a client never reads half
+    /// of it.
+    fn store(&self, listening: bool) -> io::Result<()> {
+        let info =
+            DaemonInfo { pid: std::process::id(), endpoint: self.endpoint.clone(), listening };
+        let text = serde_json::to_string(&info).map_err(io::Error::other)?;
+        let partial = self.path.with_extension("partial");
+        fs::write(&partial, text).and_then(|()| fs::rename(&partial, &self.path))
     }
 }
 
@@ -191,13 +206,15 @@ pub(crate) fn detach_generated(root: &Path, _lock: &File) -> Result<PathBuf, Str
 
 pub(crate) fn remove_detached(path: &Path) -> Result<(), String> {
     // with the core library's sources, which are read-only
-    ebe_cache::shared::remove_tree(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+    ebe_cache::shared::remove_tree(path)
+        .map_err(|e| format!("cannot remove {}: {e}", path.display()))
 }
 
 /// Set when a signal asks the daemon to stop before its runtime waits for one: opening a large
 /// workspace can take longer than the client that wants the daemon gone waits for it.
 #[cfg(unix)]
-static TERMINATION_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TERMINATION_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Make `SIGTERM` ask this process to drain and exit before its runtime exists, so that a
 /// client's stop request never kills a daemon that is still opening its workspace.
@@ -217,7 +234,13 @@ enum Shutdown {
 
 /// Run the daemon for `root` until it is stopped or idle. Returns immediately when another
 /// daemon already serves the workspace.
-pub fn run(root: &Path, config: Configuration, background: bool, build: bool, editor: bool) -> Result<(), String> {
+pub fn run(
+    root: &Path,
+    config: Configuration,
+    background: bool,
+    build: bool,
+    editor: bool,
+) -> Result<(), String> {
     let root = dunce::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let startup = lifecycle_lock(&root)?;
     config.apply()?;
@@ -244,7 +267,15 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool, ed
         if let WorkspaceLock::Held(lock) = try_lock_workspace(&root, &build_id, true)? {
             break lock;
         }
-        if transport::connect(&socket).is_ok() || waiting.elapsed() > Duration::from_secs(5) {
+        // the daemon that has the lock may listen elsewhere than this process would
+        let recorded = || {
+            read_daemon_info(&root, &build_id)
+                .is_some_and(|info| info.listening && transport::connect(&info.endpoint).is_ok())
+        };
+        if transport::connect(&socket).is_ok()
+            || recorded()
+            || waiting.elapsed() > Duration::from_secs(5)
+        {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -258,8 +289,13 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool, ed
     let log_path = background.then(|| own.join("daemon.log"));
     let mut log = if let Some(path) = &log_path {
         rotate_log(path);
-        Some(OpenOptions::new().create(true).append(true).open(path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?)
+        Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("cannot open {}: {e}", path.display()))?,
+        )
     } else {
         None
     };
@@ -288,6 +324,9 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool, ed
         .build()
         .map_err(|e| e.to_string())?;
     let bound = transport::bind(&socket)?;
+    if let Some(info) = &info {
+        let _ = info.store(true);
+    }
     drop(startup);
     let stale_root = root.clone();
     let stale_id = build_id.clone();
@@ -295,11 +334,27 @@ pub fn run(root: &Path, config: Configuration, background: bool, build: bool, ed
         if let Some(log) = &log {
             redirect_log(log)?;
         }
+        eprintln!("ebe daemon: listening on {}", socket.display());
         runtime.block_on(async {
-            tokio::task::spawn_blocking(move || remove_stale_builds(&stale_root, &stale_id));
+            tokio::task::spawn_blocking(move || {
+                remove_stale_builds(&stale_root, &stale_id);
+                remove_stale_endpoint_files();
+            });
             let listener = Listener::new(bound).map_err(|e| e.to_string())?;
             let context_minimum = build_context.is_some().then_some(minimum);
-            Ok::<_, String>(serve(engine.clone(), listener, opened, log_path.clone(), config, context_minimum, version).await)
+            Ok::<_, String>(
+                serve(
+                    engine.clone(),
+                    listener,
+                    info.as_ref(),
+                    opened,
+                    log_path.clone(),
+                    config,
+                    context_minimum,
+                    version,
+                )
+                .await,
+            )
         })
     })();
     transport::unbind(&socket);
@@ -333,7 +388,10 @@ fn redirect_log(log: &File) -> Result<(), String> {
     use std::os::fd::AsRawFd as _;
     // SAFETY: the file descriptor is live and dup2 makes stderr independently own it.
     if unsafe { libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO) } == -1 {
-        return Err(format!("cannot redirect stderr to the daemon log: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "cannot redirect stderr to the daemon log: {}",
+            io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -347,7 +405,10 @@ fn redirect_log(log: &File) -> Result<(), String> {
     // SAFETY: the handle is live for as long as `log`, which outlives every write to stderr
     // until `release_log` puts the null handle back.
     if unsafe { SetStdHandle(STD_ERROR_HANDLE, log.as_raw_handle()) } == 0 {
-        return Err(format!("cannot redirect stderr to the daemon log: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "cannot redirect stderr to the daemon log: {}",
+            io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -392,9 +453,11 @@ async fn termination_requested(_signal: &mut ()) {
     std::future::pending::<()>().await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     engine: Arc<Engine>,
     listener: Listener,
+    info: Option<&InfoFile>,
     opened: Duration,
     log: Option<PathBuf>,
     config: Configuration,
@@ -428,7 +491,8 @@ async fn serve(
     let idle = tokio::spawn(maintain_cache(shared.clone()));
     let refresh = tokio::spawn(refresh_disk(shared.clone(), saves));
     #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     #[cfg(not(unix))]
     let mut terminate = ();
     let mut clients = JoinSet::new();
@@ -464,6 +528,11 @@ async fn serve(
             }
         }
     };
+    // Before the socket closes: draining can take as long as a build, and a client must not
+    // take the daemon for a lost one meanwhile.
+    if let Some(info) = info {
+        let _ = info.store(false);
+    }
     drop(listener);
     closing.send_replace(true);
     idle.abort();
@@ -529,7 +598,11 @@ fn remove_stale_builds(root: &Path, own_id: &str) {
         .filter_map(|e| {
             let id = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            let used = fs::metadata(path.join("last-used")).or_else(|_| fs::metadata(&path)).ok()?.modified().ok()?;
+            let used = fs::metadata(path.join("last-used"))
+                .or_else(|_| fs::metadata(&path))
+                .ok()?
+                .modified()
+                .ok()?;
             (id != own_id).then_some((used, id, path))
         })
         .collect();
@@ -558,13 +631,23 @@ fn remove_stale_builds(root: &Path, own_id: &str) {
             let removed = ebe_cache::shared::remove_tree(path);
             drop(lock);
             if removed.is_ok() {
-                eprintln!("ebe daemon: removed the files of compiler build {id}, unused since {}", age_text(now, *used));
+                eprintln!(
+                    "ebe daemon: removed the files of compiler build {id}, unused since {}",
+                    age_text(now, *used)
+                );
             }
         }
     }
     // before each build had a directory of its own
     let dot_ebe = root.join(".ebe");
-    for file in ["cache.redb", "cache.redb.corrupt", "daemon.log", "daemon.log.1", "core-test/cache.redb", "web/cache.redb"] {
+    for file in [
+        "cache.redb",
+        "cache.redb.corrupt",
+        "daemon.log",
+        "daemon.log.1",
+        "core-test/cache.redb",
+        "web/cache.redb",
+    ] {
         let _ = fs::remove_file(dot_ebe.join(file));
     }
     for dir in ["core", "build/obj", "build/.objects"] {
@@ -627,9 +710,7 @@ fn watch_relevant(event: &notify::Event) -> bool {
         return true;
     }
     event.paths.iter().any(|path| {
-        !path
-            .components()
-            .any(|c| matches!(c.as_os_str().to_str(), Some(".ebe" | ".git")))
+        !path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".ebe" | ".git")))
     })
 }
 
@@ -650,7 +731,8 @@ async fn refresh_disk(
     })
     .ok();
     let mut watched: BTreeSet<PathBuf> = BTreeSet::new();
-    let sync_watches = |watcher: &mut Option<notify::RecommendedWatcher>, watched: &mut BTreeSet<PathBuf>| {
+    let sync_watches = |watcher: &mut Option<notify::RecommendedWatcher>,
+                        watched: &mut BTreeSet<PathBuf>| {
         let Some(w) = watcher.as_mut() else { return };
         for dir in shared.engine.watch_roots() {
             if !watched.contains(&dir) && w.watch(&dir, RecursiveMode::Recursive).is_ok() {
@@ -688,7 +770,9 @@ async fn refresh_disk(
         match tokio::task::spawn_blocking(move || {
             engine.sync_disk();
             engine.disk_revision()
-        }).await {
+        })
+        .await
+        {
             Ok(revision) => {
                 sync_watches(&mut watcher, &mut watched);
                 shared.disk_revision.send_if_modified(|last| {
@@ -757,7 +841,10 @@ async fn connection(
             let Ok(request) = serde_json::from_str::<Request>(line.trim()) else { return };
             if channel == Channel::Control && !matches!(request, Request::Status | Request::Stop) {
                 let response = Response {
-                    error: Some("a client of another compiler build can only ask for the status or stop".into()),
+                    error: Some(
+                        "a client of another compiler build can only ask for the status or stop"
+                            .into(),
+                    ),
                     ..Response::default()
                 };
                 let text = serde_json::to_string(&response).unwrap_or_default();
@@ -784,7 +871,8 @@ async fn connection(
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
                     stream.write_all(format!("{text}\n").as_bytes()).await?;
                     stream.shutdown().await
-                }).await;
+                })
+                .await;
                 shared.touch();
                 return;
             }
@@ -796,7 +884,10 @@ async fn connection(
             let reported = progress.clone();
             let mut work = tokio::task::spawn_blocking(move || {
                 ebe_engine::ice::catch(|| handle(&engine, &version, &config, request, &reported))
-                    .unwrap_or_else(|ice| Response { error: Some(ice.to_string()), ..Response::default() })
+                    .unwrap_or_else(|ice| Response {
+                        error: Some(ice.to_string()),
+                        ..Response::default()
+                    })
             });
             // While the work goes on, a client that shows it is told how far it is: when
             // there is news, and not more often than it can show. The threads doing the
@@ -820,8 +911,7 @@ async fn connection(
             if listening && progress.version() != sent {
                 let _ = send_progress(&mut stream, &progress).await;
             }
-            let response = joined
-            .unwrap_or_else(|e| Response {
+            let response = joined.unwrap_or_else(|e| Response {
                 error: Some(format!("internal compiler error: {e}")),
                 ..Response::default()
             });
@@ -829,7 +919,8 @@ async fn connection(
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
                 stream.write_all(format!("{text}\n").as_bytes()).await?;
                 stream.shutdown().await
-            }).await;
+            })
+            .await;
             shared.touch();
         }
         None => {}
@@ -867,7 +958,11 @@ async fn send_progress(stream: &mut Stream, progress: &Progress) -> (u64, bool) 
     let version = progress.version();
     let frame = ProgressFrame { progress: progress.snapshot() };
     let text = serde_json::to_string(&frame).unwrap_or_default();
-    let written = tokio::time::timeout(Duration::from_secs(1), stream.write_all(format!("{text}\n").as_bytes())).await;
+    let written = tokio::time::timeout(
+        Duration::from_secs(1),
+        stream.write_all(format!("{text}\n").as_bytes()),
+    )
+    .await;
     (version, matches!(written, Ok(Ok(()))))
 }
 
@@ -884,7 +979,13 @@ async fn handshake(stream: &mut Stream, shared: &Shared) -> Option<(Channel, boo
         }
         None => (None, Vec::new()),
     };
-    let reply = serde_json::to_string(&HelloReply { ok, version: shared.version.clone(), build_context, build_env }).ok()?;
+    let reply = serde_json::to_string(&HelloReply {
+        ok,
+        version: shared.version.clone(),
+        build_context,
+        build_env,
+    })
+    .ok()?;
     stream.write_all(format!("{reply}\n").as_bytes()).await.ok()?;
     shared.touch();
     if ok {
@@ -906,7 +1007,8 @@ fn measured(engine: &Engine, start: Instant) -> Response {
 /// Check the core library and its tests using the separate core-test cache.
 pub fn check_core_in_process(root: &Path, progress: &Progress) -> Result<Response, String> {
     let start = Instant::now();
-    let engine = Engine::open_scoped(root, &ebe_engine::build_id(root), ebe_engine::TestScope::Core)?;
+    let engine =
+        Engine::open_scoped(root, &ebe_engine::build_id(root), ebe_engine::TestScope::Core)?;
     let diagnostics = ebe_engine::ice::catch(|| {
         engine.sync_disk();
         engine.diagnostics_reporting(View::Disk, progress)
@@ -916,18 +1018,30 @@ pub fn check_core_in_process(root: &Path, progress: &Progress) -> Result<Respons
 }
 
 /// Build the project generated for a single doc-test invocation.
-pub fn build_tests_in_process(root: &Path, options: BuildOptions, progress: &Progress) -> Result<Response, String> {
+pub fn build_tests_in_process(
+    root: &Path,
+    options: BuildOptions,
+    progress: &Progress,
+) -> Result<Response, String> {
     build_scoped_tests_in_process(root, options, progress, ebe_engine::TestScope::Project)
 }
 
 /// Build the core library's tests in their separate cache.
-pub fn build_core_tests_in_process(root: &Path, options: BuildOptions, progress: &Progress) -> Result<Response, String> {
+pub fn build_core_tests_in_process(
+    root: &Path,
+    options: BuildOptions,
+    progress: &Progress,
+) -> Result<Response, String> {
     build_scoped_tests_in_process(root, options, progress, ebe_engine::TestScope::Core)
 }
 
 /// The examples in the core library's doc comments as tests, from the copy of the library
 /// that `ebe test --doc --core` wrote under `.ebe/core-doctest/core`.
-pub fn build_core_doc_tests_in_process(root: &Path, options: BuildOptions, progress: &Progress) -> Result<Response, String> {
+pub fn build_core_doc_tests_in_process(
+    root: &Path,
+    options: BuildOptions,
+    progress: &Progress,
+) -> Result<Response, String> {
     build_scoped_tests_in_process(root, options, progress, ebe_engine::TestScope::CoreDoc)
 }
 
@@ -939,7 +1053,8 @@ fn build_scoped_tests_in_process(
 ) -> Result<Response, String> {
     let start = Instant::now();
     let engine = Engine::open_scoped(root, &ebe_engine::build_id(root), scope)?;
-    let result = ebe_engine::ice::catch(|| engine.build_tests_reporting(options, progress)).map_err(|ice| ice.to_string())?;
+    let result = ebe_engine::ice::catch(|| engine.build_tests_reporting(options, progress))
+        .map_err(|ice| ice.to_string())?;
     Ok(Response {
         diagnostics: wire(result.diagnostics),
         output: result.output,
@@ -950,7 +1065,9 @@ fn build_scoped_tests_in_process(
     })
 }
 
-fn wire(diagnostics: impl IntoIterator<Item = (PathBuf, Vec<FileDiagnostic>)>) -> Vec<WireDiagnostic> {
+fn wire(
+    diagnostics: impl IntoIterator<Item = (PathBuf, Vec<FileDiagnostic>)>,
+) -> Vec<WireDiagnostic> {
     diagnostics
         .into_iter()
         .flat_map(|(path, diags)| {
@@ -961,30 +1078,41 @@ fn wire(diagnostics: impl IntoIterator<Item = (PathBuf, Vec<FileDiagnostic>)>) -
                 message: d.message,
                 notes: d.notes,
                 code: d.code.map(|c| c.as_str().to_string()),
+                fix: d.data.map(|data| data.edits).unwrap_or_default(),
             })
         })
         .collect()
 }
 
-fn handle(engine: &Engine, version: &str, config: &Configuration, request: Request, progress: &Progress) -> Response {
+fn handle(
+    engine: &Engine,
+    version: &str,
+    config: &Configuration,
+    request: Request,
+    progress: &Progress,
+) -> Response {
     engine.reset_counters();
     let start = std::time::Instant::now();
     let mut response = match request {
         Request::Check => {
             engine.sync_disk();
-            Response { diagnostics: wire(engine.diagnostics_reporting(View::Disk, progress)), ..Response::default() }
+            Response {
+                diagnostics: wire(engine.diagnostics_reporting(View::Disk, progress)),
+                ..Response::default()
+            }
         }
         Request::Build { options, bins, trace_exclude } => {
             engine.set_trace_exclude(trace_exclude);
             let result = engine.build_bins_reporting(options, &bins, progress);
-            let (phone, phone_error) = if ebe_engine::target::current().is_mobile() && !result.has_errors() {
-                match engine.phone() {
-                    Ok(phone) => (phone, None),
-                    Err(error) => (None, Some(error)),
-                }
-            } else {
-                (None, None)
-            };
+            let (phone, phone_error) =
+                if ebe_engine::target::current().is_mobile() && !result.has_errors() {
+                    match engine.phone() {
+                        Ok(phone) => (phone, None),
+                        Err(error) => (None, Some(error)),
+                    }
+                } else {
+                    (None, None)
+                };
             Response {
                 diagnostics: wire(result.diagnostics),
                 output: result.output,
@@ -1028,16 +1156,16 @@ fn handle(engine: &Engine, version: &str, config: &Configuration, request: Reque
             let mut response = Response::default();
             for path in paths {
                 let Some(current) = engine.source(&path, View::Disk) else {
-                    response.error = Some(format!("{} is not part of this workspace", path.display()));
+                    response.error =
+                        Some(format!("{} is not part of this workspace", path.display()));
                     continue;
                 };
                 match engine.format(&path, View::Disk) {
                     Some(formatted) if formatted != *current => {
-                        if !check
-                            && let Err(e) = std::fs::write(&path, formatted) {
-                                response.error = Some(format!("cannot write {}: {e}", path.display()));
-                                continue;
-                            }
+                        if !check && let Err(e) = std::fs::write(&path, formatted) {
+                            response.error = Some(format!("cannot write {}: {e}", path.display()));
+                            continue;
+                        }
                         response.changed.push(path);
                     }
                     Some(_) => {}
@@ -1066,7 +1194,10 @@ fn handle(engine: &Engine, version: &str, config: &Configuration, request: Reque
             let revision = Some(disk_revision);
             match request {
                 InspectRequest::Revision => Response {
-                    inspect: Some(InspectResponse::Revision { revision: disk_revision, process_id: std::process::id() }),
+                    inspect: Some(InspectResponse::Revision {
+                        revision: disk_revision,
+                        process_id: std::process::id(),
+                    }),
                     revision,
                     ..Response::default()
                 },
@@ -1087,14 +1218,18 @@ fn handle(engine: &Engine, version: &str, config: &Configuration, request: Reque
                     },
                     Err(error) => Response { error: Some(error), revision, ..Response::default() },
                 },
-                InspectRequest::CallOutline { symbol, scope } => match engine.inspect_call_outline(View::Disk, &symbol, scope) {
-                    Ok(outline) => Response {
-                        inspect: Some(InspectResponse::CallOutline(Box::new(outline))),
-                        revision,
-                        ..Response::default()
-                    },
-                    Err(error) => Response { error: Some(error), revision, ..Response::default() },
-                },
+                InspectRequest::CallOutline { symbol, scope } => {
+                    match engine.inspect_call_outline(View::Disk, &symbol, scope) {
+                        Ok(outline) => Response {
+                            inspect: Some(InspectResponse::CallOutline(Box::new(outline))),
+                            revision,
+                            ..Response::default()
+                        },
+                        Err(error) => {
+                            Response { error: Some(error), revision, ..Response::default() }
+                        }
+                    }
+                }
                 InspectRequest::Slice { file, offset, direction } => {
                     match engine.inspect_slice(View::Disk, &file, offset, direction) {
                         Ok(slice) => Response {
@@ -1114,7 +1249,8 @@ fn handle(engine: &Engine, version: &str, config: &Configuration, request: Reque
                     revision,
                     ..Response::default()
                 },
-                InspectRequest::Layout { query } => match engine.inspect_layout(View::Disk, &query) {
+                InspectRequest::Layout { query } => match engine.inspect_layout(View::Disk, &query)
+                {
                     Ok(layouts) => Response {
                         inspect: Some(InspectResponse::Layout { layouts }),
                         revision,
@@ -1165,6 +1301,9 @@ mod tests {
         let info = read_daemon_info(&root, "0.1.0-test").unwrap();
         assert_eq!(info.pid, std::process::id());
         assert_eq!(info.endpoint, endpoint);
+        assert!(!info.listening);
+        written.store(true).unwrap();
+        assert!(read_daemon_info(&root, "0.1.0-test").unwrap().listening);
         // no half-written file is left beside it
         assert!(!info_path(&root, "0.1.0-test").with_extension("partial").exists());
 

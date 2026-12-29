@@ -270,10 +270,10 @@ fn a_value_goes_to_text_and_comes_back() {
 
 #[test]
 fn text_that_does_not_fit_the_type_says_where() {
-    assert_eq(outcome(from_str::<Stats>("hp = 1\n")), "missing field `armor` of `Stats`");
-    assert_eq(outcome(from_str::<Stats>("hp = 1\narmor = 300\n")), "armor: the number does not fit in a `u8`");
-    assert_eq(outcome(from_str::<Stats>("hp = \"x\"\narmor = 1\n")), "hp: expected `i32`, found a string");
-    assert_eq(outcome(from_str::<Unit>("id = 1")), "id: expected `String`, found an integer");
+    assert_eq(outcome(from_str::<Stats>("hp = 1\n")), "missing field `armor` of `Stats` at line 1, column 1");
+    assert_eq(outcome(from_str::<Stats>("hp = 1\narmor = 300\n")), "armor: the number does not fit in a `u8` at line 2, column 9");
+    assert_eq(outcome(from_str::<Stats>("hp = \"x\"\narmor = 1\n")), "hp: expected `i32`, found a string at line 1, column 6");
+    assert_eq(outcome(from_str::<Unit>("id = 1")), "id: expected `String`, found an integer at line 1, column 6");
     assert_eq(outcome(from_value::<Shape>(&parse_value("\"Square\"").unwrap())), "`Shape` has no variant `Square`");
     assert(from_value::<Shape>(&parse_value("{ Circle = 2 }").unwrap()).unwrap() == Shape::Circle(2.0));
     assert_eq(outcome(from_str::<Stats>("hp = 1\narmor = 2\n[x\n")), "expected `]` at line 3, column 3");
@@ -282,6 +282,179 @@ fn text_that_does_not_fit_the_type_says_where() {
     let mut out = String::new();
     let big: u64 = 18446744073709551615;
     assert_eq(outcome(write(reflect::of(&big), &Style::new(), &mut out)), "18446744073709551615 is too large for a TOML integer");
+}
+
+// --- where a value that does not fit is -------------------------------------------------------
+
+#[reflect]
+struct Server {
+    host: String,
+    ports: Vec<u16>,
+    since: Option<i32>,
+    tls: Option<Tls>,
+}
+
+#[reflect]
+#[toml(deny_unknown_fields)]
+struct Tls {
+    cert: String,
+    level: Option<u8>,
+}
+
+#[reflect]
+struct Site {
+    name: Option<String>,
+    server: Option<Server>,
+    mirrors: Vec<Server>,
+    limits: Option<Map<u8, u8>>,
+    shape: Option<Shape>,
+    spot: Option<(i32, i32)>,
+    grid: Vec<Vec<u8>>,
+}
+
+#[reflect]
+#[toml(tag = "kind", deny_unknown_fields)]
+enum Door {
+    Open,
+    Locked { key: u8 },
+}
+
+#[reflect]
+struct Room {
+    door: Door,
+}
+
+#[reflect]
+struct Flat {
+    #[toml(flatten)]
+    focus: Focus,
+}
+
+#[reflect]
+struct Extras {
+    id: u8,
+    #[toml(flatten)]
+    rest: Map<String, u8>,
+}
+
+fn site(text: str) -> String {
+    outcome(from_str::<Site>(text))
+}
+
+#[test]
+fn a_value_of_the_wrong_type_is_at_its_line_and_column() {
+    assert_eq(site("name = 1\n"), "name: expected `String`, found an integer at line 1, column 8");
+    assert_eq(site("mirrors = []\ngrid = []\n[server]\nhost = \"a\"\nports = 80\n"), "server.ports: expected `Vec<u16>`, found an integer at line 5, column 9");
+    // a date
+    assert_eq(site("\n\nshape = 1979-05-27\n"), "shape: expected `Shape`, found a datetime at line 3, column 9");
+    // an element of an array, an array over several lines and an array in an array
+    assert_eq(site("[server]\nhost = \"a\"\nports = [1, 70000]\n"), "server.ports[1]: the number does not fit in a `u16` at line 3, column 13");
+    assert_eq(site("[server]\nhost = \"a\"\nports = [\n  1, # one\n  -2,\n]\n"), "server.ports[1]: -2 is negative, which a `u16` cannot be at line 5, column 3");
+    assert_eq(site("grid = [[1], [2, \"x\"]]\n"), "grid[1][1]: expected `u8`, found a string at line 1, column 18");
+    assert_eq(site("spot = [1]\n"), "spot: expected 2 elements, found 1 at line 1, column 8");
+    assert_eq(site("spot = [1, true]\n"), "spot[1]: expected `i32`, found a boolean at line 1, column 12");
+    // inline tables and dotted keys
+    assert_eq(site("server = { host = \"a\", ports = [], since = \"x\" }\n"), "server.since: expected `i32`, found a string at line 1, column 44");
+    assert_eq(site("server.host = \"a\"\nserver.tls.level = 300\n"), "server.tls.level: the number does not fit in a `u8` at line 2, column 20");
+    assert_eq(site("server = { host = \"a\", tls.cert = 1, ports = [] }\n"), "server.tls.cert: expected `String`, found an integer at line 1, column 35");
+    assert_eq(site("[server]\nhost = \"a\"\nports = []\ntls.level = 1\n"), "server.tls: missing field `cert` of `Tls` at line 4, column 1");
+    // an array of tables, and a table inside one
+    let mirrors = "[[mirrors]]\nhost = \"a\"\nports = []\n[[mirrors]]\nhost = \"b\"\nports = []\n";
+    assert_eq(site(format("{}since = false\n", mirrors).as_str()), "mirrors[1].since: expected `i32`, found a boolean at line 7, column 9");
+    assert_eq(site(format("{}[mirrors.tls]\ncert = []\n", mirrors).as_str()), "mirrors[1].tls.cert: expected `String`, found an array at line 8, column 8");
+    // a key of a map, and its value
+    assert_eq(site("[limits]\n1 = 2\nmany = 3\n"), "limits.many: the key is not a `u8` at line 3, column 1");
+    assert_eq(site("limits = { 1 = -2 }\n"), "limits.1: -2 is negative, which a `u8` cannot be at line 1, column 16");
+}
+
+#[test]
+fn a_missing_field_is_at_the_table_that_lacks_it() {
+    // the root table has no header, so it is at the start of the text
+    assert_eq(outcome(from_str::<Stats>("# stats\n\nhp = 1\n")), "missing field `armor` of `Stats` at line 1, column 1");
+    assert_eq(outcome(from_str::<Stats>("")), "missing field `hp` of `Stats` at line 1, column 1");
+    assert_eq(site("name = \"a\"\n  [server] # here\nports = []\n"), "server: missing field `host` of `Server` at line 2, column 3");
+    assert_eq(site("x = 1\nserver = { ports = [] }\n"), "server: missing field `host` of `Server` at line 2, column 10");
+    assert_eq(site("x = 1\nserver.ports = []\n"), "server: missing field `host` of `Server` at line 2, column 1");
+    // a table that a header made on the way to another one is at that header, until its own
+    assert_eq(site("\n[server.tls]\ncert = \"c\"\n"), "server: missing field `host` of `Server` at line 2, column 1");
+    assert_eq(site("[server.tls]\ncert = \"c\"\n[server]\nports = []\n"), "server: missing field `host` of `Server` at line 3, column 1");
+    assert_eq(site("[[mirrors]]\nhost = \"a\"\nports = []\n[[mirrors]]\nports = []\n"), "mirrors[1]: missing field `host` of `Server` at line 4, column 1");
+    assert_eq(site("mirrors = [\n  { host = \"a\", ports = [] },\n  { ports = [] },\n]\n"), "mirrors[1]: missing field `host` of `Server` at line 3, column 3");
+}
+
+#[test]
+fn an_unknown_field_or_variant_is_at_its_key_or_value() {
+    assert_eq(site("[server.tls]\ncert = \"c\"\n  colour = 1\n[server]\nhost = \"a\"\nports = []\n"), "server.tls: `Tls` has no field `colour` at line 3, column 3");
+    assert_eq(site("server = { host = \"a\", ports = [], tls = { cert = \"c\", x.y = 1 } }\n"), "server.tls: `Tls` has no field `x` at line 1, column 56");
+    assert_eq(site("shape = \"Square\"\n"), "shape: `Shape` has no variant `Square` at line 1, column 9");
+    assert_eq(site("shape = { Square = 1 }\n"), "shape: `Shape` has no variant `Square` at line 1, column 11");
+    assert_eq(site("shape = {}\n"), "shape: expected a table with one key, the name of a variant of `Shape` at line 1, column 9");
+    assert_eq(site("shape = { Rect = { w = 1, h = \"2\" } }\n"), "shape.Rect.h: expected `f32`, found a string at line 1, column 31");
+    assert_eq(site("shape = { Rect = 3 }\n"), "shape.Rect: variant `Rect` is written as a table at line 1, column 18");
+    assert_eq(outcome(from_str::<Room>("door = { kind = \"Shut\" }\n")), "door: `Door` has no variant `Shut` at line 1, column 17");
+    assert_eq(outcome(from_str::<Room>("[door]\nkind = 3\n")), "door: `kind` must be the name of a variant at line 2, column 8");
+    assert_eq(outcome(from_str::<Room>("\n[door]\nkey = 3\n")), "door: missing `kind`, the variant of `Door` at line 2, column 1");
+    assert_eq(outcome(from_str::<Room>("[door]\nkind = \"Locked\"\nkey = -1\n")), "door.key: -1 is negative, which a `u8` cannot be at line 3, column 7");
+    assert_eq(outcome(from_str::<Room>("\n\n[door]\nkind = \"Locked\"\n")), "door: missing field `key` of `Locked` at line 3, column 1");
+    assert_eq(outcome(from_str::<Room>("[door]\nkind = \"Locked\"\nkey = 1\nbell = 2\n")), "door: `Locked` has no field `bell` at line 4, column 1");
+    assert_eq(outcome(from_str::<Room>("[door]\nkind = \"Open\"\nbell = 2\n")), "door: variant `Open` has no fields at line 3, column 1");
+    assert_eq(outcome(from_str::<Level>("loot = []\nzones = []\ngold = true\n")), "gold: the boolean fits no variant of `Amount` at line 3, column 8");
+}
+
+#[test]
+fn flattened_fields_and_whole_documents_have_places() {
+    assert_eq(outcome(from_str::<Flat>("distance = 1\naperture = \"f\"\n")), "aperture: expected `f32`, found a string at line 2, column 12");
+    assert_eq(outcome(from_str::<Flat>("distance = 1\n")), "missing field `aperture` of `Focus` at line 1, column 1");
+    assert_eq(outcome(from_str::<Extras>("id = 1\nb = 2\nc = 300\n")), "c: the number does not fit in a `u8` at line 3, column 5");
+    assert_eq(outcome(from_str::<i32>("a = 1\n")), "expected `i32`, found a table at line 1, column 1");
+    // a key given twice is a fault of the text
+    assert_eq(site("name = \"a\"\nname = \"b\"\n"), "the key `name` is defined twice at line 2, column 1");
+    let error = from_str::<Stats>("hp = 1\narmor = 300\n").err().unwrap();
+    assert_eq(error.line, 2);
+    assert_eq(error.column, 9);
+    assert_eq(error.message.as_str(), "armor: the number does not fit in a `u8`");
+}
+
+#[test]
+fn columns_count_characters_and_lines_may_end_in_crlf() {
+    // two bytes each, and four bytes that are two UTF-16 units
+    assert_eq(site("server = { host = \"żółć😀\", ports = true }\n"), "server.ports: expected `Vec<u16>`, found a boolean at line 1, column 36");
+    assert_eq(site("name = \"a\"\r\n\r\n[server]\r\nhost = 1\r\n"), "server.host: expected `String`, found an integer at line 4, column 8");
+    // a tab is one column
+    assert_eq(site("\tname\t=\t1\n"), "name: expected `String`, found an integer at line 1, column 9");
+    assert_eq(site("name = \"\"\"\none\ntwo\"\"\"\nshape = 1\n"), "shape: expected `Shape`, found an integer at line 4, column 9");
+    assert_eq(site("grid = [\n  [1],\n]\nshape = 1\n"), "shape: expected `Shape`, found an integer at line 4, column 9");
+    // a key that is quoted, with dots in it, is not taken for a path
+    assert_eq(outcome(from_str::<Extras>("id = 1\n\"a.b\" = true\n")), "a.b: expected `u8`, found a boolean at line 2, column 9");
+}
+
+#[test]
+fn a_value_that_was_not_read_from_text_has_no_place() {
+    let table = parse("hp = 1\narmor = 300\n").unwrap();
+    let error = from_value::<Stats>(&Value::Table(table)).err().unwrap();
+    assert_eq(error.line, 0);
+    assert_eq(error.column, 0);
+    assert_eq(format("{}", error), "armor: the number does not fit in a `u8`");
+}
+
+#[reflect]
+struct Window {
+    size: (u16, u16),
+    server: Server,
+}
+
+#[test]
+fn what_reading_into_a_value_leaves_out_has_its_place() {
+    let mut window = Window { size: (1, 2), server: Server { host: String::from("h"), ports: Vec::new(), since: None, tls: None } };
+    let text = "size = [1]\n[server]\nhost = 2\n  [server.tls]\ncert = \"c\"\nlevel = 999\n";
+    let skipped = read_into(text, reflect::of_mut(&mut window)).unwrap();
+    assert_eq(skipped.len(), 3);
+    assert_eq(skipped[0].as_str(), "size: expected 2 elements, found 1 at line 1, column 8");
+    assert_eq(skipped[1].as_str(), "server.host: expected `String`, found an integer at line 3, column 8");
+    // a missing `Option` of a struct is read whole, so one value that does not fit rejects it
+    assert_eq(skipped[2].as_str(), "server.tls.level: the number does not fit in a `u8` at line 6, column 9");
+    let mut number = 0;
+    assert_eq(outcome(read_into("a = 1\n", reflect::of_mut(&mut number))), "a TOML document is a table, which a `i32` is not at line 1, column 1");
 }
 
 #[reflect]
@@ -331,9 +504,9 @@ fn attributes_rename_skip_and_flatten_fields() {
     assert_eq(read.focus.aperture, 4.0);
     assert_eq(
         outcome(from_str::<Camera>("fieldOfView = 70\nnear = 0.5\ndistance = 1\naperture = 4\nfar = 9\n")),
-        "`Camera` has no field `far`",
+        "`Camera` has no field `far` at line 5, column 1",
     );
-    assert_eq(outcome(from_str::<Camera>("fieldOfView = 70\nnear = 0.5\ndistance = 1\n")), "missing field `aperture` of `Focus`");
+    assert_eq(outcome(from_str::<Camera>("fieldOfView = 70\nnear = 0.5\ndistance = 1\n")), "missing field `aperture` of `Focus` at line 1, column 1");
 }
 
 #[reflect]
@@ -378,10 +551,10 @@ fn enums_may_be_tagged_inside_or_untagged() {
     let read = from_str::<Level>("gold = { min = 2, max = 3 }\nloot = []\nzones = [{ type = \"spawn_point\", count = 9 }]\n").unwrap();
     assert(read.gold == Amount::Range { min: 2, max: 3 });
     assert(read.zones[0] == Zone::SpawnPoint { count: 9, wave: 0 });
-    assert_eq(outcome(from_str::<Level>("gold = true\nloot = []\nzones = []\n")), "gold: the boolean fits no variant of `Amount`");
+    assert_eq(outcome(from_str::<Level>("gold = true\nloot = []\nzones = []\n")), "gold: the boolean fits no variant of `Amount` at line 1, column 8");
     assert_eq(
         outcome(from_str::<Level>("gold = 1\nloot = []\nzones = [{ type = \"lake\" }]\n")),
-        "zones[0]: `Zone` has no variant `lake`",
+        "zones[0]: `Zone` has no variant `lake` at line 3, column 19",
     );
 }
 
@@ -437,7 +610,7 @@ fn reading_into_a_value_changes_only_what_the_text_has() {
     assert_eq(camera.field_of_view, 60.0);
     assert_eq(camera.cache.len(), 1);
     assert_eq(skipped.len(), 1);
-    assert_eq(skipped[0].as_str(), "name: expected `String`, found an integer");
+    assert_eq(skipped[0].as_str(), "name: expected `String`, found an integer at line 4, column 8");
     assert_eq(camera.name.as_str(), "main");
     // text that is not TOML changes nothing
     assert(read_into("zoom = 9.0\naperture = \n", reflect::of_mut(&mut camera)).is_err());

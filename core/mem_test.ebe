@@ -1,4 +1,4 @@
-// Tests of `swap`, `replace` and `trim_heap`.
+// Tests of `swap`, `replace`, `leak`, `Box::into_raw`, `trim_heap` and `check_leaks`.
 
 #[test]
 fn swap_and_replace_values_behind_references() {
@@ -9,6 +9,54 @@ fn swap_and_replace_values_behind_references() {
     assert_eq(a, "new");
     assert_eq(b, "left");
     assert_eq(old, "right");
+}
+
+struct Nothing {}
+
+/// Counts in `drops` how often a value of it is dropped.
+struct Counted {
+    drops: *i32,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        unchecked {
+            *self.drops += 1;
+        }
+    }
+}
+
+#[test]
+fn a_leaked_value_stays_and_is_never_dropped() {
+    let mut drops = 0;
+    let kept: &mut Vec<Counted> = leak(Vec::new());
+    kept.push(Counted { drops: &mut drops as *i32 });
+    let again = leak(Counted { drops: &mut drops as *i32 });
+    assert_eq(kept.len(), 1);
+    assert_eq(unchecked { *again.drops }, 0);
+    assert_eq(drops, 0);
+}
+
+#[test]
+fn a_value_of_size_zero_can_be_leaked() {
+    let first: Option<&mut Nothing> = Some(leak(Nothing {}));
+    let second: Option<&mut ()> = Some(leak(()));
+    assert(first.is_some() && second.is_some());
+}
+
+#[test]
+fn a_box_comes_back_from_its_raw_pointer() {
+    let mut drops = 0;
+    let data = Box::into_raw(Box::new(Counted { drops: &mut drops as *i32 }));
+    assert_eq(drops, 0);
+    unchecked {
+        keep_reachable(data as *u8);
+        let back = Box::from_raw(data);
+        assert_eq(*back.drops, 0);
+    }
+    assert_eq(drops, 1);
+    let nothing = Box::into_raw(Box::new(Nothing {}));
+    let _back = unchecked { Box::from_raw(nothing) };
 }
 
 #[test]
@@ -81,5 +129,97 @@ fn blocks_aligned_beyond_the_system_alignment() {
             dealloc_bytes(q, sizes[i] * 3, 256);
             i += 1;
         }
+    }
+}
+
+#[test(allow_leaks = "it leaks on purpose, to be counted")]
+fn check_leaks_tells_a_lost_block_from_a_held_one() {
+    let from = leak_checkpoint();
+    forget(Box::new(5));
+    let held = Box::new(6);
+    let report = check_leaks(from);
+    // there is no check in a release build, for one
+    if report.skipped.is_some() {
+        return;
+    }
+    assert_eq(report.lost.blocks, 1);
+    assert_eq(report.lost.bytes, 4);
+    assert_eq(report.possible.blocks, 1);
+    assert_eq(*held, 6);
+}
+
+/// One static that starts as zero and one that does not, which a linker lays out apart.
+#[cfg(os = "linux")]
+static ZERO_AT_FIRST: usize = 0;
+#[cfg(os = "linux")]
+static ONE_AT_FIRST: usize = 1;
+
+#[cfg(os = "linux")]
+#[test]
+fn the_search_of_static_data_leaves_out_the_line_table() {
+    let mut ranges: [usize; 32] = [0; 32];
+    let found = static_data(ranges.as_mut_slice());
+    let zero = unchecked { &ZERO_AT_FIRST as *usize as usize };
+    let one = unchecked { &ONE_AT_FIRST as *usize as usize };
+    let (table, bytes) = program_line_table(one);
+    // a release build on Linux has no line table
+    assert(bytes > 0 || !development_build());
+    let mut searched = 0;
+    for i in 0..found {
+        let (start, end) = (ranges[2 * i], ranges[2 * i + 1]);
+        assert(end <= table || start >= table + bytes);
+        searched += if zero >= start && zero < end { 1 } else { 0 };
+        searched += if one >= start && one < end { 1 } else { 0 };
+    }
+    assert_eq(searched, 2);
+}
+
+#[cfg(os = "windows", arch = "x86_64")]
+static ZERO_AT_FIRST: usize = 0;
+#[cfg(os = "windows", arch = "x86_64")]
+static ONE_AT_FIRST: usize = 1;
+
+#[cfg(os = "windows", arch = "x86_64")]
+#[test]
+fn the_search_of_static_data_leaves_out_the_line_table() {
+    let mut ranges: [usize; 128] = [0; 128];
+    let found = static_data(ranges.as_mut_slice());
+    let zero = unchecked { &ZERO_AT_FIRST as *usize as usize };
+    let one = unchecked { &ONE_AT_FIRST as *usize as usize };
+    let (table, bytes) = line_table(image_of(one), null::<u8>());
+    assert(bytes > 0);
+    let mut searched = 0;
+    for i in 0..found {
+        let (start, end) = (ranges[2 * i], ranges[2 * i + 1]);
+        assert(end <= table || start >= table + bytes);
+        searched += if zero >= start && zero < end { 1 } else { 0 };
+        searched += if one >= start && one < end { 1 } else { 0 };
+    }
+    assert_eq(searched, 2);
+}
+
+#[test]
+fn the_addresses_of_a_leak_check_are_sorted() {
+    let mut words: [usize; 500] = [0; 500];
+    let mut spare: [usize; 500] = [0; 500];
+    let mut value: usize = 12345;
+    for count in [0, 1, 2, 3, 100, 500] {
+        for i in 0..count {
+            value = value.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            // some words agree in whole bytes, which the sort passes over
+            words[i] = if count == 100 { (value >> 8 & 0xff) << 16 } else { value };
+        }
+        let mut sum: usize = 0;
+        for i in 0..count {
+            sum = sum.wrapping_add(words[i]);
+        }
+        unchecked {
+            sort_words(words.as_mut_slice().ptr(), count, spare.as_mut_slice().ptr());
+        }
+        for i in 0..count {
+            sum = sum.wrapping_sub(words[i]);
+            assert(i == 0 || words[i - 1] <= words[i]);
+        }
+        assert_eq(sum, 0);
     }
 }

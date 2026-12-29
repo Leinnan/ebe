@@ -1,16 +1,35 @@
 // Leaks: the blocks of the debug allocator that are still in use but that nothing refers to
 // any more. A block is referred to when a word that points into it is in the program's
-// static data, on the stack of the thread that asks, in a block marked with
-// [keep_reachable], or in a block that is itself referred to; everything else is leaked.
+// static data, on the stack or in a register of any thread, in a block marked with
+// [keep_reachable], or in a block that is itself referred to; everything else is lost.
 // The words are not known to be pointers, so a number that happens to point into a block
 // keeps it, but a block nothing points into is surely lost.
 //
-// Not looked at: the stacks of other threads, and memory C code allocated. A block that
-// only those refer to is reported; [keep_reachable] says that one is not lost. On Windows
-// and in the browser the static data is not found yet, so nothing is reported there.
+// The search runs twice over what is left: first from the static data and the marked blocks,
+// then from the stacks and registers. A block that only the second reaches is possibly
+// leaked: a stack slot that a running function no longer uses looks the same as one it
+// does. A development build zeroes the slot of a value that is moved out of, which leaves
+// fewer of them.
 //
-// A program that returns from `main` in a development build reports the blocks nothing
-// refers to then, grouped by where they were allocated; `EBE_LEAKS=0` leaves that out.
+// The other threads are stopped while their stacks and the blocks are searched
+// (`mem_threads.ebe`). Not looked at: memory C code allocated. A block that only that
+// refers to is reported; [keep_reachable] says that one is not lost. In the browser and on
+// Windows for ARM the static data is not found, so nothing is reported there.
+//
+// The static data is that of the program. On Windows it also is that of each DLL that Ebe
+// built, which has a line table.
+//
+// The stack of the thread that asks is searched from the frame of the code that called the
+// check, with the registers. The frames of the check itself are left out: a frame has slots
+// and padding that nothing writes, where earlier calls left pointers.
+//
+// A program that returns from `main` or calls `process::exit` in a development build
+// reports the blocks nothing refers to then (`mem_report.ebe` writes the report). When a
+// thread cannot be stopped it writes one line instead, which records that nothing was
+// checked.
+// `EBE_LEAKS` chooses what this comes to: `warn` (the default) reports, `fail` also ends the
+// program with status 1 in place of 0, after a leak or without a check, `strict` does as
+// `fail` and also lists what is possibly leaked, and `off` (or `0`) does neither.
 
 /// Returns a checkpoint that marks where a later leak check starts. [leaks_since] and
 /// [report_leaks_since] look only at blocks allocated after it. Returns 0 in a release build.
@@ -22,32 +41,193 @@ pub fn leak_checkpoint() -> usize {
     unchecked { atomic_load(&(*heap).serial as *usize) }
 }
 
-/// Returns the number of leaked blocks and their total size in bytes. A block is leaked when
-/// nothing refers to it any more. Only blocks allocated since `checkpoint` count: a value from
-/// [leak_checkpoint], or 0 for all blocks.
-///
-/// Returns zeros in a release build, with `EBE_ALLOC=system`, on Windows and in the browser.
-pub fn leaks_since(checkpoint: usize) -> (usize, usize) {
-    unchecked { scan_for_leaks(checkpoint, LEAKS_QUIET) }
+/// Blocks that a leak check counted, and their size in bytes together.
+#[copy]
+pub struct LeakCount {
+    /// The number of blocks.
+    pub blocks: usize,
+    /// The bytes that they were asked for with, together.
+    pub bytes: usize,
 }
 
-/// Writes a report of the leaked blocks allocated since `checkpoint` to standard error, and returns
-/// their number. A block is leaked when nothing refers to it any more. The report groups the blocks
-/// by where they were allocated.
+/// Why a leak check searched nothing.
+#[copy]
+pub enum LeakSkip {
+    /// A release build has no debug allocator.
+    ReleaseBuild,
+    /// The program runs with `EBE_ALLOC=system`.
+    SystemAllocator,
+    /// There is no check in the browser or on Windows for ARM.
+    Unsupported,
+    /// This many threads could not be stopped, or 0 where that is not known.
+    ThreadsNotStopped(usize),
+    /// There was no memory for the search.
+    OutOfMemory,
+}
+
+/// The result of [check_leaks].
+#[copy]
+pub struct LeakReport {
+    /// The blocks that nothing refers to. They are leaked.
+    pub lost: LeakCount,
+    /// The blocks that only a stack slot or a register refers to, directly or through other
+    /// such blocks. A running function's own memory is among them, and so is memory whose
+    /// last pointer is left over in a slot that no code reads again.
+    pub possible: LeakCount,
+    /// Why nothing was searched. The counts are 0 then.
+    pub skipped: Option<LeakSkip>,
+}
+
+/// Searches for the leaked blocks among those allocated since `checkpoint`: a value from
+/// [leak_checkpoint], or 0 for all blocks. It writes nothing.
+///
+/// `lost` counts the blocks that nothing refers to. `possible` counts the blocks that are
+/// referred to only from a stack or a register, which includes the memory that running
+/// functions still use. The check stops the other threads while it searches their stacks.
+///
+/// ```ebe
+/// use core::{check_leaks, leak_checkpoint};
+///
+/// let start = leak_checkpoint();
+/// let held = Box::new(5);
+/// // the box is referred to from the stack alone, so it is not lost
+/// check_leaks(start).lost.blocks   // => 0
+/// ```
+#[inline(never)]
+pub fn check_leaks(checkpoint: usize) -> LeakReport {
+    zero_dead_frames();
+    search_above(frame_address() as usize, checkpoint, LEAKS_QUIET)
+}
+
+/// Returns the number of lost blocks and their total size in bytes, as [check_leaks] counts
+/// them: `lost` without `possible`.
+///
+/// When a thread cannot be stopped, this writes a line to standard error that records it and
+/// returns zeros. It also returns zeros in a release build, with `EBE_ALLOC=system`, in the
+/// browser and on Windows for ARM.
+#[inline(never)]
+pub fn leaks_since(checkpoint: usize) -> (usize, usize) {
+    zero_dead_frames();
+    lost_above(frame_address() as usize, checkpoint)
+}
+
+#[inline(never)]
+fn lost_above(caller: usize, checkpoint: usize) -> (usize, usize) {
+    let found = search_above(caller, checkpoint, LEAKS_QUIET);
+    say_not_stopped(&found);
+    (found.lost.blocks, found.lost.bytes)
+}
+
+/// Writes a report of the lost blocks allocated since `checkpoint` to standard error, and returns
+/// their number. A block is lost when nothing refers to it any more. The report lists the lost
+/// blocks that no other lost block refers to, with what is reachable only from each, and the
+/// cycles. It groups them by where they were allocated.
+#[inline(never)]
 pub fn report_leaks_since(checkpoint: usize) -> usize {
-    let (blocks, _) = unchecked { scan_for_leaks(checkpoint, LEAKS_SINCE) };
-    blocks
+    zero_dead_frames();
+    report_above(frame_address() as usize, checkpoint)
+}
+
+#[inline(never)]
+fn report_above(caller: usize, checkpoint: usize) -> usize {
+    let found = search_above(caller, checkpoint, LEAKS_SINCE);
+    say_not_stopped(&found);
+    found.lost.blocks
+}
+
+/// The stack of the calling thread as a check reads it: from `low` to its top, without the
+/// part from `skip_from` to `skip_to`, where the frames of the check are. A part from `hole_from`
+/// to `hole_to` above it can be left out too, and is empty when the two are equal.
+#[copy]
+struct OwnStack {
+    low: usize,
+    skip_from: usize,
+    skip_to: usize,
+    hole_from: usize,
+    hole_to: usize,
+}
+
+/// The bytes below a frame pointer where the check's outermost function saves the registers
+/// of its caller that it uses itself. It uses two at most.
+const SAVED_BY_CALLER: usize = 2 * size_of::<usize>();
+
+/// The stack to search for a function whose frame pointer is `frame`. The function saved the
+/// registers into its local `registers`. The search reads its frame, and goes on from `caller`,
+/// the frame pointer of the function that the program called, upwards.
+fn stack_to_search(registers: *usize, frame: usize, caller: usize) -> OwnStack {
+    // where frame pointers do not say where the frames of the check are, all is searched
+    if unwound_by_tables() {
+        return OwnStack { low: registers as usize, skip_from: 0, skip_to: 0, hole_from: 0, hole_to: 0 };
+    }
+    let skip_from = frame + 2 * size_of::<usize>();
+    let resume = caller - SAVED_BY_CALLER;
+    let skip_to = if resume > skip_from { resume } else { skip_from };
+    OwnStack { low: registers as usize, skip_from, skip_to, hole_from: 0, hole_to: 0 }
+}
+
+/// Leaves the frame of `process::exit` out of the search, which is the caller of the function
+/// whose frame pointer is `frame`. It holds no value of the program, but on Windows it has
+/// slots that nothing writes, above those of the check. The registers that it saves are read.
+#[cfg(os = "windows", arch = "x86_64")]
+fn without_exit_frame(stack: OwnStack, frame: usize) -> OwnStack {
+    if unwound_by_tables() {
+        return stack;
+    }
+    let exit = unchecked { (frame as *usize).read() };
+    let from = frame + 2 * size_of::<usize>();
+    let to = exit - SAVED_BY_CALLER;
+    if to > from {
+        OwnStack { low: stack.low, skip_from: stack.skip_from, skip_to: stack.skip_to, hole_from: from, hole_to: to }
+    } else {
+        stack
+    }
+}
+
+#[cfg(not(all(os = "windows", arch = "x86_64")))]
+fn without_exit_frame(stack: OwnStack, frame: usize) -> OwnStack {
+    stack
+}
+
+#[inline(never)]
+fn search_above(caller: usize, checkpoint: usize, say: usize) -> LeakReport {
+    let mut registers: [usize; REGISTER_ROOM] = [0; REGISTER_ROOM];
+    let here = registers.as_mut_slice().ptr();
+    unchecked {
+        save_registers(register_room(here));
+        forget_volatile(register_room(here));
+    }
+    let stack = stack_to_search(here, frame_address() as usize, caller);
+    unchecked { scan_for_leaks_from(stack, checkpoint, say, false) }
+}
+
+/// Zeroes the stack below the caller, where the frames of the check are about to be. A frame
+/// has slots that nothing writes, and the pointers that earlier calls left in them would
+/// count as references.
+#[inline(never)]
+fn zero_dead_frames() {
+    let mut area: [usize; 512] = [0; 512];
+    // read, so that the zeros are written
+    area[511] = area[0];
+}
+
+fn say_not_stopped(found: &LeakReport) {
+    if let Some(LeakSkip::ThreadsNotStopped(failed)) = found.skipped {
+        report_not_stopped(failed, "\n");
+    }
 }
 
 /// Reports all leaked blocks since the start of the program, like [report_leaks_since] with a
 /// checkpoint of 0, and returns their number.
+#[inline(never)]
 pub fn report_leaks() -> usize {
-    report_leaks_since(0)
+    zero_dead_frames();
+    report_above(frame_address() as usize, 0)
 }
 
 /// Marks the block at `ptr`, from [alloc_bytes], as reachable, so that the leak check does not
 /// report it. Use it for a block that is referred to only from where the leak check cannot look,
-/// such as memory of C code or another thread. Does nothing without the debug allocator.
+/// such as memory of C code. The mark lasts until the block is freed or
+/// [Box::from_raw] takes it back. Does nothing without the debug allocator.
 pub unchecked fn keep_reachable(ptr: *u8) {
     if ptr.is_null() || !debug_heap() {
         return;
@@ -55,7 +235,19 @@ pub unchecked fn keep_reachable(ptr: *u8) {
     let header = checked_header(ptr, "kept reachable", 0);
     let heap = &DEBUG_HEAP as *DebugHeap;
     heap_lock(heap);
-    header.add(AT_ALIGN).write(header.add(AT_ALIGN).read() | FLAG_ROOT);
+    header.add(AT_LAYOUT).write(header.add(AT_LAYOUT).read() | FLAG_ROOT);
+    heap_unlock(heap);
+}
+
+/// Removes the mark of [keep_reachable], for a block that Ebe code owns again.
+unchecked fn stop_keeping_reachable(ptr: *u8) {
+    if ptr.is_null() || !debug_heap() {
+        return;
+    }
+    let header = checked_header(ptr, "taken back by `Box::from_raw`", 0);
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    heap_lock(heap);
+    header.add(AT_LAYOUT).write(header.add(AT_LAYOUT).read() & !FLAG_ROOT);
     heap_unlock(heap);
 }
 
@@ -63,34 +255,309 @@ pub unchecked fn keep_reachable(ptr: *u8) {
 /// calls this with the exit code after the program's own `main` has returned.
 ///
 /// In a development build this checks for writes to freed blocks and reports leaked blocks.
-/// `EBE_LEAKS=0` turns the leak report off. There is no leak report while other threads are still
-/// running.
+/// Threads that still run are stopped while their stacks are searched. When one cannot be
+/// stopped, one line on standard error records that leaks were not checked. `EBE_LEAKS`
+/// chooses what happens:
+///
+/// - `warn`, or unset: the report or the line is written, and the status is `code`.
+/// - `fail`: the status is 1 in place of 0 after a leak, or when leaks cannot be checked, as
+///   in a release build.
+/// - `strict`: as `fail`, and the blocks that are possibly leaked are listed. They do not
+///   change the status.
+/// - `off` or `0`: leaks are not looked for.
+#[inline(never)]
 pub fn main_returned(code: i32) -> i32 {
+    claim_exit();
     check_freed_blocks();
-    // the stacks of other threads are not searched, so what they hold would be reported
-    if debug_heap() && threads_running() == 0 {
-        let quiet = match env_text("EBE_LEAKS\0") {
-            Some(value) => value == "0",
-            None => false,
-        };
-        if !quiet {
-            unchecked {
-                scan_for_leaks(0, LEAKS_AT_EXIT);
+    // what `main` and its callees left below this frame is dead
+    zero_dead_frames();
+    end_of_main(frame_address() as usize, code)
+}
+
+#[inline(never)]
+fn end_of_main(caller: usize, code: i32) -> i32 {
+    let mut registers: [usize; REGISTER_ROOM] = [0; REGISTER_ROOM];
+    let here = registers.as_mut_slice().ptr();
+    unchecked {
+        save_registers(register_room(here));
+        forget_volatile(register_room(here));
+    }
+    let stack = stack_to_search(here, frame_address() as usize, caller);
+    let passed = report_leaks_at_end(stack);
+    report_heap_at_end();
+    status_after_leaks(exit_status(code), passed)
+}
+
+/// Returns the status of a program that ends with `status`: 1 in place of 0 when the leak check
+/// did not pass.
+fn status_after_leaks(status: i32, passed: bool) -> i32 {
+    if status == 0 && !passed { 1 } else { status }
+}
+
+/// Runs the checks that `process::exit` makes before it ends the program with `code`, and
+/// returns whether the program may end with status 0. It returns `false` only with
+/// `EBE_LEAKS=fail`.
+///
+/// These are the checks of [main_returned], or the function registered by [set_exit_check].
+/// They run once, and not during a panic. A release build has only the failure of
+/// `EBE_LEAKS=fail`.
+#[inline(never)]
+pub fn check_at_exit(code: i32) -> bool {
+    zero_dead_frames();
+    exit_checks_above(frame_address() as usize, code)
+}
+
+#[inline(never)]
+fn exit_checks_above(caller: usize, code: i32) -> bool {
+    // a value of the callers may be held by a register alone
+    let mut registers: [usize; REGISTER_ROOM] = [0; REGISTER_ROOM];
+    let here = registers.as_mut_slice().ptr();
+    unchecked {
+        save_registers(register_room(here));
+        forget_volatile(register_room(here));
+    }
+    let stack = without_exit_frame(stack_to_search(here, frame_address() as usize, caller), caller);
+    if panic_hook_running() {
+        return true;
+    }
+    if !development_build() {
+        // there is no check, which `EBE_LEAKS=fail` must not take for a passed one
+        let passed = report_leaks_at_end(OwnStack { low: 0, skip_from: 0, skip_to: 0, hole_from: 0, hole_to: 0 });
+        report_heap_at_end();
+        return passed;
+    }
+    if !claim_exit() {
+        return true;
+    }
+    unchecked { (&EXIT_STACK as *OwnStack).write(stack) }
+    // a report must not be written to a terminal that is still in raw mode
+    run_terminal_restore();
+    let registered = unchecked { atomic_load(&EXIT_CHECK as *usize) };
+    if registered != 0 {
+        let check = unchecked { registered as *u8 as fn(i32) };
+        check(code);
+        return true;
+    }
+    check_freed_blocks();
+    let passed = report_leaks_at_end(stack);
+    report_heap_at_end();
+    passed
+}
+
+/// Where [check_at_exit] has the stack searched, with `low` 0 before it runs.
+static EXIT_STACK: OwnStack = OwnStack { low: 0, skip_from: 0, skip_to: 0, hole_from: 0, hole_to: 0 };
+
+/// Checks for leaks when a test ends, as [check_leaks] does, and writes the report of the
+/// lost blocks, followed with `strict` by that of the possibly leaked ones. The stack is
+/// searched from the call of `process::exit`, so that the frames of the test runner are not.
+/// `core::testing` uses it.
+#[inline(never)]
+pub fn check_test_leaks(checkpoint: usize, strict: bool) -> LeakReport {
+    zero_dead_frames();
+    test_leaks_above(frame_address() as usize, checkpoint, strict)
+}
+
+#[inline(never)]
+fn test_leaks_above(caller: usize, checkpoint: usize, strict: bool) -> LeakReport {
+    let mut registers: [usize; REGISTER_ROOM] = [0; REGISTER_ROOM];
+    let buffer = registers.as_mut_slice().ptr();
+    unchecked {
+        save_registers(register_room(buffer));
+        forget_volatile(register_room(buffer));
+    }
+    let here = stack_to_search(buffer, frame_address() as usize, caller);
+    let exit = unchecked { (&EXIT_STACK as *OwnStack).read() };
+    let ending = exit.low != 0 && unchecked { atomic_load(&EXIT_THREAD as *usize) } == this_thread();
+    unchecked { scan_for_leaks_from(if ending { exit } else { here }, checkpoint, LEAKS_SINCE, strict) }
+}
+
+/// The words that [save_registers] may write: no system's `jmp_buf` is larger.
+#[cfg(not(os = "windows"))]
+const REGISTER_ROOM: usize = 64;
+/// A `CONTEXT`, and room to align it.
+#[cfg(os = "windows")]
+const REGISTER_ROOM: usize = 160;
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+extern "C" {
+    // saves the registers that a call keeps; nothing ever jumps back
+    #[link_name("_setjmp")]
+    fn save_registers(into: *usize) -> i32;
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn register_room(buffer: *usize) -> *usize {
+    buffer
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn forget_volatile(registers: *usize) {}
+
+#[cfg(os = "windows", arch = "x86_64")]
+extern "C" {
+    // saves all registers of the caller
+    #[link_name("RtlCaptureContext")]
+    fn save_registers(context: *usize);
+}
+
+/// A `CONTEXT` is aligned to 16 bytes.
+#[cfg(os = "windows", arch = "x86_64")]
+fn register_room(buffer: *usize) -> *usize {
+    ((buffer as usize + 15) & !15) as *usize
+}
+
+/// Zeroes the registers that a call does not keep, which hold what earlier calls left there:
+/// `rax`, `rcx`, `rdx`, `r8` to `r11`, and the x87 registers and `xmm0` to `xmm5`.
+#[cfg(os = "windows", arch = "x86_64")]
+unchecked fn forget_volatile(context: *usize) {
+    memset(context.add(15) as *u8, 0, 3 * size_of::<usize>());
+    memset(context.add(23) as *u8, 0, 4 * size_of::<usize>());
+    memset(context.add(36) as *u8, 0, 28 * size_of::<usize>());
+}
+
+/// There is no search of the stack here.
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn save_registers(into: *usize) -> i32 {
+    0
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+fn register_room(buffer: *usize) -> *usize {
+    buffer
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
+unchecked fn forget_volatile(registers: *usize) {}
+
+/// The address of the function registered by [set_exit_check], or 0.
+static EXIT_CHECK: usize = 0;
+
+/// Replaces the checks that `process::exit` runs in a development build with `check`, which
+/// is called with the exit code. `core::testing` uses it to report to the test runner.
+pub fn set_exit_check(check: fn(i32)) {
+    unchecked { atomic_store(&EXIT_CHECK as *usize, check as *u8 as usize) }
+}
+
+/// The thread that is running the checks at the end of the program, or 0.
+static EXIT_THREAD: usize = 0;
+
+/// Makes the calling thread the one that ends the program, and returns whether this is the
+/// first call. A call from within the checks returns `false`. Another thread waits here until
+/// the first one has ended the process, so that its report is not cut off.
+fn claim_exit() -> bool {
+    let me = this_thread();
+    let owner = unchecked { atomic_cas(&EXIT_THREAD as *usize, 0, me) };
+    if owner == 0 {
+        return true;
+    }
+    while owner != me {
+        give_way();
+    }
+    false
+}
+
+/// The values of `EBE_LEAKS`.
+const WANT_OFF: usize = 0;
+const WANT_WARN: usize = 1;
+const WANT_FAIL: usize = 2;
+const WANT_STRICT: usize = 3;
+
+/// Returns what `EBE_LEAKS` asks of the end of the program.
+fn leaks_wanted() -> usize {
+    let value = match env_text("EBE_LEAKS\0") {
+        Some(value) => value,
+        None => return WANT_WARN,
+    };
+    if value == "off" || value == "0" {
+        return WANT_OFF;
+    }
+    if value == "fail" {
+        return WANT_FAIL;
+    }
+    if value == "strict" {
+        return WANT_STRICT;
+    }
+    // a misspelled `fail` must not pass without a word
+    if !(value == "warn" || value == "" || value == "1") {
+        write_whole(2, "ebe: EBE_LEAKS is `strict`, `fail`, `warn` or `off`; using `warn`\n".bytes());
+    }
+    WANT_WARN
+}
+
+/// Looks for leaks at the end of the program, with `stack` as the calling thread's, and
+/// writes what `EBE_LEAKS` asks for. Returns whether the program may end with status 0:
+/// `false` only with `EBE_LEAKS=fail` or `strict`, after a leak or without a check.
+fn report_leaks_at_end(stack: OwnStack) -> bool {
+    let wanted = leaks_wanted();
+    if wanted == WANT_OFF {
+        return true;
+    }
+    let strict = wanted == WANT_STRICT;
+    let fail = strict || wanted == WANT_FAIL;
+    let asked = if strict { " (EBE_LEAKS=strict)\n" } else { " (EBE_LEAKS=fail)\n" };
+    let found = unchecked { scan_for_leaks_from(stack, 0, LEAKS_AT_EXIT, strict) };
+    match found.skipped {
+        Some(LeakSkip::ThreadsNotStopped(failed)) => report_not_stopped(failed, if strict {
+            ", so the program fails (EBE_LEAKS=strict)\n"
+        } else if fail {
+            ", so the program fails (EBE_LEAKS=fail)\n"
+        } else {
+            " (EBE_LEAKS=0 leaves this line out)\n"
+        }),
+        Some(why) => {
+            if fail {
+                report_no_check(why, asked);
+            }
+        }
+        None => {
+            if found.lost.blocks == 0 {
+                return true;
+            }
+            if fail {
+                write_whole(2, "ebe: the program fails because it leaked memory".bytes());
+                write_whole(2, asked.bytes());
             }
         }
     }
-    exit_status(code)
+    !fail
+}
+
+/// Writes the line that records that leaks were not checked, ending in `rest`.
+fn report_not_stopped(failed: usize, rest: str) {
+    flush_before_panic();
+    let mut line = Line::new();
+    line.put("ebe: leaks were not checked because ");
+    if failed == 0 {
+        line.put("the other threads");
+    } else {
+        line.number(failed).put(if failed == 1 { " thread" } else { " threads" });
+    }
+    line.put(" could not be stopped").put(rest);
+    write_whole(2, line.text());
+}
+
+/// Writes why a program that `EBE_LEAKS` asks to fail on leaks cannot be checked.
+fn report_no_check(why: LeakSkip, asked: str) {
+    flush_before_panic();
+    let why = match why {
+        LeakSkip::ReleaseBuild => " in a release build",
+        LeakSkip::SystemAllocator => " with EBE_ALLOC=system",
+        LeakSkip::Unsupported => if DEBUG_HEAP_HERE { " on this system" } else { " on the web" },
+        LeakSkip::ThreadsNotStopped(_) | LeakSkip::OutOfMemory => "",
+    };
+    let mut line = Line::new();
+    line.put("ebe: the program fails because leaks cannot be checked").put(why).put(asked);
+    write_whole(2, line.text());
 }
 
 /// The number of threads started by `thread::spawn` that have not ended.
 static THREADS_RUNNING: usize = 0;
 
 /// Updates the number of running threads: `true` for a thread that is about to start, `false` for
-/// one that has ended or failed to start. The leak check does not search the stacks of other
-/// threads for pointers, so there is no leak report at exit while any of them runs.
+/// one that has ended or failed to start.
 ///
 /// `thread::spawn` counts its threads. Code that starts threads through C can count them with this
-/// function.
+/// function. The leak check does not need the count: it finds every thread of the process.
 pub fn count_thread(started: bool) {
     unchecked {
         if started {
@@ -113,9 +580,22 @@ const LEAKS_QUIET: usize = 0;
 const LEAKS_SINCE: usize = 1;
 const LEAKS_AT_EXIT: usize = 2;
 
-/// The number of allocation places that a report distinguishes, and the number that it shows.
-const LEAK_GROUPS: usize = 64;
-const LEAK_GROUPS_SHOWN: usize = 10;
+/// The report of a check that searched nothing.
+fn not_searched(why: LeakSkip) -> LeakReport {
+    let none = LeakCount { blocks: 0, bytes: 0 };
+    LeakReport { lost: none, possible: none, skipped: Some(why) }
+}
+
+/// Why a program without a debug allocator, or without its static data, is not checked.
+fn why_not_checked() -> LeakSkip {
+    if !development_build() {
+        LeakSkip::ReleaseBuild
+    } else if DEBUG_HEAP_HERE && !debug_heap() {
+        LeakSkip::SystemAllocator
+    } else {
+        LeakSkip::Unsupported
+    }
+}
 
 /// A scan in progress: the headers of the blocks in use sorted by address, the blocks found
 /// whose words are still to be read, and the span of addresses the blocks are in.
@@ -126,28 +606,39 @@ struct LeakScan {
     waiting: usize,
     low: usize,
     high: usize,
+    /// The flag that a block found now gets: [FLAG_REACHED] or [FLAG_ON_STACK].
+    mark: usize,
+    /// Whether every header is right before its block: no block has guard pages. The search
+    /// asks where a block starts many times for every word it reads.
+    plain: bool,
 }
 
-/// Finds the blocks allocated after `checkpoint` that nothing refers to, and writes the kind of
-/// report that `say` selects. The heap stays locked during the scan, so nothing here may allocate.
-unchecked fn scan_for_leaks(checkpoint: usize, say: usize) -> (usize, usize) {
+/// Finds the blocks allocated after `checkpoint` that nothing refers to, or only a stack
+/// does, and writes the kind of report that `say` selects. The second sort of block is in it
+/// when `strict` asks for it. The calling thread's stack is searched as `stack` describes,
+/// and the stacks of all other threads, which are stopped meanwhile.
+///
+/// The heap stays locked during the scan and the report, so nothing here may allocate from
+/// it. No block can then be freed while the report reads it, and a thread that tries waits.
+unchecked fn scan_for_leaks_from(stack: OwnStack, checkpoint: usize, say: usize, strict: bool) -> LeakReport {
     if !debug_heap() {
-        return (0, 0);
+        return not_searched(why_not_checked());
     }
-    let mut ranges: [usize; 32] = [0; 32];
+    let mut ranges: [usize; 128] = [0; 128];
     let found = static_data(ranges.as_mut_slice());
     if found == 0 {
-        return (0, 0);
+        return not_searched(why_not_checked());
     }
-    // the stack of the calling thread, from here to its top
-    let here = frame_address() as usize;
+    // where the stack of the calling thread ends
     let top = stack_top();
+    prepare_to_stop_threads();
     let heap = &DEBUG_HEAP as *DebugHeap;
     heap_lock(heap);
     let count = (*heap).live_count;
     if count == 0 {
         heap_unlock(heap);
-        return (0, 0);
+        let none = LeakCount { blocks: 0, bytes: 0 };
+        return LeakReport { lost: none, possible: none, skipped: None };
     }
     // from C's allocator: the debug allocator is locked
     let blocks = malloc(count * size_of::<usize>()) as *usize;
@@ -156,18 +647,18 @@ unchecked fn scan_for_leaks(checkpoint: usize, say: usize) -> (usize, usize) {
         free(blocks as *u8);
         free(pending as *u8);
         heap_unlock(heap);
-        return (0, 0);
+        return not_searched(LeakSkip::OutOfMemory);
     }
     let mut at = (*heap).live;
     let mut n = 0;
     while at != 0 && n < count {
         let header = at as *usize;
-        header.add(AT_ALIGN).write(header.add(AT_ALIGN).read() & !FLAG_REACHED);
         blocks.add(n).write(at);
         n += 1;
         at = header.add(AT_NEXT).read();
     }
-    sort_words(blocks, n);
+    // nothing waits to be searched yet, so the words of `pending` are spare
+    sort_words(blocks, n, pending);
     let first = blocks.read();
     let last = blocks.add(n - 1).read() as *usize;
     let mut scan = LeakScan {
@@ -177,12 +668,22 @@ unchecked fn scan_for_leaks(checkpoint: usize, say: usize) -> (usize, usize) {
         waiting: 0,
         low: user_of(first as *usize),
         high: user_of(last) + last.add(AT_SIZE).read(),
+        mark: FLAG_REACHED,
+        plain: atomic_load(&(*heap).mode as *usize) == HEAP_DEBUG,
     };
     let cx = &mut scan as *LeakScan;
+    // from here until the threads go on, only memory and system calls: see `mem_threads.ebe`
+    let stopped = stop_other_threads();
+    if !stopped.all {
+        heap_unlock(heap);
+        free(blocks as *u8);
+        free(pending as *u8);
+        return not_searched(LeakSkip::ThreadsNotStopped(stopped.failed));
+    }
     let mut i = 0;
     while i < n {
         let header = blocks.add(i).read() as *usize;
-        if header.add(AT_ALIGN).read() & FLAG_ROOT != 0 {
+        if header.add(AT_LAYOUT).read() & FLAG_ROOT != 0 {
             reach(cx, header);
         }
         i += 1;
@@ -192,51 +693,107 @@ unchecked fn scan_for_leaks(checkpoint: usize, say: usize) -> (usize, usize) {
         scan_words(cx, ranges[2 * r], ranges[2 * r + 1]);
         r += 1;
     }
-    if here < top {
-        scan_words(cx, here, top);
+    follow(cx);
+    // then what the stacks add
+    (*cx).mark = FLAG_ON_STACK;
+    if stack.skip_from > stack.low && stack.skip_to < top {
+        scan_words(cx, stack.low, stack.skip_from);
+        if stack.hole_to > stack.hole_from && stack.hole_from > stack.skip_to && stack.hole_to < top {
+            scan_words(cx, stack.skip_to, stack.hole_from);
+            scan_words(cx, stack.hole_to, top);
+        } else {
+            scan_words(cx, stack.skip_to, top);
+        }
+    } else if stack.low < top {
+        scan_words(cx, stack.low, top);
     }
+    search_threads(&stopped, cx);
+    follow(cx);
+    // what is left: the pending list is free again, and holds the lost blocks, and after
+    // them the possibly leaked ones, each part sorted by address
+    let mut lost = LeakCount { blocks: 0, bytes: 0 };
+    i = 0;
+    while i < n {
+        let header = blocks.add(i).read() as *usize;
+        if header.add(AT_LAYOUT).read() & (FLAG_REACHED | FLAG_ON_STACK) == 0 && header.add(AT_SERIAL).read() > checkpoint {
+            pending.add(lost.blocks).write(header as usize);
+            lost.blocks += 1;
+            lost.bytes += header.add(AT_SIZE).read();
+        }
+        i += 1;
+    }
+    let mut possible = LeakCount { blocks: 0, bytes: 0 };
+    i = 0;
+    while i < n {
+        let header = blocks.add(i).read() as *usize;
+        let flags = header.add(AT_LAYOUT).read();
+        if flags & FLAG_ON_STACK != 0 && header.add(AT_SERIAL).read() > checkpoint {
+            pending.add(lost.blocks + possible.blocks).write(header as usize);
+            possible.blocks += 1;
+            possible.bytes += header.add(AT_SIZE).read();
+        }
+        header.add(AT_LAYOUT).write(flags & !(FLAG_REACHED | FLAG_ON_STACK));
+        i += 1;
+    }
+    resume_other_threads(&stopped);
+    if say != LEAKS_QUIET {
+        if lost.blocks > 0 {
+            report_part(pending, lost, say, false);
+        }
+        if strict && possible.blocks > 0 {
+            report_part(pending.add(lost.blocks), possible, say, true);
+        }
+        if say == LEAKS_AT_EXIT && (lost.blocks > 0 || (strict && possible.blocks > 0)) {
+            write_whole(2, "  (EBE_LEAKS=0 leaves this report out)\n".bytes());
+        }
+    }
+    heap_unlock(heap);
+    free(blocks as *u8);
+    free(pending as *u8);
+    LeakReport { lost, possible, skipped: None }
+}
+
+/// Writes the report of `count` blocks, whose headers are at `blocks`, sorted by address.
+unchecked fn report_part(blocks: *usize, count: LeakCount, say: usize, possible: bool) {
+    let last = blocks.add(count.blocks - 1).read() as *usize;
+    let mut part = LeakScan {
+        blocks,
+        count: count.blocks,
+        pending: null(),
+        waiting: 0,
+        low: user_of(blocks.read() as *usize),
+        high: user_of(last) + last.add(AT_SIZE).read(),
+        mark: 0,
+        plain: atomic_load(&DEBUG_HEAP.mode as *usize) == HEAP_DEBUG,
+    };
+    report_leaked(&mut part as *LeakScan, count.bytes, say, possible);
+}
+
+/// Reads the words of the blocks found, until no new block is found.
+#[optimize(speed)]
+unchecked fn follow(cx: *LeakScan) {
     while (*cx).waiting > 0 {
         (*cx).waiting -= 1;
         let header = (*cx).pending.add((*cx).waiting).read();
         let user = user_of(header as *usize);
         scan_words(cx, user, user + (header as *usize).add(AT_SIZE).read());
     }
-    // what is left: the pending list is free again, and holds the leaked blocks
-    let mut leaked = 0;
-    let mut bytes = 0;
-    i = 0;
-    while i < n {
-        let header = blocks.add(i).read() as *usize;
-        let flags = header.add(AT_ALIGN).read();
-        if flags & FLAG_REACHED == 0 && header.add(AT_SERIAL).read() > checkpoint {
-            pending.add(leaked).write(header as usize);
-            leaked += 1;
-            bytes += header.add(AT_SIZE).read();
-        }
-        header.add(AT_ALIGN).write(flags & !FLAG_REACHED);
-        i += 1;
-    }
-    if leaked > 0 && say != LEAKS_QUIET {
-        report_leaked(pending, leaked, bytes, say);
-    }
-    heap_unlock(heap);
-    free(blocks as *u8);
-    free(pending as *u8);
-    (leaked, bytes)
 }
 
 /// Marks a block found, to read its words later.
+#[optimize(speed)]
 unchecked fn reach(cx: *LeakScan, header: *usize) {
-    let flags = header.add(AT_ALIGN).read();
-    if flags & FLAG_REACHED != 0 {
+    let flags = header.add(AT_LAYOUT).read();
+    if flags & (FLAG_REACHED | FLAG_ON_STACK) != 0 {
         return;
     }
-    header.add(AT_ALIGN).write(flags | FLAG_REACHED);
+    header.add(AT_LAYOUT).write(flags | (*cx).mark);
     (*cx).pending.add((*cx).waiting).write(header as usize);
     (*cx).waiting += 1;
 }
 
 /// Reads the words from `low` to `high` and finds the blocks they point into.
+#[optimize(speed)]
 unchecked fn scan_words(cx: *LeakScan, low: usize, high: usize) {
     let word = size_of::<usize>();
     let mut at = (low + word - 1) & !(word - 1);
@@ -253,155 +810,88 @@ unchecked fn scan_words(cx: *LeakScan, low: usize, high: usize) {
     }
 }
 
-/// The header of the block in use that `address` points into, or 0.
+/// The header of the block of `cx` that `address` points into, or 0.
+#[optimize(speed)]
 unchecked fn block_at(cx: *LeakScan, address: usize) -> usize {
+    let index = index_at(cx, address);
+    if index == NO_NODE { 0 } else { (*cx).blocks.add(index).read() }
+}
+
+/// The place among the blocks of `cx` of the one that `address` points into, or [NO_NODE].
+#[optimize(speed)]
+unchecked fn index_at(cx: *LeakScan, address: usize) -> usize {
     // the last block that starts at or before the address
     let blocks = (*cx).blocks;
     let mut low = 0;
     let mut high = (*cx).count;
+    let plain = (*cx).plain;
     while low < high {
         let mid = low + (high - low) / 2;
-        if user_of(blocks.add(mid).read() as *usize) <= address {
+        let header = blocks.add(mid).read();
+        if (if plain { header + HEADER_BYTES } else { user_of(header as *usize) }) <= address {
             low = mid + 1;
         } else {
             high = mid;
         }
     }
     if low == 0 {
-        return 0;
+        return NO_NODE;
     }
     let header = blocks.add(low - 1).read();
     let user = user_of(header as *usize);
-    if address < user + (header as *usize).add(AT_SIZE).read() { header } else { 0 }
+    if address < user + (header as *usize).add(AT_SIZE).read() { low - 1 } else { NO_NODE }
 }
 
-/// Sorts `count` words in place, by heapsort: it needs no memory besides them.
-unchecked fn sort_words(words: *usize, count: usize) {
+/// Sorts `count` words in place, a byte at a time from the lowest, with room for as many at
+/// `spare`. The addresses of blocks differ in few bytes, so there are few passes, each a
+/// walk through memory in order.
+#[optimize(speed)]
+unchecked fn sort_words(words: *usize, count: usize, spare: *usize) {
     if count < 2 {
         return;
     }
-    let mut start = count / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down(words, start, count);
+    // the bits that some words have and others lack
+    let mut in_any = 0;
+    let mut in_all = usize::MAX;
+    for i in 0..count {
+        let value = words.add(i).read();
+        in_any = in_any | value;
+        in_all = in_all & value;
     }
-    let mut end = count;
-    while end > 1 {
-        end -= 1;
-        let top = words.read();
-        words.write(words.add(end).read());
-        words.add(end).write(top);
-        sift_down(words, 0, end);
-    }
-}
-
-unchecked fn sift_down(words: *usize, start: usize, end: usize) {
-    let mut root = start;
-    loop {
-        let mut child = 2 * root + 1;
-        if child >= end {
-            return;
-        }
-        if child + 1 < end && words.add(child).read() < words.add(child + 1).read() {
-            child += 1;
-        }
-        if words.add(root).read() >= words.add(child).read() {
-            return;
-        }
-        let kept = words.add(root).read();
-        words.add(root).write(words.add(child).read());
-        words.add(child).write(kept);
-        root = child;
-    }
-}
-
-/// Writes which blocks were leaked, grouped by the stack that allocated them. The places with the
-/// most bytes come first.
-unchecked fn report_leaked(leaked: *usize, count: usize, bytes: usize, say: usize) {
-    flush_before_panic();
-    // a group: a block allocated there, how many, how many bytes
-    let mut groups: [usize; 192] = [0; 192];
-    let mut kinds = 0;
-    let mut elsewhere = 0;
-    let mut i = 0;
-    while i < count {
-        let header = leaked.add(i).read() as *usize;
-        let mut g = 0;
-        while g < kinds && !same_place(groups[3 * g] as *usize, header) {
-            g += 1;
-        }
-        if g == kinds {
-            if kinds == LEAK_GROUPS {
-                elsewhere += 1;
-                i += 1;
-                continue;
+    let mixed = in_any ^ in_all;
+    let mut from = words;
+    let mut to = spare;
+    let mut shift = 0;
+    while shift < size_of::<usize>() * 8 {
+        if (mixed >> shift) & 255 != 0 {
+            let mut at: [usize; 256] = [0; 256];
+            let places = at.as_mut_slice().ptr();
+            for i in 0..count {
+                let place = places.add((from.add(i).read() >> shift) & 255);
+                place.write(place.read() + 1);
             }
-            groups[3 * g] = header as usize;
-            kinds += 1;
-        }
-        groups[3 * g + 1] += 1;
-        groups[3 * g + 2] += header.add(AT_SIZE).read();
-        i += 1;
-    }
-    let mut line = Line::new();
-    if say == LEAKS_AT_EXIT {
-        line.put("ebe: when the program ended, ").number(count).put(if count == 1 { " block (" } else { " blocks (" });
-        line.number(bytes).put(if count == 1 { " bytes) was" } else { " bytes) were" });
-        line.put(" still allocated and nothing referred to them\n");
-    } else {
-        line.put("ebe: ").number(count).put(if count == 1 { " block (" } else { " blocks (" }).number(bytes);
-        line.put(if count == 1 { " bytes) allocated since the checkpoint is" } else { " bytes) allocated since the checkpoint are" });
-        line.put(" not referred to from anywhere\n");
-    }
-    write_whole(2, line.text());
-    let mut shown = 0;
-    while shown < kinds && shown < LEAK_GROUPS_SHOWN {
-        // the group with the most bytes of those left
-        let mut best = shown;
-        let mut g = shown + 1;
-        while g < kinds {
-            if groups[3 * g + 2] > groups[3 * best + 2] {
-                best = g;
+            let mut before = 0;
+            for byte in 0..256 {
+                let these = places.add(byte).read();
+                places.add(byte).write(before);
+                before += these;
             }
-            g += 1;
+            for i in 0..count {
+                let value = from.add(i).read();
+                let place = places.add((value >> shift) & 255);
+                let index = place.read();
+                to.add(index).write(value);
+                place.write(index + 1);
+            }
+            let sorted = to;
+            to = from;
+            from = sorted;
         }
-        let mut k = 0;
-        while k < 3 {
-            let kept = groups[3 * shown + k];
-            groups[3 * shown + k] = groups[3 * best + k];
-            groups[3 * best + k] = kept;
-            k += 1;
-        }
-        let header = groups[3 * shown] as *usize;
-        let mut about = Line::new();
-        about.put("  ").number(groups[3 * shown + 1]).put(if groups[3 * shown + 1] == 1 { " block, " } else { " blocks, " });
-        about.number(groups[3 * shown + 2]).put(" bytes, the first allocation #").number(header.add(AT_SERIAL).read());
-        about.put(", allocated at:\n");
-        write_whole(2, about.text());
-        write_frames(slice_from_raw(header.add(AT_ALLOCATED), ALLOCATED_FRAMES));
-        shown += 1;
+        shift += 8;
     }
-    if kinds > shown || elsewhere > 0 {
-        let mut rest = Line::new();
-        rest.put("  and more allocated at ").number(kinds - shown + if elsewhere > 0 { 1 } else { 0 }).put(" other places\n");
-        write_whole(2, rest.text());
+    if from != words {
+        memcpy(words as *u8, from as *u8, count * size_of::<usize>());
     }
-    if say == LEAKS_AT_EXIT {
-        write_whole(2, "  (EBE_LEAKS=0 leaves this report out)\n".bytes());
-    }
-}
-
-/// Whether two blocks were allocated from the same functions, from whichever lines of them.
-unchecked fn same_place(a: *usize, b: *usize) -> bool {
-    let mut f = 0;
-    while f < ALLOCATED_FRAMES {
-        let (x, y) = (a.add(AT_ALLOCATED + f).read(), b.add(AT_ALLOCATED + f).read());
-        if x != y && function_of(x) != function_of(y) {
-            return false;
-        }
-        f += 1;
-    }
-    true
 }
 
 // Where the program's static data is: pairs of start and end addresses written to `out`,
@@ -410,7 +900,6 @@ unchecked fn same_place(a: *usize, b: *usize) -> bool {
 #[cfg(apple)]
 extern "C" {
     fn _dyld_get_image_header(index: u32) -> *u8;
-    fn getsectiondata(header: *u8, segment: *u8, section: *u8, size: *usize) -> *u8;
 }
 
 #[cfg(apple)]
@@ -462,12 +951,37 @@ fn static_data(out: [mut usize]) -> usize {
     unchecked {
         dl_iterate_phdr(writable_segments, &mut ranges as *DataRanges as *u8);
     }
-    let mut i = 0;
-    while i < 2 * ranges.found && i < out.len() {
-        out[i] = ranges.pairs[i];
-        i += 1;
+    // The line table is not the program's data, though it is in a writable segment: its words
+    // are offsets and line numbers, which can be addresses in the heap of a program that is
+    // not position independent. They would keep blocks that nothing refers to.
+    let (table, bytes) = program_line_table(inside);
+    let mut found = 0;
+    for i in 0..ranges.found {
+        let (mut start, end) = (ranges.pairs[2 * i], ranges.pairs[2 * i + 1]);
+        if bytes > 0 && table >= start && table + bytes <= end && 2 * found + 1 < out.len() {
+            out[2 * found] = start;
+            out[2 * found + 1] = table;
+            found += 1;
+            start = table + bytes;
+        }
+        if 2 * found + 1 < out.len() {
+            out[2 * found] = start;
+            out[2 * found + 1] = end;
+            found += 1;
+        }
     }
-    i / 2
+    found
+}
+
+/// Where the line table of the program is, and how many bytes it is, or zeros. `inside` is an
+/// address in the program.
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn program_line_table(inside: usize) -> (usize, usize) {
+    let mut info: [usize; 4] = [0; 4];
+    if unchecked { dladdr(inside as *u8, info.as_mut_slice().ptr()) } == 0 {
+        return (0, 0);
+    }
+    line_table(info[1], info[0] as *u8)
 }
 
 /// Records the writable segments of the object that `dl_iterate_phdr` passes, if that object is the
@@ -510,7 +1024,58 @@ fn writable_segments(info: *u8, size: usize, data: *u8) -> i32 {
     1
 }
 
-#[cfg(any(os = "windows", arch = "wasm32"))]
+#[cfg(os = "windows", arch = "x86_64")]
+extern "C" {
+    fn K32EnumProcessModules(process: isize, modules: *usize, bytes: u32, needed: *u32) -> i32;
+    fn GetCurrentProcess() -> isize;
+}
+
+/// An address in the program's own static data, which tells its image from those of DLLs.
+#[cfg(os = "windows", arch = "x86_64")]
+static IN_THE_PROGRAM: usize = 1;
+
+/// The writable sections of the program and of each DLL that has a line table. 0 ranges when
+/// they cannot all be listed, so that the check says that it did not run.
+#[cfg(os = "windows", arch = "x86_64")]
+fn static_data(out: [mut usize]) -> usize {
+    let mut images: [usize; 512] = [0; 512];
+    let mut needed: u32 = 0;
+    let room = (images.len() * size_of::<usize>()) as u32;
+    unchecked {
+        let listed = K32EnumProcessModules(GetCurrentProcess(), images.as_mut_slice().ptr(), room, &mut needed as *u32);
+        if listed == 0 || needed > room {
+            return 0;
+        }
+    }
+    let program = image_of(unchecked { &IN_THE_PROGRAM as *usize as usize });
+    let mut found = 0;
+    for i in 0..needed as usize / size_of::<usize>() {
+        let image = images[i];
+        let (_, table) = line_table(image, null::<u8>());
+        if image != program && table == 0 {
+            continue;
+        }
+        unchecked {
+            let (count, headers) = sections_of(image);
+            for k in 0..count {
+                let (start, size, flags) = section_at(image, headers.add(k * SECTION_HEADER));
+                // IMAGE_SCN_MEM_WRITE
+                if flags & 0x8000_0000 == 0 || size == 0 {
+                    continue;
+                }
+                if 2 * found + 1 >= out.len() {
+                    return 0;
+                }
+                out[2 * found] = start;
+                out[2 * found + 1] = start + size;
+                found += 1;
+            }
+        }
+    }
+    found
+}
+
+#[cfg(any(arch = "wasm32", all(os = "windows", not(arch = "x86_64"))))]
 fn static_data(out: [mut usize]) -> usize {
     0
 }

@@ -1,0 +1,81 @@
+/// A tiny driver for a made-up macro pad: report 0x05 sets the brightness, and feature
+/// report 0x06 holds the firmware version as two bytes.
+fn set_brightness<T: HidTransport>(pad: &mut T, percent: u8) -> Result<(), String> {
+    let mut report: Vec<u8> = Vec::new();
+    report.push(0x05);
+    report.push(percent);
+    pad.send_feature(report.as_slice())?;
+    Ok(())
+}
+
+fn firmware_version<T: HidTransport>(pad: &mut T) -> Result<(u8, u8), String> {
+    let mut buffer: Vec<u8> = Vec::new();
+    buffer.resize(8, 0);
+    buffer.as_mut_slice()[0] = 0x06;
+    let count = pad.get_feature(buffer.as_mut_slice())?;
+    if count < 3 {
+        return Err("short version report".to_string());
+    }
+    Ok((buffer[1], buffer[2]))
+}
+
+#[test]
+fn a_recorder_keeps_the_feature_reports_a_driver_sends() {
+    let mut pad = HidRecorder::new();
+    set_brightness(&mut pad, 70).unwrap();
+    assert_eq(pad.features_sent.len(), 1);
+    assert_eq(pad.features_sent[0][0], 0x05);
+    assert_eq(pad.features_sent[0][1], 70);
+}
+
+#[test]
+fn a_recorder_answers_feature_reads_in_order() {
+    let mut pad = HidRecorder::new();
+    pad.push_feature_reply([6u8, 1, 2].as_slice());
+    assert_eq(firmware_version(&mut pad).unwrap(), (1, 2));
+    assert(firmware_version(&mut pad).is_err());
+}
+
+#[test]
+fn a_recorder_reads_queued_inputs_then_times_out() {
+    let mut pad = HidRecorder::new();
+    pad.push_input([1u8, 0, 1].as_slice());
+    let mut buffer: Vec<u8> = Vec::new();
+    buffer.resize(2, 0);
+    // the report is longer than the buffer: what fits is kept
+    assert_eq(pad.read_report(buffer.as_mut_slice(), 100).unwrap(), 2);
+    assert_eq(buffer[0], 1);
+    assert_eq(pad.read_report(buffer.as_mut_slice(), 100).unwrap(), 0);
+    pad.write_report([0u8, 97, 98, 99].as_slice()).unwrap();
+    assert_eq(pad.written[0].len(), 4);
+}
+
+#[test]
+fn wide_strings_round_trip() {
+    let text = "Pad Ünïcode 🎛";
+    let wide = to_wchar(text);
+    assert_eq(from_wchar(wide.as_ptr() as *u8), text.to_string());
+    assert_eq(from_wchar(null::<u8>()), String::new());
+}
+
+#[test]
+fn listing_devices_works_without_any() {
+    hid_init().unwrap();
+    assert_eq(hint(HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS), Some("0".to_string()));
+    // a vendor ID no device uses
+    assert_eq(hid_devices(0xFFFE, 0xFFFE).len(), 0);
+    let devices = hid_devices(0, 0);
+    for device in &devices {
+        assert(!device.path.is_empty());
+    }
+    hid_device_change_count();
+    hid_exit();
+}
+
+#[test]
+fn opening_a_missing_device_fails() {
+    hid_init().unwrap();
+    assert(HidDevice::open_path("/no/such/hid/device").is_err());
+    assert(HidDevice::open(0xFFFE, 0xFFFE, Some("none")).is_err());
+    hid_exit();
+}

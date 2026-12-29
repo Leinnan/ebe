@@ -1,0 +1,133 @@
+//! What is heard: the guns and blasts where they are, the player's own doings, and music.
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::audio::{CueOptions, Falloff, MusicId, SoundBank};
+use ebegine::game::GameCtx;
+use game::{DT, Event, Sim, Weapon};
+use world::Entity;
+
+pub struct Audio {
+    bank: SoundBank,
+    menu: Option<MusicId>,
+    fight: Option<MusicId>,
+    /// Metres the player has walked since the last footstep was heard.
+    stride: f32,
+}
+
+fn cue_of(weapon: Weapon) -> str {
+    match weapon {
+        Weapon::Pistol => "pistol",
+        Weapon::Smg => "smg",
+        Weapon::Rifle => "rifle",
+        Weapon::Shotgun => "shotgun",
+    }
+}
+
+impl Audio {
+    /// Loads every sound into the mixer of `ctx`; without one, nothing is heard.
+    pub fn load(ctx: &mut GameCtx) -> Audio {
+        let mut bank = SoundBank::new();
+        let cues = ["pistol", "smg", "rifle", "shotgun", "explosion", "beep", "terminal", "reload", "step", "empty", "click", "hit", "buy", "impact"];
+        for cue in cues.iter() {
+            let falloff = Falloff { near: 4.0, far: 30.0, spread: 0.6 };
+            bank.add_cue(*cue, CueOptions { falloff: Some(falloff), pitch_jitter: 0.05, ..CueOptions::new() });
+            let files: Vec<String> = match *cue {
+                "step" => ["step1", "step2", "step3"].iter().map(|n| String::from(*n)).collect(),
+                "hit" => ["hit1", "hit2"].iter().map(|n| String::from(*n)).collect(),
+                other => [other].iter().map(|n| String::from(*n)).collect(),
+            };
+            for file in files.iter() {
+                let path = format("assets/audio/{}.ogg", file);
+                match ctx.load_sound(path.as_str()) {
+                    Ok(sound) => {
+                        let _ = bank.add_variation(*cue, sound);
+                    }
+                    Err(why) => {
+                        if ctx.mixer.is_some() {
+                            eprintln("outpost: {}: {}", path, why);
+                        }
+                    }
+                }
+            }
+        }
+        let menu = ctx.load_music("assets/audio/music_menu.ogg").ok();
+        let fight = ctx.load_music("assets/audio/music_fight.ogg").ok();
+        Audio { bank, menu, fight, stride: 0.0 }
+    }
+
+    pub fn menu_music(&self, ctx: &mut GameCtx) {
+        if let (Some(mixer), Some(music)) = (&mut ctx.mixer, self.menu) {
+            mixer.play_music(music, 1.0);
+        }
+    }
+
+    pub fn fight_music(&self, ctx: &mut GameCtx) {
+        if let (Some(mixer), Some(music)) = (&mut ctx.mixer, self.fight) {
+            mixer.play_music(music, 1.0);
+        }
+    }
+
+    pub fn click(&mut self, ctx: &mut GameCtx) {
+        if let Some(mixer) = &mut ctx.mixer {
+            let _ = self.bank.play(mixer, "click");
+        }
+    }
+
+    /// Sounds what the last tick of `sim` did, heard from where `player` stands.
+    pub fn hear(&mut self, ctx: &mut GameCtx, sim: &Sim, player: Entity) {
+        let Some(mixer) = &mut ctx.mixer else { return };
+        let Some(me) = sim.place(player) else { return };
+        mixer.set_listener_2d(me.at, Vec2::ZERO);
+        let there = |at: Vec2| Vec3::new(at.x, at.y, 0.0);
+        for event in sim.events.iter() {
+            match *event {
+                Event::Shot { by, from, .. } => {
+                    let weapon = sim.gun(by).map_or(Weapon::Pistol, |g| g.weapon);
+                    let _ = self.bank.play_at(mixer, cue_of(weapon), there(from));
+                }
+                Event::Exploded { at } => {
+                    let _ = self.bank.play_at(mixer, "explosion", there(at));
+                }
+                Event::Hit { victim, by } => {
+                    if victim == player || by == player {
+                        let _ = self.bank.play(mixer, "hit");
+                    }
+                }
+                Event::Died { victim, .. } => {
+                    let at = sim.place(victim).map_or(me.at, |p| p.at);
+                    let _ = self.bank.play_at(mixer, "impact", there(at));
+                }
+                Event::Reload { by } => {
+                    if by == player {
+                        let _ = self.bank.play(mixer, "reload");
+                    }
+                }
+                Event::Bought { by, .. } => {
+                    if by == player {
+                        let _ = self.bank.play(mixer, "buy");
+                    }
+                }
+                Event::Done { .. } => {
+                    let _ = self.bank.play(mixer, "terminal");
+                }
+                Event::Thrown { by } => {
+                    if by == player {
+                        let _ = self.bank.play(mixer, "empty");
+                    }
+                }
+                Event::Respawned { .. } => {}
+            }
+        }
+        // a beep each second as a timed mission runs out
+        if let Some(left) = sim.time_left() {
+            if left <= 10.0 && sim.tick % 60 == 0 && !sim.is_over() {
+                let _ = self.bank.play(mixer, "beep");
+            }
+        }
+        self.stride += me.velocity.length() * DT;
+        if self.stride > 1.6 && sim.is_alive(player) {
+            self.stride = 0.0;
+            let _ = self.bank.play(mixer, "step");
+        }
+    }
+}

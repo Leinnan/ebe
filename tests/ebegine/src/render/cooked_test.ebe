@@ -1,0 +1,137 @@
+// Cooked models: what a game loads from them is what it loads from the glTF file.
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::gpu::Format;
+use ebegine::render::{DrawList, Model, ModelData, cook_model, is_cooked_model};
+use gfx_core::{Color, Image};
+use gltf;
+
+// the figure with a second shape it can be moved towards, as a .glb and cooked
+fn both() -> (Vec<u8>, Vec<u8>) {
+    // GREENMAN is model_test.ebe's figure
+    let mut document = gltf::Document::from_glb(GREENMAN).unwrap();
+    let count = document.meshes[0].primitives[0].positions.len();
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    for i in 0..count {
+        positions.push(Vec3::new(0.0, (i % 3) as f32 * 0.25, 0.0));
+        normals.push(Vec3::new(0.0, 0.5, 0.0));
+    }
+    document.meshes[0].primitives[0].targets.push(gltf::MorphTarget { positions, normals });
+    document.meshes[0].weights = [0.5f32].to_vec();
+    let plain = document.to_glb("test");
+    let cooked = cook_model(gltf::Document::from_glb(plain.as_slice()).unwrap());
+    (plain, cooked)
+}
+
+#[test]
+fn a_cooked_model_has_the_vertices_bones_and_clips_of_its_file() {
+    let stage = stage(Format::Rgba8);
+    let (plain, cooked) = both();
+    assert(is_cooked_model(cooked.as_slice()) && !is_cooked_model(plain.as_slice()));
+    let a = Model::from_glb(&stage.gpu, &stage.renderer, "plain", plain.as_slice()).unwrap();
+    let b = Model::from_glb(&stage.gpu, &stage.renderer, "cooked", cooked.as_slice()).unwrap();
+    assert_eq(b.mesh_count(), a.mesh_count());
+    assert_eq(b.meshes[0].vertex_count(), a.meshes[0].vertex_count());
+    assert_eq(b.meshes[0].index_count(), a.meshes[0].index_count());
+    assert_eq(b.meshes[0].morph_targets(), 1);
+    assert(b.is_skinned());
+    assert_eq(b.meshes[0].bounds().min.y, a.meshes[0].bounds().min.y);
+    assert_eq(b.meshes[0].bounds().max.y, a.meshes[0].bounds().max.y);
+    assert_eq(b.bounds.max.x, a.bounds.max.x);
+    assert_eq(b.mesh_material[0], a.mesh_material[0]);
+    assert_eq(b.mesh_node[0], a.mesh_node[0]);
+    assert_eq(b.mesh_weights[0][0], 0.5);
+    assert_eq(b.bone_count(), a.bone_count());
+    assert_eq(b.clips().len(), a.clips().len());
+    // the data a game reads on the CPU
+    let (read, from_file) = (&b.mesh_data[0], &a.mesh_data[0]);
+    assert_eq(read.indices.len(), from_file.indices.len());
+    for i in 0..from_file.positions.len() {
+        assert_eq(read.positions[i].x, from_file.positions[i].x);
+        assert_eq(read.normals[i].y, from_file.normals[i].y);
+        assert_eq(read.uvs[i].x, from_file.uvs[i].x);
+        assert_eq(read.colors[i].r, from_file.colors[i].r);
+        assert_eq(read.joints[i][0], from_file.joints[i][0]);
+        assert_eq(read.weights[i].x, from_file.weights[i].x);
+        assert_eq(read.morphs[0].positions[i].y, from_file.morphs[0].positions[i].y);
+        assert_eq(read.morphs[0].normals[i].y, from_file.morphs[0].normals[i].y);
+    }
+}
+
+#[test]
+fn a_cooked_model_is_drawn_as_its_file_is() {
+    let mut stage = stage(Format::Rgba8);
+    let (plain, cooked) = both();
+    let mut pictures: Vec<Vec<u8>> = Vec::new();
+    for bytes in [plain, cooked].iter() {
+        let model = Model::from_glb(&stage.gpu, &stage.renderer, "figure", bytes.as_slice()).unwrap();
+        let mut pose = model.pose();
+        let clips = model.clips();
+        pose.sample(&clips[0], 0.25, true);
+        let mut list = DrawList::new();
+        let skin = model.skin(&pose, &mut list);
+        model.draw_weighted(&mut list, standing(), [[1.0f32].to_vec()].as_slice(), Some(skin));
+        pictures.push(show(&mut stage, &front(), &list));
+    }
+    assert(lit_texels(pictures[0].as_slice()) > 300);
+    assert_eq(differing(pictures[0].as_slice(), pictures[1].as_slice()), 0);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_cooked_model_that_is_cut_short_or_old_is_an_error() {
+    let stage = stage(Format::Rgba8);
+    let (_, cooked) = both();
+    for len in [16usize, 100, cooked.len() / 2, cooked.len() - 4, cooked.len() - 1].iter() {
+        assert(Model::from_glb(&stage.gpu, &stage.renderer, "cut", cooked[0..*len]).is_err());
+    }
+    let mut old = cooked.clone();
+    old[4] = 200;
+    let Err(why) = Model::from_glb(&stage.gpu, &stage.renderer, "old", old.as_slice()) else { panic("it loaded") };
+    assert(why.contains("cook it again"));
+}
+
+// the figure with a picture of one color on its first material
+fn painted_figure() -> Vec<u8> {
+    let path = "/tmp/ebegine_painted.png";
+    Image::filled(8, 8, Color::rgba(230, 40, 60, 255)).save_png(path).unwrap();
+    let mut document = gltf::Document::from_glb(GREENMAN).unwrap();
+    let bytes = core::fs::read(path).unwrap();
+    document.images.push(gltf::Image { name: String::from("paint"), mime_type: String::from("image/png"), bytes, uri: String::new() });
+    document.textures.push(gltf::Texture { image: Some(document.images.len() - 1), sampler: None });
+    let texture = gltf::TextureRef { texture: document.textures.len() - 1, uv_set: 0, offset: Vec2::ZERO, rotation: 0.0, scale: Vec2::ONE };
+    for material in document.materials.iter_mut() {
+        material.base_color_texture = Some(texture);
+    }
+    document.to_glb("test")
+}
+
+#[test]
+fn a_model_decoded_on_a_job_is_drawn_as_one_loaded_at_once() {
+    let mut stage = stage(Format::Rgba8);
+    let plain = painted_figure();
+    let cooked = cook_model(gltf::Document::from_glb(plain.as_slice()).unwrap());
+    let mut pictures: Vec<Vec<u8>> = Vec::new();
+    let direct = Model::from_glb(&stage.gpu, &stage.renderer, "direct", plain.as_slice()).unwrap();
+    assert_eq(direct.textures.len(), 1);
+    let mut models: Vec<Model> = Vec::new();
+    models.push(direct);
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    files.push(plain);
+    files.push(cooked);
+    for bytes in files.into_iter() {
+        let job = core::thread::submit(|| ModelData::decode("job", bytes.as_slice()));
+        let data = job.wait().unwrap().unwrap();
+        models.push(data.build(&stage.gpu, &stage.renderer, "job").unwrap());
+    }
+    for model in models.iter() {
+        let mut list = DrawList::new();
+        model.draw(&mut list, standing());
+        pictures.push(show(&mut stage, &front(), &list));
+    }
+    assert(lit_texels(pictures[0].as_slice()) > 300);
+    assert_eq(differing(pictures[0].as_slice(), pictures[1].as_slice()), 0);
+    assert_eq(differing(pictures[0].as_slice(), pictures[2].as_slice()), 0);
+    assert(clean(&mut stage));
+}

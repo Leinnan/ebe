@@ -95,6 +95,17 @@ browser.ping();
 for found in browser.poll() { let info = LobbyInfo::from_json(found.reply.as_slice())?; }
 ```
 
+A broadcast does not reach every machine. An iPhone app needs Apple's multicast
+entitlement to send or receive one, and some networks drop them. Let the player type the
+host's address too. `local_addresses()` lists what a host shows to its players, and
+`join_address("192.168.1.20", 7777)` reads what a player typed, with or without a port.
+
+On a phone, an app also needs permission to use the network. An Android app lists
+`android.permission.INTERNET` in `[metadata.android] permissions`. An Android host holds a
+multicast lock while it waits for queries (`sdl3::receive_broadcasts`, with
+`android.permission.CHANGE_WIFI_MULTICAST_STATE`). An iOS app gives
+`NSLocalNetworkUsageDescription` in the property list that `[metadata.ios] plist` names.
+
 ## Game time
 
 ```rust

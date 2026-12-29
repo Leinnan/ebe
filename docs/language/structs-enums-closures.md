@@ -35,6 +35,31 @@ impl Shape {
 * An `impl` block must be in the same package as its type. A type from another package
   gets new methods through a trait (see [*Traits*](generics-and-traits.md#traits)).
 
+### Tuple structs
+
+A tuple struct is a struct whose fields have positions instead of names:
+
+```ebe
+struct PlayerId(u32);
+struct Rgb(pub u8, pub u8, pub u8);
+
+let id = PlayerId(7);
+let Rgb(red, _, _) = Rgb(200, 30, 30);
+let all: Vec<PlayerId> = [1u32, 2].iter().map(|n| *n).map(PlayerId).collect();
+println("{} {} {:?}", id.0, red, all);    // 7 200 [PlayerId(1), PlayerId(2)]
+```
+
+* Fields are read and assigned with `.0`, `.1` and so on.
+* The name of the struct is a function that constructs it. A pattern names the struct in the
+  same way: `PlayerId(n)`.
+* Another package can construct the value only when every field is `pub`.
+* `#[copy]`, generics, `impl` blocks and traits work as for any struct.
+* A tuple struct with one field is a *newtype*. It makes a distinct type from an existing
+  one. The data formats write and read it as the value of its field: `PlayerId(7)` is `7` in
+  JSON, TOML and MessagePack. RON writes `(7)`, as the Rust crate `ron` does, and also reads
+  `7`.
+* A tuple struct with more fields is written as a tuple.
+
 ### Struct update syntax: `..base`
 
 A struct literal can end in `..base`. The fields that the literal does not name are then
@@ -136,9 +161,11 @@ to, and a program reads them through reflection (see
 ### Inline and optimize
 
 `#[inline]` on a function hints that calls to it are worth inlining, which means replacing
-each call with the function's body. `#[inline(never)]` keeps them as calls. Only LLVM
-release builds act on these hints. Cranelift, the backend of development builds, does not
-inline, and accepts both attributes without effect.
+each call with the function's body. `#[inline(never)]` keeps them as calls. LLVM release
+builds act on both hints. Cranelift, the default backend, chooses what to inline in
+optimized code by the size of the function. It obeys `#[inline(never)]` and ignores
+`#[inline]` (see
+[*Optimization by backend*](../packages-and-native/dependencies.md#optimization-by-backend)).
 
 `#[optimize(speed)]`, `#[optimize(size)]` and `#[optimize(none)]` build one function with
 that setting, whatever the profile sets for its package (see
@@ -203,7 +230,9 @@ let describe = |n: i32| -> str {
 **A closure captures by value.** When the closure is created, the variables it uses are
 copied into it, or moved into it when they are not copy types. A variable that was moved
 into a closure can no longer be used outside it. The closure owns what it captured, and
-drops it when the closure itself is dropped. A closure can be called any number of times.
+drops it when the closure itself is dropped. A closure can be called any number of times,
+so its body cannot give away what it captured. A
+[`once` closure](#closures-that-are-called-once) can.
 
 Because the closure holds its own copies, assigning to a captured variable inside the
 closure changes the closure's copy and not the variable outside. To share a variable,
@@ -218,7 +247,55 @@ add(5);
 ```
 
 * A closure is moved, not copied, and cannot be cloned.
-* A closure can be stored in a struct field or a `Vec`, and returned from a function. A
+* A closure can be stored in a struct field or a `Vec`, and returned from a function. The
+  result is written with the closure type, as in `-> |i32| -> i32`, without a box. A
   closure stored in a field is called as `(button.on_click)(x)`.
 * A closure written inside another closure cannot capture a variable that is not a copy
   type from the function around both.
+
+### Closures that are called once
+
+A **`once` closure** is a closure that is called at most one time. Its type is written
+`once |A| -> R`. Because no second call can happen, its body can move out what it captured:
+
+```ebe
+let name = String::from("Mira");
+let worker = thread::spawn(|| consume(name));    // `spawn` takes a `send once` closure
+let label = found.unwrap_or_else(|| fallback);   // `fallback` is a captured `String`
+```
+
+A closure has a `once` type when it is written where that type is expected: as an argument,
+as the value of a variable or a field, or as a result.
+
+```ebe
+fn finish(done: once || -> String) -> String {
+    done()
+}
+
+let report = String::from("ready");
+finish(|| report);
+
+let later: once || = || consume(name);
+```
+
+* The body owns the captured values. A value that it does not move out is dropped when the
+  call returns. A closure that is never called drops everything when it is dropped.
+* Calling the closure uses it up. A second call is a use of a moved value.
+* A closure in a variable or a parameter is called as `f()`, and one in a box as `(*boxed)()`.
+* A field is called as `(job.run)()`, which takes `job` apart and uses it up. The struct must
+  not have a `drop` method.
+* A closure behind a reference cannot be called. Keep it in an `Option` and `take()` it, or
+  remove it from its collection:
+
+  ```ebe
+  if let Some(run) = self.run.take() { run(); }
+  while let Some(job) = jobs.pop() { job(); }
+  ```
+* An ordinary closure can be used where a `once` closure is expected. The reverse is an
+  error, because the code that takes an ordinary closure can call it again.
+* `send once |A| -> R` is a `once` closure that can also
+  [cross threads](threads.md#closures-that-cross-threads). There is no `sync once`.
+* `once` is not a reserved word. It has this meaning only before the `|` of a closure type.
+
+The core library takes a `once` closure where it calls the closure at most one time, such as
+`thread::spawn`, `Pool::submit`, `Option::map`, `Option::unwrap_or_else` and `Once::call`.

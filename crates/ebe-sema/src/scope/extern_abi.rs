@@ -27,7 +27,10 @@ pub(super) fn extern_ty_problem(
             });
             visiting.remove(id);
             bad.map(|f| {
-                format!("field `{}` of struct `{}` is a function C cannot call ({C_CALLABLE})", f.name, adt.name)
+                format!(
+                    "field `{}` of struct `{}` is a function C cannot call ({C_CALLABLE})",
+                    f.name, adt.name
+                )
             })
         }
         _ if ty.is_scalar() => None,
@@ -59,7 +62,10 @@ pub(super) fn extern_ty_problem(
                 .find(|f| extern_ty_problem(&f.ty, false, adts, env, visiting).is_some());
             visiting.remove(id);
             bad.map(|f| {
-                format!("field `{}` of struct `{}` cannot be passed to C by value", f.name, adt.name)
+                format!(
+                    "field `{}` of struct `{}` cannot be passed to C by value",
+                    f.name, adt.name
+                )
             })
         }
         _ => Some(String::new()),
@@ -93,7 +99,12 @@ pub(super) fn c_callable(
 
 /// Whether an `#[export]` function can be called from C: it is called by its own name, with
 /// Ebe's convention, so it may only take and return scalars.
-pub(super) fn exportable(params: &[Ty], ret: &Ty, adts: &BTreeMap<DefId, AdtDef>, env: &Env) -> bool {
+pub(super) fn exportable(
+    params: &[Ty],
+    ret: &Ty,
+    adts: &BTreeMap<DefId, AdtDef>,
+    env: &Env,
+) -> bool {
     let mut visiting = BTreeSet::new();
     let mut scalar = |ty: &Ty| match ty {
         Ty::FnPtr(params, ret) => c_callable(params, ret, adts, env, &mut visiting),
@@ -120,7 +131,10 @@ pub fn c_shaped(env: &Env, params: &[Ty], ret: &Ty) -> bool {
 }
 
 /// See `Env::reflect_blocker`. `is_reflect` answers for the types that are still being built.
-pub(super) fn reflect_blocker(ty: &Ty, is_reflect: &dyn Fn(DefId) -> Option<bool>) -> Option<DefId> {
+pub(super) fn reflect_blocker(
+    ty: &Ty,
+    is_reflect: &dyn Fn(DefId) -> Option<bool>,
+) -> Option<DefId> {
     match ty {
         Ty::Adt(id, args) => {
             // a `Box<dyn Trait>`: what it holds is only known when the program runs, so
@@ -139,7 +153,9 @@ pub(super) fn reflect_blocker(ty: &Ty, is_reflect: &dyn Fn(DefId) -> Option<bool
 pub fn reflect_blocker_reason(env: &Env, blocker: DefId) -> String {
     let name = env.adt(blocker).map_or("?", |a| a.name.as_str());
     if env.adt(blocker).is_some_and(|a| a.reflect) {
-        return format!("a `{name}` of a `dyn` value holds a type that is only known when the program runs");
+        return format!(
+            "a `{name}` of a `dyn` value holds a type that is only known when the program runs"
+        );
     }
     format!("`{name}` is not marked `#[reflect]`")
 }
@@ -195,7 +211,9 @@ pub(super) fn stores_inline(
 /// names `B` with `T` in its `n`th argument. A type has no end when a step that wraps the
 /// parameter in something (`Vec<T>`, `(T, T)`, `Option<T>`) is part of a cycle. Types of
 /// other packages cannot name this package's types, so no cycle leaves `adts`.
-pub(super) fn expanding_fields(adts: &BTreeMap<DefId, AdtDef>) -> Vec<(DefId, Option<usize>, usize)> {
+pub(super) fn expanding_fields(
+    adts: &BTreeMap<DefId, AdtDef>,
+) -> Vec<(DefId, Option<usize>, usize)> {
     type Node = (DefId, u32);
     struct Edge {
         from: Node,
@@ -323,7 +341,9 @@ pub(super) fn number_variants(
                 None => Err("the number of a variant must be a constant expression".to_string()),
                 Some(expr) => match resolver.eval_const(expr) {
                     Ok(Lit::Int(v)) if i64::try_from(v).is_ok() => Ok(v),
-                    Ok(Lit::Int(_)) => Err("the number of a variant must fit in 64 bits".to_string()),
+                    Ok(Lit::Int(_)) => {
+                        Err("the number of a variant must fit in 64 bits".to_string())
+                    }
                     Ok(_) => Err("the number of a variant must be an integer".to_string()),
                     Err(message) => Err(message),
                 },
@@ -344,4 +364,3 @@ pub(super) fn number_variants(
     }
     variants
 }
-

@@ -65,7 +65,8 @@ pub fn default_root() -> PathBuf {
     let home = match std::env::var_os("EBE_HOME").filter(|h| !h.is_empty()) {
         Some(home) => PathBuf::from(home),
         None => {
-            let user = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+            let user = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .unwrap_or_default();
             PathBuf::from(user).join(".ebe")
         }
     };
@@ -177,7 +178,10 @@ impl SharedStore {
     /// The namespace `name` of the compiler build `build_id`: what one compiler makes is
     /// never read by another. Marks the compiler used, for [`SharedStore::collect`].
     pub fn compiler(&self, build_id: &str, name: &str) -> String {
-        let safe: String = build_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+        let safe: String = build_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .collect();
         static MARKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
         if !marked.contains(&safe) {
@@ -240,7 +244,13 @@ impl SharedStore {
     }
 
     /// Keep a copy of `source` as `key` in `namespace`.
-    pub fn store_file(&self, namespace: &str, key: &Hash, extension: &str, source: &Path) -> io::Result<()> {
+    pub fn store_file(
+        &self,
+        namespace: &str,
+        key: &Hash,
+        extension: &str,
+        source: &Path,
+    ) -> io::Result<()> {
         let path = self.path(namespace, key, extension);
         if path.is_file() {
             self.send(Job::Touch(path));
@@ -273,7 +283,9 @@ impl SharedStore {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let sender = writer.get_or_insert_with(|| {
             let (sender, receiver) = channel();
-            let _ = std::thread::Builder::new().name("ebe shared cache".to_string()).spawn(move || write_jobs(receiver));
+            let _ = std::thread::Builder::new()
+                .name("ebe shared cache".to_string())
+                .spawn(move || write_jobs(receiver));
             sender
         });
         if let Err(error) = sender.send(job) {
@@ -307,21 +319,34 @@ impl SharedStore {
         }
         let dir = self.dir.clone();
         let size = self.size;
-        let _ = std::thread::Builder::new().name("ebe shared cache collection".to_string()).spawn(move || {
-            let Ok(lock) = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".collect.lock")) else { return };
-            if lock.try_lock().is_err() {
-                return;
-            }
-            let _ = touch_now(&stamp, true);
-            let _ = collect_in(&dir, size);
-        });
+        let _ = std::thread::Builder::new().name("ebe shared cache collection".to_string()).spawn(
+            move || {
+                let Ok(lock) = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(dir.join(".collect.lock"))
+                else {
+                    return;
+                };
+                if lock.try_lock().is_err() {
+                    return;
+                }
+                let _ = touch_now(&stamp, true);
+                let _ = collect_in(&dir, size);
+            },
+        );
     }
 
     /// Let go of the namespaces of compilers unused for a week, of half-written files left
     /// by processes that are gone, and then of the files used longest ago until the store
     /// is under nine tenths of its size.
     pub fn collect(&self) -> io::Result<Collected> {
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join(".collect.lock"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(".collect.lock"))?;
         lock.lock()?;
         let _ = touch_now(&self.dir.join(".collected"), true);
         collect_in(&self.dir, self.size)
@@ -332,11 +357,17 @@ impl SharedStore {
     /// as the compiler wrote them, so that the next one to start compares every file with
     /// what it has built in and writes anew what differs.
     pub fn clean(&self) -> io::Result<()> {
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join(".collect.lock"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(".collect.lock"))?;
         lock.lock()?;
         for entry in std::fs::read_dir(&self.dir)?.flatten() {
             let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) && entry.file_name().to_string_lossy().starts_with(COMPILER_PREFIX) {
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry.file_name().to_string_lossy().starts_with(COMPILER_PREFIX)
+            {
                 for inner in std::fs::read_dir(&path)?.flatten() {
                     let inner_path = inner.path();
                     if !inner.file_type().is_ok_and(|t| t.is_dir()) {
@@ -364,7 +395,10 @@ impl SharedStore {
     /// counted together).
     pub fn stats(&self) -> io::Result<Stats> {
         let mut stats = Stats::default();
-        let mut tops: Vec<_> = std::fs::read_dir(&self.dir)?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).collect();
+        let mut tops: Vec<_> = std::fs::read_dir(&self.dir)?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .collect();
         tops.sort_by_key(|e| e.file_name());
         for top in tops {
             let name = top.file_name().to_string_lossy().into_owned();
@@ -409,7 +443,11 @@ fn list_files(dir: &Path, out: &mut Vec<Listed>) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
-            out.push(Listed { path, size: meta.len(), used: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
+            out.push(Listed {
+                path,
+                size: meta.len(),
+                used: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            });
         }
     }
 }
@@ -417,7 +455,10 @@ fn list_files(dir: &Path, out: &mut Vec<Listed>) {
 /// Whether `path` is where a compiler wrote out the core library.
 fn is_core_copy(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == "core")
-        && path.parent().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().starts_with(COMPILER_PREFIX))
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n.to_string_lossy().starts_with(COMPILER_PREFIX))
 }
 
 fn collect_in(dir: &Path, size: u64) -> io::Result<Collected> {
@@ -435,7 +476,9 @@ fn collect_in(dir: &Path, size: u64) -> io::Result<Collected> {
         if !name.starts_with(COMPILER_PREFIX) {
             continue;
         }
-        let used = std::fs::metadata(path.join(".used")).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        let used = std::fs::metadata(path.join(".used"))
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         if old(used, COMPILER_KEPT) {
             let mut files = Vec::new();
             list_files(&path, &mut files);
@@ -450,7 +493,8 @@ fn collect_in(dir: &Path, size: u64) -> io::Result<Collected> {
     list_files(dir, &mut files);
     // half-written files of processes that are gone
     files.retain(|file| {
-        let partial = file.path.file_name().is_some_and(|n| n.to_string_lossy().contains(".partial-"));
+        let partial =
+            file.path.file_name().is_some_and(|n| n.to_string_lossy().contains(".partial-"));
         if partial && old(file.used, STALE_PARTIAL) && std::fs::remove_file(&file.path).is_ok() {
             collected.files += 1;
             collected.bytes += file.size;
@@ -516,7 +560,8 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let partial = partial_of(path);
-    let written = std::fs::write(&partial, bytes).and_then(|()| retry_while_replaced(|| std::fs::rename(&partial, path)));
+    let written = std::fs::write(&partial, bytes)
+        .and_then(|()| retry_while_replaced(|| std::fs::rename(&partial, path)));
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
@@ -727,7 +772,12 @@ mod tests {
         });
         let mut left = Vec::new();
         list_files(&root, &mut left);
-        assert_eq!(left.len(), 1, "no half-written files are left: {:?}", left.iter().map(|f| &f.path).collect::<Vec<_>>());
+        assert_eq!(
+            left.len(),
+            1,
+            "no half-written files are left: {:?}",
+            left.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -741,7 +791,8 @@ mod tests {
             store.put_now("objects", &key, &[i; 2000]).unwrap();
             // the files were used one after another, the first longest ago
             let file = File::options().write(true).open(store.path("objects", &key, "")).unwrap();
-            file.set_modified(SystemTime::now() - Duration::from_secs(1000 - u64::from(i) * 10)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(1000 - u64::from(i) * 10))
+                .unwrap();
             keys.push(key);
         }
         let collected = store.collect().unwrap();
@@ -763,7 +814,12 @@ mod tests {
         store.put_now(&old, &key, b"old").unwrap();
         store.put_now(&new, &key, b"new").unwrap();
         let used = store.dir().join("compiler-0.1.0-old").join(".used");
-        File::options().write(true).open(&used).unwrap().set_modified(SystemTime::now() - COMPILER_KEPT - Duration::from_secs(60)).unwrap();
+        File::options()
+            .write(true)
+            .open(&used)
+            .unwrap()
+            .set_modified(SystemTime::now() - COMPILER_KEPT - Duration::from_secs(60))
+            .unwrap();
         store.collect().unwrap();
         assert_eq!(store.get(&old, &key), None);
         assert_eq!(store.get(&new, &key).as_deref(), Some(&b"new"[..]));

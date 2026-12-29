@@ -9,9 +9,14 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use ebe_doc_model::{DocExample, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece, Docs};
+use ebe_doc_model::{
+    DocExample, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece,
+    Docs,
+};
 use ebe_syntax::SyntaxKind;
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 
 mod json;
 mod links;
@@ -22,7 +27,10 @@ pub use json::{JsonOptions, render_json};
 pub use md::{render_markdown, show};
 pub use merge::{Part, merge};
 
-use links::{Address, From, Linker, Style, Target, example_command, example_places, package_name, type_file, up};
+use links::{
+    Address, From, Linker, Style, Target, example_command, example_places, package_name, type_file,
+    up,
+};
 
 const STYLE: &str = include_str!("style.css");
 const SEARCH: &str = include_str!("search.js");
@@ -55,8 +63,16 @@ pub fn render_with_warnings(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     let tops: Vec<DocPackage> = docs
         .libraries
         .iter()
-        .filter(|l| !l.examples.is_empty() && !l.name.is_empty() && !packages.iter().any(|p| p.path == l.name))
-        .map(|l| DocPackage { path: l.name.clone(), library: l.name.clone(), ..DocPackage::default() })
+        .filter(|l| {
+            !l.examples.is_empty()
+                && !l.name.is_empty()
+                && !packages.iter().any(|p| p.path == l.name)
+        })
+        .map(|l| DocPackage {
+            path: l.name.clone(),
+            library: l.name.clone(),
+            ..DocPackage::default()
+        })
         .collect();
     packages.extend(&tops);
     packages[1..].sort_by(|a, b| a.path.cmp(&b.path));
@@ -69,7 +85,13 @@ pub fn render_with_warnings(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     }
     for library in &docs.libraries {
         for place in example_places(library) {
-            index.push(entry(&place.name, &place.qualified, place.kind, html_address(&place.address), place.doc));
+            index.push(entry(
+                &place.name,
+                &place.qualified,
+                place.kind,
+                html_address(&place.address),
+                place.doc,
+            ));
         }
     }
     for package in &site.packages {
@@ -84,7 +106,10 @@ pub fn render_with_warnings(docs: &Docs) -> (Vec<Page>, Vec<String>) {
         }
     }
     let index = serde_json::to_string(&index).unwrap_or_else(|_| "[]".to_string());
-    pages.push(Page { path: "search-index.js".to_string(), contents: format!("window.SEARCH_INDEX = {index};\n") });
+    pages.push(Page {
+        path: "search-index.js".to_string(),
+        contents: format!("window.SEARCH_INDEX = {index};\n"),
+    });
     pages.push(Page { path: "search.js".to_string(), contents: SEARCH.to_string() });
     pages.push(Page { path: "style.css".to_string(), contents: STYLE.to_string() });
     (pages, linker.take_warnings(docs))
@@ -97,15 +122,18 @@ pub fn write(pages: &[Page], out: &Path) -> Result<(), String> {
     let mut keep = BTreeSet::new();
     for page in pages {
         let relative = Path::new(&page.path);
-        if page.path.is_empty() || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+        if page.path.is_empty() || !relative.components().all(|c| matches!(c, Component::Normal(_)))
+        {
             return Err(format!("`{}` is not a place for a page", page.path));
         }
         let path = out.join(relative);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         if std::fs::read(&path).ok().as_deref() != Some(page.contents.as_bytes()) {
-            std::fs::write(&path, &page.contents).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            std::fs::write(&path, &page.contents)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         }
         keep.insert(path);
     }
@@ -175,7 +203,11 @@ fn url(text: &str) -> String {
 /// The directory of a package as an address from the top of the site: `a/b/`, or nothing for
 /// the root package.
 fn dir_url(package: &str) -> String {
-    package.split('/').filter(|part| !part.is_empty()).map(|part| format!("{}/", url(part))).collect()
+    package
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| format!("{}/", url(part)))
+        .collect()
 }
 
 fn dir_path(package: &str) -> String {
@@ -210,7 +242,13 @@ const GROUPS: [(DocKind, &str, &str); 8] = [
 ];
 
 /// One entry of the search index; see `search.js`.
-fn entry(name: &str, qualified: &str, kind: &str, address: String, doc: Option<&str>) -> serde_json::Value {
+fn entry(
+    name: &str,
+    qualified: &str,
+    kind: &str,
+    address: String,
+    doc: Option<&str>,
+) -> serde_json::Value {
     serde_json::json!({
         "n": name,
         "q": qualified,
@@ -246,7 +284,11 @@ impl Site<'_> {
         for piece in pieces {
             match &piece.link {
                 Some(link) => {
-                    out.push_str(&format!("<a href=\"{}\">{}</a>", self.type_url(from, link), esc(&piece.text)));
+                    out.push_str(&format!(
+                        "<a href=\"{}\">{}</a>",
+                        self.type_url(from, link),
+                        esc(&piece.text)
+                    ));
                 }
                 None => out.push_str(&highlight(&piece.text)),
             }
@@ -273,7 +315,15 @@ impl Site<'_> {
     /// The frame of a page in the directory `dir` (from the top of the site) that belongs to
     /// package `package`. A library's top package and its examples list the examples, the
     /// one called `example` marked.
-    fn shell_in(&self, dir: &str, package: &str, example: Option<&str>, title: &str, sections: &[(&str, &str)], body: &str) -> String {
+    fn shell_in(
+        &self,
+        dir: &str,
+        package: &str,
+        example: Option<&str>,
+        title: &str,
+        sections: &[(&str, &str)],
+        body: &str,
+    ) -> String {
         let root = up(dir);
         let mut out = String::new();
         out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
@@ -281,7 +331,10 @@ impl Site<'_> {
         out.push_str(&format!("<title>{} - {}</title>\n", esc(title), esc(&self.docs.name)));
         out.push_str(&format!("<link rel=\"stylesheet\" href=\"{root}style.css\">\n</head>\n"));
         out.push_str(&format!("<body data-root=\"{root}\">\n<nav class=\"sidebar\">\n"));
-        out.push_str(&format!("<a class=\"project\" href=\"{root}index.html\">{}</a>", esc(&self.docs.name)));
+        out.push_str(&format!(
+            "<a class=\"project\" href=\"{root}index.html\">{}</a>",
+            esc(&self.docs.name)
+        ));
         if let Some(version) = &self.docs.version {
             out.push_str(&format!(" <span class=\"version\">{}</span>", esc(version)));
         }
@@ -296,9 +349,14 @@ impl Site<'_> {
         if let Some(library) = self.library_with_examples(package) {
             out.push_str("<h2>Examples</h2>\n<ul>\n");
             for other in &library.examples {
-                let current = if example == Some(other.name.as_str()) { " class=\"current\"" } else { "" };
+                let current =
+                    if example == Some(other.name.as_str()) { " class=\"current\"" } else { "" };
                 let target = links::example_target(&library.name, other);
-                out.push_str(&format!("<li><a{current} href=\"{root}{}\">{}</a></li>\n", target.html_file(), esc(&other.name)));
+                out.push_str(&format!(
+                    "<li><a{current} href=\"{root}{}\">{}</a></li>\n",
+                    target.html_file(),
+                    esc(&other.name)
+                ));
             }
             out.push_str("</ul>\n");
         }
@@ -311,7 +369,9 @@ impl Site<'_> {
                 esc(&self.name(&other.path))
             ));
         }
-        out.push_str("</ul>\n</nav>\n<main>\n<div id=\"results\" hidden></div>\n<div id=\"content\">\n");
+        out.push_str(
+            "</ul>\n</nav>\n<main>\n<div id=\"results\" hidden></div>\n<div id=\"content\">\n",
+        );
         out.push_str(body);
         out.push_str("</div>\n</main>\n");
         out.push_str(&format!("<script src=\"{root}search-index.js\"></script>\n<script src=\"{root}search.js\"></script>\n"));
@@ -323,7 +383,10 @@ impl Site<'_> {
         let here = &package.path;
         let mut body = String::new();
         let mut sections: Vec<(&str, &str)> = Vec::new();
-        body.push_str(&format!("<h1><span class=\"kind\">Package</span> {}", esc(&self.name(here))));
+        body.push_str(&format!(
+            "<h1><span class=\"kind\">Package</span> {}",
+            esc(&self.name(here))
+        ));
         if let (true, Some(version)) = (here.is_empty(), &self.docs.version) {
             body.push_str(&format!(" <span class=\"version\">{}</span>", esc(version)));
         }
@@ -347,7 +410,8 @@ impl Site<'_> {
             body.push_str("</table>\n");
         }
 
-        let others: Vec<&&DocPackage> = self.packages.iter().filter(|p| !p.path.is_empty()).collect();
+        let others: Vec<&&DocPackage> =
+            self.packages.iter().filter(|p| !p.path.is_empty()).collect();
         let lists_packages = here.is_empty() && !others.is_empty();
         if lists_packages {
             sections.push(("packages", "Packages"));
@@ -385,12 +449,19 @@ impl Site<'_> {
                 for item in of(kind) {
                     let id = format!("{}.{}", kind.word(), item.name);
                     self.linker.set_quiet(is_generated(&self.generated, item));
-                    body.push_str(&self.section(here, &id, &item.signature, item.doc.as_deref(), &deprecated_html(item)));
+                    body.push_str(&self.section(
+                        here,
+                        &id,
+                        &item.signature,
+                        item.doc.as_deref(),
+                        &deprecated_html(item),
+                    ));
                     self.linker.set_quiet(false);
                 }
             }
         }
-        if package.items.is_empty() && !lists_packages && self.library_with_examples(here).is_none() {
+        if package.items.is_empty() && !lists_packages && self.library_with_examples(here).is_none()
+        {
             body.push_str("<p class=\"empty\">This package has no public items.</p>\n");
         }
         Page {
@@ -414,14 +485,22 @@ impl Site<'_> {
             "<p class=\"crumbs\"><a href=\"index.html\">Package {}</a></p>\n",
             esc(&self.name(here))
         ));
-        body.push_str(&format!("<h1><span class=\"kind\">{}</span> {}</h1>\n", kind_title(item.kind), esc(&item.name)));
-        body.push_str(&format!("<pre><code>{}</code></pre>\n", self.signature(here, &item.signature)));
+        body.push_str(&format!(
+            "<h1><span class=\"kind\">{}</span> {}</h1>\n",
+            kind_title(item.kind),
+            esc(&item.name)
+        ));
+        body.push_str(&format!(
+            "<pre><code>{}</code></pre>\n",
+            self.signature(here, &item.signature)
+        ));
         body.push_str(&deprecated_html(item));
         body.push_str(&self.doc(here, item.doc.as_deref()));
 
-        for (members, prefix, id, heading) in
-            [(&item.fields, "field", "fields", "Fields"), (&item.variants, "variant", "variants", "Variants")]
-        {
+        for (members, prefix, id, heading) in [
+            (&item.fields, "field", "fields", "Fields"),
+            (&item.variants, "variant", "variants", "Variants"),
+        ] {
             if members.is_empty() {
                 continue;
             }
@@ -431,17 +510,33 @@ impl Site<'_> {
                 body.push_str(&self.member(here, &format!("{prefix}.{}", member.name), member));
             }
         }
-        if !item.methods.is_empty() {
-            sections.push(("methods", "Methods"));
-            body.push_str("<h2 id=\"methods\">Methods</h2>\n");
-            for method in &item.methods {
+        // a trait's constants are apart from its methods
+        let constant = |m: &&DocItem| item.kind == DocKind::Trait && m.kind == DocKind::Const;
+        for (constants, id, heading) in
+            [(true, "constants", "Constants"), (false, "methods", "Methods")]
+        {
+            let members: Vec<&DocItem> =
+                item.methods.iter().filter(|m| constant(m) == constants).collect();
+            if members.is_empty() {
+                continue;
+            }
+            sections.push((id, heading));
+            body.push_str(&format!("<h2 id=\"{id}\">{heading}</h2>\n"));
+            for method in members {
                 let id = format!("method.{}", method.name);
-                body.push_str(&self.section(here, &id, &method.signature, method.doc.as_deref(), &deprecated_html(method)));
+                body.push_str(&self.section(
+                    here,
+                    &id,
+                    &method.signature,
+                    method.doc.as_deref(),
+                    &deprecated_html(method),
+                ));
             }
         }
-        for (impls, id, heading) in
-            [(&item.impls, "impls", "Trait implementations"), (&item.implementors, "implementors", "Implementors")]
-        {
+        for (impls, id, heading) in [
+            (&item.impls, "impls", "Trait implementations"),
+            (&item.implementors, "implementors", "Implementors"),
+        ] {
             if impls.is_empty() {
                 continue;
             }
@@ -466,24 +561,50 @@ impl Site<'_> {
         let dir = format!("{}examples", dir_path(here));
         let from = From { package: here, file: &path };
         let mut body = String::new();
-        body.push_str(&format!("<p class=\"crumbs\"><a href=\"../index.html\">Package {}</a></p>\n", esc(&self.name(here))));
-        body.push_str(&format!("<h1><span class=\"kind\">Example</span> {}</h1>\n", esc(&example.name)));
+        body.push_str(&format!(
+            "<p class=\"crumbs\"><a href=\"../index.html\">Package {}</a></p>\n",
+            esc(&self.name(here))
+        ));
+        body.push_str(&format!(
+            "<h1><span class=\"kind\">Example</span> {}</h1>\n",
+            esc(&example.name)
+        ));
         body.push_str(&doc_block(example.doc.as_deref(), Some((self.linker, from))));
-        body.push_str(&format!("<pre class=\"command\"><code>{}</code></pre>\n", esc(&example_command(library, &example.name))));
+        body.push_str(&format!(
+            "<pre class=\"command\"><code>{}</code></pre>\n",
+            esc(&example_command(library, &example.name))
+        ));
         let mut sections: Vec<(String, String)> = Vec::new();
         for (i, file) in example.files.iter().enumerate() {
             let id = format!("file-{}", i + 1);
             body.push_str(&format!("<h2 id=\"{id}\"><code>{}</code></h2>\n", esc(&file.path)));
-            body.push_str(&format!("<pre><code>{}</code></pre>\n", self.example_code(here, from, &file.source)));
-            sections.push((id, format!("<code>{}</code>", esc(file.path.rsplit('/').next().unwrap_or(&file.path)))));
+            body.push_str(&format!(
+                "<pre><code>{}</code></pre>\n",
+                self.example_code(here, from, &file.source)
+            ));
+            sections.push((
+                id,
+                format!("<code>{}</code>", esc(file.path.rsplit('/').next().unwrap_or(&file.path))),
+            ));
         }
         if let Some(printed) = &example.output {
             body.push_str("<h2 id=\"output\">Output</h2>\n");
             body.push_str(&format!("<pre class=\"printed\"><code>{}</code></pre>\n", esc(printed)));
             sections.push(("output".to_string(), "Output".to_string()));
         }
-        let sections: Vec<(&str, &str)> = sections.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        Page { path, contents: self.shell_in(&dir, here, Some(&example.name), &example.name, &sections, &body) }
+        let sections: Vec<(&str, &str)> =
+            sections.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        Page {
+            path,
+            contents: self.shell_in(
+                &dir,
+                here,
+                Some(&example.name),
+                &example.name,
+                &sections,
+                &body,
+            ),
+        }
     }
 
     fn example_code(&self, library: &str, from: From<'_>, code: &str) -> String {
@@ -508,7 +629,14 @@ impl Site<'_> {
 
     /// One documented thing on a page: its declaration, what is written about it, and
     /// whatever belongs under it.
-    fn section(&self, from: &str, id: &str, signature: &[DocPiece], doc: Option<&str>, inner: &str) -> String {
+    fn section(
+        &self,
+        from: &str,
+        id: &str,
+        signature: &[DocPiece],
+        doc: Option<&str>,
+        inner: &str,
+    ) -> String {
         format!(
             "<section class=\"item\" id=\"{}\">\n<pre><code>{}</code></pre>\n{}{inner}</section>\n",
             esc(id),
@@ -519,14 +647,25 @@ impl Site<'_> {
 
     fn index_package(&self, package: &DocPackage, out: &mut Vec<serde_json::Value>) {
         for place in links::places(self.docs, package) {
-            out.push(entry(&place.name, &place.qualified, place.kind, html_address(&place.address), place.doc));
+            out.push(entry(
+                &place.name,
+                &place.qualified,
+                place.kind,
+                html_address(&place.address),
+                place.doc,
+            ));
         }
     }
 }
 
 /// The files that say a program wrote them: bindings of a C library.
 fn generated_files(docs: &Docs) -> BTreeSet<&str> {
-    docs.packages.iter().flat_map(|p| &p.files).filter(|f| f.generated).map(|f| f.path.as_str()).collect()
+    docs.packages
+        .iter()
+        .flat_map(|p| &p.files)
+        .filter(|f| f.generated)
+        .map(|f| f.path.as_str())
+        .collect()
 }
 
 /// Whether an item is declared in one of `generated`.
@@ -546,7 +685,13 @@ fn html_address(address: &Address) -> String {
 
 /// The code of an example of `library`, coloured, with each name it imports from a
 /// documented package linked to the page for it.
-pub(crate) fn example_code_html(docs: &Docs, linker: &Linker, library: &str, from: From<'_>, code: &str) -> String {
+pub(crate) fn example_code_html(
+    docs: &Docs,
+    linker: &Linker,
+    library: &str,
+    from: From<'_>,
+    code: &str,
+) -> String {
     let mut names: Vec<(String, String)> = Vec::new();
     for (name, path) in imported_names(code) {
         // the project's own packages, which its examples import by its name
@@ -559,7 +704,9 @@ pub(crate) fn example_code_html(docs: &Docs, linker: &Linker, library: &str, fro
             names.push((name, linker.address(from, address)));
         }
     }
-    highlight_linked(code, &|name| names.iter().find(|(n, _)| n == name).map(|(_, url)| url.clone()))
+    highlight_linked(code, &|name| {
+        names.iter().find(|(n, _)| n == name).map(|(_, url)| url.clone())
+    })
 }
 
 /// Ebe source with its keywords, literals and comments marked for colouring.
@@ -624,7 +771,8 @@ fn imported_names(code: &str) -> Vec<(String, String)> {
 
 fn expand_use(prefix: &str, tree: &str, out: &mut Vec<(String, String)>) {
     let tree = tree.trim();
-    let join = |path: &str| if prefix.is_empty() { path.to_string() } else { format!("{prefix}::{path}") };
+    let join =
+        |path: &str| if prefix.is_empty() { path.to_string() } else { format!("{prefix}::{path}") };
     if let Some(open) = tree.find('{') {
         let base = join(tree[..open].trim().trim_end_matches("::"));
         let inner = tree[open + 1..].trim_end().strip_suffix('}').unwrap_or(&tree[open + 1..]);
@@ -668,7 +816,9 @@ fn safe_address(address: &str) -> bool {
     let scheme_end = address.find([':', '/', '?', '#']).filter(|i| address[*i..].starts_with(':'));
     match scheme_end {
         None => true,
-        Some(i) => matches!(address[..i].to_ascii_lowercase().as_str(), "http" | "https" | "mailto"),
+        Some(i) => {
+            matches!(address[..i].to_ascii_lowercase().as_str(), "http" | "https" | "mailto")
+        }
     }
 }
 
@@ -727,13 +877,18 @@ fn markdown_html(text: &str, links: Option<(&Linker, From<'_>)>, drop_html: bool
                 if let Some((ebe, text, from)) = code.take() {
                     if ebe {
                         // what the example says it prints is shown apart from its code
-                        let (code, printed) = ebe_doc_model::examples::split_output(&shown_lines(&text));
+                        let (code, printed) =
+                            ebe_doc_model::examples::split_output(&shown_lines(&text));
                         let mut html = format!("<pre><code>{}</code></pre>\n", highlight(&code));
                         if let Some(file) = from {
-                            let example = links.and_then(|(linker, at)| Some(linker.address(at, linker.example_of_file(at.package, &file)?)));
+                            let example = links.and_then(|(linker, at)| {
+                                Some(linker.address(at, linker.example_of_file(at.package, &file)?))
+                            });
                             let name = format!("<code>{}</code>", esc(&file));
                             let name = match example {
-                                Some(address) => format!("<a href=\"{}\">{name}</a>", esc(&address)),
+                                Some(address) => {
+                                    format!("<a href=\"{}\">{name}</a>", esc(&address))
+                                }
                                 None => name,
                             };
                             html.push_str(&format!("<p class=\"snippet-from\">from {name}</p>\n"));
@@ -746,7 +901,9 @@ fn markdown_html(text: &str, links: Option<(&Linker, From<'_>)>, drop_html: bool
                         }
                         events.push(Event::Html(html.into()));
                     } else {
-                        events.push(Event::Html(format!("<pre><code>{}</code></pre>\n", esc(&text)).into()));
+                        events.push(Event::Html(
+                            format!("<pre><code>{}</code></pre>\n", esc(&text)).into(),
+                        ));
                     }
                 }
             }
@@ -774,15 +931,26 @@ fn markdown(text: &str, links: Option<(&Linker, From<'_>)>) -> String {
 fn tamed(event: Event<'_>) -> Event<'_> {
     match event {
         Event::Html(html) | Event::InlineHtml(html) => Event::Text(html),
-        Event::Start(Tag::Heading { level, .. }) => {
-            Event::Start(Tag::Heading { level: lowered(level), id: None, classes: Vec::new(), attrs: Vec::new() })
-        }
+        Event::Start(Tag::Heading { level, .. }) => Event::Start(Tag::Heading {
+            level: lowered(level),
+            id: None,
+            classes: Vec::new(),
+            attrs: Vec::new(),
+        }),
         Event::End(TagEnd::Heading(level)) => Event::End(TagEnd::Heading(lowered(level))),
         // a name in brackets has the address the linker gave it; what a comment writes as an
         // address has to be one a page may follow
         Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
-            let resolved = matches!(link_type, LinkType::ShortcutUnknown | LinkType::CollapsedUnknown | LinkType::ReferenceUnknown);
-            Event::Start(Tag::Link { link_type, dest_url: if resolved { dest_url } else { checked(dest_url) }, title, id })
+            let resolved = matches!(
+                link_type,
+                LinkType::ShortcutUnknown | LinkType::CollapsedUnknown | LinkType::ReferenceUnknown
+            );
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url: if resolved { dest_url } else { checked(dest_url) },
+                title,
+                id,
+            })
         }
         Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
             Event::Start(Tag::Image { link_type, dest_url: checked(dest_url), title, id })
@@ -796,7 +964,8 @@ fn tamed(event: Event<'_>) -> Event<'_> {
 /// A name in brackets, which elsewhere links to what it names, is just the name here.
 fn first_paragraph(text: &str) -> Vec<Event<'_>> {
     let name = |link: pulldown_cmark::BrokenLink<'_>| {
-        links::is_path(link.reference.trim().trim_matches('`')).then(|| (CowStr::from(""), CowStr::from("")))
+        links::is_path(link.reference.trim().trim_matches('`'))
+            .then(|| (CowStr::from(""), CowStr::from("")))
     };
     let mut events = Parser::new_with_broken_link_callback(text, MARKDOWN, Some(name));
     if !matches!(events.next(), Some(Event::Start(Tag::Paragraph))) {
@@ -844,7 +1013,9 @@ fn deprecated_html(item: &DocItem) -> String {
     match item.deprecated.as_deref() {
         None => String::new(),
         Some("") => "<p class=\"deprecated\"><strong>Deprecated</strong></p>\n".to_string(),
-        Some(note) => format!("<p class=\"deprecated\"><strong>Deprecated:</strong> {}</p>\n", esc(note)),
+        Some(note) => {
+            format!("<p class=\"deprecated\"><strong>Deprecated:</strong> {}</p>\n", esc(note))
+        }
     }
 }
 

@@ -36,6 +36,50 @@ bytes in the browser (`wasm32`).
 
 In a program, `size_of::<T>()` and `align_of::<T>()` return the same numbers.
 
+## Plain data
+
+A type is `Plain` when its values are their bytes: every pattern of bytes of its size is a
+value, and none of its bytes is padding. `core::bytes` views such values as bytes and bytes
+as such values without a copy, which is how a program reads vertices or a table straight out
+of a file.
+
+```ebe
+use core::bytes;
+
+struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+fn main() {
+    let points = [Point { x: 1.0, y: 2.0 }, Point { x: 3.0, y: 4.0 }];
+    let raw = bytes::bytes_of(points.as_slice());
+    let back: [Point] = bytes::view(raw).unwrap();
+    println("{} bytes, {}", raw.len(), back[1].y);      // 16 bytes, 4
+}
+```
+
+The compiler derives `Plain`, as it derives `Send`:
+
+| Type | `Plain` |
+|---|---|
+| `u8` to `u128`, `i8` to `i128`, `f32`, `f64`, `()` | yes |
+| `[T; N]` | when `T` is |
+| a tuple or a struct | when every field is, every field is `pub`, and there is no padding |
+| a generic struct | when in addition its fields all have one type, or it has one field |
+| `usize`, `isize` | no: their size differs between targets |
+| `bool`, `char`, enums | no: some bytes are not values of them |
+| `str`, `[T]`, `&T`, `*T`, `Box<T>`, `Vec<T>`, `dyn`, closures | no: they hold addresses |
+
+A private field may have to keep a rule, such as an index that is always in range, which
+bytes from a file would break. A type that accepts any bytes all the same promises so with
+`unchecked impl Plain for Type {}`, and a type that must not be made from bytes says
+`impl !Plain for Type {}`.
+
+`view` returns `None` when the bytes are not a whole number of values or do not start at a
+multiple of the type's alignment. Numbers are stored with their lowest byte first on every
+target that Ebe builds for.
+
 ## Showing the layout of a type
 
 Hover over the name of a type, in any editor that runs `ebe lsp`:
@@ -137,7 +181,7 @@ the end, where the size is rounded up. The compiler warns when that order would 
 struct at least a tenth smaller:
 
 ```text
-warning: struct `Particle` takes 48 bytes, 8 of them padding that another field order avoids: as `pos, mass, id, alive, kind` it takes 40; mark it `#[keep_order]` if the order matters
+warning[avoidable-padding]: struct `Particle` takes 48 bytes, 8 of them padding that another field order avoids: as `pos, mass, id, alive, kind` it takes 40; mark it `#[keep_order]` if the order matters
 ```
 
 The editor offers the change as a quick fix for the warning, *Reorder fields to save 8 bytes
@@ -175,14 +219,14 @@ Every value of an enum has room for its largest variant, so
 one large variant makes them all large:
 
 ```text
-warning: variant `Frame` of enum `Message` needs 260 bytes and the next largest 32, so every `Message` takes 264 bytes; put its large fields in a `Box`
+warning[large-enum-variant]: variant `Frame` of enum `Message` needs 260 bytes and the next largest 32, so every `Message` takes 264 bytes; put its large fields in a `Box`
 ```
 
 The compiler warns when the largest variant needs 200 bytes more than the next largest. It
 does not warn about a `#[copy]` enum, which cannot hold a `Box`.
 
-The two warnings have the codes `avoidable-padding` and `large-enum-variant` (see
-[Diagnostics for tools](../getting-started.md#diagnostics-for-tools)).
+The two warnings have the codes `avoidable-padding` and `large-enum-variant`. You can turn
+them off with [`#[allow]` or `[lints]`](tests-and-docs.md#warnings).
 
 ## Budgets
 

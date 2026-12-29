@@ -1,0 +1,60 @@
+//! The parts of a renderer that a separate thread builds before their first use.
+
+use core::replace;
+use core::thread::{Builder, JoinHandle};
+
+// a part of the renderer, mostly its pipelines, that a thread builds while the program goes
+// on. The first use waits for the thread, and a part that is never used is waited for only
+// when the renderer goes. The thread is not one of the shared job threads: compiling a
+// pipeline is mostly waiting for the driver, which would keep other jobs off them.
+struct Later<T> {
+    thread: Option<JoinHandle<Result<T, String>>>,
+    made: Option<T>,
+    // why it could not be built, until it has been said
+    failed: Option<String>,
+}
+
+impl<T: Send> Later<T> {
+    #[cfg(not(arch = "wasm32"))]
+    fn new(build: send once || -> Result<T, String>) -> Later<T> {
+        match Builder::new().name("pipelines").spawn(build) {
+            Ok(thread) => Later { thread: Some(thread), made: None, failed: None },
+            Err(why) => Later { thread: None, made: None, failed: Some(format("cannot start a thread: {}", why)) },
+        }
+    }
+
+    // a browser has no threads here and cannot wait inside a frame, so it builds at once
+    #[cfg(arch = "wasm32")]
+    fn new(build: send once || -> Result<T, String>) -> Later<T> {
+        match build() {
+            Ok(made) => Later { thread: None, made: Some(made), failed: None },
+            Err(why) => Later { thread: None, made: None, failed: Some(why) },
+        }
+    }
+
+    // the part, waited for; `None` for one that could not be built, which `errors` hears
+    // of once
+    fn get(&mut self, errors: &mut Vec<String>) -> Option<&mut T> {
+        if let Some(thread) = replace(&mut self.thread, None) {
+            match thread.join() {
+                Ok(made) => self.made = Some(made),
+                Err(why) => self.failed = Some(why),
+            }
+        }
+        if let Some(why) = replace(&mut self.failed, None) {
+            errors.push(why);
+        }
+        match &mut self.made {
+            Some(made) => Some(made),
+            None => None,
+        }
+    }
+
+    // the part if a use of it has waited for it before
+    fn used(&mut self) -> Option<&mut T> {
+        match &mut self.made {
+            Some(made) => Some(made),
+            None => None,
+        }
+    }
+}

@@ -1,5 +1,10 @@
-use super::*;
+use std::any::Any;
+use std::sync::Mutex;
+
+use std::borrow::Cow;
+
 use super::extern_abi::reflect_blocker;
+use super::*;
 
 /// Cached `DefId`s for the well-known types and traits declared in `core`, populated once
 /// when the `core` package is inserted into `Env`.
@@ -21,9 +26,11 @@ pub struct CoreItems {
     pub closure: Option<DefId>,
     pub send_closure: Option<DefId>,
     pub sync_closure: Option<DefId>,
+    pub once_closure: Option<DefId>,
+    pub send_once_closure: Option<DefId>,
     pub tuples: [Option<DefId>; 8],
     pub lang_traits: [Option<DefId>; 9],
-    pub markers: [Option<DefId>; 2],
+    pub markers: [Option<DefId>; 3],
 }
 
 impl CoreItems {
@@ -34,7 +41,7 @@ impl CoreItems {
         for (slot, which) in lang_traits.iter_mut().zip(LangTrait::ALL) {
             *slot = get_trait(which.name());
         }
-        let mut markers = [None; 2];
+        let mut markers = [None; 3];
         for (slot, which) in markers.iter_mut().zip(Marker::ALL) {
             *slot = get_trait(which.name());
         }
@@ -55,6 +62,8 @@ impl CoreItems {
             closure: get("Closure"),
             send_closure: get("SendClosure"),
             sync_closure: get("SyncClosure"),
+            once_closure: get("OnceClosure"),
+            send_once_closure: get("SendOnceClosure"),
             tuples: [
                 get("Tuple1"),
                 get("Tuple2"),
@@ -88,6 +97,8 @@ impl CoreItems {
             "Closure" => self.closure,
             "SendClosure" => self.send_closure,
             "SyncClosure" => self.sync_closure,
+            "OnceClosure" => self.once_closure,
+            "SendOnceClosure" => self.send_once_closure,
             "Tuple1" => self.tuples[0],
             "Tuple2" => self.tuples[1],
             "Tuple3" => self.tuples[2],
@@ -107,6 +118,7 @@ impl CoreItems {
             "AsMutSlice" => self.lang_traits[8],
             "Send" => self.markers[0],
             "Sync" => self.markers[1],
+            "Plain" => self.markers[2],
             _ => return None,
         })
     }
@@ -134,11 +146,30 @@ pub struct Env {
     /// import in a test file closes it.
     cycles: Vec<(Vec<String>, bool)>,
     core_items: CoreItems,
+    /// Whether any function returns `impl Trait`: without one, no type needs revealing.
+    hides: bool,
     packages_hash: [u8; 32],
     owners_hash: [u8; 32],
     impls_xor: [u8; 32],
     global_impls_hash: [u8; 32],
     revision: u64,
+    memos: Memos,
+}
+
+/// The most results [Env::memo] keeps before it starts over.
+const MEMOS: usize = 8192;
+
+/// Results by the revision of the environment and their own key.
+type Kept = HashMap<(u64, [u8; 32]), Arc<dyn Any + Send + Sync>>;
+
+/// Shared by the clones of an environment.
+#[derive(Clone, Default)]
+struct Memos(Arc<Mutex<Kept>>);
+
+impl std::fmt::Debug for Memos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Memos")
+    }
 }
 
 impl Default for Env {
@@ -183,11 +214,29 @@ impl Env {
             owners: HashMap::new(),
             cycles: Vec::new(),
             core_items: CoreItems::default(),
+            hides: false,
             packages_hash,
             owners_hash,
             impls_xor,
             global_impls_hash,
             revision: next_revision(),
+            memos: Memos::default(),
+        }
+    }
+
+    /// A result kept by [Env::memoize]. It goes when the environment does, so `key` covers
+    /// only what the result is made from besides the environment.
+    pub fn memo<T: Any + Send + Sync>(&self, key: [u8; 32]) -> Option<Arc<T>> {
+        let memos = self.memos.0.lock().ok()?;
+        memos.get(&(self.revision, key))?.clone().downcast().ok()
+    }
+
+    pub fn memoize<T: Any + Send + Sync>(&self, key: [u8; 32], value: Arc<T>) {
+        if let Ok(mut memos) = self.memos.0.lock() {
+            if memos.len() >= MEMOS {
+                memos.clear();
+            }
+            memos.insert((self.revision, key), value);
         }
     }
 
@@ -242,6 +291,7 @@ impl Env {
 
     pub fn insert(&mut self, scope: Arc<PackageScope>) {
         self.revision = next_revision();
+        self.hides |= scope.fns.values().any(|sig| !sig.opaques.is_empty());
         if let Some(old) = self.scopes.get(&scope.path) {
             for f in &old.files {
                 if let Some(slot) = self.file_scopes.get_mut(f.0 as usize) {
@@ -335,6 +385,38 @@ impl Env {
         let scope = self.file_scope(id.file)?;
         scope.fns.get(&id).or_else(|| scope.statics.get(&id).map(|s| &s.init))
     }
+    /// What an `impl Trait` type implements, with what that implies, for its arguments.
+    pub fn hides_types(&self) -> bool {
+        self.hides
+    }
+
+    pub fn opaque_bounds(&self, opaque: &OpaqueTy) -> Vec<Bound> {
+        let Some(found) =
+            self.fn_sig(opaque.def).and_then(|s| s.opaques.get(opaque.index as usize))
+        else {
+            return Vec::new();
+        };
+        let bounds: Vec<Bound> = found.bounds.iter().map(|b| b.subst(&opaque.args)).collect();
+        crate::traits::elaborate(self, &bounds)
+    }
+
+    /// The type with every `impl Trait` in it replaced by the type behind it, where that is
+    /// known. Code is compiled for these types: hiding one costs nothing when the program
+    /// runs.
+    pub fn reveal<'t>(&self, ty: &'t Ty) -> Cow<'t, Ty> {
+        if !ty.has_opaque() {
+            return Cow::Borrowed(ty);
+        }
+        let parts = ty.map_parts(&mut |t| self.reveal(t).into_owned());
+        if let Ty::Opaque(o) = &parts
+            && let Some(Opaque { hidden: Hidden::Known(hidden), .. }) =
+                self.fn_sig(o.def).and_then(|s| s.opaques.get(o.index as usize))
+        {
+            return Cow::Owned(hidden.subst(&o.args));
+        }
+        Cow::Owned(parts)
+    }
+
     /// The note of a `#[deprecated]` definition (empty when it gives none), or `None` when
     /// the definition is not deprecated.
     pub fn deprecated(&self, id: DefId) -> Option<&str> {
@@ -440,14 +522,26 @@ impl Env {
     }
 
     fn traits_with_method(&self, file: FileId, name: &str) -> Vec<DefId> {
+        self.traits_with(file, |t| t.methods.contains_key(name))
+    }
+
+    fn traits_with_const(&self, file: FileId, name: &str) -> Vec<DefId> {
+        self.traits_with(file, |t| t.consts.iter().any(|c| c.name == name))
+    }
+
+    /// The traits in scope in `file` that declare a constant called `name`.
+    pub fn const_traits(&self, file: FileId, name: &str) -> Vec<DefId> {
+        read(|| Read::ConstTraits(file, name.to_string()));
+        self.traits_with_const(file, name)
+    }
+
+    fn traits_with(&self, file: FileId, has: impl Fn(&TraitDef) -> bool) -> Vec<DefId> {
         let Some(scope) = self.file_scope(file) else { return Vec::new() };
-        let declares = |id: &DefId| {
-            self.file_scope(id.file)
-                .and_then(|s| s.traits.get(id))
-                .is_some_and(|t| t.methods.contains_key(name))
-        };
+        let declares =
+            |id: &DefId| self.file_scope(id.file).and_then(|s| s.traits.get(id)).is_some_and(&has);
         let own = scope.traits.keys().copied();
-        let imported = scope.imports.get(&file).into_iter().flat_map(|i| i.values()).filter_map(|i| i.ty);
+        let imported =
+            scope.imports.get(&file).into_iter().flat_map(|i| i.values()).filter_map(|i| i.ty);
         // the traits every file has in scope
         let core = self.scopes.get(CORE).filter(|_| scope.path != CORE);
         let prelude = PRELUDE_TRAITS.iter().filter_map(|name| core?.types.get(*name).copied());
@@ -460,7 +554,10 @@ impl Env {
     /// Where a definition is written, which orders definitions as they are written: by
     /// file, then by place in the file. (The index of a `DefId` says nothing about it.)
     pub fn def_order(&self, id: DefId) -> (FileId, Span, u32) {
-        let span = self.file_scope(id.file).and_then(|s| s.def_info.get(&id)).map_or((0, 0), |d| d.name_span);
+        let span = self
+            .file_scope(id.file)
+            .and_then(|s| s.def_info.get(&id))
+            .map_or((0, 0), |d| d.name_span);
         (id.file, span, id.index)
     }
 
@@ -594,10 +691,21 @@ impl Env {
     }
 
     pub(super) fn package_prefix_len(&self, path: &[String]) -> usize {
-        (1..=path.len())
-            .rev()
-            .find(|&k| self.has_package(&path[..k].join("/")))
-            .unwrap_or(0)
+        (1..=path.len()).rev().find(|&k| self.has_package(&path[..k].join("/"))).unwrap_or(0)
+    }
+
+    /// Whether another package may name the definition.
+    pub(super) fn is_pub(&self, id: DefId) -> bool {
+        read(|| Read::Visibility(id));
+        self.file_scope(id.file).is_some_and(|scope| {
+            scope.adts.get(&id).is_some_and(|a| a.is_pub)
+                || scope.fns.get(&id).is_some_and(|f| f.is_pub)
+                || scope.consts.get(&id).is_some_and(|c| c.is_pub)
+                || scope.statics.get(&id).is_some_and(|s| s.is_pub)
+                || scope.traits.get(&id).is_some_and(|t| t.is_pub)
+                || scope.aliases.get(&id).is_some_and(|a| a.is_pub)
+                || scope.apis.get(&id).is_some_and(|a| a.is_pub)
+        })
     }
 
     pub(super) fn has_scope(&self, pkg: &str) -> bool {
@@ -616,9 +724,13 @@ impl Env {
     ) -> impl Iterator<Item = (&DefId, &DefInfo)> {
         read(|| Read::Definitions(file));
         // in the order they are written
-        let mut defs: Vec<(&DefId, &DefInfo)> = self.file_scope(file).into_iter().flat_map(move |scope| {
-            scope.def_info.range(DefId { file, index: 0 }..=DefId { file, index: u32::MAX })
-        }).collect();
+        let mut defs: Vec<(&DefId, &DefInfo)> = self
+            .file_scope(file)
+            .into_iter()
+            .flat_map(move |scope| {
+                scope.def_info.range(DefId { file, index: 0 }..=DefId { file, index: u32::MAX })
+            })
+            .collect();
         defs.sort_by_key(|(_, info)| info.name_span);
         defs.into_iter()
     }
@@ -663,7 +775,10 @@ impl Env {
             Read::SelfName => add(out, self.self_name.as_deref()),
             Read::ScopeExists(pkg) => add(out, self.has_scope(pkg)),
             Read::Scope(pkg) => add(out, self.scopes.get(pkg).map(Arc::as_ref)),
-            Read::Scopes => add(out, self.scopes.iter().map(|(k, v)| (k, v.as_ref())).collect::<BTreeMap<_, _>>()),
+            Read::Scopes => add(
+                out,
+                self.scopes.iter().map(|(k, v)| (k, v.as_ref())).collect::<BTreeMap<_, _>>(),
+            ),
             Read::Interface(pkg) => add(out, self.scopes.get(pkg).map(|s| s.interface_hash)),
             Read::Adt(id) => add(out, self.adt(*id)),
             Read::Function(id) => add(out, self.fn_sig(*id)),
@@ -671,15 +786,25 @@ impl Env {
             Read::Static(id) => add(out, self.static_sig(*id)),
             Read::Method(id, name) => add(out, self.method(*id, name)),
             Read::PrimitiveMethod(key, name) => {
-                add(out, self.scopes.get(CORE).and_then(|s| s.prim_methods.get(key)).and_then(|m| m.get(name)));
+                add(
+                    out,
+                    self.scopes
+                        .get(CORE)
+                        .and_then(|s| s.prim_methods.get(key))
+                        .and_then(|m| m.get(name)),
+                );
             }
             Read::Trait(id) => add(out, self.trait_def(*id)),
             Read::Impl(id) => add(out, self.impl_def(*id)),
-            Read::Impls(trait_id, head, viewer) => add(out, self.visible_impls(*trait_id, head, viewer)),
+            Read::Impls(trait_id, head, viewer) => {
+                add(out, self.visible_impls(*trait_id, head, viewer))
+            }
             Read::FileImpls(file) => add(out, self.impls_in(*file)),
             Read::MethodTraits(file, name) => add(out, self.traits_with_method(*file, name)),
+            Read::ConstTraits(file, name) => add(out, self.traits_with_const(*file, name)),
             Read::Alias(id) => add(out, self.alias(*id)),
             Read::Deprecated(id) => add(out, self.deprecated(*id)),
+            Read::Visibility(id) => add(out, self.is_pub(*id)),
         }
     }
 
@@ -697,7 +822,7 @@ impl Env {
         None
     }
 
-    /// Which of `Send` and `Sync` a trait is, if it is one of them.
+    /// Which of `Send`, `Sync` and `Plain` a trait is, if it is one of them.
     pub fn marker(&self, trait_id: DefId) -> Option<Marker> {
         for (which, slot) in Marker::ALL.into_iter().zip(self.core_items.markers) {
             if slot == Some(trait_id) {
@@ -711,11 +836,12 @@ impl Env {
         None
     }
 
-    /// `Send` or `Sync` as a bound.
+    /// `Send`, `Sync` or `Plain` as a bound.
     pub fn marker_ref(&self, which: Marker) -> Option<TraitRef> {
         let idx = match which {
             Marker::Send => 0,
             Marker::Sync => 1,
+            Marker::Plain => 2,
         };
         read(|| Read::Type(CORE.to_string(), which.name().to_string()));
         let trait_id = self.core_items.markers[idx]?;
@@ -766,12 +892,16 @@ impl Env {
     /// that may have no size of its own cannot be made a copy of, so such a clone makes
     /// another owner of the value it has, whatever that value is.
     pub fn clone_shares(&self, adt: &AdtDef) -> Vec<u32> {
-        self.clone_fn(adt).and_then(|f| self.fn_sig(f)).map(|sig| sig.maybe_unsized.clone()).unwrap_or_default()
+        self.clone_fn(adt)
+            .and_then(|f| self.fn_sig(f))
+            .map(|sig| sig.maybe_unsized.clone())
+            .unwrap_or_default()
     }
 
     /// The type that makes `ty` impossible to clone: one with a destructor and no `clone`
     /// method, stored somewhere inside `ty`. Type parameters are judged once they are known.
     pub fn clone_blocker(&self, ty: &Ty) -> Option<DefId> {
+        let ty = &*self.reveal(ty);
         fn go(env: &Env, ty: &Ty, seen: &mut BTreeSet<Ty>) -> Option<DefId> {
             match ty {
                 Ty::Array(t, _) => go(env, t, seen),
@@ -805,6 +935,7 @@ impl Env {
     /// `Hash` to go with it, stored somewhere inside `ty`. What is derived for it would hash
     /// values apart that its `==` calls equal.
     pub fn hash_blocker(&self, ty: &Ty) -> Option<DefId> {
+        let ty = &*self.reveal(ty);
         fn go(env: &Env, ty: &Ty, seen: &mut BTreeSet<Ty>) -> Option<DefId> {
             match ty {
                 Ty::Array(t, _) | Ty::Slice(t, _) | Ty::Ref(t, _) => go(env, t, seen),
@@ -832,6 +963,7 @@ impl Env {
     /// function pointer directly, or stored inside a field/element of a type without its own
     /// `Ord` impl.
     pub fn ord_blocker(&self, ty: &Ty) -> Option<Ty> {
+        let ty = &*self.reveal(ty);
         fn go(env: &Env, ty: &Ty, seen: &mut BTreeSet<Ty>) -> Option<Ty> {
             match ty {
                 Ty::Ptr(_) | Ty::FnPtr(..) => Some(ty.clone()),
@@ -860,6 +992,7 @@ impl Env {
     /// With `owned` only a `dyn` value the type owns counts, as a `Box<dyn Shape>` does:
     /// a pointer to one is copied like any pointer.
     pub fn dyn_inside(&self, ty: &Ty, owned: bool) -> Option<Ty> {
+        let ty = &*self.reveal(ty);
         fn go(env: &Env, ty: &Ty, owned: bool, seen: &mut BTreeSet<Ty>) -> Option<Ty> {
             match ty {
                 Ty::Dyn(_) => Some(ty.clone()),
@@ -882,7 +1015,9 @@ impl Env {
                                 .filter(|(i, _)| !shared.contains(&(*i as u32)))
                                 .find_map(|(_, a)| go(env, a, owned, seen));
                         }
-                        return adt.all_fields().find_map(|f| go(env, &f.ty.subst(args), owned, seen));
+                        return adt
+                            .all_fields()
+                            .find_map(|f| go(env, &f.ty.subst(args), owned, seen));
                     }
                     if let Some(found) = args.iter().find_map(|a| go(env, a, owned, seen)) {
                         return Some(found);
@@ -901,6 +1036,10 @@ impl Env {
                 self.adt(*id).is_some_and(|a| a.copy) && args.iter().all(|a| self.is_copy(a))
             }
             Ty::Array(t, _) => self.is_copy(t),
+            Ty::Opaque(_) => {
+                let hidden = self.reveal(ty);
+                !matches!(*hidden, Ty::Opaque(_)) && self.is_copy(&hidden)
+            }
             Ty::Param(_) | Ty::Infer(_) | Ty::Proj(_) | Ty::Dyn(_) => false,
             _ => true,
         }
@@ -912,6 +1051,7 @@ impl Env {
     /// parameters are judged once they are known. The fields of a `#[reflect]` type were
     /// checked where it is declared.
     pub fn reflect_blocker(&self, ty: &Ty) -> Option<DefId> {
+        let ty = &*self.reveal(ty);
         reflect_blocker(ty, &|id| self.adt(id).map(|a| a.reflect))
     }
 
@@ -939,6 +1079,10 @@ impl Env {
             Some(ClosureKind::Send)
         } else if self.core_items.sync_closure == Some(*id) {
             Some(ClosureKind::Sync)
+        } else if self.core_items.once_closure == Some(*id) {
+            Some(ClosureKind::Once)
+        } else if self.core_items.send_once_closure == Some(*id) {
+            Some(ClosureKind::SendOnce)
         } else {
             None
         };
@@ -957,5 +1101,4 @@ impl Env {
             _ => None,
         }
     }
-
 }

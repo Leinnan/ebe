@@ -1,0 +1,78 @@
+//! `Plain`: values that are their bytes.
+
+use core::bytes;
+use core::math3d::{Mat4, Vec3};
+
+struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [i8; 4],
+    pub color: u32,
+}
+
+struct Pair<T> {
+    pub a: T,
+    pub b: T,
+}
+
+struct Meters(pub f32);
+
+#[allow(unused-field, reason = "only its bytes matter here")]
+struct Sealed {
+    secret: u32,
+}
+
+// any four bytes are a `Sealed`
+unchecked impl Plain for Sealed {}
+
+fn size<T: Plain>(values: [T]) -> usize {
+    bytes::bytes_of(values).len()
+}
+
+#[test]
+fn numbers_and_structs_of_them_are_plain() {
+    assert_eq(size([1u8, 2].as_slice()), 2);
+    assert_eq(size([1i64].as_slice()), 8);
+    assert_eq(size([[1.0f32; 4]].as_slice()), 16);
+    assert_eq(size([(1u32, 2u32, 3u32)].as_slice()), 12);
+    assert_eq(size([Vertex { position: [0.0; 3], normal: [0; 4], color: 0 }].as_slice()), 20);
+    assert_eq(size([Pair { a: 1u16, b: 2u16 }].as_slice()), 4);
+    assert_eq(size([Meters(2.0)].as_slice()), 4);
+    assert_eq(size([Sealed { secret: 1 }].as_slice()), 4);
+    assert_eq(size([Vec3::ZERO].as_slice()), 12);
+    assert_eq(size([Mat4::IDENTITY].as_slice()), 64);
+}
+
+#[test]
+fn values_and_bytes_view_each_other() {
+    let vertices = [Vertex { position: [1.0, 2.0, 3.0], normal: [0, 127, 0, 0], color: 7 }, Vertex { position: [4.0, 5.0, 6.0], normal: [0, 0, 127, 0], color: 9 }];
+    let raw = bytes::bytes_of(vertices.as_slice());
+    assert_eq(raw.len(), 40);
+    let back: [Vertex] = bytes::view(raw).unwrap();
+    assert_eq(back.len(), 2);
+    assert_eq(back[1].position[2], 6.0);
+    assert_eq(back[1].color, 9);
+    // a part of a value, and an address a `u32` cannot be read from
+    assert(bytes::view::<Vertex>(raw[0..30]).is_none());
+    assert(bytes::view::<u32>(raw[1..5]).is_none());
+    assert(bytes::view::<u8>(raw[1..5]).is_some());
+    // no values in no bytes
+    assert_eq(bytes::view::<u32>(raw[0..0]).unwrap().len(), 0);
+}
+
+#[test]
+fn a_view_that_changes_writes_the_bytes() {
+    let mut words: Vec<u32> = [0u32, 0].as_slice().to_vec();
+    {
+        let raw = bytes::bytes_of(words.as_slice());
+        assert_eq(raw.len(), 8);
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    pixels.resize(8, 0);
+    if let Some(values) = bytes::view_mut::<u16>(pixels.as_mut_slice()) {
+        values[1] = 0x0201;
+    }
+    assert_eq(pixels[2], 1);
+    assert_eq(pixels[3], 2);
+    words[0] = 1;
+    assert_eq(bytes::bytes_of(words.as_slice())[0], 1);
+}

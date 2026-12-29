@@ -29,11 +29,22 @@ impl Env {
     /// The text `display` gives for a type, handed over piece by piece. The name of a struct
     /// or an enum comes as a piece of its own, together with the type it names, so that a
     /// reader of the pieces can tell which parts of the text refer to which declaration.
-    pub fn display_pieces(&self, ty: &Ty, generics: &[String], out: &mut dyn FnMut(&str, Option<DefId>)) {
+    pub fn display_pieces(
+        &self,
+        ty: &Ty,
+        generics: &[String],
+        out: &mut dyn FnMut(&str, Option<DefId>),
+    ) {
         self.write_ty(ty, generics, Naming::Short, out);
     }
 
-    fn write_ty(&self, ty: &Ty, generics: &[String], naming: Naming, out: &mut dyn FnMut(&str, Option<DefId>)) {
+    fn write_ty(
+        &self,
+        ty: &Ty,
+        generics: &[String],
+        naming: Naming,
+        out: &mut dyn FnMut(&str, Option<DefId>),
+    ) {
         let list = |items: &[Ty], out: &mut dyn FnMut(&str, Option<DefId>)| {
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
@@ -112,7 +123,8 @@ impl Env {
             Ty::Dyn(d) => {
                 let tr = self.trait_def(d.trait_ref.trait_id);
                 out("dyn ", None);
-                let name = tr.map_or_else(|| "?".to_string(), |t| naming.trait_name(&t.package, &t.name));
+                let name =
+                    tr.map_or_else(|| "?".to_string(), |t| naming.trait_name(&t.package, &t.name));
                 out(&name, Some(d.trait_ref.trait_id));
                 if !d.trait_ref.args.is_empty() || !d.assoc.is_empty() {
                     out("<", None);
@@ -121,11 +133,44 @@ impl Env {
                         if i > 0 || !d.trait_ref.args.is_empty() {
                             out(", ", None);
                         }
-                        let name = tr.and_then(|t| t.assoc_types.get(i)).map_or("?", String::as_str);
+                        let name =
+                            tr.and_then(|t| t.assoc_types.get(i)).map_or("?", String::as_str);
                         out(&format!("{name} = "), None);
                         self.write_ty(ty, generics, naming, out);
                     }
                     out(">", None);
+                }
+            }
+            Ty::Opaque(o) => {
+                out("impl ", None);
+                let found = self.fn_sig(o.def).and_then(|s| s.opaques.get(o.index as usize));
+                let bounds = found.map_or(&[][..], |o| &o.bounds);
+                for (i, bound) in bounds.iter().enumerate() {
+                    if i > 0 {
+                        out(" + ", None);
+                    }
+                    let bound = bound.subst(&o.args);
+                    let tr = self.trait_def(bound.trait_ref.trait_id);
+                    let name = tr.map_or_else(
+                        || "?".to_string(),
+                        |t| naming.trait_name(&t.package, &t.name),
+                    );
+                    out(&name, Some(bound.trait_ref.trait_id));
+                    if !bound.trait_ref.args.is_empty() || !bound.assoc_eq.is_empty() {
+                        out("<", None);
+                        list(&bound.trait_ref.args, out);
+                        for (i, (index, ty)) in bound.assoc_eq.iter().enumerate() {
+                            if i > 0 || !bound.trait_ref.args.is_empty() {
+                                out(", ", None);
+                            }
+                            let name = tr
+                                .and_then(|t| t.assoc_types.get(*index as usize))
+                                .map_or("?", String::as_str);
+                            out(&format!("{name} = "), None);
+                            self.write_ty(ty, generics, naming, out);
+                        }
+                        out(">", None);
+                    }
                 }
             }
             Ty::Proj(p) => {
@@ -160,7 +205,12 @@ impl Env {
     /// The text `display_sig` gives, handed over piece by piece as `display_pieces` hands
     /// over a type: the name of a struct, an enum or a trait comes as a piece of its own,
     /// with what it names. `with_parent` puts the type a method belongs to before its name.
-    pub fn sig_pieces(&self, sig: &FnSig, with_parent: bool, out: &mut dyn FnMut(&str, Option<DefId>)) {
+    pub fn sig_pieces(
+        &self,
+        sig: &FnSig,
+        with_parent: bool,
+        out: &mut dyn FnMut(&str, Option<DefId>),
+    ) {
         if sig.unchecked {
             out("unchecked ", None);
         }
@@ -223,7 +273,12 @@ impl Env {
 
     /// What a bound asks of its type, piece by piece: `Iterator<Item = T>`, the trait's name
     /// a piece of its own.
-    pub fn bound_pieces(&self, bound: &Bound, generics: &[String], out: &mut dyn FnMut(&str, Option<DefId>)) {
+    pub fn bound_pieces(
+        &self,
+        bound: &Bound,
+        generics: &[String],
+        out: &mut dyn FnMut(&str, Option<DefId>),
+    ) {
         let tr = self.trait_def(bound.trait_ref.trait_id);
         out(tr.map_or("?", |t| t.name.as_str()), Some(bound.trait_ref.trait_id));
         if bound.trait_ref.args.is_empty() && bound.assoc_eq.is_empty() {
@@ -249,7 +304,12 @@ impl Env {
 
     /// A trait with its arguments, piece by piece, its name a piece of its own: `Add<f64>`.
     /// Without associated types, the brackets close here.
-    pub fn trait_ref_pieces(&self, tr: &TraitRef, generics: &[String], out: &mut dyn FnMut(&str, Option<DefId>)) {
+    pub fn trait_ref_pieces(
+        &self,
+        tr: &TraitRef,
+        generics: &[String],
+        out: &mut dyn FnMut(&str, Option<DefId>),
+    ) {
         out(self.trait_def(tr.trait_id).map_or("?", |t| t.name.as_str()), Some(tr.trait_id));
         if tr.args.is_empty() {
             return;
