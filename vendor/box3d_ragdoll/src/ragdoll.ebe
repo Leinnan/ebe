@@ -1,8 +1,9 @@
 //! One ragdoll in a world: made of a blueprint and a pose when it is activated, stepped with
 //! the world until it settles, then frozen in its last pose.
 
+use core::swap;
 use core::sync::{Arc, Atomic};
-use box3d::{Body, BodyDef, BodyState, Capsule, Joint, QueryFilter, Quat, RevoluteJointDef, ShapeDef, Sphere, SphericalJointDef, Transform, Vec3, World, KINEMATIC_BODY};
+use box3d::{Body, BodyDef, BodyState, Capsule, Filter, Joint, QueryFilter, Quat, RevoluteJointDef, ShapeDef, Sphere, SphericalJointDef, Transform, Vec3, World, KINEMATIC_BODY};
 
 /// The collision groups assigned so far. See [Ragdoll::group].
 static GROUPS: Atomic<i32> = Atomic::new(0);
@@ -159,12 +160,15 @@ pub struct Activation {
     pub strength: f32,
     /// Whether the root body follows the animation's root (see [Ragdoll::set_follow]).
     pub follow: bool,
+    /// Optional collision category and mask bits applied when shapes are created. The ragdoll's
+    /// negative `group_index` is always assigned so its limbs never collide with each other.
+    pub filter: Option<Filter>,
 }
 
 impl Activation {
     /// A ragdoll of a model at `root`, at rest, lifted out of the ground.
     pub fn new(root: Transform) -> Activation {
-        Activation { root, scale: 1.0, velocity: Vec3::zero(), impulse: None, previous: None, lift: true, mask: BoneMask::All, strength: 0.0, follow: false }
+        Activation { root, scale: 1.0, velocity: Vec3::zero(), impulse: None, previous: None, lift: true, mask: BoneMask::All, strength: 0.0, follow: false, filter: None }
     }
 
     /// The activation of a model scaled by `scale`.
@@ -203,6 +207,15 @@ impl Activation {
     /// and whose root body follows the animation's root when `follow` is true.
     pub fn powered(self, strength: f32, follow: bool) -> Activation {
         Activation { strength, follow, ..self }
+    }
+
+    /// Sets the collision category and mask bits applied when shapes are created (avoiding a
+    /// post-create `set_filter` pass and keeping broadphase proxies in the right category).
+    pub fn with_filter(self, category_bits: u64, mask_bits: u64) -> Activation {
+        let mut filter = Filter::new();
+        filter.category_bits = category_bits;
+        filter.mask_bits = mask_bits;
+        Activation { filter: Some(filter), ..self }
     }
 }
 
@@ -260,6 +273,7 @@ pub struct Ragdoll {
     joints: Vec<Option<Joint>>,
     previous: Vec<Transform>,
     current: Vec<Transform>,
+    scratch: Vec<Transform>,
     held_local: Vec<Transform>,
     held_world: Vec<Transform>,
     frozen: Vec<Transform>,
@@ -326,6 +340,7 @@ impl Ragdoll {
             joints: Vec::new(),
             previous: Vec::new(),
             current: Vec::new(),
+            scratch: Vec::new(),
             held_local: Vec::new(),
             held_world: Vec::new(),
             frozen: Vec::new(),
@@ -473,6 +488,10 @@ impl Ragdoll {
             let mut sd = ShapeDef::new();
             sd.density = if volume > 1.0e-9 { body.mass.max(self.settings.min_body_mass) / volume } else { 1000.0 };
             sd.material.friction = self.settings.friction;
+            if let Some(filter) = activation.filter {
+                sd.filter.category_bits = filter.category_bits;
+                sd.filter.mask_bits = filter.mask_bits;
+            }
             sd.filter.group_index = self.group;
             for shape in &body.shapes {
                 match shape.geometry.scaled(scale) {
@@ -666,18 +685,18 @@ impl Ragdoll {
             return None;
         }
         self.seconds += dt;
-        let mut now = Vec::new();
+        self.scratch.clear();
         for b in &self.bodies {
-            now.push(b.transform());
+            self.scratch.push(b.transform());
         }
-        for t in &now {
+        for t in &self.scratch {
             if !finite(*t) {
                 self.freeze_as(false);
                 return Some(SettleReason::NonFinite);
             }
         }
-        self.previous = self.current.clone();
-        self.current = now;
+        swap(&mut self.previous, &mut self.current);
+        swap(&mut self.current, &mut self.scratch);
         for t in &self.current {
             if t.p.y < self.floor - self.settings.max_fall {
                 self.freeze();
@@ -769,22 +788,43 @@ impl Ragdoll {
     /// A frozen ragdoll returns the pose it froze in. A ragdoll that was never activated returns an
     /// empty vector.
     pub fn world_pose(&self, alpha: f32) -> Vec<Transform> {
+        let mut out = Vec::new();
+        self.world_pose_into(alpha, &mut out);
+        out
+    }
+
+    /// Writes [Ragdoll::world_pose] into `out` (cleared first), reusing its allocation.
+    pub fn world_pose_into(&self, alpha: f32, out: &mut Vec<Transform>) {
         match self.state {
-            RagdollState::Active => self.pose_between(alpha),
-            RagdollState::Recovering => self.pose_between(alpha),
-            _ => self.frozen.clone(),
+            RagdollState::Active | RagdollState::Recovering => self.pose_between_into(alpha, out),
+            _ => {
+                out.clear();
+                for t in self.frozen.iter() {
+                    out.push(*t);
+                }
+            }
         }
     }
 
     fn pose_between(&self, alpha: f32) -> Vec<Transform> {
+        let mut out = Vec::new();
+        self.pose_between_into(alpha, &mut out);
+        out
+    }
+
+    fn pose_between_into(&self, alpha: f32, out: &mut Vec<Transform>) {
         let blueprint = &self.blueprint;
         let skeleton = &blueprint.skeleton;
         let n = skeleton.len();
-        let mut out = self.held_world.clone();
-        if out.len() < n {
-            return out;
+        out.clear();
+        for t in self.held_world.iter() {
+            out.push(*t);
         }
-        for b in skeleton.order().to_vec() {
+        if out.len() < n {
+            return;
+        }
+        for b in skeleton.order().iter() {
+            let b = *b;
             match blueprint.body_of_bone[b] {
                 Some(i) if i < self.current.len() => {
                     out[b] = lerp_transform(self.previous[i], self.current[i], alpha);
@@ -796,7 +836,6 @@ impl Ragdoll {
                 }
             }
         }
-        out
     }
 
     /// [Ragdoll::world_pose] in the model's frame at the root it was activated with, as a

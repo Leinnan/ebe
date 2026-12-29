@@ -113,6 +113,8 @@ pub struct ModelData {
     document: Document,
     // the pictures of the materials, by the index of the glTF texture
     pictures: Vec<Option<TextureData>>,
+    // textures that are on the GPU already, by the same index
+    given: Vec<(usize, Texture)>,
     meshes: Meshes,
 }
 
@@ -158,20 +160,104 @@ impl ModelData {
         ModelData::decode(label, bytes.as_slice()).map_err(|why| format("{}: {}", path, why))
     }
 
+    /// Decodes the pictures and places the meshes of a parsed glTF document, on any thread.
+    /// Use it to change a document between parsing it and decoding it.
+    ///
+    /// A picture whose image has no bytes is not decoded. Give its texture with
+    /// [ModelData::set_texture].
+    ///
+    /// ```ebe
+    /// use ebegine::render::ModelData;
+    /// use gltf::Document;
+    ///
+    /// // on a job: parse, change what the game needs changed, decode
+    /// fn prepare(bytes: Vec<u8>) -> Result<ModelData, String> {
+    ///     let mut document = Document::from_glb(bytes.as_slice())?;
+    ///     for material in document.materials.iter_mut() {
+    ///         material.double_sided = true;
+    ///     }
+    ///     Ok(ModelData::from_document("leaf", document))
+    /// }
+    /// ```
+    pub fn from_document(label: str, document: Document) -> ModelData {
+        ModelData::of_document(label, document)
+    }
+
     fn of_document(label: str, document: Document) -> ModelData {
         let pictures = decode_pictures(label, &document);
         let meshes = Meshes::Built(place_meshes(label, &document));
-        ModelData { document, pictures, meshes }
+        ModelData { document, pictures, given: Vec::new(), meshes }
+    }
+
+    /// Uses `texture` as the picture of the glTF texture `index`, so that models that show the
+    /// same picture share one texture on the GPU. [ModelData::build] does not upload a picture
+    /// for that index. A layered material that packs the picture with others into one texture
+    /// still reads the bytes of the image.
+    ///
+    /// ```ebe no_run
+    /// # use ebegine::app::{App, AppDesc};
+    /// # use ebegine::assets::{TextureData, TextureOptions};
+    /// # use ebegine::gpu::Gpu;
+    /// # use ebegine::render::ModelData;
+    /// # use ebegine::shader::Library;
+    /// # use gltf::Document;
+    /// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+    /// # let mut library = Library::new();
+    /// # let renderer = Renderer::new(app.gpu(), &mut library)?;
+    /// # fn two(picture: &[u8], oak: Document, ash: Document, renderer: &Renderer, gpu: &Gpu) -> Result<(), String> {
+    /// // both documents name the same file as their first texture, and hold no bytes for it
+    /// let bark = TextureData::decode("bark.ktx2", picture.to_vec(), &TextureOptions::sprite())?.upload(gpu, "bark")?;
+    /// let mut data = ModelData::from_document("oak", oak);
+    /// data.set_texture(0, bark.clone());
+    /// let oak = data.build(gpu, renderer, "oak")?;
+    /// let mut data = ModelData::from_document("ash", ash);
+    /// data.set_texture(0, bark);
+    /// let ash = data.build(gpu, renderer, "ash")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_texture(&mut self, index: usize, texture: Texture) {
+        if index < self.pictures.len() {
+            self.pictures[index] = None;
+        }
+        self.given.push((index, texture));
     }
 
     /// Creates the meshes, textures and materials on the GPU.
     pub fn build(self, gpu: &Gpu, renderer: &Renderer, label: str) -> Result<Model, String> {
-        let ModelData { document, pictures, meshes } = self;
+        let ModelData { document, pictures, given, meshes } = self;
         match meshes {
-            Meshes::Built(placed) => Ok(build_placed(gpu, renderer, label, document, pictures, placed)),
-            Meshes::Cooked { words, doc_len, unpacked } => build_cooked(gpu, renderer, label, document, pictures, words.as_slice(), doc_len, unpacked),
+            Meshes::Built(placed) => Ok(build_placed(gpu, renderer, label, document, pictures, given, placed)),
+            Meshes::Cooked { words, doc_len, unpacked } => build_cooked(gpu, renderer, label, document, pictures, given, words.as_slice(), doc_len, unpacked),
         }
     }
+}
+
+/// Returns whether [ModelData::build] packs channels of several pictures of `material` into
+/// one texture. It reads the bytes of those images, so a game that shares textures with
+/// [ModelData::set_texture] keeps the bytes of the pictures of such a material. Only a layered
+/// material packs pictures.
+///
+/// ```ebe
+/// use ebegine::render::packs_pictures;
+/// use gltf::Document;
+///
+/// fn can_share_all(document: &Document) -> bool {
+///     !document.materials.iter().any(|m| packs_pictures(m))
+/// }
+/// ```
+pub fn packs_pictures(material: &gltf::Material) -> bool {
+    let m = material;
+    if !m.layered || m.unlit {
+        return false;
+    }
+    // occlusion beside another picture for roughness and metalness, or a thickness
+    let apart = match (m.occlusion_texture, m.metallic_roughness_texture) {
+        (Some(o), Some(r)) => o.texture != r.texture,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    apart || m.thickness_texture.is_some() || m.transmission_texture.is_some() || m.clearcoat_texture.is_some() || m.clearcoat_roughness_texture.is_some() || m.sheen_roughness_texture.is_some() || m.specular_texture.is_some()
 }
 
 // The pictures that the materials read as they are, decoded side by side: those of `pbr` and
@@ -193,7 +279,12 @@ fn decode_pictures(label: str, document: &Document) -> Vec<Option<TextureData>> 
         for (r, srgb) in uses.iter() {
             let Some(r) = r else { continue };
             let texture = r.texture;
-            if texture < document.textures.len() && !wanted.iter().any(|w| w.0 == texture) {
+            // an image with no bytes is one that the caller gives a texture for
+            let empty = match document.texture_image(texture) {
+                Some(image) => image.bytes.is_empty(),
+                None => true,
+            };
+            if !empty && !wanted.iter().any(|w| w.0 == texture) {
                 wanted.push((texture, *srgb));
             }
         }
@@ -245,9 +336,9 @@ fn place_meshes(label: str, document: &Document) -> Vec<Placed> {
     placed
 }
 
-fn build_placed(gpu: &Gpu, renderer: &Renderer, label: str, document: Document, pictures: Vec<Option<TextureData>>, placed: Vec<Placed>) -> Model {
+fn build_placed(gpu: &Gpu, renderer: &Renderer, label: str, document: Document, pictures: Vec<Option<TextureData>>, given: Vec<(usize, Texture)>, placed: Vec<Placed>) -> Model {
     let timer = LoadTimer::start();
-    let (material_descs, textures, bumped) = load_materials(gpu, renderer, label, &document, pictures);
+    let (material_descs, textures, bumped) = load_materials(gpu, renderer, label, &document, pictures, given);
     timer.done("model textures", label);
     let materials = make_materials(gpu, renderer, material_descs.as_slice());
     let timer = LoadTimer::start();
@@ -306,12 +397,12 @@ fn decode_cooked(label: str, bytes: [u8]) -> Result<ModelData, String> {
     let document = Document::from_glb(bytes[16..16 + doc_len])?;
     timer.done("cooked parse", label);
     let pictures = decode_pictures(label, &document);
-    Ok(ModelData { document, pictures, meshes: Meshes::Cooked { words, doc_len, unpacked } })
+    Ok(ModelData { document, pictures, given: Vec::new(), meshes: Meshes::Cooked { words, doc_len, unpacked } })
 }
 
-fn build_cooked(gpu: &Gpu, renderer: &Renderer, label: str, document: Document, pictures: Vec<Option<TextureData>>, words: [u32], doc_len: usize, unpacked: Vec<MeshBuilder>) -> Result<Model, String> {
+fn build_cooked(gpu: &Gpu, renderer: &Renderer, label: str, document: Document, pictures: Vec<Option<TextureData>>, given: Vec<(usize, Texture)>, words: [u32], doc_len: usize, unpacked: Vec<MeshBuilder>) -> Result<Model, String> {
     let timer = LoadTimer::start();
-    let (material_descs, textures, _) = load_materials(gpu, renderer, label, &document, pictures);
+    let (material_descs, textures, _) = load_materials(gpu, renderer, label, &document, pictures, given);
     timer.done("model textures", label);
     let materials = make_materials(gpu, renderer, material_descs.as_slice());
     let timer = LoadTimer::start();
@@ -455,7 +546,7 @@ impl Model {
     pub fn from_document(gpu: &Gpu, renderer: &Renderer, label: str, document: Document) -> Model {
         let pictures = decode_pictures(label, &document);
         let placed = place_meshes(label, &document);
-        build_placed(gpu, renderer, label, document, pictures, placed)
+        build_placed(gpu, renderer, label, document, pictures, Vec::new(), placed)
     }
 
     /// Generates levels of detail for each mesh without bones and morph targets, with the settings
@@ -829,7 +920,7 @@ struct Uploads {
 ///
 /// It reads the factors, the five textures (base color and emission as sRGB, the others as linear
 /// data), the alpha mode, the two-sided flag and `KHR_materials_unlit`.
-fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document, pictures: Vec<Option<TextureData>>) -> (Vec<MaterialDesc>, Vec<Texture>, Vec<bool>) {
+fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document, pictures: Vec<Option<TextureData>>, given: Vec<(usize, Texture)>) -> (Vec<MaterialDesc>, Vec<Texture>, Vec<bool>) {
     let mut uploads = Uploads { made: Vec::new(), all: Vec::new(), samplers: Vec::new(), pictures, decoded: Vec::new(), packed: Vec::new() };
     for _ in 0..doc.textures.len() {
         uploads.made.push(None);
@@ -837,6 +928,12 @@ fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document, pi
     }
     for _ in 0..6 {
         uploads.samplers.push(None);
+    }
+    for (index, texture) in given.into_iter() {
+        if index < uploads.made.len() {
+            uploads.all.push(texture.clone());
+            uploads.made[index] = Some(texture);
+        }
     }
     let mut out: Vec<MaterialDesc> = Vec::with_capacity(doc.materials.len() + 1);
     let mut bumped: Vec<bool> = Vec::with_capacity(doc.materials.len() + 1);

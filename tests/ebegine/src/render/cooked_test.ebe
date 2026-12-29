@@ -2,7 +2,7 @@
 
 use core::math3d::{Vec2, Vec3};
 use ebegine::gpu::Format;
-use ebegine::render::{DrawList, Model, ModelData, cook_model, is_cooked_model};
+use ebegine::render::{DrawList, Model, ModelData, cook_model, is_cooked_model, packs_pictures};
 use gfx_core::{Color, Image};
 use gltf;
 
@@ -134,4 +134,49 @@ fn a_model_decoded_on_a_job_is_drawn_as_one_loaded_at_once() {
     assert_eq(differing(pictures[0].as_slice(), pictures[1].as_slice()), 0);
     assert_eq(differing(pictures[0].as_slice(), pictures[2].as_slice()), 0);
     assert(clean(&mut stage));
+}
+
+#[test]
+fn models_that_are_given_one_texture_are_drawn_as_one_that_decodes_its_picture() {
+    let mut stage = stage(Format::Rgba8);
+    let plain = painted_figure();
+    let direct = Model::from_glb(&stage.gpu, &stage.renderer, "direct", plain.as_slice()).unwrap();
+    let mut models: Vec<Model> = Vec::new();
+    for _ in 0..2 {
+        let mut document = gltf::Document::from_glb(plain.as_slice()).unwrap();
+        let paint = document.images.len() - 1;
+        document.images[paint].bytes = Vec::new();
+        let texture = document.textures.len() - 1;
+        let mut data = ModelData::from_document("shared", document);
+        data.set_texture(texture, direct.textures[0].clone());
+        models.push(data.build(&stage.gpu, &stage.renderer, "shared").unwrap());
+    }
+    let mut pictures: Vec<Vec<u8>> = Vec::new();
+    for model in [&direct, &models[0], &models[1]].iter() {
+        assert_eq(model.textures.len(), 1);
+        let mut list = DrawList::new();
+        model.draw(&mut list, standing());
+        pictures.push(show(&mut stage, &front(), &list));
+    }
+    assert(lit_texels(pictures[0].as_slice()) > 300);
+    assert_eq(differing(pictures[0].as_slice(), pictures[1].as_slice()), 0);
+    assert_eq(differing(pictures[0].as_slice(), pictures[2].as_slice()), 0);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn only_a_layered_material_with_channels_of_several_pictures_packs_them() {
+    let mut document = gltf::Document::from_glb(GREENMAN).unwrap();
+    let picture = gltf::TextureRef { texture: 0, uv_set: 0, offset: Vec2::ZERO, rotation: 0.0, scale: Vec2::ONE };
+    let other = gltf::TextureRef { texture: 1, ..picture };
+    let material = &mut document.materials[0];
+    material.occlusion_texture = Some(picture);
+    material.metallic_roughness_texture = Some(other);
+    assert(!packs_pictures(material));
+    material.layered = true;
+    assert(packs_pictures(material));
+    material.metallic_roughness_texture = Some(picture);
+    assert(!packs_pictures(material));
+    material.clearcoat_texture = Some(other);
+    assert(packs_pictures(material));
 }

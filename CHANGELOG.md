@@ -147,6 +147,10 @@ vendored packages, by month, newest first.
 - ebegine: `ebegine::load::Loading` loads a level over several frames. Jobs read and decode,
   and the main thread commits their results within a time budget. See
   [loading a level](docs/ebegine.md#loading-a-level).
+- ebegine: `ModelData::from_document` decodes a parsed glTF document on a job. With
+  `ModelData::set_texture` a model uses a texture that is on the GPU already, so that models
+  that show the same picture share one texture. `render::packs_pictures` names the materials
+  whose pictures a model still reads itself.
 - ebegine: `assets::TextureData` and `render::ModelData` decode a texture or a model on a
   job, for the main thread to upload.
 - ebegine: `AssetCache::set_budget` keeps released textures on the GPU for a later load.
@@ -750,6 +754,8 @@ vendored packages, by month, newest first.
   behind it. On desktop platforms, the window appears once the GPU device exists.
 - imgui_sdl3: on macOS, a program started from a terminal requests focus instead of opening
   behind it.
+- ebegine: an app without a window draws again after `App::recover_device`. It ended
+  with a GPU validation error when it waited for a frame of the old device.
 - ebegine_bake: a `ktx2_*` rule reports a picture whose sides are not multiples of 4. It wrote a
   texture that failed to load.
 - ebegine: `TextureOptions::max_size` also limits a KTX2 texture, by leaving out its mip levels

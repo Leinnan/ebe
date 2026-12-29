@@ -1432,8 +1432,9 @@ void b3Shape_SetFilter( b3ShapeId shapeId, b3Filter filter, bool invokeContacts 
 	B3_REC( world, ShapeSetFilter, shapeId, filter, invokeContacts );
 
 	b3Shape* shape = b3GetShape( world, shapeId );
-	if ( filter.maskBits == shape->filter.maskBits && filter.categoryBits == shape->filter.categoryBits &&
-		 filter.groupIndex == shape->filter.groupIndex )
+	b3Filter oldFilter = shape->filter;
+	if ( filter.maskBits == oldFilter.maskBits && filter.categoryBits == oldFilter.categoryBits &&
+		 filter.groupIndex == oldFilter.groupIndex )
 	{
 		return;
 	}
@@ -1446,7 +1447,7 @@ void b3Shape_SetFilter( b3ShapeId shapeId, b3Filter filter, bool invokeContacts 
 		bool wakeBodies = true;
 
 		// If the category bits change, I need to destroy the proxy because it affects the tree sorting.
-		bool destroyProxy = filter.categoryBits == shape->filter.categoryBits;
+		bool destroyProxy = filter.categoryBits != oldFilter.categoryBits;
 
 		// need to wake bodies because a filter change may destroy contacts
 		b3ResetProxy( world, shape, wakeBodies, destroyProxy );
