@@ -1,0 +1,130 @@
+//! Registration of the operations that the core runs itself. `shellcore::middleware` runs them.
+
+use core::msgpack;
+use core::sync::Arc;
+
+/// How the handler of an operation runs.
+pub enum Work {
+    /// On a dedicated thread, one request after another, in the order they were emitted.
+    Serial(send |[u8]| -> Result<Vec<u8>, String>),
+    /// On the shared worker pool, several at a time.
+    Parallel(Arc<sync |[u8]| -> Result<Vec<u8>, String>>),
+    /// Answered after a delay in milliseconds, without holding a thread while it waits.
+    Delayed(send |[u8]| -> Result<(u64, Vec<u8>), String>),
+}
+
+/// The handler of one operation.
+pub struct Handler {
+    /// The type ID of the operation.
+    pub type_id: u64,
+    /// The path of the operation type, for messages.
+    pub path: str,
+    /// Whether the operation is answered: its `Output` is not `()`.
+    pub replies: bool,
+    /// The function that runs the operation.
+    pub work: Work,
+}
+
+/// The handlers of an app, by operation type.
+pub struct Handlers {
+    list: Vec<Handler>,
+}
+
+impl Handlers {
+    /// No handlers: the shell runs every operation.
+    pub fn new() -> Handlers {
+        Handlers { list: Vec::new() }
+    }
+
+    /// Runs `O` on a dedicated thread, in order. Use it for work that must not overtake
+    /// itself, such as writes to storage.
+    pub fn serial<O: Operation>(&mut self, work: send |O| -> O::Output) {
+        self.add::<O>(Work::Serial(|bytes: [u8]| {
+            match msgpack::from_slice::<O>(bytes) {
+                Ok(operation) => encode_output(&work(operation)),
+                Err(e) => Err(e.message.clone()),
+            }
+        }));
+    }
+
+    /// Runs `O` on the worker pool, several requests at a time. Use it for independent work,
+    /// such as parsing.
+    pub fn parallel<O: Operation>(&mut self, work: sync |O| -> O::Output) {
+        let erased: sync |[u8]| -> Result<Vec<u8>, String> = |bytes: [u8]| {
+            match msgpack::from_slice::<O>(bytes) {
+                Ok(operation) => encode_output(&work(operation)),
+                Err(e) => Err(e.message.clone()),
+            }
+        };
+        self.add::<O>(Work::Parallel(Arc::new(erased)));
+    }
+
+    /// Answers `O` after a delay: `work` returns the milliseconds to wait and the answer.
+    /// A canceled request is never answered.
+    pub fn delayed<O: Operation>(&mut self, work: send |O| -> (u64, O::Output)) {
+        self.add::<O>(Work::Delayed(|bytes: [u8]| {
+            match msgpack::from_slice::<O>(bytes) {
+                Ok(operation) => {
+                    let (delay, output) = work(operation);
+                    match encode_output(&output) {
+                        Ok(encoded) => Ok((delay, encoded)),
+                        Err(message) => Err(message),
+                    }
+                }
+                Err(e) => Err(e.message.clone()),
+            }
+        }));
+    }
+
+    /// Whether `O` has a handler.
+    pub fn handles<O: Operation>(&self) -> bool {
+        let id = type_info::<O>().id;
+        for handler in self.list.iter() {
+            if handler.type_id == id {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The registered handlers.
+    pub fn into_list(self) -> Vec<Handler> {
+        let Handlers { list } = self;
+        list
+    }
+
+    /// The type IDs of the operations that have a handler.
+    pub fn type_ids(&self) -> Set<u64> {
+        let mut out: Set<u64> = Set::new();
+        for handler in self.list.iter() {
+            let _ = out.insert(handler.type_id);
+        }
+        out
+    }
+
+    fn add<O: Operation>(&mut self, work: Work) {
+        let info = type_info::<O>();
+        let handler = Handler {
+            type_id: info.id,
+            path: info.path,
+            replies: type_info::<O::Output>().kind != core::reflect::Kind::Unit,
+            work,
+        };
+        let mut i = 0;
+        while i < self.list.len() {
+            if self.list[i].type_id == info.id {
+                self.list[i] = handler;
+                return;
+            }
+            i += 1;
+        }
+        self.list.push(handler);
+    }
+}
+
+fn encode_output<T>(output: &T) -> Result<Vec<u8>, String> {
+    match msgpack::to_vec(output) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(e.message.clone()),
+    }
+}

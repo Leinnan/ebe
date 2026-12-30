@@ -73,6 +73,9 @@ pub enum Kind {
     /// `Box<T>`, where `args[0]` is `T`. [Ref::deref] returns the value inside. A
     /// `Box<dyn Trait>` is `Opaque`.
     Box,
+    /// `core::sync::Arc<T>`, where `args[0]` is `T`. [Ref::deref] returns the value inside. An
+    /// `Arc<dyn Trait>` is `Opaque`.
+    Arc,
     /// `[T; N]`: `args[0]` is `T` and `len` is `N`.
     Array,
     /// `[T]`: `args[0]` is `T`.
@@ -193,6 +196,9 @@ struct Ops {
     /// `fn(to: *u8, value: *u8)`: move `*value` into a new `Box` written to the
     /// uninitialized `*to`.
     box_new: *u8,
+    /// `fn(to: *u8, value: *u8)`: move `*value` into a new `Arc` written to the
+    /// uninitialized `*to`.
+    arc_new: *u8,
 }
 
 /// The description of a type.
@@ -1117,11 +1123,47 @@ impl Ref {
         }
     }
 
-    /// Returns the value that a reference points to or that a `Box` holds. Returns any
+    /// Returns the bytes of a contiguous byte sequence (`Vec<u8>`, `[u8]` or `[u8; N]`), or
+    /// `None` for any other value.
+    pub fn as_bytes(&self) -> Option<[u8]> {
+        match self.info.kind {
+            Kind::Slice => {
+                let elem = self.info.args[0];
+                if elem.kind != Kind::Uint || elem.size != 1 {
+                    return None;
+                }
+                unchecked {
+                    let fat = self.ptr as *usize;
+                    Some(slice_from_raw(fat.read() as *u8, fat.add(1).read()))
+                }
+            }
+            Kind::Array => {
+                let elem = self.info.args[0];
+                if elem.kind != Kind::Uint || elem.size != 1 {
+                    return None;
+                }
+                Some(unchecked { slice_from_raw(self.ptr, self.info.len) })
+            }
+            Kind::List => {
+                let elem = self.info.args[0];
+                if elem.kind != Kind::Uint || elem.size != 1 || self.info.ops.list_data.is_null() {
+                    return None;
+                }
+                unchecked {
+                    let len = count_at(self.ptr, self.info);
+                    let data = (self.info.ops.list_data as fn(*u8) -> *u8)(self.ptr);
+                    Some(slice_from_raw(data, len))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the value that a reference points to or that a `Box` or `Arc` holds. Returns any
     /// other value unchanged.
     pub fn deref(&self) -> Ref {
         match self.info.kind {
-            Kind::Ref | Kind::Box => Ref { ptr: unchecked { *(self.ptr as **u8) }, info: self.info.args[0] },
+            Kind::Ref | Kind::Box | Kind::Arc => Ref { ptr: unchecked { *(self.ptr as **u8) }, info: self.info.args[0] },
             _ => *self,
         }
     }
@@ -1520,6 +1562,25 @@ impl Value {
         unchecked {
             let room = room_for(info);
             let make = info.ops.box_new as fn(*u8, *u8);
+            make(room, inner.ptr);
+            free_room(inner.ptr, inner.info);
+            forget(inner);
+            Ok(Value { ptr: room, info })
+        }
+    }
+
+    /// Returns an `Arc` of the described type that holds `inner`.
+    pub fn arc(info: &TypeInfo, inner: Value) -> Result<Value, Error> {
+        match info.kind {
+            Kind::Arc => {}
+            _ => return Err(Error::Mismatch { expected: info.name, found: "Arc" }),
+        }
+        if !inner.info.is(info.args[0]) {
+            return Err(mismatch(info.args[0], inner.info));
+        }
+        unchecked {
+            let room = room_for(info);
+            let make = info.ops.arc_new as fn(*u8, *u8);
             make(room, inner.ptr);
             free_room(inner.ptr, inner.info);
             forget(inner);

@@ -6,7 +6,7 @@
 //! then in the redb cache, so unchanged inputs are never recomputed, across requests and
 //! across daemon restarts.
 
-pub use ebe_bundle::{app, bundle, metadata, project, signing};
+pub use ebe_bundle::{app, bundle, library, metadata, project, signing};
 mod build;
 mod const_values;
 pub mod coverage;

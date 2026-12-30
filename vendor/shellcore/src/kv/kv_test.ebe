@@ -1,0 +1,62 @@
+use shellcore::kv::{Op, Output, handle_in_dir};
+
+fn temp(name: str) -> String {
+    let dir = format("{}/shellcore_kv_{}", core::env::temp_dir().as_str(), name);
+    let _ = core::fs::remove_dir_all(dir.as_str());
+    dir
+}
+
+fn store(dir: str, key: str, value: str) {
+    let op = Op::Set { key: String::from(key), value: value.bytes().to_vec() };
+    match handle_in_dir(dir, op) {
+        Output::Ok => {}
+        _ => assert(false),
+    }
+}
+
+fn load(dir: str, key: str) -> String {
+    match handle_in_dir(dir, Op::Get(String::from(key))) {
+        Output::Value(bytes) => String::from_utf8_lossy(bytes.as_slice()),
+        Output::Missing => String::from("(missing)"),
+        _ => String::from("(error)"),
+    }
+}
+
+#[test]
+fn keys_that_differ_never_share_a_file() {
+    let dir = temp("keys");
+    let keys = ["a:b", "a_b", "A_b", "a.b", "a/b", "ü", "a%3ab", ".."];
+    for key in keys {
+        store(dir.as_str(), key, key);
+    }
+    for key in keys {
+        assert_eq(load(dir.as_str(), key).as_str(), key);
+    }
+    match handle_in_dir(dir.as_str(), Op::List) {
+        Output::Keys(listed) => {
+            assert_eq(listed.len(), keys.len());
+            for key in keys {
+                assert(listed.iter().any(|other| other.as_str() == key), "{} is not listed", key);
+            }
+        }
+        _ => assert(false),
+    }
+    let _ = core::fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn a_deleted_or_unknown_key_is_missing() {
+    let dir = temp("delete");
+    assert_eq(load(dir.as_str(), "none").as_str(), "(missing)");
+    store(dir.as_str(), "note", "old");
+    store(dir.as_str(), "note", "new");
+    assert_eq(load(dir.as_str(), "note").as_str(), "new");
+    for _ in 0..2 {
+        match handle_in_dir(dir.as_str(), Op::Delete(String::from("note"))) {
+            Output::Ok => {}
+            _ => assert(false),
+        }
+    }
+    assert_eq(load(dir.as_str(), "note").as_str(), "(missing)");
+    let _ = core::fs::remove_dir_all(dir.as_str());
+}

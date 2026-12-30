@@ -137,6 +137,27 @@ vendored packages, by month, newest first.
 
 ### Added
 
+- shellcore: `vendor/shellcore` shares one Ebe application core between Swift, Kotlin and C#
+  apps. The generated bindings perform HTTP requests and server-sent event streams and keep a
+  view model current. Core-side handlers run timers and storage. A panic starts the core again
+  and keeps a recording that `replay` runs in a test. See [shellcore](docs/shellcore.md).
+- Examples: `examples/feed_reader` is a `vendor/shellcore` app for macOS, iOS, Android and
+  Windows with a local server. `examples/notes_core` checks the C, Swift, Kotlin and C#
+  bindings.
+- Core: `core::panic::catch` runs a closure and returns `Err(Panic)` instead of aborting.
+  Locks in `core::sync` are released and static initializers in progress reset. Skipped
+  destructors leak. See [Catching panics](docs/language/errors.md#catching-panics).
+- Core: `core::library_init`, `core::set_log_hook`, and `core::clear_log_hook` prepare a
+  hosted library without process-wide signal handlers and forward logs and panic text. See
+  [Initializing a hosted library](docs/language/calling-c.md#initializing-a-hosted-library).
+- Language: `core::sync::Arc<T>` supports reflection, `#[reflect(skip)]` exempts a field
+  or variant from reflectability checks, and `#[msgpack(bytes)]` writes `Vec<u8>` as
+  MessagePack binary data. See [Reflection](docs/language/reflection.md).
+- CLI: `[lib]` accepts `kind = "dynamic"`, `"static"`, or both, plus `header` and
+  `exports`. `ebe bundle` packages libraries into `.xcframework`, Android `jniLibs`,
+  Windows folders, or Linux `lib/`. The macOS, iOS and iOS simulator builds are added to one
+  `.xcframework` in `.ebe/bundle/apple/`. See
+  [Shared libraries](docs/packages-and-native/layout.md#shared-libraries-lib).
 - Web: threads. With `threads = true` in `[native.emscripten]`, a browser build runs jobs,
   parallel loops and `thread::spawn` on web workers that share memory. `#[cfg(threads)]`
   holds where a program can start threads. `ebe run` sends the headers that make the page
@@ -750,6 +771,8 @@ vendored packages, by month, newest first.
 
 ### Fixed
 
+- Tools: a project with a dynamic library and a `fn main` no longer fails to link with
+  `library not found` when both are linked again, such as after their files are removed.
 - ebegine: on macOS, a program started from a terminal requests focus instead of opening
   behind it. On desktop platforms, the window appears once the GPU device exists.
 - imgui_sdl3: on macOS, a program started from a terminal requests focus instead of opening

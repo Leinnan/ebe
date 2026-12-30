@@ -1,0 +1,301 @@
+//! The core of a feed reader. Each feature has its own events, model and `update`; this package
+//! composes them into one [ReaderApp].
+
+use core::json;
+use reader::article;
+use reader::feeds;
+use reader::feeds::FeedRow;
+use reader::search;
+use reader::settings;
+use reader::shared::{ArticleRow, Context, Digest, Effect, MarkStore, Marks, Share, Summarize, parse, render};
+use shellcore::app::{App, Command, CoreConfig, Handlers, Registry, Render};
+use shellcore::http;
+use shellcore::kv;
+use shellcore::sse;
+use shellcore::time;
+
+/// What happens in the reader.
+#[reflect]
+pub enum Event {
+    /// The list of feeds and articles.
+    Feeds(feeds::Event),
+    /// The open article.
+    Article(article::Event),
+    /// The search field.
+    Search(search::Event),
+    /// The settings.
+    Settings(settings::Event),
+    /// Stars an article, or removes its star.
+    ToggleStar(u32),
+    /// The stored marks.
+    MarksLoaded(kv::Output),
+    /// The shell sends this at every start, and again after a reset, with the address to use when
+    /// none is stored.
+    Launch(String),
+    /// The stored address of the server.
+    ServerLoaded {
+        /// The address to use when none is stored.
+        fallback: String,
+        /// The stored one.
+        output: kv::Output,
+    },
+    /// The marks were stored.
+    MarksStored(kv::Output),
+    /// Panics, to show that the core starts again.
+    Crash,
+}
+
+/// The state of the reader.
+pub struct Model {
+    /// The feeds and their articles.
+    pub feeds: feeds::Model,
+    /// The open article.
+    pub article: article::Model,
+    /// The search.
+    pub search: search::Model,
+    /// The settings.
+    pub settings: settings::Model,
+    /// What the user did to articles.
+    pub marks: MarkStore,
+}
+
+/// The open article, as the shell draws it.
+#[reflect]
+pub struct Detail {
+    /// Its number.
+    pub id: u32,
+    /// The name of its feed.
+    pub feed: String,
+    /// Its title, empty while it loads.
+    pub title: String,
+    /// Where it is on the web.
+    pub link: String,
+    /// Its text.
+    pub body: String,
+    /// Whether it is starred.
+    pub starred: bool,
+    /// Whether it is still loading.
+    pub loading: bool,
+    /// Why it could not be loaded.
+    pub error: Option<String>,
+    /// The summary, once asked for.
+    pub digest: Option<Digest>,
+    /// Whether its link was shared.
+    pub shared: bool,
+}
+
+/// What the shell draws.
+#[reflect]
+pub struct View {
+    /// The address of the server.
+    pub server: String,
+    /// Whether requests are made to fail.
+    pub simulate_errors: bool,
+    /// Whether new articles arrive as they are published.
+    pub live: bool,
+    /// The feeds.
+    #[bridge(key = "id")]
+    pub feeds: Vec<FeedRow>,
+    /// The feed whose articles are listed, or all.
+    pub selected: Option<u32>,
+    /// The articles of the selected feed.
+    #[bridge(key = "id")]
+    pub articles: Vec<ArticleRow>,
+    /// Whether the lists are loading.
+    pub loading: bool,
+    /// Why the last refresh failed.
+    pub error: Option<String>,
+    /// The title of a deleted article that can still be restored.
+    pub undo: Option<String>,
+    /// The open article.
+    pub article: Option<Detail>,
+    /// The text of the search field.
+    pub query: String,
+    /// The articles found.
+    #[bridge(key = "id")]
+    pub results: Vec<ArticleRow>,
+    /// Whether the search has not answered yet.
+    pub searching: bool,
+    /// Why the search failed.
+    pub search_error: Option<String>,
+}
+
+/// The first sentence of a text and the number of its words.
+pub fn digest(operation: Summarize) -> Digest {
+    let text = operation.text.as_str();
+    let mut words: u32 = 0;
+    for _ in text.split_whitespace() {
+        words += 1;
+    }
+    let mut excerpt = String::new();
+    for c in text.chars() {
+        excerpt.push_char(c);
+        if c == '.' || c == '!' || c == '?' {
+            break;
+        }
+    }
+    Digest { words, excerpt }
+}
+
+fn context_of(model: &Model) -> Context {
+    Context { server: model.settings.server.clone(), simulate_errors: model.settings.simulate_errors }
+}
+
+fn detail(model: &Model) -> Option<Detail> {
+    let open = model.article.open?;
+    let mut out = Detail {
+        id: open,
+        feed: String::new(),
+        title: String::new(),
+        link: String::new(),
+        body: String::new(),
+        starred: model.marks.marks.starred.contains(&open),
+        loading: model.article.loading,
+        error: model.article.error.clone(),
+        digest: model.article.digest.clone(),
+        shared: model.article.shared,
+    };
+    if let Some(article) = &model.article.article {
+        out.feed = String::from(model.feeds.title_of(article.feed));
+        out.title = article.title.clone();
+        out.link = article.link.clone();
+        out.body = article.body.clone();
+    }
+    Some(out)
+}
+
+fn apply(event: Event, model: &mut Model) -> Command<Effect, Event> {
+    let context = context_of(model);
+    match event {
+        Event::Feeds(event) => {
+            feeds::update(event, &mut model.feeds, &mut model.marks, &context).map_event(Event::Feeds)
+        }
+        Event::Article(event) => {
+            article::update(event, &mut model.article, &mut model.marks, &context).map_event(Event::Article)
+        }
+        Event::Search(event) => search::update(event, &mut model.search, &context).map_event(Event::Search),
+        Event::Settings(event) => {
+            let new_server = match &event {
+                settings::Event::Server(_) => true,
+                _ => false,
+            };
+            let command = settings::update(event, &mut model.settings).map_event(Event::Settings);
+            if !new_server {
+                return command;
+            }
+            let context = context_of(model);
+            command.and(feeds::connect(&mut model.feeds, &context).map_event(Event::Feeds))
+        }
+        Event::ToggleStar(id) => {
+            model.marks.toggle_star(id);
+            render()
+        }
+        Event::MarksLoaded(output) => {
+            if let kv::Output::Value(bytes) = output {
+                if let Ok(marks) = parse::<Marks>(bytes.as_slice()) {
+                    model.marks.marks = marks;
+                }
+            }
+            render()
+        }
+        Event::Launch(fallback) => kv::get("settings.server", Effect::Store, |output| {
+            Event::ServerLoaded { fallback, output }
+        }),
+        Event::ServerLoaded { fallback, output } => {
+            // the user may have set an address before the stored one arrived
+            if !model.settings.server.is_empty() {
+                return Command::done();
+            }
+            model.settings.server = match output {
+                kv::Output::Value(bytes) => String::from_utf8_lossy(bytes.as_slice()),
+                _ => fallback,
+            };
+            let context = context_of(model);
+            feeds::connect(&mut model.feeds, &context).map_event(Event::Feeds)
+        }
+        Event::MarksStored(_) => Command::done(),
+        Event::Crash => panic("the crash button of the debug menu"),
+    }
+}
+
+/// The feed reader.
+#[copy]
+pub struct ReaderApp {}
+
+impl Default for ReaderApp {
+    fn default() -> ReaderApp {
+        ReaderApp {}
+    }
+}
+
+impl App for ReaderApp {
+    type Event = Event;
+    type Model = Model;
+    type View = View;
+    type Effect = Effect;
+
+    fn init(&self) -> Model {
+        Model {
+            feeds: feeds::Model::new(),
+            article: article::Model::new(),
+            search: search::Model::new(),
+            settings: settings::Model::new(),
+            marks: MarkStore::new(),
+        }
+    }
+
+    fn start(&self, _model: &mut Model) -> Command<Effect, Event> {
+        kv::get("marks", Effect::Store, Event::MarksLoaded).and(feeds::load_cache().map_event(Event::Feeds))
+    }
+
+    fn update(&self, event: Event, model: &mut Model) -> Command<Effect, Event> {
+        let command = apply(event, model);
+        if !model.marks.changed {
+            return command;
+        }
+        model.marks.changed = false;
+        let text = match json::to_string(&model.marks.marks) {
+            Ok(text) => text,
+            Err(_) => return command,
+        };
+        command.and(kv::set("marks", text.as_str().bytes().to_vec(), Effect::Store, Event::MarksStored))
+    }
+
+    fn view(&self, model: &Model) -> View {
+        let marks = &model.marks.marks;
+        let undo = match &model.feeds.deleting {
+            Some(article) => Some(article.title.clone()),
+            None => None,
+        };
+        View {
+            server: model.settings.server.clone(),
+            simulate_errors: model.settings.simulate_errors,
+            live: model.feeds.live,
+            feeds: model.feeds.feed_rows(marks),
+            selected: model.feeds.selected,
+            articles: model.feeds.rows(marks),
+            loading: model.feeds.loading,
+            error: model.feeds.error.clone(),
+            undo,
+            article: detail(model),
+            query: model.search.query.clone(),
+            results: model.search.rows(&model.feeds, marks),
+            searching: model.search.searching,
+            search_error: model.search.error.clone(),
+        }
+    }
+
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+        r.op::<http::Request>();
+        r.op::<kv::Op>();
+        r.op::<time::Op>();
+        r.stream::<sse::Request>();
+        r.op::<Share>();
+        r.op::<Summarize>();
+    }
+
+    fn handlers(&self, handlers: &mut Handlers, _config: &CoreConfig) {
+        handlers.parallel::<Summarize>(digest);
+    }
+}

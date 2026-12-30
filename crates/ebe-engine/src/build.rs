@@ -478,6 +478,8 @@ enum Target {
     Tests,
     /// The shared library of `[lib]`: the root package's `#[export]` functions.
     Library,
+    /// The static library of `[lib]`: partially linked and archived with its C exports.
+    StaticLibrary,
 }
 
 impl Target {
@@ -486,12 +488,13 @@ impl Target {
             Self::Program => "program",
             Self::Tests => "tests",
             Self::Library => "library",
+            Self::StaticLibrary => "static-library",
         }
     }
 
     fn directory(self, root: &Path, options: BuildOptions) -> PathBuf {
         match self {
-            Self::Program | Self::Library => build_dir(root, options),
+            Self::Program | Self::Library | Self::StaticLibrary => build_dir(root, options),
             Self::Tests => test_build_dir(root, options),
         }
     }
@@ -687,17 +690,52 @@ fn phone_app(root: &Path, ws: &Workspace) -> Result<Option<crate::bundle::Phone>
     }))
 }
 
-fn ensure_native(
+fn core_native_packages(ws: &Workspace, active_paths: &[String]) -> Vec<NativePackage> {
+    let target = ebe_sema::target::current();
+    if target.is_wasm() {
+        return Vec::new();
+    }
+    let mut subpkgs: BTreeSet<&str> = BTreeSet::new();
+    for path in active_paths {
+        if let Some(rest) = path.strip_prefix("core/")
+            && let Some((subpkg, _)) = rest.split_once('/')
+        {
+            subpkgs.insert(subpkg);
+        }
+    }
+    let mut packages = Vec::new();
+    for subpkg in subpkgs {
+        let dir = ws.core.join(subpkg);
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut sources: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("c") {
+                    path.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if sources.is_empty() {
+            continue;
+        }
+        sources.sort();
+        let cfg = ebe_native::Native { sources, ..Default::default() };
+        packages.push(NativePackage { package: format!("core-{subpkg}"), dir, cfg });
+    }
+    packages
+}
+
+fn ensure_native_packages(
     root: &Path,
-    ws: &Workspace,
+    packages: Vec<NativePackage>,
     progress: &Progress,
-    dev: bool,
     details: &mut BuildTimingDetails,
 ) -> Result<Vec<NativeLib>, String> {
-    progress.begin(Doing::Native, 0);
     let target = ebe_sema::target::current();
     let kit = ebe_codegen::toolchain::kit()?;
-    let packages = native_packages(root, ws, dev);
     let env = NativeEnv {
         cc: ebe_codegen::cc(),
         target,
@@ -766,6 +804,18 @@ fn ensure_native(
             details.lock().unwrap_or_else(|e| e.into_inner()).native_archive += micros(elapsed);
         }
     })
+}
+
+fn ensure_native(
+    root: &Path,
+    ws: &Workspace,
+    progress: &Progress,
+    dev: bool,
+    details: &mut BuildTimingDetails,
+) -> Result<Vec<NativeLib>, String> {
+    progress.begin(Doing::Native, 0);
+    let packages = native_packages(root, ws, dev);
+    ensure_native_packages(root, packages, progress, details)
 }
 
 impl Engine {
@@ -1015,14 +1065,56 @@ impl Engine {
             };
             result.notes.extend(native.iter().filter_map(NativeLib::note));
             built_from_native.clone_from(&native);
+            let mut native = native;
+            let core_native = {
+                let active = s.packages().active_paths.clone();
+                core_native_packages(&s.ws, &active)
+            };
+            if !core_native.is_empty() {
+                let ws = s.ws.clone();
+                let revision = s.st.disk_revision;
+                drop(s);
+                let built = self.prepare_native(&ws, &mut |root, _ws, details| {
+                    ensure_native_packages(root, core_native.clone(), progress, details)
+                });
+                s = self.refreshed_disk_session();
+                s.progress = Some(progress.clone());
+                require_for(&mut s, options, target);
+                result.revision = s.st.disk_revision;
+                if s.st.disk_revision != revision {
+                    result.diagnostics.clear();
+                    continue;
+                }
+                match built {
+                    Ok(mut libs) => {
+                        result.notes.extend(libs.iter().filter_map(NativeLib::note));
+                        native.append(&mut libs);
+                    }
+                    Err(message) => {
+                        result.error = Some(message);
+                        return result;
+                    }
+                }
+            }
             let programs: Vec<(Target, Option<Binary>)> = match target {
                 Target::Program => match s.binaries(bins) {
                     Ok(mut found) => {
                         let mut all = Vec::new();
                         // `[lib]` makes the library along with the programs; a library alone
                         // has no `main` in its root package
-                        if s.ws.manifest.lib.is_some() && *bins == Bins::All {
-                            all.push((Target::Library, None));
+                        if let Some(lib) = &s.ws.manifest.lib
+                            && *bins == Bins::All
+                        {
+                            if lib.kind.is_empty() {
+                                result.error = Some("`[lib] kind` must not be empty".to_string());
+                                return result;
+                            }
+                            if lib.has_dynamic() {
+                                all.push((Target::Library, None));
+                            }
+                            if lib.has_static() {
+                                all.push((Target::StaticLibrary, None));
+                            }
                             let env = s.packages().env.clone();
                             let has_main = env
                                 .package_scope("")
@@ -1037,7 +1129,7 @@ impl Engine {
                         return result;
                     }
                 },
-                Target::Tests | Target::Library => vec![(target, None)],
+                Target::Tests | Target::Library | Target::StaticLibrary => vec![(target, None)],
             };
             let mut prepared = Vec::new();
             for (target, bin) in &programs {
@@ -1111,7 +1203,9 @@ impl Engine {
                         main_changed: made.main_changed,
                     });
                 }
-                Ok(output) if plan.target == Target::Library => result.libraries.push(output),
+                Ok(output) if matches!(plan.target, Target::Library | Target::StaticLibrary) => {
+                    result.libraries.push(output)
+                }
                 Ok(output) => {
                     result.output.get_or_insert_with(|| output.clone());
                     result.outputs.push((plan.name.clone(), output));
@@ -2032,7 +2126,7 @@ impl Session<'_> {
         }
         let codegen = codegen.finish();
         let tests = match target {
-            Target::Program | Target::Library => Vec::new(),
+            Target::Program | Target::Library | Target::StaticLibrary => Vec::new(),
             Target::Tests => self.find_tests(&env),
         };
 
@@ -2086,7 +2180,7 @@ impl Session<'_> {
             let libraries = native
                 .iter()
                 .map(|lib| match (&lib.archive, &lib.rust_archive) {
-                    (Some(archive), None) => {
+                    (Some(archive), None) if !lib.package.starts_with("core-") => {
                         if let Some(progress) = &self.progress {
                             progress.detail(&format!("dev library of `{}`", lib.package));
                         }
@@ -2180,7 +2274,7 @@ impl Session<'_> {
             Target::Tests if self.engine.scope == TestScope::Core => "core-test".to_string(),
             Target::Tests if self.engine.scope == TestScope::CoreDoc => "core-doctest".to_string(),
             Target::Tests => format!("{}-test", self.ws.manifest.package.name),
-            Target::Library => self
+            Target::Library | Target::StaticLibrary => self
                 .ws
                 .manifest
                 .lib
@@ -2208,6 +2302,35 @@ impl Session<'_> {
                     }
                 }
             }
+        }
+        if target == Target::StaticLibrary {
+            let mut exports: Vec<String> = Vec::new();
+            for sig in env.scopes().flat_map(|scope| scope.fns.values()) {
+                if let Some(export) = &sig.export
+                    && self.logical_of(sig.id.file).is_some_and(|path| path.starts_with("src/"))
+                {
+                    exports.push(export.clone());
+                }
+            }
+            if let Some(lib) = &self.ws.manifest.lib {
+                if !lib.exports.is_empty() {
+                    exports.extend(lib.exports.iter().cloned());
+                } else {
+                    for nlib in native {
+                        if nlib.package.starts_with("core-") {
+                            continue;
+                        }
+                        for archive in nlib.archive.iter().chain(nlib.rust_archive.iter()) {
+                            if let Ok(syms) = ebe_codegen::archive_global_symbols(archive) {
+                                exports.extend(syms);
+                            }
+                        }
+                    }
+                }
+            }
+            exports.sort();
+            exports.dedup();
+            inputs.kind = ebe_codegen::LinkKind::Static { exports };
         }
         let link_key = cache_key(&format!("{}:{name}", target.key()));
         // a program whose own code calls the frameworks gets them (it showed in a link)
@@ -2321,6 +2444,12 @@ impl Session<'_> {
         if let Some(own) = &own_bin {
             objects = objects.join(format!("bin-{own}"));
         }
+        // a link deletes what it did not ask for, so the libraries do not share the program's
+        match target {
+            Target::Library => objects = objects.join("lib"),
+            Target::StaticLibrary => objects = objects.join("static-lib"),
+            Target::Program | Target::Tests => {}
+        }
         let output = directory.join(output_name(target, &name));
         let last_link =
             self.last_link(&link_key).filter(|record| output_stamp(&output) == Some(record.output));
@@ -2337,7 +2466,7 @@ impl Session<'_> {
         };
         let user_main = match target {
             Target::Program => Some(self.find_main(&env, bin.map_or("", |b| &b.package))?),
-            Target::Tests | Target::Library => None,
+            Target::Tests | Target::Library | Target::StaticLibrary => None,
         };
         let example_main = if name.starts_with("examples/") {
             user_main.and_then(|id| self.logical_of(id.file))
@@ -2395,7 +2524,7 @@ impl Session<'_> {
             Target::Program => {
                 user_main.map(|id| glue::build_main_with(id, &env, &lang, options.hot))
             }
-            Target::Library => None,
+            Target::Library | Target::StaticLibrary => None,
             Target::Tests => Some({
                 let named: Vec<(DefId, String)> =
                     tests.iter().map(|t| (t.1, t.0.name.clone())).collect();
@@ -3983,6 +4112,8 @@ fn output_name(target: Target, name: &str) -> String {
     match target {
         Target::Library if machine.is_windows() => format!("{name}.dll"),
         Target::Library => format!("lib{name}.{}", machine.dylib_ext()),
+        Target::StaticLibrary if machine.is_windows() => format!("{name}.lib"),
+        Target::StaticLibrary => format!("lib{name}.a"),
         _ => executable_name(name),
     }
 }

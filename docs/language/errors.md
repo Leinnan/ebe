@@ -186,6 +186,36 @@ todo("parsing {}", what);              // panics with "not yet implemented: pars
 `panic` and `todo` take a format string and arguments, as `println` does (see
 [*Format strings*](equality-and-formatting.md#format-strings)).
 
+### Catching panics
+
+`core::panic::catch` runs a closure and returns `Result<R, core::panic::Panic>` instead of
+aborting the process. Use it at a boundary where a bug must not terminate a host process,
+such as a shared library loaded by another language.
+
+```ebe
+use core::panic;
+
+let result = panic::catch(|| -> i32 {
+    if bad {
+        panic("invalid input");
+    }
+    42
+});
+match result {
+    Ok(value) => println("{}", value),
+    Err(p) => println("{}: {}", p.location(), p.message()),
+}
+```
+
+- Locks acquired through `core::sync::Mutex`, `core::sync::RwLock`, and `core::sync::Once`
+  inside `catch` are released when a panic is caught.
+- A `static` initializer in progress when a panic occurs is reset so later accesses can run
+  it again.
+- Destructors and `defer` blocks in frames skipped by the jump do not run, so resources
+  owned only by those frames leak.
+- Stack overflows, memory faults, allocator errors, and panics on `wasm32-emscripten`
+  still abort.
+
 ## Assertions
 
 An assertion checks a condition and panics when it does not hold:

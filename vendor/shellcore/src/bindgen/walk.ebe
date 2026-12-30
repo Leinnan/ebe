@@ -1,0 +1,820 @@
+//! Reads the wire types of an app and describes them for the emitters: host names, wire names,
+//! byte fields, recursion, and which side runs each effect. It rejects what a host cannot hold.
+
+use core::msgpack;
+use core::reflect::{Attr, Kind, TypeInfo, Variant, VariantKind};
+use shellcore::app::{App, CoreConfig, Registry, Render};
+use shellcore::http;
+use shellcore::middleware;
+use shellcore::schema;
+use shellcore::sse;
+
+/// The type of a value on the wire, as a host declares it.
+pub enum Ty {
+    /// `bool`.
+    Bool,
+    /// A signed integer of this many bytes.
+    Int(u32),
+    /// An unsigned integer of this many bytes.
+    Uint(u32),
+    /// A float of this many bytes.
+    Float(u32),
+    /// `char`.
+    Char,
+    /// A string.
+    Str,
+    /// `()`.
+    Unit,
+    /// Bytes marked `#[msgpack(bytes)]`, written as binary data.
+    Bytes,
+    /// A value or nothing.
+    Option(Box<Ty>),
+    /// A list, slice or array.
+    List(Box<Ty>),
+    /// A map with scalar keys.
+    Map(Box<Ty>, Box<Ty>),
+    /// A generated type.
+    Named {
+        /// Its host name.
+        name: String,
+        /// Whether it is an enum whose variants hold nothing.
+        unit_enum: bool,
+    },
+}
+
+/// A field of a struct or a variant.
+pub struct Member {
+    /// The name in Ebe, or `f0`, `f1` and so on for an unnamed field.
+    pub name: String,
+    /// The doc comment.
+    pub doc: str,
+    /// The type.
+    pub ty: Ty,
+    /// Whether the field leads back to its own struct, so that Swift must box it.
+    pub boxed: bool,
+}
+
+/// A variant of an enum.
+pub struct Case {
+    /// The name in Ebe.
+    pub name: str,
+    /// The name on the wire, after `#[msgpack(rename)]` and `rename_all`.
+    pub wire: String,
+    /// The doc comment.
+    pub doc: str,
+    /// Whether it holds nothing, unnamed fields or named fields.
+    pub kind: VariantKind,
+    /// The fields.
+    pub fields: Vec<Member>,
+}
+
+/// The shape of a generated type.
+pub enum Shape {
+    /// A struct, written as an array of its fields.
+    Record(Vec<Member>),
+    /// A struct of one value, written as that value.
+    Newtype(Box<Member>),
+    /// An enum.
+    Choice {
+        /// The variants.
+        cases: Vec<Case>,
+        /// Whether no variant holds a value.
+        unit_only: bool,
+        /// Whether a variant leads back to the enum, so that Swift marks it `indirect`.
+        recursive: bool,
+    },
+}
+
+/// A type to generate.
+pub struct Decl {
+    /// The host name.
+    pub host: String,
+    /// The doc comment.
+    pub doc: str,
+    /// The reflected type.
+    pub info: &TypeInfo,
+    /// The fields or variants.
+    pub shape: Shape,
+    /// The field that identifies a row, when a keyed view list holds this type.
+    pub key: Option<String>,
+}
+
+/// Who runs an effect.
+#[copy]
+pub enum Runner {
+    /// A handler of the core: the shell never sees it.
+    Core,
+    /// The generated driver reads the view again.
+    Render,
+    /// The generated driver sends the HTTP request.
+    Http,
+    /// The generated driver reads the event stream.
+    Sse,
+    /// The app's shell, through the generated interface.
+    Shell,
+}
+
+/// One variant of the effect enum.
+pub struct EffectCase {
+    /// The variant.
+    pub variant: str,
+    /// Its name on the wire.
+    pub wire: String,
+    /// The doc comment.
+    pub doc: str,
+    /// The operation it holds.
+    pub op: Ty,
+    /// The type of the answer, `None` when there is none.
+    pub reply: Option<Ty>,
+    /// Whether it may be answered more than once.
+    pub streaming: bool,
+    /// Who runs it.
+    pub runner: Runner,
+}
+
+/// How a keyed list of the view is patched.
+pub struct Key {
+    /// The host name of the row type.
+    pub row: String,
+    /// The field of the row that identifies it.
+    pub field: String,
+    /// The type of that field.
+    pub ty: Ty,
+}
+
+/// A field of the view.
+pub struct ViewField {
+    /// The field. Its name is also the name in a view delta.
+    pub member: Member,
+    /// Set for a list marked `#[bridge(key = "...")]`.
+    pub key: Option<Key>,
+}
+
+/// The description that the emitters write out.
+pub struct Spec {
+    /// The prefix of the generated `Core` and view model.
+    pub app_name: String,
+    /// The schema fingerprint of the core.
+    pub schema_hash: u64,
+    /// The host name of the event type.
+    pub event_name: String,
+    /// The host name of the view type.
+    pub view_name: String,
+    /// The host name of the effect type.
+    pub effect_name: String,
+    /// The types, each after the ones it holds.
+    pub decls: Vec<Decl>,
+    /// The fields of the view.
+    pub view_fields: Vec<ViewField>,
+    /// The variants of the effect.
+    pub effects: Vec<EffectCase>,
+}
+
+fn has_flag(attrs: [Attr], name: str, flag: str) -> bool {
+    for attr in attrs {
+        if attr.name == name && attr.get(flag).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a field or variant is left off the wire.
+pub fn is_skipped(attrs: [Attr]) -> bool {
+    has_flag(attrs, "msgpack", "skip") || has_flag(attrs, "reflect", "skip")
+}
+
+fn bridge_key(attrs: [Attr]) -> Option<str> {
+    for attr in attrs {
+        if attr.name == "bridge" {
+            match attr.get("key") {
+                Some(key) if !key.is_empty() => return Some(key),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The type that is on the wire for `info`: `Box`, `Arc` and references add nothing.
+pub fn unwrap_transparent(info: &TypeInfo) -> &TypeInfo {
+    let mut current = info;
+    while current.kind == Kind::Box || current.kind == Kind::Arc || current.kind == Kind::Ref {
+        if current.args.len() == 0 {
+            break;
+        }
+        current = current.args[0];
+    }
+    current
+}
+
+fn is_byte_list(info: &TypeInfo) -> bool {
+    match info.kind {
+        Kind::List | Kind::Slice | Kind::Array => {
+            if info.args.len() == 0 {
+                false
+            } else {
+                let element = info.args[0];
+                element.kind == Kind::Uint && element.size == 1
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `info` becomes a named type on the host. A tuple of one value is that value, unless
+/// it is a tuple struct.
+fn is_named(info: &TypeInfo) -> bool {
+    match info.kind {
+        Kind::Struct | Kind::Enum => true,
+        Kind::Tuple => !info.is_newtype() || !info.path.starts_with("("),
+        _ => false,
+    }
+}
+
+fn is_newtype(info: &TypeInfo) -> bool {
+    if info.kind == Kind::Struct {
+        return info.fields.len() == 1 && has_flag(info.attrs, "msgpack", "transparent");
+    }
+    info.kind == Kind::Tuple && info.is_newtype()
+}
+
+/// Converts an identifier to `PascalCase`.
+pub fn pascal_case(name: str) -> String {
+    let mut out = String::new();
+    let mut upper = true;
+    for c in name.chars() {
+        if c == '_' {
+            upper = true;
+            continue;
+        }
+        if upper && c >= 'a' && c <= 'z' {
+            out.push_byte((c as u8) - 32);
+        } else {
+            out.push_char(c);
+        }
+        upper = false;
+    }
+    if out.is_empty() { String::from(name) } else { out }
+}
+
+/// Converts an identifier to `camelCase`.
+pub fn camel_case(name: str) -> String {
+    let pascal = pascal_case(name);
+    let mut out = String::new();
+    let mut first = true;
+    for c in pascal.chars() {
+        if first && c >= 'A' && c <= 'Z' {
+            out.push_byte((c as u8) + 32);
+        } else {
+            out.push_char(c);
+        }
+        first = false;
+    }
+    out
+}
+
+// --- walking ------------------------------------------------------------------------------------
+
+fn join(base: str, part: str) -> String {
+    if base.is_empty() { String::from(part) } else { format("{}.{}", base, part) }
+}
+
+fn check_fields(
+    fields: [core::reflect::Field],
+    path: str,
+    seen: &mut Set<u64>,
+    order: &mut Vec<&TypeInfo>,
+) -> Result<(), String> {
+    for field in fields {
+        if is_skipped(field.attrs) {
+            continue;
+        }
+        if has_flag(field.attrs, "msgpack", "skip_empty") {
+            return Err(format(
+                "{}.{}: `#[msgpack(skip_empty)]` cannot cross the bridge, whose structs are arrays",
+                path,
+                field.name
+            ));
+        }
+        walk(field.ty, join(path, field.name).as_str(), seen, order)?;
+    }
+    Ok(())
+}
+
+fn is_scalar_key(info: &TypeInfo) -> bool {
+    let info = unwrap_transparent(info);
+    match info.kind {
+        Kind::Bool | Kind::Int | Kind::Uint | Kind::Char | Kind::Str | Kind::String => true,
+        Kind::Enum => is_unit_enum(info),
+        _ => false,
+    }
+}
+
+/// Collects the named types under `raw` into `order`, each after the ones it holds.
+fn walk(raw: &TypeInfo, path: str, seen: &mut Set<u64>, order: &mut Vec<&TypeInfo>) -> Result<(), String> {
+    let info = unwrap_transparent(raw);
+    match info.kind {
+        Kind::Pointer | Kind::Opaque => Err(format("{}: type `{}` cannot cross the bridge", path, info.name)),
+        Kind::Option => {
+            let inner = unwrap_transparent(info.args[0]);
+            if inner.kind == Kind::Option {
+                return Err(format("{}: nested Option is not supported", path));
+            }
+            walk(inner, path, seen, order)
+        }
+        Kind::List | Kind::Slice | Kind::Array => walk(info.args[0], format("{}[]", path).as_str(), seen, order),
+        Kind::Map => {
+            if !is_scalar_key(info.args[0]) {
+                return Err(format(
+                    "{}: map key type `{}` must be a scalar (bool, integer, char, string, or unit enum)",
+                    path,
+                    info.args[0].name
+                ));
+            }
+            walk(info.args[0], format("{}<key>", path).as_str(), seen, order)?;
+            walk(info.args[1], format("{}<value>", path).as_str(), seen, order)
+        }
+        Kind::Struct | Kind::Tuple => {
+            if !seen.insert(info.id) {
+                return Ok(());
+            }
+            check_fields(info.fields, path, seen, order)?;
+            if is_named(info) {
+                order.push(info);
+            }
+            Ok(())
+        }
+        Kind::Enum => {
+            if !seen.insert(info.id) {
+                return Ok(());
+            }
+            for variant in info.variants {
+                if is_skipped(variant.attrs) {
+                    continue;
+                }
+                let at = join(path, variant.name);
+                check_fields(variant.fields, at.as_str(), seen, order)?;
+            }
+            order.push(info);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+// --- names --------------------------------------------------------------------------------------
+
+/// Names that a generated type may not take, because a host or the runtime uses them.
+fn is_reserved(name: str) -> bool {
+    match name {
+        "Any" | "App" | "Array" | "Binding" | "Bool" | "Boolean" | "Button" | "Byte" | "Character"
+            | "Color" | "Data" | "Date" | "Double" | "Effect" | "Error" | "Event" | "Float" | "Font"
+            | "Group" | "Image" | "Int" | "Label" | "Link" | "List" | "Long" | "Map" | "Menu" | "Never"
+            | "Nothing" | "Object" | "Optional" | "Path" | "Result" | "Scene" | "Section" | "Set"
+            | "State" | "String" | "Task" | "Text" | "Type" | "Unit" | "View" | "Void" | "Window" => true,
+        _ => name.starts_with("MsgPack") || name.starts_with("Shellcore"),
+    }
+}
+
+/// The packages of a type path, and the type's name without generic arguments.
+fn split_path(path: str) -> (Vec<str>, str) {
+    let bytes = path.bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end] != b'<' {
+        end += 1;
+    }
+    let mut parts: Vec<str> = Vec::new();
+    for part in path[0..end].split("::") {
+        parts.push(part);
+    }
+    let name = match parts.pop() {
+        Some(name) => name,
+        None => path,
+    };
+    // `shellcore::app` adds nothing to a name; inside the package it is `app`
+    let own = type_info::<Render>().path;
+    if let Some(module) = own.strip_suffix("::Render") {
+        if path.strip_prefix(module).is_some() && parts.len() == module.split("::").count() {
+            parts.clear();
+        }
+    }
+    (parts, name)
+}
+
+fn argument_name(raw: &TypeInfo, app: str) -> String {
+    let info = unwrap_transparent(raw);
+    match info.kind {
+        Kind::Bool => String::from("Bool"),
+        Kind::Int => format("I{}", info.size * 8),
+        Kind::Uint => format("U{}", info.size * 8),
+        Kind::Float => format("F{}", info.size * 8),
+        Kind::Char => String::from("Char"),
+        Kind::Str | Kind::String => String::from("String"),
+        Kind::Unit => String::from("Unit"),
+        Kind::Option => format("{}Option", argument_name(info.args[0], app)),
+        Kind::List | Kind::Slice | Kind::Array => format("{}List", argument_name(info.args[0], app)),
+        Kind::Map => format("{}{}Map", argument_name(info.args[0], app), argument_name(info.args[1], app)),
+        _ => candidate(info, 1, app),
+    }
+}
+
+/// The name of a type at `level`: a higher level says more about where the type comes from, to
+/// tell apart types of the same name.
+fn candidate(info: &TypeInfo, level: usize, app: str) -> String {
+    let mut out = String::new();
+    if info.path.starts_with("(") {
+        for field in info.fields {
+            out.push_str(argument_name(field.ty, app).as_str());
+        }
+        out.push_str("Tuple");
+        return out;
+    }
+    let (packages, name) = split_path(info.path);
+    if name == "Result" && packages.is_empty() && info.args.len() == 2 {
+        out.push_str(argument_name(info.args[0], app).as_str());
+        if level > 1 {
+            out.push_str(argument_name(info.args[1], app).as_str());
+        }
+        out.push_str("Result");
+        return out;
+    }
+    for arg in info.args {
+        out.push_str(argument_name(arg, app).as_str());
+    }
+    let own = pascal_case(name);
+    if packages.is_empty() {
+        if level > 1 || info.args.len() == 0 && is_reserved(own.as_str()) {
+            out.push_str(app);
+        }
+        out.push_str(own.as_str());
+        return out;
+    }
+    let from = if level >= packages.len() { 0 } else { packages.len() - level };
+    let mut prefix = String::new();
+    let mut i = from;
+    while i < packages.len() {
+        prefix.push_str(pascal_case(packages[i]).as_str());
+        i += 1;
+    }
+    let singular = match prefix.as_str().strip_suffix("s") {
+        Some(singular) => singular,
+        None => prefix.as_str(),
+    };
+    if level > 1 || !starts_with_word(own.as_str(), singular) {
+        out.push_str(prefix.as_str());
+    }
+    out.push_str(own.as_str());
+    if info.args.len() == 0 && is_reserved(out.as_str()) {
+        return format("{}{}", app, out);
+    }
+    out
+}
+
+/// Whether `name` begins with the word `word`, or with its plural.
+fn starts_with_word(name: str, word: str) -> bool {
+    let mut rest = match name.strip_prefix(word) {
+        Some(rest) => rest,
+        None => return false,
+    };
+    rest = match rest.strip_prefix("s") {
+        Some(after) => after,
+        None => rest,
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let next = rest.bytes()[0];
+    next >= b'A' && next <= b'Z' || next >= b'0' && next <= b'9'
+}
+
+/// A host name for each type, all different.
+fn host_names(order: &Vec<&TypeInfo>, app: str) -> Result<Map<u64, String>, String> {
+    let mut levels: Vec<usize> = Vec::new();
+    levels.resize(order.len(), 1);
+    let taken = [
+        format("{}Core", app),
+        format("{}ViewModel", app),
+        format("{}Effects", app),
+        format("{}Schema", app),
+    ];
+    for _ in 0..8 {
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..order.len() {
+            names.push(candidate(order[i], levels[i], app));
+        }
+        let mut clash = false;
+        for i in 0..order.len() {
+            let mut unique = true;
+            for name in taken.iter() {
+                if name.as_str() == names[i].as_str() {
+                    unique = false;
+                }
+            }
+            for j in 0..order.len() {
+                if i != j && names[i].as_str() == names[j].as_str() {
+                    unique = false;
+                }
+            }
+            if !unique {
+                levels[i] += 1;
+                clash = true;
+            }
+        }
+        if !clash {
+            let mut out: Map<u64, String> = Map::new();
+            for i in 0..order.len() {
+                out.insert(order[i].id, names[i].clone());
+            }
+            return Ok(out);
+        }
+    }
+    let mut all = String::new();
+    for info in order {
+        all.push_str(format(" {} as {};", info.path, candidate(info, 8, app)).as_str());
+    }
+    Err(format("two types get the same host name; rename one:{}", all))
+}
+
+// --- the description ----------------------------------------------------------------------------
+
+fn is_unit_enum(info: &TypeInfo) -> bool {
+    info.kind == Kind::Enum
+        && info.variants.iter().all(|variant| is_skipped(variant.attrs) || variant.kind == VariantKind::Unit)
+}
+
+fn ty_of(raw: &TypeInfo, bytes: bool, names: &Map<u64, String>) -> Ty {
+    let info = unwrap_transparent(raw);
+    if bytes && is_byte_list(info) {
+        return Ty::Bytes;
+    }
+    match info.kind {
+        Kind::Bool => Ty::Bool,
+        Kind::Int => Ty::Int(info.size as u32),
+        Kind::Uint => Ty::Uint(info.size as u32),
+        Kind::Float => Ty::Float(info.size as u32),
+        Kind::Char => Ty::Char,
+        Kind::Str | Kind::String => Ty::Str,
+        Kind::Unit => Ty::Unit,
+        Kind::Option => Ty::Option(Box::new(ty_of(info.args[0], false, names))),
+        Kind::List | Kind::Slice | Kind::Array => Ty::List(Box::new(ty_of(info.args[0], false, names))),
+        Kind::Map => Ty::Map(
+            Box::new(ty_of(info.args[0], false, names)),
+            Box::new(ty_of(info.args[1], false, names)),
+        ),
+        _ => match names.get(&info.id) {
+            Some(name) => Ty::Named { name: name.clone(), unit_enum: is_unit_enum(info) },
+            // an unnamed tuple of one value is that value
+            None => ty_of(info.fields[0].ty, bytes, names),
+        },
+    }
+}
+
+/// Whether a value of `raw` can hold a `target` without going through a list or a map. With
+/// `through_enums` false, a path ends at an enum, which Swift already boxes.
+fn reaches(raw: &TypeInfo, target: u64, through_enums: bool, seen: &mut Set<u64>) -> bool {
+    let info = unwrap_transparent(raw);
+    if info.kind == Kind::Option {
+        return reaches(info.args[0], target, through_enums, seen);
+    }
+    if info.kind != Kind::Struct && info.kind != Kind::Tuple && info.kind != Kind::Enum {
+        return false;
+    }
+    if info.kind == Kind::Enum && !through_enums {
+        return false;
+    }
+    if info.id == target {
+        return true;
+    }
+    if !seen.insert(info.id) {
+        return false;
+    }
+    for field in info.fields {
+        if !is_skipped(field.attrs) && reaches(field.ty, target, through_enums, seen) {
+            return true;
+        }
+    }
+    for variant in info.variants {
+        for field in variant.fields {
+            if !is_skipped(field.attrs) && reaches(field.ty, target, through_enums, seen) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn members(fields: [core::reflect::Field], owner: u64, unnamed: bool, names: &Map<u64, String>) -> Vec<Member> {
+    let mut out: Vec<Member> = Vec::new();
+    for i in 0..fields.len() {
+        let field = fields[i];
+        if is_skipped(field.attrs) {
+            continue;
+        }
+        let mut seen: Set<u64> = Set::new();
+        out.push(Member {
+            name: if unnamed { format("f{}", i) } else { String::from(field.name) },
+            doc: field.doc,
+            ty: ty_of(field.ty, has_flag(field.attrs, "msgpack", "bytes"), names),
+            boxed: reaches(field.ty, owner, false, &mut seen),
+        });
+    }
+    out
+}
+
+fn cases_of(info: &TypeInfo, names: &Map<u64, String>) -> Vec<Case> {
+    let mut out: Vec<Case> = Vec::new();
+    for variant in info.variants {
+        if is_skipped(variant.attrs) {
+            continue;
+        }
+        out.push(Case {
+            name: variant.name,
+            wire: msgpack::variant_name(info, variant),
+            doc: variant.doc,
+            kind: variant.kind,
+            fields: members(variant.fields, info.id, variant.kind == VariantKind::Tuple, names),
+        });
+    }
+    out
+}
+
+fn decl_of(info: &TypeInfo, names: &Map<u64, String>) -> Decl {
+    let shape = if info.kind == Kind::Enum {
+        let mut recursive = false;
+        for variant in info.variants {
+            for field in variant.fields {
+                let mut seen: Set<u64> = Set::new();
+                recursive = recursive || reaches(field.ty, info.id, true, &mut seen);
+            }
+        }
+        Shape::Choice { cases: cases_of(info, names), unit_only: is_unit_enum(info), recursive }
+    } else {
+        let mut fields = members(info.fields, info.id, info.kind == Kind::Tuple, names);
+        if is_newtype(info) && fields.len() == 1 {
+            Shape::Newtype(Box::new(fields.remove(0)))
+        } else {
+            Shape::Record(fields)
+        }
+    };
+    Decl { host: names.get(&info.id).unwrap().clone(), doc: info.doc, info, shape, key: None }
+}
+
+fn view_fields(view: &TypeInfo, names: &Map<u64, String>) -> Result<Vec<ViewField>, String> {
+    if view.kind != Kind::Struct {
+        return Err(format("the view type `{}` must be a struct with named fields", view.name));
+    }
+    let mut out: Vec<ViewField> = Vec::new();
+    for field in view.fields {
+        if is_skipped(field.attrs) {
+            continue;
+        }
+        let key = match bridge_key(field.attrs) {
+            None => None,
+            Some(name) => Some(key_of(field, name, names)?),
+        };
+        out.push(ViewField {
+            member: Member {
+                name: String::from(field.name),
+                doc: field.doc,
+                ty: ty_of(field.ty, has_flag(field.attrs, "msgpack", "bytes"), names),
+                boxed: false,
+            },
+            key,
+        });
+    }
+    Ok(out)
+}
+
+fn key_of(field: core::reflect::Field, name: str, names: &Map<u64, String>) -> Result<Key, String> {
+    let list = unwrap_transparent(field.ty);
+    let is_list = list.kind == Kind::List || list.kind == Kind::Slice || list.kind == Kind::Array;
+    if !is_list || unwrap_transparent(list.args[0]).kind != Kind::Struct {
+        return Err(format("View.{}: `#[bridge(key = \"{}\")]` needs a list of structs", field.name, name));
+    }
+    let row = unwrap_transparent(list.args[0]);
+    for candidate in row.fields {
+        if candidate.name == name && !is_skipped(candidate.attrs) {
+            return Ok(Key {
+                row: names.get(&row.id).unwrap().clone(),
+                field: String::from(name),
+                ty: ty_of(candidate.ty, false, names),
+            });
+        }
+    }
+    Err(format("View.{}: the row type `{}` has no field `{}` to be its key", field.name, row.name, name))
+}
+
+/// The variants of the effect with the types of their operations and answers.
+fn effect_variants(
+    effect: &TypeInfo,
+    registry: &Registry,
+) -> Result<Vec<(Variant, &TypeInfo, &TypeInfo, bool)>, String> {
+    if effect.kind != Kind::Enum {
+        return Err(format("the effect type `{}` must be an enum", effect.name));
+    }
+    let mut out: Vec<(Variant, &TypeInfo, &TypeInfo, bool)> = Vec::new();
+    for variant in effect.variants {
+        if is_skipped(variant.attrs) {
+            continue;
+        }
+        if variant.kind != VariantKind::Tuple || variant.fields.len() != 1 {
+            return Err(format("Effect.{}: each variant of the effect holds one operation", variant.name));
+        }
+        let operation = unwrap_transparent(variant.fields[0].ty);
+        match registry.find_by_id(operation.id) {
+            Some(spec) => out.push((variant, operation, spec.out_info, spec.streaming)),
+            None => {
+                return Err(format(
+                    "Effect.{}: operation type `{}` is not registered in App::operations",
+                    variant.name,
+                    operation.path
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Describes the wire types of `A`. `app_name` is the prefix of the generated types.
+pub fn collect<A: App + Default>(app_name: str) -> Result<Spec, String> {
+    let mut registry = Registry::new();
+    A::operations(&mut registry);
+    let schema_hash = schema::fingerprint::<A>(&registry);
+    let event = unwrap_transparent(type_info::<A::Event>());
+    let view = unwrap_transparent(type_info::<A::View>());
+    let effect = unwrap_transparent(type_info::<A::Effect>());
+
+    let mut seen: Set<u64> = Set::new();
+    let mut order: Vec<&TypeInfo> = Vec::new();
+    walk(event, "Event", &mut seen, &mut order)?;
+    walk(view, "View", &mut seen, &mut order)?;
+    walk(effect, "Effect", &mut seen, &mut order)?;
+    let variants = effect_variants(effect, &registry)?;
+    for (variant, _, out_info, _) in variants.iter() {
+        let at = format("Effect.{}.Output", variant.name);
+        walk(*out_info, at.as_str(), &mut seen, &mut order)?;
+    }
+
+    let names = host_names(&order, app_name)?;
+    let mut decls: Vec<Decl> = Vec::new();
+    for info in order.iter() {
+        decls.push(decl_of(*info, &names));
+    }
+
+    let fields = view_fields(view, &names)?;
+    for field in fields.iter() {
+        match &field.key {
+            Some(key) => {
+                for i in 0..decls.len() {
+                    if decls[i].host.as_str() == key.row.as_str() {
+                        decls[i].key = Some(key.field.clone());
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    // the handlers that the core registers, to tell which operations the shell never sees
+    let app = A::default();
+    let mut config = CoreConfig::default();
+    config.storage_dir = Some(String::from("."));
+    let core_side = middleware::standard_handlers(&app, &config).type_ids();
+
+    let mut effects: Vec<EffectCase> = Vec::new();
+    for (variant, operation, out_info, streaming) in variants.iter() {
+        let id = operation.id;
+        let runner = if core_side.contains(&id) {
+            Runner::Core
+        } else if id == type_info::<Render>().id {
+            Runner::Render
+        } else if id == type_info::<http::Request>().id {
+            Runner::Http
+        } else if id == type_info::<sse::Request>().id {
+            Runner::Sse
+        } else {
+            Runner::Shell
+        };
+        effects.push(EffectCase {
+            variant: variant.name,
+            wire: msgpack::variant_name(effect, *variant),
+            doc: variant.doc,
+            op: ty_of(*operation, false, &names),
+            reply: if out_info.kind == Kind::Unit { None } else { Some(ty_of(*out_info, false, &names)) },
+            streaming: *streaming,
+            runner,
+        });
+    }
+
+    Ok(Spec {
+        app_name: String::from(app_name),
+        schema_hash,
+        event_name: names.get(&event.id).unwrap().clone(),
+        view_name: names.get(&view.id).unwrap().clone(),
+        effect_name: names.get(&effect.id).unwrap().clone(),
+        decls,
+        view_fields: fields,
+        effects,
+    })
+}

@@ -1,0 +1,133 @@
+//! HTTP capability. Shells execute requests using the platform TLS and HTTP stack
+//! (`URLSession`, `HttpURLConnection`, or `HttpClient`).
+
+use shellcore::app::{Command, Operation};
+
+/// HTTP request method.
+#[reflect]
+#[copy]
+pub enum Method {
+    /// `GET`.
+    Get,
+    /// `POST`.
+    Post,
+    /// `PUT`.
+    Put,
+    /// `PATCH`.
+    Patch,
+    /// `DELETE`.
+    Delete,
+    /// `HEAD`.
+    Head,
+}
+
+/// An HTTP header name and value pair.
+#[reflect]
+pub struct Header {
+    /// The name of the header.
+    pub name: String,
+    /// Its value.
+    pub value: String,
+}
+
+/// An outgoing HTTP request emitted by the core.
+#[reflect]
+pub struct Request {
+    /// The method.
+    pub method: Method,
+    /// The absolute URL.
+    pub url: String,
+    /// The headers to send.
+    pub headers: Vec<Header>,
+    /// The body, empty for none.
+    #[msgpack(bytes)]
+    pub body: Vec<u8>,
+}
+
+/// An HTTP response returned by the shell.
+#[reflect]
+pub struct Response {
+    /// The status code. A code of 400 or above is a response too, not an [Error].
+    pub status: u16,
+    /// The headers of the response.
+    pub headers: Vec<Header>,
+    /// The body.
+    #[msgpack(bytes)]
+    pub body: Vec<u8>,
+}
+
+/// Why an HTTP request failed.
+#[reflect]
+pub enum Error {
+    /// The server was not reached, or the connection broke.
+    Network(String),
+    /// No response came in time.
+    Timeout(String),
+    /// The URL of the request is not one.
+    InvalidUrl(String),
+}
+
+impl Operation for Request {
+    type Output = Result<Response, Error>;
+}
+
+/// Builder for constructing an HTTP [Request].
+pub struct RequestBuilder {
+    req: Request,
+}
+
+impl RequestBuilder {
+    /// Adds a header to the request.
+    pub fn header(mut self, name: str, value: str) -> RequestBuilder {
+        self.req.headers.push(Header { name: String::from(name), value: String::from(value) });
+        self
+    }
+
+    /// Sets the raw request body bytes.
+    pub fn body(mut self, bytes: Vec<u8>) -> RequestBuilder {
+        self.req.body = bytes;
+        self
+    }
+
+    /// Returns the built [Request].
+    pub fn build(self) -> Request {
+        let RequestBuilder { req } = self;
+        req
+    }
+
+    /// Sends the request; `map` turns the answer into an event. It can capture what the
+    /// request belongs to:
+    /// `http::get(url).send(Effect::Http, |answer| Event::Loaded(feed_id, answer))`.
+    pub fn send<Effect, Event>(
+        self,
+        wrap: fn(Request) -> Effect,
+        map: send once |Result<Response, Error>| -> Event,
+    ) -> Command<Effect, Event> {
+        let RequestBuilder { req } = self;
+        Command::ask(wrap(req), map)
+    }
+}
+
+/// Starts a `GET` request builder for `url`.
+pub fn get(url: str) -> RequestBuilder {
+    RequestBuilder {
+        req: Request {
+            method: Method::Get,
+            url: String::from(url),
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+    }
+}
+
+/// Starts a `POST` request builder for `url` with `body`.
+pub fn post(url: str, body: Vec<u8>) -> RequestBuilder {
+    RequestBuilder {
+        req: Request {
+            method: Method::Post,
+            url: String::from(url),
+            headers: Vec::new(),
+            body,
+        },
+    }
+}

@@ -1,0 +1,490 @@
+//! Calls the C functions of `shellcore.h` on a core of this test app, with its real threads.
+
+use core::msgpack;
+use core::panic;
+use core::time::{Duration, Instant, sleep};
+use shellcore::app::{App, Command, CoreConfig, Handlers, Operation, Registry, Render};
+use shellcore::bridge::{STATUS_ERROR, STATUS_OK, STATUS_RESET, bridge};
+use shellcore::http;
+use shellcore::kv;
+use shellcore::runtime::Outgoing;
+use shellcore::sse;
+use shellcore::testing;
+use shellcore::time;
+
+/// An operation of the app that the core runs on its pool.
+#[reflect]
+#[copy]
+struct Double {
+    value: u64,
+}
+
+impl Operation for Double {
+    type Output = u64;
+}
+
+#[reflect]
+enum Event {
+    Add(String),
+    Fetch(u32),
+    Fetched(u32, Result<http::Response, http::Error>),
+    Save(String),
+    Saved(kv::Output),
+    Load,
+    Read(kv::Output),
+    Work(u64),
+    Worked(u64),
+    Wait(u64),
+    Debounce(u64),
+    Waited(u64),
+    Watch,
+    Live(sse::Event),
+    StopWatching,
+    Crash,
+}
+
+#[reflect]
+enum Effect {
+    Render(Render),
+    Http(http::Request),
+    Store(kv::Op),
+    Time(time::Op),
+    Double(Double),
+    Sse(sse::Request),
+}
+
+#[reflect]
+struct View {
+    log: Vec<String>,
+}
+
+struct Model {
+    log: Vec<String>,
+}
+
+struct TestApp {}
+
+impl Default for TestApp {
+    fn default() -> TestApp {
+        TestApp {}
+    }
+}
+
+impl App for TestApp {
+    type Event = Event;
+    type Model = Model;
+    type View = View;
+    type Effect = Effect;
+
+    fn init(&self) -> Model {
+        Model { log: Vec::new() }
+    }
+
+    fn start(&self, model: &mut Model) -> Command<Effect, Event> {
+        model.log.push(String::from("started"));
+        Command::render(Effect::Render)
+    }
+
+    fn update(&self, event: Event, model: &mut Model) -> Command<Effect, Event> {
+        match event {
+            Event::Add(text) => {
+                model.log.push(text);
+                Command::render(Effect::Render)
+            }
+            Event::Fetch(feed) => {
+                http::get("https://example.invalid/feed").send(Effect::Http, |answer| Event::Fetched(feed, answer))
+            }
+            Event::Fetched(feed, answer) => {
+                match answer {
+                    Ok(response) => model.log.push(format("feed {}: {}", feed, response.status)),
+                    Err(_) => model.log.push(format("feed {}: failed", feed)),
+                }
+                Command::render(Effect::Render)
+            }
+            Event::Save(text) => kv::set("note", text.as_str().bytes().to_vec(), Effect::Store, Event::Saved),
+            Event::Saved(output) => {
+                match output {
+                    kv::Output::Ok => model.log.push(String::from("saved")),
+                    _ => model.log.push(String::from("not saved")),
+                }
+                Command::done()
+            }
+            Event::Load => kv::get("note", Effect::Store, Event::Read),
+            Event::Read(output) => {
+                match output {
+                    kv::Output::Value(bytes) => model.log.push(String::from_utf8_lossy(bytes.as_slice())),
+                    kv::Output::Err(message) => model.log.push(message),
+                    _ => model.log.push(String::from("nothing")),
+                }
+                Command::done()
+            }
+            Event::Work(value) => Command::ask(Effect::Double(Double { value }), Event::Worked),
+            Event::Worked(value) => {
+                model.log.push(format("worked {}", value));
+                Command::done()
+            }
+            Event::Wait(ms) => time::after(ms, Effect::Time, || Event::Waited(ms)),
+            Event::Debounce(ms) => time::after(ms, Effect::Time, || Event::Waited(ms)).tagged("debounce"),
+            Event::Waited(ms) => {
+                model.log.push(format("waited {}", ms));
+                Command::done()
+            }
+            Event::Watch => {
+                sse::subscribe("https://example.invalid/live", Effect::Sse, Event::Live).tagged("live")
+            }
+            Event::Live(message) => {
+                match message {
+                    sse::Event::Message { event: _, data, id: _ } => model.log.push(data),
+                    _ => {}
+                }
+                Command::done()
+            }
+            Event::StopWatching => Command::cancel("live"),
+            Event::Crash => panic("asked to crash"),
+        }
+    }
+
+    fn view(&self, model: &Model) -> View {
+        View { log: model.log.clone() }
+    }
+
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+        r.op::<http::Request>();
+        r.op::<kv::Op>();
+        r.op::<time::Op>();
+        r.op::<Double>();
+        r.stream::<sse::Request>();
+    }
+
+    fn handlers(&self, handlers: &mut Handlers, _config: &CoreConfig) {
+        handlers.parallel::<Double>(|op: Double| op.value * 2);
+    }
+}
+
+#[export("shellcore_app")]
+pub fn exported_app() -> *u8 {
+    bridge::<TestApp>()
+}
+
+#[copy]
+struct Buffer {
+    ptr: *u8,
+    len: usize,
+}
+
+extern "C" {
+    fn shellcore_new(config: *u8, len: usize, wake: fn(*u8), ctx: *u8) -> *u8;
+    fn shellcore_start(core: *u8, out: *Buffer) -> i32;
+    fn shellcore_update(core: *u8, event: *u8, len: usize, out: *Buffer) -> i32;
+    fn shellcore_resolve(core: *u8, id: u64, answer: *u8, len: usize, out: *Buffer) -> i32;
+    fn shellcore_poll(core: *u8, out: *Buffer) -> i32;
+    fn shellcore_view(core: *u8, out: *Buffer) -> i32;
+    fn shellcore_crash_recording(core: *u8, out: *Buffer) -> i32;
+    fn shellcore_error(core: *u8) -> Buffer;
+    fn shellcore_buffer_free(buffer: Buffer);
+    fn shellcore_free(core: *u8);
+}
+
+fn on_wake(context: *u8) {
+    unchecked {
+        let _ = atomic_add(context as *usize, 1);
+    }
+}
+
+/// What one call returned.
+struct Reply {
+    status: i32,
+    requests: Vec<Outgoing<Effect>>,
+}
+
+/// A core, freed when dropped.
+struct Core {
+    raw: *u8,
+    wakes: Box<usize>,
+}
+
+fn take(buffer: Buffer) -> Vec<u8> {
+    unchecked {
+        let bytes = if buffer.len == 0 { Vec::new() } else { slice_from_raw(buffer.ptr, buffer.len).to_vec() };
+        shellcore_buffer_free(buffer);
+        bytes
+    }
+}
+
+fn reply(status: i32, buffer: Buffer) -> Reply {
+    let bytes = take(buffer);
+    let requests = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        msgpack::from_slice::<Vec<Outgoing<Effect>>>(bytes.as_slice()).unwrap()
+    };
+    Reply { status, requests }
+}
+
+fn empty() -> Buffer {
+    Buffer { ptr: null(), len: 0 }
+}
+
+fn config(name: str) -> CoreConfig {
+    let mut config = CoreConfig::default();
+    let dir = format("{}/shellcore_bridge_{}", core::env::temp_dir().as_str(), name);
+    let _ = core::fs::remove_dir_all(dir.as_str());
+    config.storage_dir = Some(dir);
+    config.worker_threads = 4;
+    config.record = true;
+    config
+}
+
+impl Core {
+    fn new(name: str) -> Core {
+        let bytes = msgpack::to_vec(&config(name)).unwrap();
+        let wakes: Box<usize> = Box::new(0);
+        let context = &*wakes as *usize as *u8;
+        let raw = unchecked { shellcore_new(bytes.as_slice().ptr(), bytes.len(), on_wake, context) };
+        assert(!raw.is_null());
+        Core { raw, wakes }
+    }
+
+    fn start(&self) -> Reply {
+        let mut out = empty();
+        let status = unchecked { shellcore_start(self.raw, &mut out as *Buffer) };
+        reply(status, out)
+    }
+
+    fn send(&self, event: Event) -> Reply {
+        let bytes = msgpack::to_vec(&event).unwrap();
+        let mut out = empty();
+        let status = unchecked { shellcore_update(self.raw, bytes.as_slice().ptr(), bytes.len(), &mut out as *Buffer) };
+        reply(status, out)
+    }
+
+    fn resolve_bytes(&self, id: u64, bytes: [u8]) -> Reply {
+        let mut out = empty();
+        let status = unchecked { shellcore_resolve(self.raw, id, bytes.ptr(), bytes.len(), &mut out as *Buffer) };
+        reply(status, out)
+    }
+
+    fn resolve<T>(&self, id: u64, answer: &T) -> Reply {
+        let bytes = msgpack::to_vec(answer).unwrap();
+        self.resolve_bytes(id, bytes.as_slice())
+    }
+
+    fn poll(&self) -> Reply {
+        let mut out = empty();
+        let status = unchecked { shellcore_poll(self.raw, &mut out as *Buffer) };
+        reply(status, out)
+    }
+
+    fn log(&self) -> Vec<String> {
+        let mut out = empty();
+        let status = unchecked { shellcore_view(self.raw, &mut out as *Buffer) };
+        assert_eq(status, STATUS_OK);
+        let view: View = msgpack::from_slice(take(out).as_slice()).unwrap();
+        let View { log } = view;
+        log
+    }
+
+    fn error(&self) -> String {
+        let buffer = unchecked { shellcore_error(self.raw) };
+        String::from_utf8_lossy(take(buffer).as_slice())
+    }
+
+    /// The lines of the view's log, joined with commas.
+    fn joined(&self) -> String {
+        let mut out = String::new();
+        for line in self.log().iter() {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(line.as_str());
+        }
+        out
+    }
+
+    /// Polls until the view's log has the line `line`, for at most five seconds.
+    fn wait_for(&self, line: str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert_eq(self.poll().status, STATUS_OK);
+            for entry in self.log().iter() {
+                if entry.as_str() == line {
+                    return;
+                }
+            }
+            assert(!deadline.remaining().is_zero(), "no `{}` in the view", line);
+            sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        unchecked {
+            shellcore_free(self.raw);
+        }
+    }
+}
+
+/// The ID of the only request of a reply.
+fn only_id(reply: &Reply) -> u64 {
+    assert_eq(reply.status, STATUS_OK);
+    assert_eq(reply.requests.len(), 1);
+    match &reply.requests[0] {
+        Outgoing::Start { id, effect: _ } => *id,
+        Outgoing::Cancel { id: _ } => panic("expected a request"),
+    }
+}
+
+fn response(status: u16) -> Result<http::Response, http::Error> {
+    Ok(http::Response { status, headers: Vec::new(), body: Vec::new() })
+}
+
+#[test]
+fn a_shell_effect_is_typed_on_the_wire_and_its_answer_keeps_its_context() {
+    let core = Core::new("shell");
+    let started = core.start();
+    let _ = only_id(&started);
+    let fetch = core.send(Event::Fetch(7));
+    let id = only_id(&fetch);
+    match &fetch.requests[0] {
+        Outgoing::Start { id: _, effect: Effect::Http(request) } => {
+            assert_eq(request.url.as_str(), "https://example.invalid/feed");
+        }
+        _ => assert(false),
+    }
+    assert_eq(core.resolve(id, &response(204)).status, STATUS_OK);
+    assert_eq(core.joined().as_str(), "started, feed 7: 204");
+    // a second answer to a finished request is ignored
+    assert_eq(core.resolve(id, &response(500)).status, STATUS_OK);
+    assert_eq(core.log().len(), 2);
+}
+
+#[test]
+fn the_core_runs_its_own_operations_in_order_and_wakes_the_shell() {
+    let core = Core::new("handlers");
+    assert_eq(core.send(Event::Save(String::from("first"))).requests.len(), 0);
+    assert_eq(core.send(Event::Save(String::from("second"))).requests.len(), 0);
+    assert_eq(core.send(Event::Load).requests.len(), 0);
+    assert_eq(core.send(Event::Work(21)).requests.len(), 0);
+    core.wait_for("second");
+    core.wait_for("worked 42");
+    assert(unchecked { atomic_load(&*core.wakes as *usize) } > 0);
+}
+
+#[test]
+fn timers_wait_side_by_side() {
+    let core = Core::new("timers");
+    let begun = Instant::now();
+    let _ = core.send(Event::Wait(600));
+    let _ = core.send(Event::Wait(601));
+    core.wait_for("waited 600");
+    core.wait_for("waited 601");
+    // one after the other they would take 1201 ms
+    assert(begun.elapsed().as_millis() < 1150);
+}
+
+#[test]
+fn a_newer_tagged_timer_replaces_the_older_one() {
+    let core = Core::new("debounce");
+    assert_eq(core.send(Event::Debounce(40)).requests.len(), 0);
+    // the canceled request never left the core, so the shell hears nothing of it
+    assert_eq(core.send(Event::Debounce(41)).requests.len(), 0);
+    core.wait_for("waited 41");
+    sleep(Duration::from_millis(20));
+    let _ = core.poll();
+    assert_eq(core.joined().as_str(), "waited 41");
+}
+
+#[test]
+fn closing_a_core_does_not_wait_for_its_timers() {
+    let begun = Instant::now();
+    {
+        let core = Core::new("close");
+        let _ = core.send(Event::Wait(60000));
+    }
+    assert(begun.elapsed().as_secs() < 30);
+}
+
+#[test]
+fn a_stream_is_answered_until_it_is_cancelled() {
+    let core = Core::new("stream");
+    let id = only_id(&core.send(Event::Watch));
+    let message = |data: str| {
+        sse::Event::Message { event: String::from("message"), data: String::from(data), id: String::new() }
+    };
+    assert_eq(core.resolve(id, &message("one")).status, STATUS_OK);
+    assert_eq(core.resolve(id, &message("two")).status, STATUS_OK);
+    let stopped = core.send(Event::StopWatching);
+    assert_eq(stopped.requests.len(), 1);
+    match &stopped.requests[0] {
+        Outgoing::Cancel { id: cancelled } => assert_eq(*cancelled, id),
+        _ => assert(false),
+    }
+    assert_eq(core.resolve(id, &message("late")).status, STATUS_OK);
+    assert_eq(core.joined().as_str(), "one, two");
+}
+
+#[test]
+fn bad_input_is_an_error_that_names_it() {
+    let core = Core::new("errors");
+    let id = only_id(&core.send(Event::Fetch(1)));
+    assert_eq(core.resolve_bytes(id, [0xc1u8].as_slice()).status, STATUS_ERROR);
+    assert(core.error().contains(format("request {}", id).as_str()));
+    assert_eq(core.resolve_bytes(99, [0xc0u8].as_slice()).status, STATUS_ERROR);
+    assert(core.error().contains("unknown request id 99"));
+    let mut out = empty();
+    let status = unchecked { shellcore_update(core.raw, [0xc1u8].as_slice().ptr(), 1, &mut out as *Buffer) };
+    assert_eq(status, STATUS_ERROR);
+    assert(core.error().contains("invalid event"));
+    // the core goes on
+    assert_eq(core.send(Event::Add(String::from("still here"))).status, STATUS_OK);
+}
+
+#[test]
+fn a_core_of_another_schema_is_not_created() {
+    let mut config = CoreConfig::default();
+    config.schema = Some(1);
+    let bytes = msgpack::to_vec(&config).unwrap();
+    let raw = unchecked { shellcore_new(bytes.as_slice().ptr(), bytes.len(), on_wake, null()) };
+    assert(raw.is_null());
+    let message = String::from_utf8_lossy(take(unchecked { shellcore_error(null()) }).as_slice());
+    assert(message.contains("schema mismatch"), "{}", message);
+}
+
+#[test(allow_leaks = "a panic runs no destructors, and the reset core does not drop the old model")]
+fn a_panic_starts_the_core_again_and_keeps_what_led_to_it() {
+    let core = Core::new("panic");
+    let _ = core.start();
+    assert_eq(core.send(Event::Add(String::from("before"))).status, STATUS_OK);
+    let old = only_id(&core.send(Event::Fetch(1)));
+    let _ = core.send(Event::Wait(5));
+
+    let crashed = core.send(Event::Crash);
+    assert_eq(crashed.status, STATUS_RESET);
+    assert(core.error().contains("asked to crash"));
+    // the start effects of the new core
+    assert_eq(crashed.requests.len(), 1);
+    assert_eq(core.joined().as_str(), "started");
+
+    // late answers of the old core change nothing, and no ID is used twice
+    assert_eq(core.resolve(old, &response(200)).status, STATUS_OK);
+    sleep(Duration::from_millis(30));
+    assert_eq(core.poll().status, STATUS_OK);
+    assert_eq(core.joined().as_str(), "started");
+    let new = only_id(&core.send(Event::Fetch(2)));
+    assert(new > old);
+
+    let mut out = empty();
+    let status = unchecked { shellcore_crash_recording(core.raw, &mut out as *Buffer) };
+    assert_eq(status, STATUS_OK);
+    let recording = take(out);
+    assert(!recording.is_empty());
+    let replayed = panic::catch(|| {
+        let _ = testing::replay::<TestApp>(TestApp {}, recording.as_slice());
+    });
+    match replayed {
+        Ok(_) => assert(false, "the replay did not panic"),
+        Err(caught) => assert(caught.message().contains("asked to crash")),
+    }
+}

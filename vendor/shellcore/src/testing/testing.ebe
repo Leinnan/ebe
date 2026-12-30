@@ -1,0 +1,198 @@
+//! Drives an [shellcore::app::App] inside `ebe test`, without C or a native shell.
+//!
+//! ```text
+//! let mut tester = AppTester::new(MyApp::default());
+//! let ids = tester.send(Event::Refresh);
+//! let _ = tester.resolve(ids[0], &answer)?;
+//! assert_eq(tester.view().title, "News");
+//! ```
+
+use core::msgpack;
+use shellcore::app::{App, Registry};
+use shellcore::runtime::{Outgoing, RecordedStep, Recording, Runtime};
+use shellcore::schema;
+
+/// An effect that the app emitted.
+pub struct Request<Effect> {
+    /// The ID that answers it.
+    pub id: u64,
+    /// The effect.
+    pub effect: Effect,
+}
+
+/// Runs an app and keeps every effect it emits. Nothing runs them: the test answers with
+/// [AppTester::resolve], also in place of the core-side handlers.
+pub struct AppTester<A, Model, Effect, Event> {
+    runtime: Runtime<A, Model, Effect, Event>,
+    requests: Vec<Request<Effect>>,
+    cancelled: Vec<u64>,
+}
+
+impl<A: App<Model = M, Effect = F, Event = E>, M, F, E> AppTester<A, M, F, E> {
+    /// A tester with a new model. It does not run [App::start]: see [AppTester::start].
+    pub fn new(app: A) -> AppTester<A, M, F, E> {
+        AppTester { runtime: Runtime::new(app, 1), requests: Vec::new(), cancelled: Vec::new() }
+    }
+
+    /// Runs [App::start], and returns the IDs of the effects it emits.
+    pub fn start(&mut self) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.runtime.start(&mut out);
+        self.keep(out)
+    }
+
+    /// Sends an event to `update`, and returns the IDs of the effects it emits.
+    pub fn send(&mut self, event: E) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.runtime.update(event, &mut out);
+        self.keep(out)
+    }
+
+    /// Answers the open request `id`, and returns the IDs of the effects that follow.
+    ///
+    /// # Errors
+    ///
+    /// When the request `id` is not open, or `output` does not decode as its answer.
+    pub fn resolve<Out>(&mut self, id: u64, output: &Out) -> Result<Vec<u64>, String> {
+        let bytes = match msgpack::to_vec(output) {
+            Ok(bytes) => bytes,
+            Err(e) => return Err(e.message.clone()),
+        };
+        self.resolve_bytes(id, bytes.as_slice())
+    }
+
+    /// [AppTester::resolve] with an answer that is already encoded.
+    pub fn resolve_bytes(&mut self, id: u64, bytes: [u8]) -> Result<Vec<u64>, String> {
+        if !self.runtime.is_pending(id) {
+            return Err(format("request {} is not open", id));
+        }
+        let mut out = Vec::new();
+        self.runtime.resolve(id, bytes, &mut out)?;
+        Ok(self.keep(out))
+    }
+
+    /// Cancels the request `id`, as a shell does.
+    pub fn cancel(&mut self, id: u64) {
+        self.runtime.cancel(id);
+    }
+
+    /// Whether the request `id` waits for an answer.
+    pub fn is_open(&self, id: u64) -> bool {
+        self.runtime.is_pending(id)
+    }
+
+    /// The effect of the request `id`.
+    pub fn effect(&self, id: u64) -> Option<&F> {
+        for request in self.requests.iter() {
+            if request.id == id {
+                return Some(&request.effect);
+            }
+        }
+        None
+    }
+
+    /// Every effect emitted so far, in order.
+    pub fn requests(&self) -> [Request<F>] {
+        self.requests.as_slice()
+    }
+
+    /// The IDs of the requests that the app canceled.
+    pub fn cancelled(&self) -> [u64] {
+        self.cancelled.as_slice()
+    }
+
+    /// The model.
+    pub fn model(&self) -> &M {
+        self.runtime.model()
+    }
+
+    /// The view of the model.
+    pub fn view(&self) -> A::View {
+        self.runtime.view()
+    }
+
+    /// Records what happens from now on. Call it before the first event, so that a replay
+    /// starts from the same model.
+    pub fn record(&mut self) {
+        let mut registry = Registry::new();
+        A::operations(&mut registry);
+        self.runtime.record(schema::fingerprint::<A>(&registry));
+    }
+
+    /// The recorded session as MessagePack, as `shellcore_recording` returns it.
+    ///
+    /// # Errors
+    ///
+    /// When [AppTester::record] was not called.
+    pub fn recording(&self) -> Result<Vec<u8>, String> {
+        match self.runtime.recording() {
+            Some(recording) => match msgpack::to_vec(recording) {
+                Ok(bytes) => Ok(bytes),
+                Err(e) => Err(e.message.clone()),
+            },
+            None => Err(String::from("recording is not enabled")),
+        }
+    }
+
+    fn keep(&mut self, out: Vec<Outgoing<F>>) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for item in out.into_iter() {
+            match item {
+                Outgoing::Start { id, effect } => {
+                    ids.push(id);
+                    self.requests.push(Request { id, effect });
+                }
+                Outgoing::Cancel { id } => self.cancelled.push(id),
+            }
+        }
+        ids
+    }
+}
+
+/// Runs a recorded session against `app` again, and returns the tester at its end. The
+/// recording of a panic panics here the same way.
+///
+/// # Errors
+///
+/// When the bytes are not a recording of an app with the same wire types, or a recorded answer
+/// no longer matches a request.
+pub fn replay<A: App>(app: A, bytes: [u8]) -> Result<AppTester<A, A::Model, A::Effect, A::Event>, String> {
+    let recording: Recording = match msgpack::from_slice(bytes) {
+        Ok(recording) => recording,
+        Err(e) => return Err(e.message.clone()),
+    };
+    let mut registry = Registry::new();
+    A::operations(&mut registry);
+    let expected = schema::fingerprint::<A>(&registry);
+    if recording.schema != expected {
+        return Err(format(
+            "the recording is of schema {}, and the app has schema {}",
+            recording.schema,
+            expected
+        ));
+    }
+    let mut tester: AppTester<A, A::Model, A::Effect, A::Event> = AppTester {
+        runtime: Runtime::new(app, recording.first_id),
+        requests: Vec::new(),
+        cancelled: Vec::new(),
+    };
+    for step in recording.steps.iter() {
+        match step {
+            RecordedStep::Start => {
+                let _ = tester.start();
+            }
+            RecordedStep::Event(bytes) => {
+                let event: A::Event = match msgpack::from_slice(bytes.as_slice()) {
+                    Ok(event) => event,
+                    Err(e) => return Err(e.message.clone()),
+                };
+                let _ = tester.send(event);
+            }
+            RecordedStep::Resolve { id, bytes } => {
+                let _ = tester.resolve_bytes(*id, bytes.as_slice())?;
+            }
+            RecordedStep::Cancel(id) => tester.cancel(*id),
+        }
+    }
+    Ok(tester)
+}

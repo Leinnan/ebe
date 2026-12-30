@@ -1,0 +1,319 @@
+use core::msgpack;
+use shellcore::app::{App, Command, Registry, Render};
+
+#[reflect]
+struct NestedOptView {
+    bad: Option<Option<i32>>,
+}
+
+#[reflect]
+struct BadMapView {
+    bad: Map<Vec<i32>, String>,
+}
+
+#[reflect]
+struct Row {
+    id: u64,
+}
+
+#[reflect]
+struct BadKeyView {
+    #[bridge(key = "name")]
+    rows: Vec<Row>,
+}
+
+#[reflect]
+struct SkipEmptyView {
+    #[msgpack(skip_empty)]
+    note: String,
+}
+
+#[reflect]
+#[copy]
+enum SimpleEvent {
+    Ping,
+}
+
+#[reflect]
+#[copy]
+enum SimpleEffect {
+    Render(Render),
+}
+
+struct BadOptApp {}
+impl Default for BadOptApp {
+    fn default() -> BadOptApp {
+        BadOptApp {}
+    }
+}
+impl App for BadOptApp {
+    type Event = SimpleEvent;
+    type Model = ();
+    type View = NestedOptView;
+    type Effect = SimpleEffect;
+    fn init(&self) {}
+    fn update(&self, _e: SimpleEvent, _m: &mut ()) -> Command<SimpleEffect, SimpleEvent> { Command::done() }
+    fn view(&self, _m: &()) -> NestedOptView { NestedOptView { bad: None } }
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+    }
+}
+
+struct BadMapApp {}
+impl Default for BadMapApp {
+    fn default() -> BadMapApp {
+        BadMapApp {}
+    }
+}
+impl App for BadMapApp {
+    type Event = SimpleEvent;
+    type Model = ();
+    type View = BadMapView;
+    type Effect = SimpleEffect;
+    fn init(&self) {}
+    fn update(&self, _e: SimpleEvent, _m: &mut ()) -> Command<SimpleEffect, SimpleEvent> { Command::done() }
+    fn view(&self, _m: &()) -> BadMapView { BadMapView { bad: Map::new() } }
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+    }
+}
+
+struct BadKeyApp {}
+impl Default for BadKeyApp {
+    fn default() -> BadKeyApp {
+        BadKeyApp {}
+    }
+}
+impl App for BadKeyApp {
+    type Event = SimpleEvent;
+    type Model = ();
+    type View = BadKeyView;
+    type Effect = SimpleEffect;
+    fn init(&self) {}
+    fn update(&self, _e: SimpleEvent, _m: &mut ()) -> Command<SimpleEffect, SimpleEvent> { Command::done() }
+    fn view(&self, _m: &()) -> BadKeyView { BadKeyView { rows: Vec::new() } }
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+    }
+}
+
+struct SkipEmptyApp {}
+impl Default for SkipEmptyApp {
+    fn default() -> SkipEmptyApp {
+        SkipEmptyApp {}
+    }
+}
+impl App for SkipEmptyApp {
+    type Event = SimpleEvent;
+    type Model = ();
+    type View = SkipEmptyView;
+    type Effect = SimpleEffect;
+    fn init(&self) {}
+    fn update(&self, _e: SimpleEvent, _m: &mut ()) -> Command<SimpleEffect, SimpleEvent> { Command::done() }
+    fn view(&self, _m: &()) -> SkipEmptyView { SkipEmptyView { note: String::new() } }
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+    }
+}
+
+/// Sample row for bindgen tests.
+#[reflect]
+struct GoodRow {
+    /// Row identifier.
+    id: u64,
+    /// Display title.
+    title: String,
+    #[msgpack(bytes)]
+    raw: Vec<u8>,
+}
+
+/// A tree, to check recursive types.
+#[reflect]
+struct Tree {
+    next: Option<Box<Tree>>,
+    children: Vec<Tree>,
+}
+
+/// An expression, to check recursive enums.
+#[reflect]
+enum Expr {
+    Number(i64),
+    Negate(Box<Expr>),
+}
+
+/// Sample view model.
+#[reflect]
+struct GoodView {
+    /// Heading shown at top.
+    heading: String,
+    #[bridge(key = "id")]
+    rows: Vec<GoodRow>,
+    tree: Tree,
+    expr: Expr,
+    result: Result<u32, String>,
+}
+
+struct GoodApp {}
+impl Default for GoodApp {
+    fn default() -> GoodApp {
+        GoodApp {}
+    }
+}
+impl App for GoodApp {
+    type Event = SimpleEvent;
+    type Model = ();
+    type View = GoodView;
+    type Effect = SimpleEffect;
+    fn init(&self) {}
+    fn update(&self, _e: SimpleEvent, _m: &mut ()) -> Command<SimpleEffect, SimpleEvent> { Command::done() }
+    fn view(&self, _m: &()) -> GoodView {
+        GoodView {
+            heading: String::new(),
+            rows: Vec::new(),
+            tree: Tree { next: None, children: Vec::new() },
+            expr: Expr::Number(0),
+            result: Ok(0),
+        }
+    }
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+    }
+}
+
+fn rejected<A: App + Default>(words: [str]) {
+    match collect::<A>("Bad") {
+        Ok(_) => assert(false, "accepted"),
+        Err(message) => {
+            for word in words {
+                assert(message.contains(word), "{}: {}", word, message);
+            }
+        }
+    }
+}
+
+/// Fields named like variants of the same enum.
+#[reflect]
+enum Clash {
+    Query(String),
+    Found { query: String },
+}
+
+#[reflect]
+struct ClashView {
+    last: Option<Clash>,
+}
+
+struct ClashApp {}
+impl Default for ClashApp {
+    fn default() -> ClashApp {
+        ClashApp {}
+    }
+}
+impl App for ClashApp {
+    type Event = SimpleEvent;
+    type Model = ();
+    type View = ClashView;
+    type Effect = SimpleEffect;
+    fn init(&self) {}
+    fn update(&self, _e: SimpleEvent, _m: &mut ()) -> Command<SimpleEffect, SimpleEvent> { Command::done() }
+    fn view(&self, _m: &()) -> ClashView { ClashView { last: None } }
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+    }
+}
+
+#[test]
+fn a_csharp_property_does_not_take_the_name_of_a_sibling_variant() {
+    let spec = collect::<ClashApp>("Sample").unwrap();
+    let csharp = emit_csharp(&spec, "sample");
+    assert(csharp.as_str().contains("record Found(string QueryValue)"));
+}
+
+#[test]
+fn types_that_a_host_cannot_hold_are_rejected() {
+    rejected::<BadOptApp>(["View.bad", "nested Option"].as_slice());
+    rejected::<BadMapApp>(["View.bad", "scalar"].as_slice());
+    rejected::<BadKeyApp>(["View.rows", "no field `name`"].as_slice());
+    rejected::<SkipEmptyApp>(["View.note", "skip_empty"].as_slice());
+}
+
+#[test]
+fn host_names_say_as_much_as_they_need() {
+    let spec = collect::<GoodApp>("Sample").unwrap();
+    let mut names: Vec<str> = Vec::new();
+    for decl in spec.decls.iter() {
+        names.push(decl.host.as_str());
+    }
+    for expected in ["BindgenSimpleEvent", "BindgenGoodRow", "BindgenGoodView", "U32Result", "Render", "BindgenSimpleEffect"] {
+        assert(names.as_slice().iter().any(|name| *name == expected), "no type {}", expected);
+    }
+}
+
+#[test]
+fn every_host_gets_its_types_view_model_and_core() {
+    let spec = collect::<GoodApp>("Sample").unwrap();
+    let swift = emit_swift(&spec, "sample");
+    for expected in [
+        "/// Sample view model.",
+        "public struct BindgenGoodRow: ShellcoreValue, Hashable, Identifiable",
+        "private var _next: [BindgenTree]",
+        "public indirect enum BindgenExpr",
+        "w.writeBytes(self.raw)",
+        "public final class SampleViewModel",
+        "case .render: render = true",
+        "public init(config: ShellcoreConfig = ShellcoreConfig())",
+    ] {
+        assert(swift.contains(expected), "missing: {}", expected);
+    }
+    assert(!swift.contains("__"), "a placeholder is left");
+    assert(!swift.contains("//#"), "a section marker is left");
+    assert(!swift.contains("URLSession"), "an app without HTTP has no session");
+
+    let kotlin = emit_kotlin(&spec, true);
+    for expected in [
+        "data class BindgenGoodRow(",
+        "sealed class BindgenExpr : ShellcoreValue",
+        "class SampleViewModel(view: BindgenGoodView)",
+        "by mutableStateOf(view.heading)",
+        "is BindgenSimpleEffect.Render -> render = true",
+    ] {
+        assert(kotlin.contains(expected), "missing: {}", expected);
+    }
+    assert(!kotlin.contains("__"), "a placeholder is left");
+    // Compose observes its own state, and other Kotlin shells are told
+    assert(!kotlin.contains("var onChange"));
+    assert(emit_kotlin(&spec, false).as_str().contains("var onChange: (() -> Unit)? = null"));
+
+    let csharp = emit_csharp(&spec, "sample");
+    for expected in [
+        "public sealed record BindgenGoodRow(ulong Id, string Title, byte[] Raw) : IShellcoreValue",
+        "public abstract record BindgenExpr : IShellcoreValue",
+        "ObservableCollection<BindgenGoodRow> Rows",
+        "case BindgenSimpleEffect.Render: render = true; break;",
+        "private const string Lib = \"sample\";",
+    ] {
+        assert(csharp.contains(expected), "missing: {}", expected);
+    }
+    assert(!csharp.contains("__APP__"), "a placeholder is left");
+}
+
+#[test]
+fn a_fixture_holds_the_bytes_that_ebe_writes() {
+    let spec = collect::<GoodApp>("Sample").unwrap();
+    let samples = fixtures(&spec).unwrap();
+    let ping = msgpack::to_vec(&SimpleEvent::Ping).unwrap();
+    let mut found = 0;
+    for fixture in samples.iter() {
+        if fixture.name.as_str() == "BindgenSimpleEvent.Ping" {
+            assert(fixture.bytes.as_slice() == ping.as_slice());
+            found += 1;
+        }
+        if fixture.name.as_str() == "BindgenExpr.Negate" || fixture.name.as_str() == "BindgenTree" {
+            assert(!fixture.bytes.is_empty());
+            found += 1;
+        }
+    }
+    assert_eq(found, 3);
+    let checks = emit_swift_fixtures(&spec, samples.as_slice());
+    assert(checks.contains("public func sampleFixtureFailures() -> [String]"));
+}

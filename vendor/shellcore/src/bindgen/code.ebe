@@ -1,0 +1,159 @@
+//! Writing source text: indented lines, and the driver templates of `runtime/`.
+
+use shellcore::http;
+use shellcore::sse;
+
+/// Builds indented source text.
+pub struct Code {
+    out: String,
+    depth: usize,
+}
+
+impl Code {
+    /// An empty text.
+    pub fn new() -> Code {
+        Code { out: String::new(), depth: 0 }
+    }
+
+    /// Adds one line at the current indentation.
+    pub fn line(&mut self, text: str) {
+        if !text.is_empty() {
+            for _ in 0..self.depth {
+                self.out.push_str("    ");
+            }
+            self.out.push_str(text);
+        }
+        self.out.push_byte(b'\n');
+    }
+
+    /// Adds a line and indents what follows.
+    pub fn open(&mut self, text: str) {
+        self.line(text);
+        self.depth += 1;
+    }
+
+    /// Ends an indented block with a line.
+    pub fn close(&mut self, text: str) {
+        self.depth -= 1;
+        self.line(text);
+    }
+
+    /// Indents what follows by `depth` levels.
+    pub fn indent(&mut self, depth: usize) {
+        self.depth += depth;
+    }
+
+    /// Removes `depth` levels of indentation.
+    pub fn outdent(&mut self, depth: usize) {
+        self.depth -= depth;
+    }
+
+    /// The text.
+    pub fn finish(self) -> String {
+        let Code { out, depth: _ } = self;
+        out
+    }
+}
+
+/// The items with `separator` between them.
+pub fn join_list(items: [String], separator: str) -> String {
+    let mut out = String::new();
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_str(separator);
+        }
+        out.push_str(items[i].as_str());
+    }
+    out
+}
+
+/// `text` as a string literal of Swift, Kotlin or C#. Kotlin also needs `$` escaped.
+pub fn quoted(text: str, dollar: bool) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        if c == '"' || c == '\\' || c == '$' && dollar {
+            out.push_byte(b'\\');
+        }
+        out.push_char(c);
+    }
+    out.push_byte(b'"');
+    out
+}
+
+/// Keeps the lines between `//#if NAME` and `//#end NAME` when `NAME` is in `keep`, and drops
+/// the marker lines.
+pub fn sections(template: str, keep: [str]) -> String {
+    let mut out = String::new();
+    let mut skipping: Option<str> = None;
+    for line in template.lines() {
+        match line.strip_prefix("//#if ") {
+            Some(name) => {
+                if skipping.is_none() && !keep.iter().any(|kept| *kept == name) {
+                    skipping = Some(name);
+                }
+                continue;
+            }
+            None => {}
+        }
+        match line.strip_prefix("//#end ") {
+            Some(name) => {
+                if skipping == Some(name) {
+                    skipping = None;
+                }
+                continue;
+            }
+            None => {}
+        }
+        if skipping.is_none() {
+            out.push_str(line);
+            out.push_byte(b'\n');
+        }
+    }
+    out
+}
+
+/// The sections of the driver templates that `spec` needs.
+pub fn driver_sections(spec: &Spec) -> Vec<str> {
+    let mut keep: Vec<str> = Vec::new();
+    for effect in spec.effects.iter() {
+        match effect.runner {
+            Runner::Http => keep.push("HTTP"),
+            Runner::Sse => keep.push("SSE"),
+            Runner::Shell => keep.push("SHELL"),
+            Runner::Core | Runner::Render => {}
+        }
+    }
+    if keep.as_slice().iter().any(|name| *name == "HTTP" || *name == "SSE") {
+        keep.push("NETWORK");
+    }
+    keep
+}
+
+/// Whether the app implements some effects itself, so that the driver takes an implementation.
+pub fn has_shell_effects(spec: &Spec) -> bool {
+    spec.effects.iter().any(|effect| match effect.runner {
+        Runner::Shell => true,
+        _ => false,
+    })
+}
+
+/// The host name of the generated type with the reflected ID `id` in `out` for `placeholder`.
+fn fill(out: String, spec: &Spec, placeholder: str, id: u64) -> String {
+    for decl in spec.decls.iter() {
+        if decl.info.id == id {
+            return out.as_str().replace(placeholder, decl.host.as_str());
+        }
+    }
+    out
+}
+
+/// Fills the placeholders of a driver template that name types of `shellcore`.
+pub fn fill_types(template: String, spec: &Spec) -> String {
+    let mut out = fill(template, spec, "__HTTP_REQUEST__", type_info::<http::Request>().id);
+    out = fill(out, spec, "__HTTP_RESULT__", type_info::<Result<http::Response, http::Error>>().id);
+    out = fill(out, spec, "__HTTP_RESPONSE__", type_info::<http::Response>().id);
+    out = fill(out, spec, "__HTTP_ERROR__", type_info::<http::Error>().id);
+    out = fill(out, spec, "__HTTP_HEADER__", type_info::<http::Header>().id);
+    out = fill(out, spec, "__SSE_REQUEST__", type_info::<sse::Request>().id);
+    fill(out, spec, "__SSE_EVENT__", type_info::<sse::Event>().id)
+}

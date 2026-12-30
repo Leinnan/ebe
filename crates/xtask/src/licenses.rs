@@ -16,6 +16,7 @@ const FIRST_PARTY: &[(&str, &str)] = &[
         "Ebe's own C and JavaScript, and stb_truetype.h, whose licence is at the end of the header",
     ),
     ("input_sim", "Ebe's own C and Objective-C over the system's input interfaces"),
+    ("shellcore", "Ebe's own C shim, header, and Android JNI bridge"),
     ("tls", "Ebe's own C shim over the system's OpenSSL"),
     ("wgpu_sdl3", "Ebe's own JavaScript"),
 ];

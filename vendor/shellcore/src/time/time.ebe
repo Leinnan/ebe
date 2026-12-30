@@ -1,0 +1,55 @@
+//! Time and timer capability, run by the core. A delayed answer holds no thread, and a
+//! canceled one is never delivered.
+
+use core::time;
+use shellcore::app::{Command, Handlers, Operation};
+
+/// A clock or timer operation.
+#[reflect]
+#[copy]
+pub enum Op {
+    /// Reads the current Unix timestamp in milliseconds.
+    Now,
+    /// Waits for `ms` milliseconds before answering.
+    SleepMs(u64),
+}
+
+/// The answer to an [Op].
+#[reflect]
+#[copy]
+pub enum Output {
+    /// The current Unix timestamp in milliseconds.
+    Now(i64),
+    /// An [Op::SleepMs] timer elapsed.
+    Elapsed,
+}
+
+impl Operation for Op {
+    type Output = Output;
+}
+
+/// Asks for the current Unix timestamp in milliseconds.
+pub fn now<Effect, Event>(wrap: fn(Op) -> Effect, map: send once |i64| -> Event) -> Command<Effect, Event> {
+    Command::ask(wrap(Op::Now), |out: Output| {
+        match out {
+            Output::Now(millis) => map(millis),
+            Output::Elapsed => map(0),
+        }
+    })
+}
+
+/// Sends an event after `ms` milliseconds. Tag the command to be able to cancel it, or to
+/// make a newer timer replace an older one, as a search-as-you-type delay does.
+pub fn after<Effect, Event>(ms: u64, wrap: fn(Op) -> Effect, map: send once || -> Event) -> Command<Effect, Event> {
+    Command::ask(wrap(Op::SleepMs(ms)), |_out: Output| map())
+}
+
+/// Registers the core-side handler of [Op].
+pub fn register(handlers: &mut Handlers) {
+    handlers.delayed::<Op>(|op: Op| {
+        match op {
+            Op::Now => (0, Output::Now(time::unix_millis())),
+            Op::SleepMs(ms) => (ms, Output::Elapsed),
+        }
+    });
+}

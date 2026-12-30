@@ -1,0 +1,96 @@
+//! Search as you type: the server is asked once typing pauses, and an older search is canceled
+//! by a newer one.
+
+use reader::feeds;
+use reader::shared::{ArticleRow, Context, Effect, Marks, decode, render, row};
+use shellcore::app::Command;
+use shellcore::http;
+use shellcore::time;
+use wire::Summary;
+
+/// How long typing has to pause before the server is asked, in milliseconds.
+pub const DEBOUNCE_MS: u64 = 250;
+
+/// What happens in the search field.
+#[reflect]
+pub enum Event {
+    /// The text of the search field changed.
+    Query(String),
+    /// Typing paused after this text.
+    Debounced(String),
+    /// The answer of the server.
+    Found {
+        /// The text that was searched for.
+        query: String,
+        /// The answer.
+        result: Result<http::Response, http::Error>,
+    },
+}
+
+/// The state of the search.
+pub struct Model {
+    /// The text of the search field.
+    pub query: String,
+    /// The articles found.
+    pub results: Vec<Summary>,
+    /// Whether an answer is still to come.
+    pub searching: bool,
+    /// Why the search failed.
+    pub error: Option<String>,
+}
+
+impl Model {
+    /// An empty search field.
+    pub fn new() -> Model {
+        Model { query: String::new(), results: Vec::new(), searching: false, error: None }
+    }
+
+    /// The rows of the articles found, named after their feeds in `feeds`.
+    pub fn rows(&self, feeds: &feeds::Model, marks: &Marks) -> Vec<ArticleRow> {
+        let mut out: Vec<ArticleRow> = Vec::new();
+        for article in self.results.iter() {
+            if feeds.visible(article.id, marks) {
+                out.push(row(article, feeds.title_of(article.feed), marks));
+            }
+        }
+        out
+    }
+}
+
+/// Changes the search for one event.
+pub fn update(event: Event, model: &mut Model, context: &Context) -> Command<Effect, Event> {
+    match event {
+        Event::Query(text) => {
+            model.query = text.clone();
+            model.error = None;
+            if text.is_empty() {
+                model.results.clear();
+                model.searching = false;
+                return Command::cancel("search").and(render());
+            }
+            model.searching = true;
+            let pause = time::after(DEBOUNCE_MS, Effect::Time, || Event::Debounced(text)).tagged("search");
+            pause.and(render())
+        }
+        Event::Debounced(query) => {
+            if query != model.query {
+                return Command::done();
+            }
+            let url = context.url("/search", Some(query.as_str()));
+            http::get(url.as_str())
+                .send(Effect::Http, |result| Event::Found { query, result })
+                .tagged("search")
+        }
+        Event::Found { query, result } => {
+            if query != model.query {
+                return Command::done();
+            }
+            model.searching = false;
+            match decode::<Vec<Summary>>(result) {
+                Ok(results) => model.results = results,
+                Err(message) => model.error = Some(message),
+            }
+            render()
+        }
+    }
+}

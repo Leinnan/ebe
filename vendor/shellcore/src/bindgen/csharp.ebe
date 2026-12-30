@@ -1,0 +1,650 @@
+//! The C# emitter for Windows: records, a view model with observable collections, the interface
+//! of the app's effects and the `Core` of `runtime/csharp/Driver.cs`.
+
+use core::reflect::VariantKind;
+
+static CSHARP_DRIVER: str = include_str("../../runtime/csharp/Driver.cs");
+
+/// `name` in `PascalCase`, with `Value` after it when the type `owner` already has that member.
+fn cs_property(name: str, owner: str) -> String {
+    let mut out = pascal_case(name);
+    let taken = match out.as_str() {
+        "Equals" | "GetHashCode" | "GetType" | "ToString" | "Clone" | "EqualityContract" | "PrintMembers" | "Encode"
+            | "Decode" | "FromMsgPack" => true,
+        _ => out.as_str() == owner,
+    };
+    if taken {
+        out.push_str("Value");
+    }
+    out
+}
+
+/// The property of a variant's record. The other variants are types inside the same union, so a
+/// property cannot take one of their names either.
+fn cs_field(name: str, owner: str, siblings: [String]) -> String {
+    let mut out = cs_property(name, owner);
+    for other in &siblings {
+        if other.as_str() == out.as_str() {
+            out.push_str("Value");
+        }
+    }
+    out
+}
+
+/// The record name for a variant of the union `owner`.
+fn cs_case(name: str, owner: str) -> String {
+    let mut out = pascal_case(name);
+    let taken = match out.as_str() {
+        "Equals" | "GetHashCode" | "GetType" | "ToString" | "Encode" | "Decode" | "FromMsgPack" => true,
+        _ => out.as_str() == owner,
+    };
+    if taken {
+        out.push_str("Case");
+    }
+    out
+}
+
+fn cs_doc(c: &mut Code, doc: str) {
+    if doc.is_empty() {
+        return;
+    }
+    c.line("/// <summary>");
+    for line in doc.lines() {
+        let text = String::from(line).as_str().replace("&", "&amp;");
+        let text = text.as_str().replace("<", "&lt;");
+        c.line(format("/// {}", text.as_str().replace(">", "&gt;")).as_str());
+    }
+    c.line("/// </summary>");
+}
+
+/// The generated type `name`, written where the names in `hidden` mean something else.
+fn cs_named(name: str, app: str, hidden: [String]) -> String {
+    if hidden.iter().any(|other| other.as_str() == name) {
+        format("global::Shellcore.Generated.{}.{}", app, name)
+    } else {
+        String::from(name)
+    }
+}
+
+fn cs_type(ty: &Ty, app: str, hidden: [String]) -> String {
+    match ty {
+        Ty::Bool => String::from("bool"),
+        Ty::Int(size) => String::from(match *size {
+            1 => "sbyte",
+            2 => "short",
+            4 => "int",
+            _ => "long",
+        }),
+        Ty::Uint(size) => String::from(match *size {
+            1 => "byte",
+            2 => "ushort",
+            4 => "uint",
+            _ => "ulong",
+        }),
+        Ty::Float(size) => String::from(if *size == 4 { "float" } else { "double" }),
+        Ty::Char => String::from("char"),
+        Ty::Str => String::from("string"),
+        Ty::Unit => String::from("ShellcoreUnit"),
+        Ty::Bytes => String::from("byte[]"),
+        Ty::Option(inner) => format("{}?", cs_type(&**inner, app, hidden)),
+        Ty::List(inner) => format("global::System.Collections.Generic.List<{}>", cs_type(&**inner, app, hidden)),
+        Ty::Map(key, value) => format(
+            "global::System.Collections.Generic.Dictionary<{}, {}>",
+            cs_type(&**key, app, hidden),
+            cs_type(&**value, app, hidden)
+        ),
+        Ty::Named { name, unit_enum: _ } => cs_named(name.as_str(), app, hidden),
+    }
+}
+
+/// Whether `ty` is a C# value type, whose `?` form is another type.
+fn cs_is_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Bool | Ty::Int(_) | Ty::Uint(_) | Ty::Float(_) | Ty::Char | Ty::Unit => true,
+        Ty::Named { name: _, unit_enum } => *unit_enum,
+        _ => false,
+    }
+}
+
+/// The expression that writes `value` to the writer `w`.
+fn cs_encode(ty: &Ty, value: str, depth: usize) -> String {
+    match ty {
+        Ty::Bool => format("w.WriteBool({})", value),
+        Ty::Int(_) => format("w.WriteInt({})", value),
+        Ty::Uint(_) => format("w.WriteUInt({})", value),
+        Ty::Float(size) => format("w.Write{}({})", if *size == 4 { "Float" } else { "Double" }, value),
+        Ty::Char => format("w.WriteChar({})", value),
+        Ty::Str => format("w.WriteString({})", value),
+        Ty::Unit => String::from("w.WriteNil()"),
+        Ty::Bytes => format("w.WriteBytes({})", value),
+        Ty::Option(inner) => {
+            let item = format("v{}", depth);
+            let body = cs_encode(&**inner, item.as_str(), depth + 1);
+            let kind = if cs_is_value(&**inner) { "Value" } else { "Ref" };
+            format("w.WriteOptional{}({}, {} => {})", kind, value, item, body)
+        }
+        Ty::List(inner) => {
+            let item = format("v{}", depth);
+            let body = cs_encode(&**inner, item.as_str(), depth + 1);
+            format("w.WriteList({}, {} => {})", value, item, body)
+        }
+        Ty::Map(key, held) => {
+            let item = format("v{}", depth);
+            let first = cs_encode(&**key, item.as_str(), depth + 1);
+            let second = cs_encode(&**held, item.as_str(), depth + 1);
+            format("w.WriteMap({}, {} => {}, {} => {})", value, item, first, item, second)
+        }
+        Ty::Named { name: _, unit_enum: _ } => format("{}.Encode(w)", value),
+    }
+}
+
+/// The expression that reads a value from the reader `r`.
+fn cs_decode(ty: &Ty, app: str, hidden: [String]) -> String {
+    match ty {
+        Ty::Bool => String::from("r.ReadBool()"),
+        Ty::Int(size) => {
+            if *size == 8 { String::from("r.ReadInt()") } else { format("({})r.ReadInt()", cs_type(ty, app, hidden)) }
+        }
+        Ty::Uint(size) => {
+            if *size == 8 { String::from("r.ReadUInt()") } else { format("({})r.ReadUInt()", cs_type(ty, app, hidden)) }
+        }
+        Ty::Float(size) => String::from(if *size == 4 { "r.ReadFloat()" } else { "r.ReadDouble()" }),
+        Ty::Char => String::from("r.ReadChar()"),
+        Ty::Str => String::from("r.ReadString()"),
+        Ty::Unit => String::from("r.ReadUnit()"),
+        Ty::Bytes => String::from("r.ReadBytes()"),
+        Ty::Option(inner) => {
+            let kind = if cs_is_value(&**inner) { "Value" } else { "Ref" };
+            format(
+                "r.ReadOptional{}<{}>(() => {})",
+                kind,
+                cs_type(&**inner, app, hidden),
+                cs_decode(&**inner, app, hidden)
+            )
+        }
+        Ty::List(inner) => {
+            format("r.ReadList<{}>(() => {})", cs_type(&**inner, app, hidden), cs_decode(&**inner, app, hidden))
+        }
+        Ty::Map(key, value) => format(
+            "r.ReadMap<{}, {}>(() => {}, () => {})",
+            cs_type(&**key, app, hidden),
+            cs_type(&**value, app, hidden),
+            cs_decode(&**key, app, hidden),
+            cs_decode(&**value, app, hidden)
+        ),
+        Ty::Named { name, unit_enum } => {
+            if *unit_enum {
+                let codec = format("{}Codec", name);
+                format("{}.Decode(r)", cs_named(codec.as_str(), app, hidden))
+            } else {
+                format("{}.Decode(r)", cs_named(name.as_str(), app, hidden))
+            }
+        }
+    }
+}
+
+fn cs_decode_all(members: [Member], app: str, hidden: [String]) -> String {
+    let mut out = String::new();
+    for i in 0..members.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(cs_decode(&members[i].ty, app, hidden).as_str());
+    }
+    out
+}
+
+fn cs_parameters(members: [Member], owner: str, app: str, hidden: [String], siblings: [String]) -> String {
+    let mut out = String::new();
+    for i in 0..members.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let held = cs_type(&members[i].ty, app, hidden);
+        out.push_str(format("{} {}", held, cs_field(members[i].name.as_str(), owner, siblings)).as_str());
+    }
+    out
+}
+
+fn cs_from_msgpack(c: &mut Code, host: str) {
+    c.line(format("public static {} FromMsgPack(byte[] bytes) => Decode(new MsgPackReader(bytes));", host).as_str());
+}
+
+fn cs_record(c: &mut Code, decl: &Decl, members: [Member], app: str) {
+    let host = decl.host.as_str();
+    let mut hidden: Vec<String> = Vec::new();
+    for i in 0..members.len() {
+        let name = cs_property(members[i].name.as_str(), host);
+        // a property named after its own type does not hide it
+        let of_itself = match &members[i].ty {
+            Ty::Named { name: held, unit_enum: _ } => held.as_str() == name.as_str(),
+            _ => false,
+        };
+        if !of_itself {
+            hidden.push(name);
+        }
+    }
+    cs_doc(c, decl.doc);
+    if members.is_empty() {
+        c.line(format("public sealed record {} : IShellcoreValue", host).as_str());
+    } else {
+        let parameters = cs_parameters(members, host, app, hidden.as_slice(), Vec::new().as_slice());
+        c.line(format("public sealed record {}({}) : IShellcoreValue", host, parameters).as_str());
+    }
+    c.open("{");
+    c.line("public void Encode(MsgPackWriter w)");
+    c.open("{");
+    c.line(format("w.WriteArrayHeader({});", members.len()).as_str());
+    for i in 0..members.len() {
+        let value = cs_property(members[i].name.as_str(), host);
+        c.line(format("{};", cs_encode(&members[i].ty, value.as_str(), 0)).as_str());
+    }
+    c.close("}");
+    c.line("");
+    c.line(format("public static {} Decode(MsgPackReader r)", host).as_str());
+    c.open("{");
+    c.line(format("r.ExpectArray({});", members.len()).as_str());
+    c.line(format("return new {}({});", host, cs_decode_all(members, app, hidden.as_slice())).as_str());
+    c.close("}");
+    c.line("");
+    cs_from_msgpack(c, host);
+    c.close("}");
+}
+
+fn cs_newtype(c: &mut Code, decl: &Decl, member: &Member, app: str) {
+    let host = decl.host.as_str();
+    let name = cs_property(member.name.as_str(), host);
+    let hidden: Vec<String> = Vec::new();
+    cs_doc(c, decl.doc);
+    let held = cs_type(&member.ty, app, hidden.as_slice());
+    c.line(format("public sealed record {}({} {}) : IShellcoreValue", host, held, name).as_str());
+    c.open("{");
+    c.line(format("public void Encode(MsgPackWriter w) => {};", cs_encode(&member.ty, name.as_str(), 0)).as_str());
+    c.line(
+        format(
+            "public static {} Decode(MsgPackReader r) => new {}({});",
+            host,
+            host,
+            cs_decode(&member.ty, app, hidden.as_slice())
+        )
+            .as_str(),
+    );
+    cs_from_msgpack(c, host);
+    c.close("}");
+}
+
+fn cs_unknown(host: str) -> String {
+    format("new global::System.IO.InvalidDataException($\"unknown variant of {}: {{name}}\")", host)
+}
+
+fn cs_unit_enum(c: &mut Code, decl: &Decl, cases: [Case]) {
+    let host = decl.host.as_str();
+    cs_doc(c, decl.doc);
+    c.line(format("public enum {}", host).as_str());
+    c.open("{");
+    for i in 0..cases.len() {
+        cs_doc(c, cases[i].doc);
+        c.line(format("{},", pascal_case(cases[i].name)).as_str());
+    }
+    c.close("}");
+    c.line("");
+    c.line(format("public static class {}Codec", host).as_str());
+    c.open("{");
+    c.line(format("public static void Encode(this {} value, MsgPackWriter w) => w.WriteString(value switch", host).as_str());
+    c.open("{");
+    for i in 0..cases.len() {
+        c.line(format("{}.{} => {},", host, pascal_case(cases[i].name), quoted(cases[i].wire.as_str(), false)).as_str());
+    }
+    c.line("_ => throw new ArgumentOutOfRangeException(nameof(value)),");
+    c.close("});");
+    c.line("");
+    c.line(format("public static byte[] ToMsgPack(this {} value) => ShellcoreCodec.Encode(w => value.Encode(w));", host).as_str());
+    c.line("");
+    c.line(format("public static {} Decode(MsgPackReader r)", host).as_str());
+    c.open("{");
+    c.line("var (name, _) = r.ReadVariantHeader();");
+    c.line("return name switch");
+    c.open("{");
+    for i in 0..cases.len() {
+        c.line(format("{} => {}.{},", quoted(cases[i].wire.as_str(), false), host, pascal_case(cases[i].name)).as_str());
+    }
+    c.line(format("_ => throw {},", cs_unknown(host)).as_str());
+    c.close("};");
+    c.close("}");
+    c.line("");
+    cs_from_msgpack(c, host);
+    c.close("}");
+}
+
+fn cs_union(c: &mut Code, decl: &Decl, cases: [Case], app: str) {
+    let host = decl.host.as_str();
+    // inside the record the variants hide every other type of the same name
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..cases.len() {
+        names.push(cs_case(cases[i].name, host));
+    }
+    let hidden = names.as_slice();
+    cs_doc(c, decl.doc);
+    c.line(format("public abstract record {} : IShellcoreValue", host).as_str());
+    c.open("{");
+    c.line(format("private {}() {{ }}", host).as_str());
+    c.line("");
+    for i in 0..cases.len() {
+        cs_doc(c, cases[i].doc);
+        let name = names[i].as_str();
+        if cases[i].fields.is_empty() {
+            c.line(format("public sealed record {} : {};", name, host).as_str());
+        } else {
+            let parameters = cs_parameters(cases[i].fields.as_slice(), name, app, hidden, hidden);
+            c.line(format("public sealed record {}({}) : {};", name, parameters, host).as_str());
+        }
+    }
+    c.line("");
+    c.line("public void Encode(MsgPackWriter w)");
+    c.open("{");
+    c.line("switch (this)");
+    c.open("{");
+    for i in 0..cases.len() {
+        let name = names[i].as_str();
+        let wire = quoted(cases[i].wire.as_str(), false);
+        if cases[i].kind == VariantKind::Unit {
+            c.line(format("case {}: w.WriteString({}); break;", name, wire).as_str());
+            continue;
+        }
+        c.line(format("case {} c{}:", name, i).as_str());
+        c.indent(1);
+        c.line(format("w.WriteVariant({});", wire).as_str());
+        let single = cases[i].kind == VariantKind::Tuple && cases[i].fields.len() == 1;
+        if !single {
+            c.line(format("w.WriteArrayHeader({});", cases[i].fields.len()).as_str());
+        }
+        for j in 0..cases[i].fields.len() {
+            let value = format("c{}.{}", i, cs_field(cases[i].fields[j].name.as_str(), name, hidden));
+            c.line(format("{};", cs_encode(&cases[i].fields[j].ty, value.as_str(), 0)).as_str());
+        }
+        c.line("break;");
+        c.outdent(1);
+    }
+    c.close("}");
+    c.close("}");
+    c.line("");
+    c.line(format("public static {} Decode(MsgPackReader r)", host).as_str());
+    c.open("{");
+    c.line("var (name, _) = r.ReadVariantHeader();");
+    c.line("switch (name)");
+    c.open("{");
+    for i in 0..cases.len() {
+        let name = names[i].as_str();
+        let wire = quoted(cases[i].wire.as_str(), false);
+        c.line(format("case {}:", wire).as_str());
+        c.indent(1);
+        let single = cases[i].kind == VariantKind::Tuple && cases[i].fields.len() == 1;
+        if cases[i].kind != VariantKind::Unit && !single {
+            c.line(format("r.ExpectArray({});", cases[i].fields.len()).as_str());
+        }
+        c.line(format("return new {}({});", name, cs_decode_all(cases[i].fields.as_slice(), app, hidden)).as_str());
+        c.outdent(1);
+    }
+    c.line("default:");
+    c.line(format("    throw {};", cs_unknown(host)).as_str());
+    c.close("}");
+    c.close("}");
+    c.line("");
+    cs_from_msgpack(c, host);
+    c.close("}");
+}
+
+fn cs_view_model(c: &mut Code, spec: &Spec) {
+    let app = spec.app_name.as_str();
+    let model = format("{}ViewModel", app);
+    let mut hidden: Vec<String> = Vec::new();
+    for field in spec.view_fields.iter() {
+        hidden.push(cs_property(field.member.name.as_str(), model.as_str()));
+    }
+    let names = hidden.as_slice();
+    c.line("/// <summary>The state of the view. Keyed lists are updated row by row.</summary>");
+    c.line(format("public sealed class {} : global::System.ComponentModel.INotifyPropertyChanged", model).as_str());
+    c.open("{");
+    c.line("public event global::System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;");
+    c.line("");
+    for i in 0..spec.view_fields.len() {
+        let field = &spec.view_fields[i];
+        cs_doc(c, field.member.doc);
+        let name = names[i].as_str();
+        match &field.key {
+            Some(key) => {
+                let row = cs_named(key.row.as_str(), app, names);
+                c.line(
+                    format("public global::System.Collections.ObjectModel.ObservableCollection<{}> {} {{ get; }} = new();", row, name)
+                        .as_str(),
+                );
+                c.line(format("private readonly global::System.Collections.Generic.List<string> _keys{} = new();", i).as_str());
+            }
+            None => {
+                let held = cs_type(&field.member.ty, app, names);
+                c.line(format("public {} {} {{ get; private set; }}", held, name).as_str());
+            }
+        }
+    }
+    c.line("");
+    c.line(format("public {}({} view)", model, spec.view_name).as_str());
+    c.open("{");
+    for i in 0..spec.view_fields.len() {
+        // the first view delta fills the keyed lists
+        if spec.view_fields[i].key.is_none() {
+            let from = cs_property(spec.view_fields[i].member.name.as_str(), spec.view_name.as_str());
+            c.line(format("{} = view.{};", names[i], from).as_str());
+        }
+    }
+    c.close("}");
+    c.line("");
+    c.line("/// <summary>Applies the changes that <c>shellcore_view_delta</c> wrote.</summary>");
+    c.line("public void Apply(byte[] bytes)");
+    c.open("{");
+    c.line("foreach (var (name, patch) in ViewDelta.Decode(bytes).Fields)");
+    c.open("{");
+    c.line("switch (name)");
+    c.open("{");
+    for i in 0..spec.view_fields.len() {
+        let field = &spec.view_fields[i];
+        let name = names[i].as_str();
+        c.line(format("case {}:", quoted(field.member.name.as_str(), false)).as_str());
+        c.indent(1);
+        match &field.key {
+            None => {
+                c.line(format("if (patch is FieldPatch.Value value{})", i).as_str());
+                c.open("{");
+                c.line(format("var r = new MsgPackReader(value{}.Bytes);", i).as_str());
+                c.line(format("{} = {};", name, cs_decode(&field.member.ty, app, names)).as_str());
+                c.line(format("PropertyChanged?.Invoke(this, new(nameof({})));", name).as_str());
+                c.close("}");
+            }
+            Some(key) => {
+                let row = cs_named(key.row.as_str(), app, names);
+                c.line(format("if (patch is FieldPatch.Keyed keyed{})", i).as_str());
+                c.open("{");
+                c.line(format("var keys = keyed{}.Keys.ConvertAll(k => Convert.ToHexString(k));", i).as_str());
+                c.line(format("var rows = new global::System.Collections.Generic.Dictionary<int, {}>();", row).as_str());
+                c.line(format("foreach (var (index, row) in keyed{}.Changed) rows[index] = {}.FromMsgPack(row);", i, row).as_str());
+                c.line(format("ShellcoreList.Sync({}, _keys{}, keys, rows);", name, i).as_str());
+                c.close("}");
+            }
+        }
+        c.line("break;");
+        c.outdent(1);
+    }
+    c.close("}");
+    c.close("}");
+    c.close("}");
+    c.close("}");
+}
+
+fn cs_interface(c: &mut Code, spec: &Spec) {
+    let app = spec.app_name.as_str();
+    let hidden: Vec<String> = Vec::new();
+    c.line("/// <summary>The effects that the app performs itself. Each is called on the UI thread.</summary>");
+    c.line(format("public interface I{}Effects", app).as_str());
+    c.open("{");
+    for effect in spec.effects.iter() {
+        match effect.runner {
+            Runner::Shell => {}
+            _ => continue,
+        }
+        cs_doc(c, effect.doc);
+        let name = pascal_case(effect.variant);
+        let op = cs_type(&effect.op, app, hidden.as_slice());
+        match &effect.reply {
+            None => c.line(format("void {}({} request);", name, op).as_str()),
+            Some(reply) => {
+                let held = cs_type(reply, app, hidden.as_slice());
+                let token = "global::System.Threading.CancellationToken token";
+                if effect.streaming {
+                    c.line(
+                        format(
+                            "global::System.Threading.Tasks.Task {}({} request, Action<{}> reply, {});",
+                            name,
+                            op,
+                            held,
+                            token
+                        )
+                            .as_str(),
+                    );
+                } else {
+                    c.line(
+                        format("global::System.Threading.Tasks.Task<{}> {}({} request, {});", held, name, op, token)
+                            .as_str(),
+                    );
+                }
+            }
+        }
+    }
+    c.close("}");
+}
+
+/// The cases of the driver's switch over the effects.
+fn cs_cases(c: &mut Code, spec: &Spec) {
+    let mut at: usize = 0;
+    for effect in spec.effects.iter() {
+        at += 1;
+        let case = format("case {}.{}", spec.effect_name, cs_case(effect.variant, spec.effect_name.as_str()));
+        let method = pascal_case(effect.variant);
+        match effect.runner {
+            Runner::Render => c.line(format("{}: render = true; break;", case).as_str()),
+            Runner::Core => c.line(format("{}: break; // the core answers it", case).as_str()),
+            Runner::Sse => c.line(format("{} e{}: Stream(id, e{}.F0); break;", case, at, at).as_str()),
+            Runner::Http => {
+                c.line(format("{} e{}: Answer(id, token => Perform(e{}.F0, token)); break;", case, at, at).as_str())
+            }
+            Runner::Shell => match &effect.reply {
+                None => c.line(format("{} e{}: _effects.{}(e{}.F0); break;", case, at, method, at).as_str()),
+                Some(reply) => {
+                    c.line(format("{} e{}:", case, at).as_str());
+                    c.indent(1);
+                    if effect.streaming {
+                        let bytes = match reply {
+                            Ty::Named { name: _, unit_enum: _ } => String::from("value.ToMsgPack()"),
+                            _ => format("ShellcoreCodec.Encode(w => {})", cs_encode(reply, "value", 0)),
+                        };
+                        c.line(
+                            format(
+                                "Watch(id, _effects.{}(e{}.F0, value => Reply(id, {}), Open(id)));",
+                                method,
+                                at,
+                                bytes
+                            )
+                                .as_str(),
+                        );
+                    } else {
+                        let call = format("await _effects.{}(e{}.F0, token).ConfigureAwait(false)", method, at);
+                        match reply {
+                            Ty::Named { name: _, unit_enum: _ } => {
+                                c.line(format("Answer(id, async token => ({}).ToMsgPack());", call).as_str());
+                            }
+                            _ => {
+                                c.open("Answer(id, async token =>");
+                                c.line("{");
+                                c.line(format("var value = {};", call).as_str());
+                                c.line(format("return ShellcoreCodec.Encode(w => {});", cs_encode(reply, "value", 0)).as_str());
+                                c.close("});");
+                            }
+                        }
+                    }
+                    c.line("break;");
+                    c.outdent(1);
+                }
+            },
+        }
+    }
+}
+
+/// The C# source of the app: its types, view model, effects interface and `Core`. `library` is
+/// the name of the native library.
+pub fn emit_csharp(spec: &Spec, library: str) -> String {
+    let app = spec.app_name.as_str();
+    let mut c = Code::new();
+    c.line("// Generated by shellcore::bindgen. Do not edit.");
+    c.line("#nullable enable");
+    c.line("");
+    c.line("using System;");
+    c.line("using System.Collections.Generic;");
+    c.line("using System.Runtime.InteropServices;");
+    c.line("using System.Text;");
+    c.line("using Shellcore.Runtime;");
+    c.line("");
+    c.line(format("namespace Shellcore.Generated.{}", app).as_str());
+    c.open("{");
+    c.line(format("public static class {}Schema {{ public const ulong Hash = {}UL; }}", app, spec.schema_hash).as_str());
+    for decl in spec.decls.iter() {
+        c.line("");
+        match &decl.shape {
+            Shape::Record(members) => cs_record(&mut c, decl, members.as_slice(), app),
+            Shape::Newtype(member) => cs_newtype(&mut c, decl, &**member, app),
+            Shape::Choice { cases, unit_only, recursive: _ } => {
+                if *unit_only && !cases.is_empty() {
+                    cs_unit_enum(&mut c, decl, cases.as_slice());
+                } else {
+                    cs_union(&mut c, decl, cases.as_slice(), app);
+                }
+            }
+        }
+    }
+    c.line("");
+    cs_view_model(&mut c, spec);
+
+    let mut parameters: Vec<String> = Vec::new();
+    if has_shell_effects(spec) {
+        c.line("");
+        cs_interface(&mut c, spec);
+        parameters.push(format("I{}Effects effects", app));
+    }
+    parameters.push(String::from("ShellcoreConfig? config = null"));
+    let keep = driver_sections(spec);
+    if keep.as_slice().iter().any(|name| *name == "NETWORK") {
+        parameters.push(String::from("System.Net.Http.HttpClient? http = null"));
+    }
+
+    let mut cases = Code::new();
+    cases.indent(6);
+    cs_cases(&mut cases, spec);
+
+    let mut driver = sections(CSHARP_DRIVER, keep.as_slice())
+        .as_str()
+        .replace("__APP__", app)
+        .as_str()
+        .replace("__LIBRARY__", library)
+        .as_str()
+        .replace("__PARAMETERS__", join_list(parameters.as_slice(), ", ").as_str())
+        .as_str()
+        .replace("__EVENT__", spec.event_name.as_str())
+        .as_str()
+        .replace("__VIEW__", spec.view_name.as_str())
+        .as_str()
+        .replace("__EFFECT__", spec.effect_name.as_str());
+    driver = fill_types(driver, spec);
+    driver = driver.as_str().replace("__CASES__\n", cases.finish().as_str());
+
+    c.line("");
+    let mut out = c.finish();
+    out.push_str(driver.as_str());
+    out
+}

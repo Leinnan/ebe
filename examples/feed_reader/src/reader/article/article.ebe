@@ -1,0 +1,150 @@
+//! The open article: loading it, its offline copy, sharing it and summarizing it.
+
+use core::json;
+use reader::shared::{Context, Digest, Effect, MarkStore, Share, Summarize, decode, parse, render};
+use shellcore::app::Command;
+use shellcore::http;
+use shellcore::kv;
+use wire::Article;
+
+/// What happens to the open article.
+#[reflect]
+pub enum Event {
+    /// Opens the article with this number, also to try again after a failure.
+    Open(u32),
+    /// The answer of the server.
+    Loaded {
+        /// The article that was asked for.
+        id: u32,
+        /// The answer.
+        result: Result<http::Response, http::Error>,
+    },
+    /// The stored copy of the article.
+    Cached {
+        /// The article that was asked for.
+        id: u32,
+        /// The copy.
+        output: kv::Output,
+    },
+    /// The copy was stored.
+    Stored(kv::Output),
+    /// Goes back to the list.
+    Close,
+    /// Shares the link of the article.
+    Share,
+    /// Whether the user shared the link.
+    Shared(bool),
+    /// Asks for the word count and the first sentence.
+    Summarize,
+    /// The word count and the first sentence.
+    Summarized(Digest),
+}
+
+/// The state of the open article.
+pub struct Model {
+    /// The number of the open article.
+    pub open: Option<u32>,
+    /// The article, once it is loaded.
+    pub article: Option<Article>,
+    /// Whether the server has not answered yet.
+    pub loading: bool,
+    /// Why the article could not be loaded.
+    pub error: Option<String>,
+    /// The summary, once asked for.
+    pub digest: Option<Digest>,
+    /// Whether the link was shared.
+    pub shared: bool,
+}
+
+impl Model {
+    /// No open article.
+    pub fn new() -> Model {
+        Model { open: None, article: None, loading: false, error: None, digest: None, shared: false }
+    }
+}
+
+/// Changes the open article for one event.
+pub fn update(
+    event: Event,
+    model: &mut Model,
+    marks: &mut MarkStore,
+    context: &Context,
+) -> Command<Effect, Event> {
+    match event {
+        Event::Open(id) => {
+            *model = Model::new();
+            model.open = Some(id);
+            model.loading = true;
+            marks.read(id);
+            let cached = kv::get(format("article.{}", id).as_str(), Effect::Store, |output| {
+                Event::Cached { id, output }
+            });
+            let loaded = http::get(context.url(format("/articles/{}", id).as_str(), None).as_str())
+                .send(Effect::Http, |result| Event::Loaded { id, result })
+                .tagged("article");
+            render().and(cached).and(loaded)
+        }
+        Event::Loaded { id, result } => {
+            if model.open != Some(id) {
+                return Command::done();
+            }
+            model.loading = false;
+            match decode::<Article>(result) {
+                Ok(article) => {
+                    let copy = match json::to_string(&article) {
+                        Ok(text) => text.as_str().bytes().to_vec(),
+                        Err(_) => Vec::new(),
+                    };
+                    model.article = Some(article);
+                    kv::set(format("article.{}", id).as_str(), copy, Effect::Store, Event::Stored).and(render())
+                }
+                Err(message) => {
+                    // the offline copy, if there is one, stays on screen
+                    if model.article.is_none() {
+                        model.error = Some(message);
+                    }
+                    render()
+                }
+            }
+        }
+        Event::Cached { id, output } => {
+            if model.open != Some(id) || model.article.is_some() {
+                return Command::done();
+            }
+            if let kv::Output::Value(bytes) = output {
+                if let Ok(article) = parse::<Article>(bytes.as_slice()) {
+                    model.article = Some(article);
+                    model.error = None;
+                }
+            }
+            render()
+        }
+        Event::Stored(_) => Command::done(),
+        Event::Close => {
+            *model = Model::new();
+            Command::cancel("article").and(render())
+        }
+        Event::Share => match &model.article {
+            Some(article) => Command::ask(
+                Effect::Share(Share { title: article.title.clone(), link: article.link.clone() }),
+                Event::Shared,
+            ),
+            None => Command::done(),
+        },
+        Event::Shared(done) => {
+            model.shared = done;
+            render()
+        }
+        Event::Summarize => match &model.article {
+            Some(article) => Command::ask(
+                Effect::Summarize(Summarize { text: article.body.clone() }),
+                Event::Summarized,
+            ),
+            None => Command::done(),
+        },
+        Event::Summarized(digest) => {
+            model.digest = Some(digest);
+            render()
+        }
+    }
+}

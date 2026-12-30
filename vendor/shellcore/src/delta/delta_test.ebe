@@ -1,0 +1,76 @@
+use core::msgpack;
+use shellcore::delta::{Differ, FieldPatch};
+
+#[reflect]
+struct Row {
+    id: u64,
+    text: String,
+}
+
+#[reflect]
+struct View {
+    title: String,
+    #[bridge(key = "id")]
+    rows: Vec<Row>,
+    #[msgpack(bytes)]
+    icon: Vec<u8>,
+    #[msgpack(skip)]
+    cached: u32,
+}
+
+fn view() -> View {
+    View {
+        title: String::from("One"),
+        rows: [Row { id: 1, text: String::from("a") }, Row { id: 2, text: String::from("b") }]
+            .as_slice()
+            .to_vec(),
+        icon: [200u8, 201u8].as_slice().to_vec(),
+        cached: 1,
+    }
+}
+
+#[test]
+fn only_changed_fields_and_rows_are_sent() {
+    let mut differ = Differ::new();
+    let mut v = view();
+    let first = differ.diff(&v).unwrap();
+    assert(first.full);
+    assert_eq(first.fields.len(), 3);
+
+    v.cached = 2;
+    let same = differ.diff(&v).unwrap();
+    assert(!same.full);
+    assert_eq(same.fields.len(), 0);
+
+    v.rows[1].text = String::from("b2");
+    let changed = differ.diff(&v).unwrap();
+    assert_eq(changed.fields.len(), 1);
+    assert_eq(changed.fields[0].name.as_str(), "rows");
+    match &changed.fields[0].patch {
+        FieldPatch::Keyed(patch) => {
+            assert_eq(patch.keys.len(), 2);
+            assert_eq(patch.changed.len(), 1);
+            assert_eq(patch.changed[0].index, 1u32);
+        }
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn a_byte_field_is_binary_as_in_the_full_view() {
+    let delta = Differ::new().diff(&view()).unwrap();
+    match &delta.fields[2].patch {
+        FieldPatch::Value(bytes) => assert_eq(bytes.as_slice(), [0xc4u8, 2, 200, 201].as_slice()),
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn two_rows_with_one_key_are_an_error() {
+    let mut v = view();
+    v.rows[1].id = 1;
+    match Differ::new().diff(&v) {
+        Ok(_) => assert(false),
+        Err(message) => assert(message.contains("two rows")),
+    }
+}

@@ -1,0 +1,168 @@
+use shellcore::app::{App, Command, Registry, Render};
+use shellcore::http;
+use shellcore::kv;
+use shellcore::testing::{AppTester, replay};
+use shellcore::time;
+
+/// A feature with its own events, composed into the app with `map_event`.
+#[reflect]
+enum SearchEvent {
+    Typed(String),
+    Due(String),
+    Found(String, Result<http::Response, http::Error>),
+}
+
+#[reflect]
+enum Event {
+    Add(String),
+    Search(SearchEvent),
+    Restored(kv::Output),
+}
+
+#[reflect]
+enum Effect {
+    Render(Render),
+    Http(http::Request),
+    Store(kv::Op),
+    Time(time::Op),
+}
+
+#[reflect]
+struct View {
+    items: Vec<String>,
+    result: String,
+}
+
+struct Model {
+    items: Vec<String>,
+    result: String,
+}
+
+struct Notes {}
+
+fn search(event: SearchEvent, model: &mut Model) -> Command<Effect, SearchEvent> {
+    match event {
+        SearchEvent::Typed(query) => {
+            time::after(300, Effect::Time, || SearchEvent::Due(query)).tagged("search")
+        }
+        SearchEvent::Due(query) => {
+            let url = format("https://example.invalid/search?q={}", query);
+            http::get(url.as_str())
+                .send(Effect::Http, |answer| SearchEvent::Found(query, answer))
+                .tagged("search")
+        }
+        SearchEvent::Found(query, answer) => {
+            model.result = match answer {
+                Ok(response) => format("{}: {}", query, response.status),
+                Err(_) => format("{}: failed", query),
+            };
+            Command::render(Effect::Render)
+        }
+    }
+}
+
+impl App for Notes {
+    type Event = Event;
+    type Model = Model;
+    type View = View;
+    type Effect = Effect;
+
+    fn init(&self) -> Model {
+        Model { items: Vec::new(), result: String::new() }
+    }
+
+    fn start(&self, _model: &mut Model) -> Command<Effect, Event> {
+        kv::get("items", Effect::Store, Event::Restored)
+    }
+
+    fn update(&self, event: Event, model: &mut Model) -> Command<Effect, Event> {
+        match event {
+            Event::Add(item) => {
+                model.items.push(item);
+                Command::render(Effect::Render)
+            }
+            Event::Search(event) => search(event, model).map_event(Event::Search),
+            Event::Restored(output) => {
+                match output {
+                    kv::Output::Value(bytes) => model.items.push(String::from_utf8_lossy(bytes.as_slice())),
+                    _ => {}
+                }
+                Command::render(Effect::Render)
+            }
+        }
+    }
+
+    fn view(&self, model: &Model) -> View {
+        View { items: model.items.clone(), result: model.result.clone() }
+    }
+
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+        r.op::<http::Request>();
+        r.op::<kv::Op>();
+        r.op::<time::Op>();
+    }
+}
+
+fn found(status: u16) -> Result<http::Response, http::Error> {
+    Ok(http::Response { status, headers: Vec::new(), body: Vec::new() })
+}
+
+fn typed(query: str) -> Event {
+    Event::Search(SearchEvent::Typed(String::from(query)))
+}
+
+#[test]
+fn a_session_is_driven_by_events_and_answers() {
+    let mut tester = AppTester::new(Notes {});
+    let started = tester.start();
+    match tester.effect(started[0]) {
+        Some(Effect::Store(kv::Op::Get(key))) => assert_eq(key.as_str(), "items"),
+        _ => assert(false),
+    }
+    let _ = tester.resolve(started[0], &kv::Output::Value("stored".bytes().to_vec())).unwrap();
+    assert(!tester.is_open(started[0]));
+    let _ = tester.send(Event::Add(String::from("new")));
+    assert_eq(tester.view().items.len(), 2);
+    assert(tester.resolve(started[0], &kv::Output::Missing).is_err());
+}
+
+#[test]
+fn a_tagged_request_cancels_the_one_before_it_across_map_event() {
+    let mut tester = AppTester::new(Notes {});
+    let first = tester.send(typed("eb"))[0];
+    let second = tester.send(typed("ebe"))[0];
+    assert_eq(tester.cancelled(), [first].as_slice());
+    assert(!tester.is_open(first));
+    assert(tester.resolve(first, &time::Output::Elapsed).is_err());
+
+    let request = tester.resolve(second, &time::Output::Elapsed).unwrap()[0];
+    match tester.effect(request) {
+        Some(Effect::Http(request)) => {
+            assert_eq(request.url.as_str(), "https://example.invalid/search?q=ebe");
+        }
+        _ => assert(false),
+    }
+    let _ = tester.resolve(request, &found(200)).unwrap();
+    assert_eq(tester.view().result.as_str(), "ebe: 200");
+}
+
+#[test]
+fn a_recording_replays_to_the_same_view() {
+    let mut tester = AppTester::new(Notes {});
+    tester.record();
+    let started = tester.start()[0];
+    let _ = tester.resolve(started, &kv::Output::Missing).unwrap();
+    let _ = tester.send(Event::Add(String::from("first")));
+    let timer = tester.send(typed("x"))[0];
+    let request = tester.resolve(timer, &time::Output::Elapsed).unwrap()[0];
+    tester.cancel(request);
+    let _ = tester.send(Event::Add(String::from("second")));
+
+    let recording = tester.recording().unwrap();
+    let replayed = replay::<Notes>(Notes {}, recording.as_slice()).unwrap();
+    assert_eq(replayed.view().items.len(), 2);
+    assert_eq(replayed.view().items[1].as_str(), "second");
+    assert(!replayed.is_open(request));
+    assert_eq(replayed.requests().len(), tester.requests().len());
+}

@@ -524,6 +524,44 @@ pub enum LinkKind {
     /// A shared library of its own, with its native archives in it, which programs find by
     /// the file name `file` (its install name on macOS, `@rpath/<file>`; its soname on Linux).
     Shared { file: String },
+    /// A static library (`lib<name>.a` or `<name>.lib`) built via partial link (`ld -r`)
+    /// keeping only `exports` global where the platform supports it, then archived.
+    Static { exports: Vec<String> },
+}
+
+/// Lists global defined symbol names in a static archive (stripping a leading `_` on Mach-O).
+pub fn archive_global_symbols(path: &Path) -> Result<Vec<String>, String> {
+    use object::{Object, ObjectSymbol};
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice())
+        .map_err(|e| format!("cannot parse archive {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for member in archive.members() {
+        let member = member.map_err(|e| format!("invalid member in {}: {e}", path.display()))?;
+        let data = member
+            .data(bytes.as_slice())
+            .map_err(|e| format!("cannot read member in {}: {e}", path.display()))?;
+        let Ok(file) = object::File::parse(data) else { continue };
+        let macho = file.format() == object::BinaryFormat::MachO;
+        for sym in file.symbols() {
+            if !sym.is_global() || sym.is_undefined() {
+                continue;
+            }
+            if !matches!(sym.kind(), object::SymbolKind::Text | object::SymbolKind::Data) {
+                continue;
+            }
+            let Ok(name) = sym.name() else { continue };
+            let name = if macho { name.strip_prefix('_').unwrap_or(name) } else { name };
+            if name.is_empty() || name.starts_with("__") || name.starts_with("ltmp") {
+                continue;
+            }
+            if seen.insert(name.to_string()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Link object files into an executable with the system C compiler driver.
@@ -539,6 +577,9 @@ pub fn link_with(
 ) -> Result<(), String> {
     // a phone's development kit that is missing is said here, not as a compiler that fails
     toolchain::kit()?;
+    if let LinkKind::Static { exports } = &inputs.kind {
+        return link_static(objects, inputs, exports, output);
+    }
     let cc = cc();
     let target = ebe_sema::target::current();
     let wasm = target.is_wasm();
@@ -584,6 +625,7 @@ pub fn link_with(
                 }
             }
         }
+        LinkKind::Static { .. } => unreachable!("handled by link_static"),
     }
     // what goes after `-o <output>`
     // archives of the program's own objects are linked whole, as the loose objects were
@@ -677,8 +719,33 @@ pub fn link_with(
     if let Some(dir) = &inputs.dir {
         cmd.current_dir(dir);
     }
-    cmd.args(&driver).arg("-o").arg(output).args(&rest);
-    let out = cmd.output().map_err(|e| {
+    cmd.args(&driver).arg("-o").arg(output);
+    let rsp_file = if link_needs_response_file(cfg!(windows) || wasm, &driver, output, &rest) {
+        let name = format!(
+            "{}.link.{}.rsp",
+            output.file_name().and_then(|n| n.to_str()).unwrap_or("ebe"),
+            std::process::id()
+        );
+        let arg_path = output.with_file_name(name);
+        let fs_path = match &inputs.dir {
+            Some(dir) if arg_path.is_relative() => dir.join(&arg_path),
+            _ => arg_path.clone(),
+        };
+        std::fs::write(&fs_path, link_response_file(&rest))
+            .map_err(|e| format!("cannot write {}: {e}", fs_path.display()))?;
+        let mut arg = std::ffi::OsString::from("@");
+        arg.push(&arg_path);
+        cmd.arg(arg);
+        Some(fs_path)
+    } else {
+        cmd.args(&rest);
+        None
+    };
+    let out = cmd.output();
+    if let Some(rsp) = rsp_file {
+        let _ = std::fs::remove_file(rsp);
+    }
+    let out = out.map_err(|e| {
         if ebe_sema::target::current().is_wasm() {
             format!(
                 "could not run Emscripten's `{cc}`: {e}; install the Emscripten SDK and run `source emsdk_env.sh`, or set `EMSDK` or `EMCC`"
@@ -697,6 +764,181 @@ pub fn link_with(
             .collect::<Vec<_>>()
             .join("\n");
         return Err(format!("linking failed:\n{message}"));
+    }
+    Ok(())
+}
+
+/// Build a static library by partially linking (`ld -r`) Ebe's objects and static native archives
+/// into a single relocatable object, keeping only `exports` global where supported, and archiving
+/// the result.
+fn link_static(
+    objects: &[PathBuf],
+    inputs: &LinkInputs,
+    exports: &[String],
+    output: &Path,
+) -> Result<(), String> {
+    let target = ebe_sema::target::current();
+    let cc = cc();
+    let ar_tool = ar().unwrap_or_else(|| "ar".to_string());
+    let static_archives: Vec<&PathBuf> = inputs
+        .archives
+        .iter()
+        .filter(|a| a.extension().is_some_and(|e| e == "a" || e == "lib"))
+        .collect();
+    let (archived, loose): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        objects.iter().partition(|o| o.extension().is_some_and(|e| e == "a"));
+    let mut all_archives: Vec<&PathBuf> = archived;
+    all_archives.extend(static_archives);
+
+    let parent = output.parent().unwrap_or(Path::new("."));
+    let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("lib");
+    let merged = parent.join(format!("{stem}.merged.o"));
+    let export_list = parent.join(format!("{stem}.exports"));
+    let cleanup = |merged: &Path, export_list: &Path| {
+        let _ = std::fs::remove_file(merged);
+        let _ = std::fs::remove_file(export_list);
+    };
+
+    if target.is_windows() {
+        // Windows COFF linkers have no `ld -r`: unpack any input archives into a scratch folder
+        // and archive all objects directly.
+        let scratch = parent.join(format!("{stem}.objs"));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch)
+            .map_err(|e| format!("cannot create {}: {e}", scratch.display()))?;
+        let mut members: Vec<PathBuf> = loose.into_iter().cloned().collect();
+        for (idx, archive_path) in all_archives.iter().enumerate() {
+            let bytes = std::fs::read(archive_path)
+                .map_err(|e| format!("cannot read {}: {e}", archive_path.display()))?;
+            let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice())
+                .map_err(|e| format!("cannot parse {}: {e}", archive_path.display()))?;
+            for (m_idx, member) in archive.members().enumerate() {
+                let member =
+                    member.map_err(|e| format!("bad member in {}: {e}", archive_path.display()))?;
+                let data = member
+                    .data(bytes.as_slice())
+                    .map_err(|e| format!("bad member in {}: {e}", archive_path.display()))?;
+                let dest = scratch.join(format!("{idx}_{m_idx}.obj"));
+                std::fs::write(&dest, data)
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                members.push(dest);
+            }
+        }
+        let _ = std::fs::remove_file(output);
+        let status = Command::new(&ar_tool)
+            .arg("rcs")
+            .arg(output)
+            .args(&members)
+            .output()
+            .map_err(|e| format!("could not run `{ar_tool}`: {e}"))?;
+        let _ = std::fs::remove_dir_all(&scratch);
+        if !status.status.success() {
+            return Err(format!(
+                "archiving failed:\n{}",
+                String::from_utf8_lossy(&status.stderr).trim_end()
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut unique_exports: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for sym in exports {
+        if seen.insert(sym.as_str()) {
+            unique_exports.push(if target.is_apple() { format!("_{sym}") } else { sym.clone() });
+        }
+    }
+    if !unique_exports.is_empty() {
+        let mut text = unique_exports.join("\n");
+        text.push('\n');
+        std::fs::write(&export_list, text)
+            .map_err(|e| format!("cannot write {}: {e}", export_list.display()))?;
+    }
+
+    let link_result = if target.is_apple() {
+        let template = ld::template(&cc, &cc_target_args());
+        let linker =
+            template.as_ref().map(|t| t.linker().to_string()).unwrap_or_else(|| "ld".to_string());
+        let mut cmd = Command::new(&linker);
+        cmd.arg("-r");
+        if let Some(template) = &template {
+            cmd.args(template.platform_args());
+        } else {
+            let arch = match target.arch {
+                ebe_sema::target::Arch::Aarch64 => "arm64",
+                ebe_sema::target::Arch::X86_64 => "x86_64",
+                ebe_sema::target::Arch::Wasm32 => {
+                    cleanup(&merged, &export_list);
+                    return Err("static libraries are not supported on wasm32".to_string());
+                }
+            };
+            cmd.args(["-arch", arch]);
+        }
+        if !unique_exports.is_empty() {
+            cmd.arg("-exported_symbols_list").arg(&export_list);
+        }
+        cmd.arg("-o").arg(&merged);
+        cmd.args(&loose);
+        for archive in &all_archives {
+            cmd.arg("-force_load").arg(archive);
+        }
+        cmd.output().map_err(|e| format!("could not run `{linker}`: {e}"))?
+    } else {
+        let mut cmd = Command::new(&cc);
+        cmd.args(cc_target_args());
+        cmd.args(["-r", "-nostdlib", "-o"]);
+        cmd.arg(&merged);
+        cmd.args(&loose);
+        if !all_archives.is_empty() {
+            cmd.arg("-Wl,--whole-archive");
+            cmd.args(&all_archives);
+            cmd.arg("-Wl,--no-whole-archive");
+        }
+        cmd.output().map_err(|e| format!("could not run `{cc}`: {e}"))?
+    };
+    if !link_result.status.success() {
+        cleanup(&merged, &export_list);
+        return Err(format!(
+            "partial link failed:\n{}{}",
+            String::from_utf8_lossy(&link_result.stdout).trim_end(),
+            String::from_utf8_lossy(&link_result.stderr).trim_end()
+        ));
+    }
+
+    if !target.is_apple() && !unique_exports.is_empty() {
+        let objcopy = Path::new(&ar_tool)
+            .parent()
+            .map(|dir| dir.join("llvm-objcopy"))
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "objcopy".to_string());
+        let out = Command::new(&objcopy)
+            .arg(format!("--keep-global-symbols={}", export_list.display()))
+            .arg(&merged)
+            .output()
+            .map_err(|e| format!("could not run `{objcopy}`: {e}"))?;
+        if !out.status.success() {
+            cleanup(&merged, &export_list);
+            return Err(format!(
+                "localizing static library symbols failed:\n{}",
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            ));
+        }
+    }
+
+    let _ = std::fs::remove_file(output);
+    let ar_out = Command::new(&ar_tool)
+        .args(["rcs"])
+        .arg(output)
+        .arg(&merged)
+        .output()
+        .map_err(|e| format!("could not run `{ar_tool}`: {e}"))?;
+    cleanup(&merged, &export_list);
+    if !ar_out.status.success() {
+        return Err(format!(
+            "archiving static library failed:\n{}",
+            String::from_utf8_lossy(&ar_out.stderr).trim_end()
+        ));
     }
     Ok(())
 }
@@ -762,5 +1004,56 @@ fn optimize<'a>(
     match ebe_mir::sroa::split_aggregates(&body, env) {
         std::borrow::Cow::Owned(split) => std::borrow::Cow::Owned(split),
         std::borrow::Cow::Borrowed(_) => body,
+    }
+}
+
+/// Whether the linker arguments would push a short command line (Windows' 32K limit, or an
+/// `emcc.bat` wrapper's 8K limit) close to or past its limit.
+fn link_needs_response_file(
+    short_command_line: bool,
+    driver: &[String],
+    output: &Path,
+    rest: &[String],
+) -> bool {
+    let length: usize = driver.iter().chain(rest).map(|s| s.len() + 3).sum::<usize>()
+        + output.as_os_str().len()
+        + 6;
+    short_command_line && length > 4000
+}
+
+/// Format linker arguments as a clang/GNU response file: one quoted argument per line, with
+/// forward slashes so backslashes in Windows paths are never read as escape characters.
+fn link_response_file(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| format!("\"{}\"\n", arg.replace('\\', "/").replace('"', "\\\"")))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_link_lines_use_a_response_file_only_when_command_lines_are_short() {
+        let rest: Vec<String> =
+            (0..200).map(|i| format!("build/objects/module_{i:03}.o")).collect();
+        let driver = vec!["-target".to_string(), "x86_64-pc-windows-msvc".to_string()];
+        let out = Path::new("build/out.exe");
+        assert!(link_needs_response_file(true, &driver, out, &rest));
+        assert!(!link_needs_response_file(false, &driver, out, &rest));
+        assert!(!link_needs_response_file(true, &driver, out, &rest[..3]));
+    }
+
+    #[test]
+    fn link_response_file_quotes_and_normalizes_paths() {
+        let args = vec![
+            r"C:\Users\a b\obj.o".to_string(),
+            "-Wl,/STACK:8388608".to_string(),
+            "a\"b".to_string(),
+        ];
+        assert_eq!(
+            link_response_file(&args),
+            "\"C:/Users/a b/obj.o\"\n\"-Wl,/STACK:8388608\"\n\"a\\\"b\"\n"
+        );
     }
 }

@@ -1,0 +1,351 @@
+//! Synthetic notes and feed application that exercises HTTP, storage, timers, a server-sent event
+//! stream, effects that the shell implements, keyed view lists and panic recovery.
+
+use shellcore::app::{App, Command, Operation, Registry, Render};
+use shellcore::http;
+use shellcore::kv;
+use shellcore::log;
+use shellcore::sse;
+use shellcore::time;
+
+/// Events sent from a native shell or effect continuation into the notes core.
+#[reflect]
+pub enum NotesEvent {
+    /// Sent when the shell launches.
+    Launch,
+    /// Appends a new note with the given title and body.
+    AddNote { title: String, body: String },
+    /// Replaces the text of an existing note by ID.
+    EditNote { id: u64, title: String },
+    /// Removes a note by ID.
+    DeleteNote(u64),
+    /// Triggers an HTTP refresh of the remote feed.
+    RefreshFeed,
+    /// Response from the HTTP feed request.
+    FeedLoaded(Result<http::Response, http::Error>),
+    /// Persists the current count using the core-side `kv` handler.
+    SaveCount,
+    /// Result of a `kv` storage operation.
+    Stored(kv::Output),
+    /// Starts a timer via the core-side `time` handler.
+    StartTimer(u64),
+    /// Fired when the timer finishes.
+    TimerFired,
+    /// Connects the live feed.
+    ConnectFeed,
+    /// Disconnects the live feed.
+    DisconnectFeed,
+    /// What happens on the live feed.
+    Live(sse::Event),
+    /// Inserts `count` synthetic rows for benchmarking view deltas.
+    SeedRows(u32),
+    /// Intentionally panics to verify the host recovery boundary.
+    TriggerPanic,
+    /// Sets the base URL of the feed server.
+    Configure(String),
+    /// Shares the note with this ID through the platform.
+    Share(u64),
+    /// Whether the note with this ID was shared.
+    Shared { id: u64, done: bool },
+    /// Starts to watch for text that other apps send.
+    Watch,
+    /// Text that arrived while watching.
+    Watched(String),
+    /// Stops watching.
+    Unwatch,
+}
+
+/// Shows the platform's share sheet for a text. The answer says whether the user shared it.
+#[reflect]
+pub struct Share {
+    /// The text to share.
+    pub text: String,
+}
+
+impl Operation for Share {
+    type Output = bool;
+}
+
+/// Shows a short message. It has no answer.
+#[reflect]
+pub struct Toast {
+    /// The message.
+    pub message: String,
+}
+
+impl Operation for Toast {
+    type Output = ();
+}
+
+/// Watches for text that other apps send, one answer for each.
+#[reflect]
+pub struct Watch {
+    /// The kind of content to accept.
+    pub kind: String,
+}
+
+impl Operation for Watch {
+    type Output = String;
+}
+
+/// Effect requests emitted by [NotesApp].
+#[reflect]
+pub enum NotesEffect {
+    Render(Render),
+    Http(http::Request),
+    Store(kv::Op),
+    Time(time::Op),
+    Log(log::Entry),
+    Sse(sse::Request),
+    Share(Share),
+    Toast(Toast),
+    Watch(Watch),
+}
+
+/// One note row displayed in the shell's keyed list.
+#[reflect]
+pub struct NoteItem {
+    /// Stable unique note identifier.
+    pub id: u64,
+    /// Note headline.
+    pub title: String,
+    /// Note body text.
+    pub body: String,
+}
+
+/// View model projected for native shells.
+#[reflect]
+pub struct NotesView {
+    /// Status banner text.
+    pub status: String,
+    /// Number of notes currently stored.
+    pub count: u32,
+    /// True once the timer callback has completed.
+    pub timer_done: bool,
+    /// True while the live feed is connected.
+    pub connected: bool,
+    /// Last message received from storage or the live feed.
+    pub last_message: String,
+    /// Ordered notes list diffed by `id`.
+    #[bridge(key = "id")]
+    pub notes: Vec<NoteItem>,
+}
+
+/// Mutable state owned exclusively by the core.
+pub struct NotesModel {
+    pub status: String,
+    pub notes: Vec<NoteItem>,
+    pub next_id: u64,
+    pub timer_done: bool,
+    pub connected: bool,
+    pub last_message: String,
+    /// The base URL of the feed server.
+    pub server: String,
+}
+
+/// The shared notes application.
+#[copy]
+pub struct NotesApp {}
+
+impl Default for NotesApp {
+    fn default() -> NotesApp {
+        NotesApp {}
+    }
+}
+
+impl App for NotesApp {
+    type Event = NotesEvent;
+    type Model = NotesModel;
+    type View = NotesView;
+    type Effect = NotesEffect;
+
+    fn init(&self) -> NotesModel {
+        NotesModel {
+            status: String::from("Ready"),
+            notes: Vec::new(),
+            next_id: 1,
+            timer_done: false,
+            connected: false,
+            last_message: String::new(),
+            server: String::from("https://example.invalid"),
+        }
+    }
+
+    fn update(&self, event: NotesEvent, model: &mut NotesModel) -> Command<NotesEffect, NotesEvent> {
+        match event {
+            NotesEvent::Launch => {
+                model.status = String::from("Launched");
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::AddNote { title, body } => {
+                let id = model.next_id;
+                model.next_id += 1;
+                model.notes.push(NoteItem { id, title, body });
+                model.status = format("{} notes", model.notes.len());
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::EditNote { id, title } => {
+                let mut i: usize = 0;
+                while i < model.notes.len() {
+                    if model.notes[i].id == id {
+                        model.notes[i].title = title;
+                        break;
+                    }
+                    i += 1;
+                }
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::DeleteNote(id) => {
+                let mut i: usize = 0;
+                while i < model.notes.len() {
+                    if model.notes[i].id == id {
+                        model.notes.remove(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                model.status = format("{} notes", model.notes.len());
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::RefreshFeed => {
+                model.status = String::from("Loading...");
+                Command::render(NotesEffect::Render).and(
+                    http::get(format("{}/feed.txt", model.server).as_str())
+                        .send(NotesEffect::Http, NotesEvent::FeedLoaded)
+                )
+            }
+            NotesEvent::FeedLoaded(res) => {
+                match res {
+                    Ok(resp) => {
+                        let text = String::from_utf8_lossy(resp.body.as_slice());
+                        let id = model.next_id;
+                        model.next_id += 1;
+                        model.notes.push(NoteItem { id, title: String::from("Feed"), body: text });
+                        model.status = format("Synced ({})", resp.status);
+                    }
+                    Err(_) => {
+                        model.status = String::from("Feed error");
+                    }
+                }
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::SaveCount => {
+                let payload = format("{}", model.notes.len()).as_str().bytes().to_vec();
+                kv::set("note_count", payload, NotesEffect::Store, NotesEvent::Stored)
+            }
+            NotesEvent::Stored(out) => {
+                model.last_message = match out {
+                    kv::Output::Ok => String::from("saved"),
+                    kv::Output::Value(b) => String::from_utf8_lossy(b.as_slice()),
+                    kv::Output::Missing => String::from("missing"),
+                    kv::Output::Keys(ks) => format("{} keys", ks.len()),
+                    kv::Output::Err(e) => e,
+                };
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::StartTimer(ms) => {
+                time::after(ms, NotesEffect::Time, || NotesEvent::TimerFired)
+            }
+            NotesEvent::TimerFired => {
+                model.timer_done = true;
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::ConnectFeed => {
+                sse::subscribe(format("{}/live", model.server).as_str(), NotesEffect::Sse, NotesEvent::Live)
+                    .tagged("live")
+            }
+            NotesEvent::DisconnectFeed => {
+                model.connected = false;
+                Command::cancel("live").and(Command::render(NotesEffect::Render))
+            }
+            NotesEvent::Live(event) => {
+                match event {
+                    sse::Event::Open => model.connected = true,
+                    sse::Event::Message { event: _, data, id: _ } => model.last_message = data,
+                    sse::Event::Closed => model.connected = false,
+                    sse::Event::Error(message) => {
+                        model.connected = false;
+                        model.last_message = message;
+                    }
+                }
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::SeedRows(count) => {
+                let mut i: u32 = 0;
+                while i < count {
+                    let id = model.next_id;
+                    model.next_id += 1;
+                    model.notes.push(NoteItem {
+                        id,
+                        title: format("Note {}", id),
+                        body: format("Body content for synthetic item {}", id),
+                    });
+                    i += 1;
+                }
+                model.status = format("{} notes", model.notes.len());
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::TriggerPanic => {
+                panic("intentional proof-app panic");
+            }
+            NotesEvent::Configure(server) => {
+                model.server = server;
+                Command::done()
+            }
+            NotesEvent::Share(id) => {
+                let mut text = String::new();
+                for note in &model.notes {
+                    if note.id == id {
+                        text = note.title.clone();
+                    }
+                }
+                Command::ask(NotesEffect::Share(Share { text }), |done| NotesEvent::Shared { id, done })
+            }
+            NotesEvent::Shared { id, done } => {
+                if !done {
+                    return Command::done();
+                }
+                model.last_message = format("shared {}", id);
+                Command::notify(NotesEffect::Toast(Toast { message: model.last_message.clone() }))
+                    .and(Command::render(NotesEffect::Render))
+            }
+            NotesEvent::Watch => Command::stream(
+                NotesEffect::Watch(Watch { kind: String::from("text/plain") }),
+                NotesEvent::Watched,
+            )
+                .tagged("watch"),
+            NotesEvent::Watched(text) => {
+                model.last_message = text;
+                Command::render(NotesEffect::Render)
+            }
+            NotesEvent::Unwatch => Command::cancel("watch"),
+        }
+    }
+
+    fn view(&self, model: &NotesModel) -> NotesView {
+        let mut notes: Vec<NoteItem> = Vec::with_capacity(model.notes.len());
+        for n in &model.notes {
+            notes.push(NoteItem { id: n.id, title: n.title.clone(), body: n.body.clone() });
+        }
+        NotesView {
+            status: model.status.clone(),
+            count: model.notes.len() as u32,
+            timer_done: model.timer_done,
+            connected: model.connected,
+            last_message: model.last_message.clone(),
+            notes,
+        }
+    }
+
+    fn operations(r: &mut Registry) {
+        r.op::<Render>();
+        r.op::<http::Request>();
+        r.op::<kv::Op>();
+        r.op::<time::Op>();
+        r.op::<log::Entry>();
+        r.stream::<sse::Request>();
+        r.op::<Share>();
+        r.op::<Toast>();
+        r.stream::<Watch>();
+    }
+}

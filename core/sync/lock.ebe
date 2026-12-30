@@ -210,6 +210,18 @@ fn mutex_of<T>() -> (str, str, usize) {
     ("Mutex", type_name::<T>(), size_of::<Guarded<T>>())
 }
 
+unchecked fn unlock_mutex_raw(ptr: *u8) {
+    pthread_mutex_unlock(ptr);
+}
+
+unchecked fn unlock_rwlock_raw(ptr: *u8) {
+    pthread_rwlock_unlock(ptr);
+}
+
+unchecked fn reset_once_raw(ptr: *u8) {
+    (*(ptr as *Atomic<u32>)).store(ONCE_NEW);
+}
+
 impl<T> Mutex<T> {
     /// A lock around `value`, which it owns from now on, held by no thread.
     pub fn new(value: T) -> Mutex<T> {
@@ -229,6 +241,7 @@ impl<T> Mutex<T> {
     pub fn lock(&self) -> MutexGuard<T> {
         unchecked {
             pthread_mutex_lock(self.inner as *u8);
+            core::panic_cleanup_push(unlock_mutex_raw, self.inner as *u8);
         }
         MutexGuard { inner: self.inner }
     }
@@ -236,7 +249,14 @@ impl<T> Mutex<T> {
     /// Takes the lock if no thread holds it; `None` when one does.
     pub fn try_lock(&self) -> Option<MutexGuard<T>> {
         let taken = unchecked { pthread_mutex_trylock(self.inner as *u8) == 0 };
-        if taken { Some(MutexGuard { inner: self.inner }) } else { None }
+        if taken {
+            unchecked {
+                core::panic_cleanup_push(unlock_mutex_raw, self.inner as *u8);
+            }
+            Some(MutexGuard { inner: self.inner })
+        } else {
+            None
+        }
     }
 
     /// Takes the lock, calls `f` with the value, and releases the lock again.
@@ -298,6 +318,7 @@ impl<T> DerefMut for MutexGuard<T> {
 impl<T> Drop for MutexGuard<T> {
     fn drop(&mut self) {
         unchecked {
+            core::panic_cleanup_pop(self.inner as *u8);
             pthread_mutex_unlock(self.inner as *u8);
         }
     }
@@ -432,6 +453,7 @@ impl<T> RwLock<T> {
     pub fn read(&self) -> ReadGuard<T> {
         unchecked {
             pthread_rwlock_rdlock(self.inner as *u8);
+            core::panic_cleanup_push(unlock_rwlock_raw, self.inner as *u8);
         }
         ReadGuard { inner: self.inner }
     }
@@ -440,6 +462,7 @@ impl<T> RwLock<T> {
     pub fn write(&self) -> WriteGuard<T> {
         unchecked {
             pthread_rwlock_wrlock(self.inner as *u8);
+            core::panic_cleanup_push(unlock_rwlock_raw, self.inner as *u8);
         }
         WriteGuard { inner: self.inner }
     }
@@ -488,6 +511,7 @@ impl<T> Deref for ReadGuard<T> {
 impl<T> Drop for ReadGuard<T> {
     fn drop(&mut self) {
         unchecked {
+            core::panic_cleanup_pop(self.inner as *u8);
             pthread_rwlock_unlock(self.inner as *u8);
         }
     }
@@ -514,6 +538,7 @@ impl<T> DerefMut for WriteGuard<T> {
 impl<T> Drop for WriteGuard<T> {
     fn drop(&mut self) {
         unchecked {
+            core::panic_cleanup_pop(self.inner as *u8);
             pthread_rwlock_unlock(self.inner as *u8);
         }
     }
@@ -542,7 +567,13 @@ impl Once {
             return;
         }
         if self.state.compare_exchange(ONCE_NEW, ONCE_RUNNING).is_ok() {
+            unchecked {
+                core::panic_cleanup_push(reset_once_raw, &self.state as *Atomic<u32> as *u8);
+            }
             f();
+            unchecked {
+                core::panic_cleanup_pop(&self.state as *Atomic<u32> as *u8);
+            }
             self.state.store(ONCE_DONE);
             return;
         }

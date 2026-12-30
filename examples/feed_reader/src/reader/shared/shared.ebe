@@ -1,0 +1,197 @@
+//! What the features of the reader share: the effects, the operations that the app adds, the
+//! stored marks and the rows of its lists.
+
+use core::json;
+use core::url::Url;
+use shellcore::app::{Command, Operation, Render};
+use shellcore::http;
+use shellcore::kv;
+use shellcore::sse;
+use shellcore::time;
+use wire::Summary;
+
+/// The effects of the reader.
+#[reflect]
+pub enum Effect {
+    Render(Render),
+    Http(http::Request),
+    Store(kv::Op),
+    Time(time::Op),
+    Live(sse::Request),
+    Share(Share),
+    Summarize(Summarize),
+}
+
+/// Shows the share sheet of the platform for a link. The shell runs it, and answers whether the
+/// user shared the link.
+#[reflect]
+pub struct Share {
+    /// The title of the page.
+    pub title: String,
+    /// Its address.
+    pub link: String,
+}
+
+impl Operation for Share {
+    type Output = bool;
+}
+
+/// Counts the words of a text and takes its first sentence. The core runs it on a worker thread.
+#[reflect]
+pub struct Summarize {
+    /// The text.
+    pub text: String,
+}
+
+/// The answer to [Summarize].
+#[reflect]
+pub struct Digest {
+    /// The number of words.
+    pub words: u32,
+    /// The first sentence.
+    pub excerpt: String,
+}
+
+impl Operation for Summarize {
+    type Output = Digest;
+}
+
+/// What a feature needs to know about the settings.
+pub struct Context {
+    /// The base URL of the server.
+    pub server: String,
+    /// Whether requests ask the server to fail, to show what an error looks like.
+    pub simulate_errors: bool,
+}
+
+impl Context {
+    /// The URL of `path` on the server, with the search text `query` when there is one.
+    pub fn url(&self, path: str, query: Option<str>) -> String {
+        let plain = format("{}{}", self.server, path);
+        // a server address that is no URL is passed on, and the request reports it
+        let mut url = match Url::parse(plain.as_str()) {
+            Ok(url) => url,
+            Err(_) => return plain,
+        };
+        if let Some(text) = query {
+            url.add_query_pair("q", text);
+        }
+        if self.simulate_errors {
+            url.add_query_pair("fail", "1");
+        }
+        format("{}", url)
+    }
+}
+
+/// What the user did to articles. It is stored.
+#[reflect]
+pub struct Marks {
+    /// The articles that were opened.
+    pub read: Vec<u32>,
+    /// The starred articles.
+    pub starred: Vec<u32>,
+    /// The deleted articles.
+    pub deleted: Vec<u32>,
+}
+
+/// The marks, and whether they changed since they were stored.
+pub struct MarkStore {
+    /// The marks.
+    pub marks: Marks,
+    /// Set by every change.
+    pub changed: bool,
+}
+
+impl MarkStore {
+    /// No marks.
+    pub fn new() -> MarkStore {
+        MarkStore { marks: Marks { read: Vec::new(), starred: Vec::new(), deleted: Vec::new() }, changed: false }
+    }
+
+    /// Marks the article `id` as read.
+    pub fn read(&mut self, id: u32) {
+        if !self.marks.read.contains(&id) {
+            self.marks.read.push(id);
+            self.changed = true;
+        }
+    }
+
+    /// Stars the article `id`, or removes its star.
+    pub fn toggle_star(&mut self, id: u32) {
+        match self.marks.starred.iter().position(|other| *other == id) {
+            Some(at) => {
+                self.marks.starred.remove(at);
+            }
+            None => self.marks.starred.push(id),
+        }
+        self.changed = true;
+    }
+
+    /// Deletes the article `id` for good.
+    pub fn delete(&mut self, id: u32) {
+        if !self.marks.deleted.contains(&id) {
+            self.marks.deleted.push(id);
+            self.changed = true;
+        }
+    }
+}
+
+/// One article in a list.
+#[reflect]
+pub struct ArticleRow {
+    /// The number of the article.
+    pub id: u32,
+    /// The name of its feed.
+    pub feed: String,
+    /// Its title.
+    pub title: String,
+    /// The first words of its text.
+    pub preview: String,
+    /// When it was published, in seconds since 1970.
+    pub published: u64,
+    /// Whether it was opened.
+    pub read: bool,
+    /// Whether it is starred.
+    pub starred: bool,
+}
+
+/// The row of `summary`, whose feed is called `feed`.
+pub fn row(summary: &Summary, feed: str, marks: &Marks) -> ArticleRow {
+    ArticleRow {
+        id: summary.id,
+        feed: String::from(feed),
+        title: summary.title.clone(),
+        preview: summary.preview.clone(),
+        published: summary.published,
+        read: marks.read.contains(&summary.id),
+        starred: marks.starred.contains(&summary.id),
+    }
+}
+
+/// The JSON of a `T` that a successful response holds, or why there is none.
+pub fn decode<T>(result: Result<http::Response, http::Error>) -> Result<T, String> {
+    let response = match result {
+        Ok(response) => response,
+        Err(http::Error::Network(message)) => return Err(message),
+        Err(http::Error::Timeout(message)) => return Err(message),
+        Err(http::Error::InvalidUrl(url)) => return Err(format("`{}` is not a URL", url)),
+    };
+    if response.status >= 300 {
+        return Err(format("the server answered {}", response.status));
+    }
+    parse::<T>(response.body.as_slice())
+}
+
+/// The `T` that the JSON in `bytes` describes.
+pub fn parse<T>(bytes: [u8]) -> Result<T, String> {
+    let text = String::from_utf8_lossy(bytes);
+    match json::from_str::<T>(text.as_str()) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(format("{}", error)),
+    }
+}
+
+/// Asks the shell to read the view again.
+pub fn render<Event>() -> Command<Effect, Event> {
+    Command::render(Effect::Render)
+}

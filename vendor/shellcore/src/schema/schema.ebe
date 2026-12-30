@@ -1,0 +1,98 @@
+//! Schema fingerprint computed from the reflected `TypeInfo` trees of an app's event, view,
+//! effect, and registered operation output types.
+
+use core::reflect::{Attr, Kind, TypeInfo, VariantKind};
+use shellcore::app::{App, Registry};
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+fn mix_byte(h: &mut u64, b: u8) {
+    *h = (*h ^ (b as u64)).wrapping_mul(FNV_PRIME);
+}
+
+fn mix_u64(h: &mut u64, v: u64) {
+    let mut i: u32 = 0;
+    while i < 8 {
+        mix_byte(h, (v >> (i * 8)) as u8);
+        i += 1;
+    }
+}
+
+fn mix_str(h: &mut u64, s: str) {
+    mix_u64(h, s.len() as u64);
+    for b in s.bytes() {
+        mix_byte(h, b);
+    }
+}
+
+fn hash_attrs(attrs: [Attr], h: &mut u64) {
+    for attr in attrs {
+        mix_str(h, attr.name);
+        for arg in attr.args {
+            mix_str(h, arg.key);
+            mix_str(h, arg.value);
+        }
+    }
+}
+
+fn hash_type(info: &TypeInfo, h: &mut u64, seen: &mut Set<u64>) {
+    mix_str(h, info.path);
+    mix_u64(h, info.kind as u64);
+    mix_u64(h, info.len as u64);
+    if !seen.insert(info.id) {
+        return;
+    }
+    hash_attrs(info.attrs, h);
+    match info.kind {
+        Kind::Struct | Kind::Tuple => {
+            mix_u64(h, info.fields.len() as u64);
+            for f in info.fields {
+                mix_str(h, f.name);
+                hash_attrs(f.attrs, h);
+                hash_type(f.ty, h, seen);
+            }
+        }
+        Kind::Enum | Kind::Option => {
+            mix_u64(h, info.variants.len() as u64);
+            for v in info.variants {
+                mix_str(h, v.name);
+                mix_u64(h, v.kind as u64);
+                mix_u64(h, v.fields.len() as u64);
+                hash_attrs(v.attrs, h);
+                if v.kind != VariantKind::Unit {
+                    for f in v.fields {
+                        mix_str(h, f.name);
+                        hash_attrs(f.attrs, h);
+                        hash_type(f.ty, h, seen);
+                    }
+                }
+            }
+        }
+        Kind::List | Kind::Array | Kind::Slice | Kind::Map | Kind::Box | Kind::Arc | Kind::Ref => {
+            mix_u64(h, info.args.len() as u64);
+            for arg in info.args {
+                hash_type(arg, h, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Computes a deterministic 64-bit fingerprint for an app's wire contract.
+pub fn fingerprint<A: App>(registry: &Registry) -> u64 {
+    let mut h = FNV_OFFSET;
+    let mut seen: Set<u64> = Set::new();
+    mix_str(&mut h, "shellcore-schema-v2");
+    hash_type(type_info::<A::Event>(), &mut h, &mut seen);
+    hash_type(type_info::<A::View>(), &mut h, &mut seen);
+    hash_type(type_info::<A::Effect>(), &mut h, &mut seen);
+    let entries = registry.entries();
+    mix_u64(&mut h, entries.len() as u64);
+    for spec in entries {
+        mix_byte(&mut h, if spec.streaming { 1 } else { 0 });
+        hash_type(spec.op_info, &mut h, &mut seen);
+        hash_type(spec.out_info, &mut h, &mut seen);
+    }
+    h
+}

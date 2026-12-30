@@ -1,0 +1,241 @@
+//! Key-value storage capability, run by the core. Each key is a file in
+//! `CoreConfig.storage_dir`, and operations run one after another in the order they were made.
+
+use core::fs;
+use core::io;
+use shellcore::app::{Command, Handlers, Operation};
+
+/// A storage operation.
+#[reflect]
+pub enum Op {
+    /// Reads the value of a key.
+    Get(String),
+    /// Writes a value under a key.
+    Set {
+        key: String,
+        #[msgpack(bytes)]
+        value: Vec<u8>,
+    },
+    /// Deletes a key, which need not exist.
+    Delete(String),
+    /// Lists the keys.
+    List,
+}
+
+/// The answer to an [Op].
+#[reflect]
+pub enum Output {
+    /// The value that [Op::Get] read.
+    Value(#[msgpack(bytes)] Vec<u8>),
+    /// [Op::Get] found no value.
+    Missing,
+    /// The keys that [Op::List] found, sorted.
+    Keys(Vec<String>),
+    /// [Op::Set] or [Op::Delete] succeeded.
+    Ok,
+    /// Why the operation failed.
+    Err(String),
+}
+
+impl Operation for Op {
+    type Output = Output;
+}
+
+/// Reads the value stored at `key`.
+pub fn get<Effect, Event>(
+    key: str,
+    wrap: fn(Op) -> Effect,
+    map: send once |Output| -> Event,
+) -> Command<Effect, Event> {
+    Command::ask(wrap(Op::Get(String::from(key))), map)
+}
+
+/// Writes `value` under `key`. A reader sees the old value or the new one, never a part.
+pub fn set<Effect, Event>(
+    key: str,
+    value: Vec<u8>,
+    wrap: fn(Op) -> Effect,
+    map: send once |Output| -> Event,
+) -> Command<Effect, Event> {
+    Command::ask(wrap(Op::Set { key: String::from(key), value }), map)
+}
+
+/// Deletes `key`.
+pub fn delete<Effect, Event>(
+    key: str,
+    wrap: fn(Op) -> Effect,
+    map: send once |Output| -> Event,
+) -> Command<Effect, Event> {
+    Command::ask(wrap(Op::Delete(String::from(key))), map)
+}
+
+/// Lists the stored keys, sorted.
+pub fn list<Effect, Event>(
+    wrap: fn(Op) -> Effect,
+    map: send once |Output| -> Event,
+) -> Command<Effect, Event> {
+    Command::ask(wrap(Op::List), map)
+}
+
+const PREFIX: str = "k_";
+const SUFFIX: str = ".kv";
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 { b'0' + value } else { b'a' + (value - 10) }
+}
+
+fn hex_value(digit: u8) -> Option<u8> {
+    if digit >= b'0' && digit <= b'9' {
+        Some(digit - b'0')
+    } else if digit >= b'a' && digit <= b'f' {
+        Some(digit - b'a' + 10)
+    } else {
+        None
+    }
+}
+
+/// The file name of `key`. Every byte but lowercase letters, digits and `-` is written as `%`
+/// and two hex digits, so that no two keys share a file, even where names ignore case.
+fn file_name(key: str) -> String {
+    let mut out = String::from(PREFIX);
+    for b in key.bytes() {
+        let plain = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-';
+        if plain {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'%');
+            out.push_byte(hex_digit(b >> 4));
+            out.push_byte(hex_digit(b & 15));
+        }
+    }
+    out.push_str(SUFFIX);
+    out
+}
+
+/// The key that the file `name` holds, or `None` for a file that holds none.
+fn key_of(name: str) -> Option<String> {
+    let encoded = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let bytes = encoded.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_value(bytes[i + 1])?;
+            let low = hex_value(bytes[i + 2])?;
+            out.push(high * 16 + low);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    match String::from_utf8(out.as_slice()) {
+        Ok(key) => Some(key),
+        Err(_) => None,
+    }
+}
+
+fn join(dir: str, name: str) -> String {
+    let mut out = String::from(dir);
+    if !out.is_empty() && !out.as_str().ends_with("/") && !out.as_str().ends_with("\\") {
+        out.push_byte(b'/');
+    }
+    out.push_str(name);
+    out
+}
+
+fn base_name(path: str) -> str {
+    let bytes = path.bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'/' || bytes[i] == b'\\' {
+            return path[i + 1..bytes.len()];
+        }
+    }
+    path
+}
+
+fn read(path: str) -> Output {
+    match fs::read(path) {
+        Ok(bytes) => Output::Value(bytes),
+        Err(e) => {
+            if e.kind == io::ErrorKind::NotFound {
+                Output::Missing
+            } else {
+                Output::Err(format("{}", e))
+            }
+        }
+    }
+}
+
+fn write(path: str, value: [u8]) -> Output {
+    // written beside the file and renamed over it, so that a crash leaves the old value
+    let temporary = format("{}.tmp", path);
+    match fs::write(temporary.as_str(), value) {
+        Ok(_) => {}
+        Err(e) => return Output::Err(format("{}", e)),
+    }
+    match fs::rename(temporary.as_str(), path) {
+        Ok(_) => Output::Ok,
+        Err(e) => Output::Err(format("{}", e)),
+    }
+}
+
+fn keys(dir: str) -> Output {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return Output::Err(format("{}", e)),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => match key_of(base_name(entry.path().as_str())) {
+                Some(key) => out.push(key),
+                None => {}
+            },
+            Err(e) => return Output::Err(format("{}", e)),
+        }
+    }
+    out.sort();
+    Output::Keys(out)
+}
+
+/// Runs one [Op] against the files of `dir`.
+pub fn handle_in_dir(dir: str, op: Op) -> Output {
+    match fs::create_dir_all(dir) {
+        Ok(_) => {}
+        Err(e) => return Output::Err(format("{}", e)),
+    }
+    match op {
+        Op::Get(key) => read(join(dir, file_name(key.as_str()).as_str()).as_str()),
+        Op::Set { key, value } => {
+            write(join(dir, file_name(key.as_str()).as_str()).as_str(), value.as_slice())
+        }
+        Op::Delete(key) => match fs::remove_file(join(dir, file_name(key.as_str()).as_str()).as_str()) {
+            Ok(_) => Output::Ok,
+            Err(e) => {
+                if e.kind == io::ErrorKind::NotFound {
+                    Output::Ok
+                } else {
+                    Output::Err(format("{}", e))
+                }
+            }
+        },
+        Op::List => keys(dir),
+    }
+}
+
+/// Registers the core-side handler of [Op] for the files of `dir`. Without a directory, every
+/// request is answered with an error.
+pub fn register(handlers: &mut Handlers, dir: Option<String>) {
+    handlers.serial::<Op>(|op: Op| {
+        match &dir {
+            Some(dir) if !dir.is_empty() => handle_in_dir(dir.as_str(), op),
+            _ => Output::Err(String::from("no storage directory: set CoreConfig.storage_dir")),
+        }
+    });
+}

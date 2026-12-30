@@ -1,0 +1,323 @@
+//! One sample value of each generated type and variant, in the bytes that Ebe writes, and the
+//! check for each host: decode the bytes, encode them again and compare.
+
+use core::msgpack;
+use core::reflect::{Kind, TypeInfo, Variant, VariantKind};
+
+/// The bytes of one sample value.
+pub struct Fixture {
+    /// The type, or the type and the variant.
+    pub name: String,
+    /// The host name of the type.
+    pub host: String,
+    /// Whether the type is an enum whose variants hold nothing.
+    pub unit_enum: bool,
+    /// The bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// How deep a sample goes before its options, lists and maps are empty.
+const SAMPLE_DEPTH: usize = 3;
+
+/// A variant that does not lead back to its own enum, so that a sample ends.
+fn sample_variant(info: &TypeInfo) -> usize {
+    for i in 0..info.variants.len() {
+        if info.variants[i].kind == VariantKind::Unit && !is_skipped(info.variants[i].attrs) {
+            return i;
+        }
+    }
+    for i in 0..info.variants.len() {
+        if is_skipped(info.variants[i].attrs) {
+            continue;
+        }
+        let mut recursive = false;
+        for field in info.variants[i].fields {
+            let mut seen: Set<u64> = Set::new();
+            recursive = recursive || reaches(field.ty, info.id, true, &mut seen);
+        }
+        if !recursive {
+            return i;
+        }
+    }
+    0
+}
+
+fn sample_case(info: &TypeInfo, variant: Variant, depth: usize, out: &mut Vec<u8>) {
+    let name = msgpack::variant_name(info, variant);
+    if variant.kind == VariantKind::Unit {
+        msgpack::write_str(out, name.as_str());
+        return;
+    }
+    msgpack::write_map_len(out, 1);
+    msgpack::write_str(out, name.as_str());
+    let kept = variant.fields.iter().filter(|field| !is_skipped(field.attrs)).count();
+    if !(variant.kind == VariantKind::Tuple && kept == 1) {
+        msgpack::write_array_len(out, kept);
+    }
+    for field in variant.fields {
+        if !is_skipped(field.attrs) {
+            sample(field.ty, has_flag(field.attrs, "msgpack", "bytes"), depth + 1, out);
+        }
+    }
+}
+
+/// Writes a value of `raw` in any MessagePack form that `msgpack::read` accepts.
+fn sample(raw: &TypeInfo, bytes: bool, depth: usize, out: &mut Vec<u8>) {
+    let info = unwrap_transparent(raw);
+    let deep = depth >= SAMPLE_DEPTH;
+    match info.kind {
+        Kind::Bool => msgpack::write_bool(out, true),
+        Kind::Int => {
+            let value: i64 = match info.size {
+                1 => -100,
+                2 => -1000,
+                4 => -100000,
+                _ => -5000000000,
+            };
+            msgpack::write_int(out, value);
+        }
+        Kind::Uint => {
+            let value: u64 = match info.size {
+                1 => 200,
+                2 => 40000,
+                4 => 70000,
+                _ => 5000000000,
+            };
+            msgpack::write_uint(out, value);
+        }
+        Kind::Float => {
+            if info.size == 4 {
+                msgpack::write_f32(out, 1.5);
+            } else {
+                msgpack::write_f64(out, 1.5);
+            }
+        }
+        Kind::Char => msgpack::write_str(out, "é"),
+        Kind::Str | Kind::String => msgpack::write_str(out, "a é"),
+        Kind::Option => {
+            if deep {
+                msgpack::write_nil(out);
+            } else {
+                sample(info.args[0], false, depth + 1, out);
+            }
+        }
+        Kind::List | Kind::Slice | Kind::Array => {
+            if bytes && is_byte_list(info) && info.kind != Kind::Array {
+                let data: [u8; 4] = [0, 127, 200, 255];
+                msgpack::write_bin(out, data.as_slice());
+                return;
+            }
+            let count: usize = if info.kind == Kind::Array { info.len } else if deep { 0 } else { 2 };
+            msgpack::write_array_len(out, count);
+            for _ in 0..count {
+                sample(info.args[0], false, depth + 1, out);
+            }
+        }
+        Kind::Map => {
+            // one entry: hosts do not keep the order of a map
+            msgpack::write_map_len(out, if deep { 0 } else { 1 });
+            if !deep {
+                sample(info.args[0], false, depth + 1, out);
+                sample(info.args[1], false, depth + 1, out);
+            }
+        }
+        Kind::Struct | Kind::Tuple => {
+            if is_newtype(info) {
+                sample(info.fields[0].ty, bytes, depth + 1, out);
+                return;
+            }
+            msgpack::write_array_len(out, info.fields.iter().filter(|field| !is_skipped(field.attrs)).count());
+            for field in info.fields {
+                if !is_skipped(field.attrs) {
+                    sample(field.ty, has_flag(field.attrs, "msgpack", "bytes"), depth + 1, out);
+                }
+            }
+        }
+        Kind::Enum => sample_case(info, info.variants[sample_variant(info)], depth, out),
+        _ => msgpack::write_nil(out),
+    }
+}
+
+/// Reads `data` as `info` and writes it as Ebe does.
+fn canonical(data: [u8], info: &TypeInfo, name: str) -> Result<Vec<u8>, String> {
+    let value = match msgpack::read(data, info) {
+        Ok(value) => value,
+        Err(error) => return Err(format("fixture of {}: {}", name, error.message)),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    match msgpack::write(value.as_ref(), false, &mut out) {
+        Ok(_) => Ok(out),
+        Err(error) => Err(format("fixture of {}: {}", name, error.message)),
+    }
+}
+
+/// A sample of each struct and of each variant of each enum of `spec`.
+pub fn fixtures(spec: &Spec) -> Result<Vec<Fixture>, String> {
+    let mut out: Vec<Fixture> = Vec::new();
+    for decl in spec.decls.iter() {
+        let info = decl.info;
+        match &decl.shape {
+            Shape::Choice { cases: _, unit_only, recursive: _ } => {
+                for variant in info.variants {
+                    if is_skipped(variant.attrs) {
+                        continue;
+                    }
+                    let name = format("{}.{}", decl.host, variant.name);
+                    let mut data: Vec<u8> = Vec::new();
+                    sample_case(info, variant, 0, &mut data);
+                    let bytes = canonical(data.as_slice(), info, name.as_str())?;
+                    out.push(Fixture { name, host: decl.host.clone(), unit_enum: *unit_only, bytes });
+                }
+            }
+            _ => {
+                let mut data: Vec<u8> = Vec::new();
+                sample(info, false, 0, &mut data);
+                let bytes = canonical(data.as_slice(), info, decl.host.as_str())?;
+                out.push(Fixture { name: decl.host.clone(), host: decl.host.clone(), unit_enum: false, bytes });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn hex(bytes: [u8]) -> String {
+    let digits = "0123456789abcdef".bytes();
+    let mut out = String::new();
+    for byte in bytes {
+        out.push_byte(digits[(byte >> 4) as usize]);
+        out.push_byte(digits[(byte & 15) as usize]);
+    }
+    out
+}
+
+/// A Swift function, `<app>FixtureFailures`, that returns the fixtures that did not round-trip.
+pub fn emit_swift_fixtures(spec: &Spec, fixtures: [Fixture]) -> String {
+    let app = spec.app_name.as_str();
+    let mut c = Code::new();
+    c.line("// Generated by shellcore::bindgen. Do not edit.");
+    c.line("");
+    c.line(format("private func check{}<T: ShellcoreValue>(_ name: String, _ hex: String, _ type: T.Type, _ failed: inout [String]) {{", app).as_str());
+    c.indent(1);
+    c.line("var bytes: [UInt8] = []");
+    c.line("var digits = Substring(hex)");
+    c.open("while !digits.isEmpty {");
+    c.line("bytes.append(UInt8(digits.prefix(2), radix: 16)!)");
+    c.line("digits = digits.dropFirst(2)");
+    c.close("}");
+    c.open("do {");
+    c.line("let written = try T.fromMsgPack(bytes).toMsgPack()");
+    c.line("if written != bytes { failed.append(\"\\(name): wrote \\(written), read \\(bytes)\") }");
+    c.close("} catch {");
+    c.line("    failed.append(\"\\(name): \\(error)\")");
+    c.line("}");
+    c.close("}");
+    c.line("");
+    c.open(format("public func {}FixtureFailures() -> [String] {{", camel_case(app)).as_str());
+    c.line("var failed: [String] = []");
+    for i in 0..fixtures.len() {
+        let fixture = &fixtures[i];
+        c.line(
+            format(
+                "check{}({}, \"{}\", {}.self, &failed)",
+                app,
+                quoted(fixture.name.as_str(), false),
+                hex(fixture.bytes.as_slice()),
+                fixture.host
+            )
+                .as_str(),
+        );
+    }
+    c.line("return failed");
+    c.close("}");
+    c.finish()
+}
+
+/// A Kotlin function, `<app>FixtureFailures`, that returns the fixtures that did not round-trip.
+pub fn emit_kotlin_fixtures(spec: &Spec, fixtures: [Fixture]) -> String {
+    let app = spec.app_name.as_str();
+    let mut c = Code::new();
+    c.line("// Generated by shellcore::bindgen. Do not edit.");
+    c.line("");
+    c.line("package dev.ebe.shellcore");
+    c.line("");
+    c.open(format("private fun check{}(name: String, hex: String, failed: MutableList<String>, round: (ByteArray) -> ByteArray) {{", app).as_str());
+    c.line("val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }");
+    c.open("try {");
+    c.line("val written = round(bytes)");
+    c.line("if (!written.contentEquals(bytes)) failed.add(\"$name: wrote ${written.contentToString()}, read ${bytes.contentToString()}\")");
+    c.close("} catch (error: Exception) {");
+    c.line("    failed.add(\"$name: $error\")");
+    c.line("}");
+    c.close("}");
+    c.line("");
+    c.open(format("fun {}FixtureFailures(): List<String> {{", camel_case(app)).as_str());
+    c.line("val failed = ArrayList<String>()");
+    for i in 0..fixtures.len() {
+        let fixture = &fixtures[i];
+        c.line(
+            format(
+                "check{}({}, \"{}\", failed) {{ {}.fromMsgPack(it).toMsgPack() }}",
+                app,
+                quoted(fixture.name.as_str(), true),
+                hex(fixture.bytes.as_slice()),
+                fixture.host
+            )
+                .as_str(),
+        );
+    }
+    c.line("return failed");
+    c.close("}");
+    c.finish()
+}
+
+/// A C# method, `<app>Fixtures.Failures`, that returns the fixtures that did not round-trip.
+pub fn emit_csharp_fixtures(spec: &Spec, fixtures: [Fixture]) -> String {
+    let app = spec.app_name.as_str();
+    let mut c = Code::new();
+    c.line("// Generated by shellcore::bindgen. Do not edit.");
+    c.line("#nullable enable");
+    c.line("");
+    c.line("using System;");
+    c.line("using System.Collections.Generic;");
+    c.line("using Shellcore.Runtime;");
+    c.line("");
+    c.line(format("namespace Shellcore.Generated.{}", app).as_str());
+    c.open("{");
+    c.line(format("public static class {}Fixtures", app).as_str());
+    c.open("{");
+    c.line("private static void Check(string name, string hex, Func<byte[], byte[]> round, List<string> failed)");
+    c.open("{");
+    c.line("var bytes = Convert.FromHexString(hex);");
+    c.line("try");
+    c.open("{");
+    c.line("var written = round(bytes);");
+    c.line("if (!written.AsSpan().SequenceEqual(bytes)) failed.Add($\"{name}: wrote {Convert.ToHexString(written)}, read {Convert.ToHexString(bytes)}\");");
+    c.close("}");
+    c.line("catch (Exception error)");
+    c.open("{");
+    c.line("failed.Add($\"{name}: {error.Message}\");");
+    c.close("}");
+    c.close("}");
+    c.line("");
+    c.line("public static List<string> Failures()");
+    c.open("{");
+    c.line("var failed = new List<string>();");
+    for i in 0..fixtures.len() {
+        let fixture = &fixtures[i];
+        let codec = if fixture.unit_enum { format("{}Codec", fixture.host) } else { fixture.host.clone() };
+        c.line(
+            format(
+                "Check({}, \"{}\", b => {}.FromMsgPack(b).ToMsgPack(), failed);",
+                quoted(fixture.name.as_str(), false),
+                hex(fixture.bytes.as_slice()),
+                codec
+            )
+                .as_str(),
+        );
+    }
+    c.line("return failed;");
+    c.close("}");
+    c.close("}");
+    c.close("}");
+    c.finish()
+}

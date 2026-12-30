@@ -1,0 +1,339 @@
+//! The contract of an application core: [App], the [Command] its update returns, and the
+//! [Operation] types its effects carry.
+
+use core::msgpack;
+use core::reflect::TypeInfo;
+
+/// An effect operation paired with the response type the shell or a core handler returns.
+/// An operation whose `Output` is `()` is not answered.
+pub trait Operation {
+    /// The MessagePack-encoded answer sent back when this operation completes.
+    type Output;
+}
+
+/// Asks the shell to read the view again.
+#[reflect]
+#[copy]
+pub struct Render {}
+
+impl Operation for Render {
+    type Output = ();
+}
+
+/// Builds a [Render] effect.
+pub fn render_effect() -> Render {
+    Render {}
+}
+
+/// Optional settings that a shell passes to `shellcore_new` as MessagePack.
+#[reflect]
+pub struct CoreConfig {
+    /// The schema fingerprint the shell was generated for. A mismatch fails `shellcore_new`.
+    #[default]
+    pub schema: Option<u64>,
+    /// A writable directory for core-side handlers such as `kv`.
+    #[default]
+    pub storage_dir: Option<String>,
+    /// Records every event, answer and cancellation for a replay test.
+    #[default]
+    pub record: bool,
+    /// The threads that run parallel handlers. Zero means two.
+    #[default]
+    pub worker_threads: u32,
+}
+
+impl Default for CoreConfig {
+    fn default() -> CoreConfig {
+        CoreConfig { schema: None, storage_dir: None, record: false, worker_threads: 0 }
+    }
+}
+
+/// Metadata describing one registered [Operation] type.
+#[copy]
+pub struct OpSpec {
+    /// Stable type ID of the operation type.
+    pub op_id: u64,
+    /// Display path of the operation type.
+    pub op_path: str,
+    /// Reflection metadata for the operation request type.
+    pub op_info: &TypeInfo,
+    /// Reflection metadata for the operation output type.
+    pub out_info: &TypeInfo,
+    /// Whether this operation may be answered more than once.
+    pub streaming: bool,
+}
+
+/// Collects the [Operation] types an [App] emits, so that the generator knows the answer type
+/// of each effect variant.
+pub struct Registry {
+    ops: Vec<OpSpec>,
+}
+
+impl Registry {
+    /// Creates an empty operation registry.
+    pub fn new() -> Registry {
+        Registry { ops: Vec::new() }
+    }
+
+    /// Registers an operation `O` that is answered once.
+    pub fn op<O: Operation>(&mut self) {
+        self.register::<O>(false);
+    }
+
+    /// Registers a streaming operation `O`, which may be answered repeatedly.
+    pub fn stream<O: Operation>(&mut self) {
+        self.register::<O>(true);
+    }
+
+    fn register<O: Operation>(&mut self, streaming: bool) {
+        let op_info = type_info::<O>();
+        let out_info = type_info::<O::Output>();
+        for existing in self.ops.iter() {
+            if existing.op_id == op_info.id {
+                return;
+            }
+        }
+        self.ops.push(OpSpec {
+            op_id: op_info.id,
+            op_path: op_info.path,
+            op_info,
+            out_info,
+            streaming,
+        });
+    }
+
+    /// Returns all registered operations in registration order.
+    pub fn entries(&self) -> [OpSpec] {
+        self.ops.as_slice()
+    }
+
+    /// Finds an operation spec by its operation type ID.
+    pub fn find_by_id(&self, op_id: u64) -> Option<OpSpec> {
+        for spec in self.ops.iter() {
+            if spec.op_id == op_id {
+                return Some(*spec);
+            }
+        }
+        None
+    }
+}
+
+/// The pure application contract that every shared core implements.
+pub trait App {
+    /// Events sent into `update` by the shell or by the answer to an effect.
+    type Event;
+    /// Internal state owned by the core.
+    type Model;
+    /// Data projected for the native shell to draw.
+    type View;
+    /// Effect requests that `update` emits. Each variant holds one [Operation].
+    type Effect;
+
+    /// Builds the initial model.
+    fn init(&self) -> Self::Model;
+
+    /// The effects to run when the core starts, such as loading what was stored. It runs again
+    /// on the new model after a panic reset.
+    fn start(&self, _model: &mut Self::Model) -> Command<Self::Effect, Self::Event> {
+        Command::done()
+    }
+
+    /// Processes one event, changes `model` and returns the effects to run.
+    fn update(&self, event: Self::Event, model: &mut Self::Model) -> Command<Self::Effect, Self::Event>;
+
+    /// Projects the model into the view that is sent to the shell.
+    fn view(&self, model: &Self::Model) -> Self::View;
+
+    /// Registers every [Operation] type that `Self::Effect` wraps.
+    fn operations(r: &mut Registry);
+
+    /// Registers the operations that the core runs itself instead of the shell. A handler
+    /// registered here replaces the built-in handler of the same operation.
+    fn handlers(&self, _handlers: &mut Handlers, _config: &CoreConfig) {}
+}
+
+/// The function that handles the answer to a request.
+pub enum Continuation<Event> {
+    /// Called once.
+    Once(send once |[u8]| -> Result<Event, String>),
+    /// Called for each answer of a streaming request.
+    Stream(send |[u8]| -> Result<Event, String>),
+}
+
+/// The effects and cancellations that one call of [App::update] asks for. The effects are
+/// plain data, kept apart from what handles their answers, so tests can compare and print them.
+pub struct Command<Effect, Event> {
+    effects: Vec<Effect>,
+    continuations: Vec<Option<Continuation<Event>>>,
+    tags: Vec<Option<String>>,
+    cancels: Vec<String>,
+}
+
+/// The parts of a [Command]: its effects with what handles their answers, their tags, and the
+/// tags to cancel.
+pub struct Parts<Effect, Event> {
+    /// The effects in the order they were emitted.
+    pub effects: Vec<Effect>,
+    /// For each effect, what handles its answer.
+    pub continuations: Vec<Option<Continuation<Event>>>,
+    /// For each effect, its tag.
+    pub tags: Vec<Option<String>>,
+    /// The tags whose earlier requests are canceled.
+    pub cancels: Vec<String>,
+}
+
+impl<Effect, Event> Command<Effect, Event> {
+    /// A command that does nothing.
+    pub fn done() -> Command<Effect, Event> {
+        Command { effects: Vec::new(), continuations: Vec::new(), tags: Vec::new(), cancels: Vec::new() }
+    }
+
+    /// Asks the shell to read the view again.
+    pub fn render(wrap: fn(Render) -> Effect) -> Command<Effect, Event> {
+        Command::notify(wrap(render_effect()))
+    }
+
+    /// An effect that is not answered.
+    pub fn notify(effect: Effect) -> Command<Effect, Event> {
+        let mut command = Command::done();
+        command.push(effect, None);
+        command
+    }
+
+    /// An effect answered once with an `Out`, which `map` turns into an event. `map` can
+    /// capture what the answer belongs to, such as an ID.
+    pub fn ask<Out>(effect: Effect, map: send once |Out| -> Event) -> Command<Effect, Event> {
+        let mut command = Command::done();
+        command.push(effect, Some(Continuation::Once(|bytes: [u8]| {
+            match msgpack::from_slice::<Out>(bytes) {
+                Ok(value) => Ok(map(value)),
+                Err(e) => Err(e.message.clone()),
+            }
+        })));
+        command
+    }
+
+    /// An effect answered any number of times with an `Out`. The request stays open until it
+    /// is canceled or the shell reports that it ended.
+    pub fn stream<Out>(effect: Effect, map: send |Out| -> Event) -> Command<Effect, Event> {
+        let mut command = Command::done();
+        command.push(effect, Some(Continuation::Stream(|bytes: [u8]| {
+            match msgpack::from_slice::<Out>(bytes) {
+                Ok(value) => Ok(map(value)),
+                Err(e) => Err(e.message.clone()),
+            }
+        })));
+        command
+    }
+
+    /// Cancels the open requests tagged `tag`: their answers are not handled, and the shell is
+    /// told to stop them.
+    pub fn cancel(tag: str) -> Command<Effect, Event> {
+        let mut command = Command::done();
+        command.cancels.push(String::from(tag));
+        command
+    }
+
+    /// Tags the effects of this command with `tag`. Open requests with the same tag, from
+    /// earlier updates, are canceled, so that the latest one wins.
+    pub fn tagged(mut self, tag: str) -> Command<Effect, Event> {
+        let mut i = 0;
+        while i < self.tags.len() {
+            self.tags[i] = Some(String::from(tag));
+            i += 1;
+        }
+        self
+    }
+
+    /// This command followed by `other`.
+    pub fn and(mut self, other: Command<Effect, Event>) -> Command<Effect, Event> {
+        let Command { effects, continuations, tags, cancels } = other;
+        for effect in effects.into_iter() {
+            self.effects.push(effect);
+        }
+        for continuation in continuations.into_iter() {
+            self.continuations.push(continuation);
+        }
+        for tag in tags.into_iter() {
+            self.tags.push(tag);
+        }
+        for cancel in cancels.into_iter() {
+            self.cancels.push(cancel);
+        }
+        self
+    }
+
+    /// The commands of `commands` in order, as one.
+    pub fn all(commands: Vec<Command<Effect, Event>>) -> Command<Effect, Event> {
+        let mut out = Command::done();
+        for command in commands.into_iter() {
+            out = out.and(command);
+        }
+        out
+    }
+
+    /// The same command for a parent: each answer's event is wrapped by `wrap`, which is
+    /// usually the variant of the parent's event that holds this one, as in
+    /// `feeds::update(..).map_event(Event::Feeds)`.
+    pub fn map_event<Parent>(self, wrap: fn(Event) -> Parent) -> Command<Effect, Parent> {
+        let Command { effects, continuations, tags, cancels } = self;
+        let mut mapped: Vec<Option<Continuation<Parent>>> = Vec::new();
+        for continuation in continuations.into_iter() {
+            mapped.push(match continuation {
+                Some(Continuation::Once(handle)) => Some(Continuation::Once(|bytes: [u8]| {
+                    match handle(bytes) {
+                        Ok(event) => Ok(wrap(event)),
+                        Err(message) => Err(message),
+                    }
+                })),
+                Some(Continuation::Stream(handle)) => Some(Continuation::Stream(|bytes: [u8]| {
+                    match handle(bytes) {
+                        Ok(event) => Ok(wrap(event)),
+                        Err(message) => Err(message),
+                    }
+                })),
+                None => None,
+            });
+        }
+        Command { effects, continuations: mapped, tags, cancels }
+    }
+
+    /// The emitted effects.
+    pub fn effects(&self) -> [Effect] {
+        self.effects.as_slice()
+    }
+
+    /// The tags this command cancels.
+    pub fn cancels(&self) -> [String] {
+        self.cancels.as_slice()
+    }
+
+    /// Whether the command does nothing.
+    pub fn is_empty(&self) -> bool {
+        self.effects.is_empty() && self.cancels.is_empty()
+    }
+
+    /// Takes the command apart.
+    pub fn into_parts(self) -> Parts<Effect, Event> {
+        let Command { effects, continuations, tags, cancels } = self;
+        Parts { effects, continuations, tags, cancels }
+    }
+
+    fn push(&mut self, effect: Effect, continuation: Option<Continuation<Event>>) {
+        self.effects.push(effect);
+        self.continuations.push(continuation);
+        self.tags.push(None);
+    }
+}
+
+impl<Effect: Eq, Event> Eq for Command<Effect, Event> {
+    fn eq(&self, other: &Command<Effect, Event>) -> bool {
+        self.effects == other.effects && self.cancels == other.cancels
+    }
+}
+
+impl<Effect: Fmt, Event> Fmt for Command<Effect, Event> {
+    fn fmt(&self, out: &mut String) {
+        fmt_into(&self.effects, out);
+    }
+}

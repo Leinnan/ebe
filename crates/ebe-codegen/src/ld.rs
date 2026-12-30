@@ -38,6 +38,34 @@ impl Template {
         cmd.args(&self.head).arg("-o").arg(output).args(&self.middle).args(inputs).args(&self.tail);
         cmd
     }
+
+    /// The resolved linker executable path.
+    pub(crate) fn linker(&self) -> &str {
+        &self.linker
+    }
+
+    /// The `-arch` and `-platform_version` arguments from `head`, for partial links (`ld -r`).
+    pub(crate) fn platform_args(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.head.len() {
+            if self.head[i] == "-arch" && i + 1 < self.head.len() {
+                out.extend([self.head[i].clone(), self.head[i + 1].clone()]);
+                i += 2;
+            } else if self.head[i] == "-platform_version" && i + 3 < self.head.len() {
+                out.extend([
+                    self.head[i].clone(),
+                    self.head[i + 1].clone(),
+                    self.head[i + 2].clone(),
+                    self.head[i + 3].clone(),
+                ]);
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
 }
 
 /// What the driver said, by driver and arguments.

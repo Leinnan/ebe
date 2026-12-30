@@ -60,8 +60,8 @@ hello/
   by its package name, never with `crate::`.
 - Dependencies in ebe.toml: `geo = { path = "../geo" }`, `json = { git = "https://..", tag
   = "v1" }`, or `raylib = { vendor = true }` for the packages that come with the compiler
-  (raylib, sdl3, imgui, box3d, ebegine, wgpu and the rest of the Ebe repository's `vendor/`).
-  `ebe add raylib --vendor` adds one.
+  (raylib, sdl3, imgui, box3d, ebegine, wgpu, shellcore and the rest of the Ebe repository's
+  `vendor/`). `ebe add raylib --vendor` adds one.
 - `Option`, `Result`, `Vec`, `String`, `Map`, `Set`, `Box`, `Some`, `None`, `Ok`, `Err` and
   the traits the language knows are in scope everywhere. Everything else in `core` is
   imported: `use core::fs;`, `use core::math::sqrt;`, `use core::Cell;`.
@@ -108,7 +108,19 @@ a::*`, `use std::..` (the library is `core`), `async` and `.await`, `name!(..)`,
 - **Errors.** `Result` and `Option` with `?`. When the function's error type is an enum
   with exactly one variant holding the error that `?` receives, `?` wraps it in that
   variant. Otherwise convert with `.map_err(..)`. Ignoring a `Result` is a warning, as is ignoring
-  the result of a function or a value of a type marked `#[must_use]`.
+  the result of a function or a value of a type marked `#[must_use]`. `core::panic::catch`
+  recovers from panics at a boundary such as a hosted library. Locks are released and
+  skipped destructors leak.
+- **Reflection and libraries.** `Arc<T>` is reflectable (`core` has no `Rc`).
+  `#[reflect(skip)]` skips reflectability checks on a field or enum variant.
+  `#[msgpack(bytes)]` writes `Vec<u8>` as binary MessagePack data. `[lib]` supports
+  `kind = "dynamic"`, `"static"`, or both, optional `header` and `exports`, and
+  `ebe bundle` for libraries.
+- **Shared app cores.** `vendor/shellcore` puts an app's state and rules in Ebe behind Swift,
+  Kotlin and C# user interfaces. Implement `shellcore::app::App` (events in, effects out, and a
+  view), export `shellcore::bridge::bridge::<A>()`, generate the bindings with
+  `shellcore::bindgen`, and test with `shellcore::testing::AppTester`. `examples/feed_reader/`
+  is a complete app.
 - **Unsafe code** is `unchecked { }` (or an `unchecked fn`): raw pointers `*T`, and calls
   into C functions declared in `extern "C" { }` blocks.
 - **Debug allocator.** Development builds allocate through a debug allocator:

@@ -121,11 +121,14 @@ unchecked fn out_unlock(out: *OutBuffer) {
 
 /// Chooses how the buffer is written out, by line or by block, the first time anything is printed.
 unchecked fn out_start(out: *OutBuffer) {
-    (*out).mode = if isatty(1) == 1 { OUT_LINES } else { OUT_BLOCKS };
+    let hooked = has_log_hook();
+    (*out).mode = if hooked || isatty(1) == 1 { OUT_LINES } else { OUT_BLOCKS };
     // from the C allocator directly: it lives as long as the program, and printing must
     // keep working while the allocator itself is reporting a problem
     (*out).data = malloc(OUT_CAPACITY) as usize;
-    atexit(flush_at_exit);
+    if !hooked {
+        atexit(flush_at_exit);
+    }
 }
 
 unchecked fn out_put(out: *OutBuffer, bytes: [u8]) {
@@ -159,8 +162,18 @@ unchecked fn out_drain(out: *OutBuffer) {
     }
 }
 
-/// Writes to standard output and records a failure for [stdout_failed].
+/// Writes to standard output and records a failure for [stdout_failed]. When a host callback is
+/// registered through [set_log_hook], valid UTF-8 text is sent there instead of stdout.
 unchecked fn out_write(out: *OutBuffer, bytes: [u8]) {
+    if has_log_hook() {
+        match str::from_utf8(bytes) {
+            Ok(text) => {
+                run_log_hook(0, text);
+                return;
+            }
+            Err(_) => {}
+        }
+    }
     if !write_whole(1, bytes) {
         atomic_cas(&(*out).failed as *usize, 0, 1);
     }
@@ -202,7 +215,11 @@ pub fn eprint_str(s: str) {
     unchecked {
         let out = out_lock();
         out_drain(out);
-        write_whole(2, s.bytes());
+        if has_log_hook() {
+            run_log_hook(1, s);
+        } else {
+            write_whole(2, s.bytes());
+        }
         out_unlock(out);
     }
 }
@@ -227,9 +244,17 @@ fn write_whole(fd: i32, bytes: [u8]) -> bool {
     true
 }
 
-/// Reports a panic and aborts the program. `panic(...)` and failed assertions call this with the
-/// source location (`file:line`) of the call.
+/// Reports a panic and either jumps to an active [core::panic::catch] guard on this thread or
+/// aborts the program. `panic(...)` and failed assertions call this with the source location
+/// (`file:line`) of the call.
 pub fn panic_str(message: str, location: str) -> ! {
+    try_catch_panic(message, location);
+    panic_abort(message, location)
+}
+
+/// Reports a panic and aborts the program without consulting any [core::panic::catch] guard.
+/// Allocator checks and unrecoverable runtime faults call this.
+pub fn panic_abort(message: str, location: str) -> ! {
     // Written with one call, so that the messages of two threads that panic at the same
     // time do not run into each other; and put together on the stack, since the panic may
     // be about memory having run out.
@@ -239,6 +264,7 @@ pub fn panic_str(message: str, location: str) -> ! {
     let room = line.len() - 1;
     if 11 + location.len() + message.len() > room {
         // too long to put together: written in parts rather than cut short
+        run_log_hook(2, message);
         write_whole(2, "panic at ".bytes());
         write_whole(2, location.bytes());
         write_whole(2, ": ".bytes());
@@ -258,6 +284,12 @@ pub fn panic_str(message: str, location: str) -> ! {
     used = panic_put(buffer, used, room, ": ");
     used = panic_put(buffer, used, room, message);
     buffer[used] = 10;
+    if has_log_hook() {
+        match str::from_utf8(buffer[0..used]) {
+            Ok(text) => run_log_hook(2, text),
+            Err(_) => run_log_hook(2, message),
+        }
+    }
     unchecked {
         write(2, buffer.ptr(), used + 1);
     }
@@ -269,6 +301,302 @@ pub fn panic_str(message: str, location: str) -> ! {
     unchecked {
         quiet_abort();
         abort()
+    }
+}
+
+// Panic recovery hook and per-guard lock/static cleanup list.
+//
+// `core::panic` registers a handler through [set_panic_catch_handler]. When no thread is inside
+// `core::panic::catch`, `PANIC_CATCH_DEPTH` is zero and pushing or popping a lock costs one atomic
+// load.
+
+struct PanicCatchState {
+    handler: usize,
+    depth: usize,
+    key_state: usize,
+    key: usize,
+}
+
+static PANIC_CATCH: PanicCatchState = PanicCatchState { handler: 0, depth: 0, key_state: 0, key: 0 };
+
+const PANIC_CLEANUP_INLINE: usize = 32;
+
+#[copy]
+struct PanicCleanupEntry {
+    unlock: usize,
+    ptr: usize,
+}
+
+struct PanicCleanupFrame {
+    prev: *PanicCleanupFrame,
+    len: usize,
+    cap: usize,
+    extra: *PanicCleanupEntry,
+    inline_entries: [PanicCleanupEntry; 32],
+}
+
+/// Registers the handler called by [panic_str] before aborting. `core::panic::catch` registers
+/// this. If the handler returns, [panic_str] proceeds to abort.
+pub fn set_panic_catch_handler(handler: fn(str, str)) {
+    unchecked {
+        atomic_store(&PANIC_CATCH.handler as *usize, handler as *u8 as usize);
+    }
+}
+
+fn try_catch_panic(message: str, location: str) {
+    unchecked {
+        let handler = atomic_load(&PANIC_CATCH.handler as *usize);
+        if handler == 0 {
+            return;
+        }
+        let handler = handler as *u8 as fn(str, str);
+        handler(message, location);
+    }
+}
+
+fn noop_key_destroy(_ptr: *u8) {}
+
+unchecked fn panic_cleanup_key() -> usize {
+    let state = &PANIC_CATCH.key_state as *usize;
+    let key = &PANIC_CATCH.key as *usize;
+    while atomic_load(state) != STATIC_READY {
+        if atomic_cas(state, STATIC_NEW, STATIC_MAKING) == STATIC_NEW {
+            let mut made: usize = 0;
+            if pthread_key_create(&mut made as *usize, noop_key_destroy) != 0 {
+                atomic_store(state, STATIC_NEW);
+                return usize::MAX;
+            }
+            atomic_store(key, made);
+            atomic_store(state, STATIC_READY);
+        } else {
+            give_way();
+        }
+    }
+    atomic_load(key)
+}
+
+/// Starts tracking locks and static initializers for a [core::panic::catch] frame on this thread.
+pub fn panic_cleanup_begin() -> *u8 {
+    unchecked {
+        let key = panic_cleanup_key();
+        if key == usize::MAX {
+            return null();
+        }
+        let frame = malloc(size_of::<PanicCleanupFrame>()) as *PanicCleanupFrame;
+        if frame.is_null() {
+            return null();
+        }
+        let prev = pthread_getspecific(key) as *PanicCleanupFrame;
+        (*frame).prev = prev;
+        (*frame).len = 0;
+        (*frame).cap = 0;
+        (*frame).extra = null();
+        pthread_setspecific(key, frame as *u8);
+        atomic_add(&PANIC_CATCH.depth as *usize, 1);
+        frame as *u8
+    }
+}
+
+/// Stops tracking locks and static initializers for a [core::panic::catch] frame that returned
+/// without panicking.
+pub fn panic_cleanup_end(raw: *u8) {
+    unchecked {
+        if raw.is_null() {
+            return;
+        }
+        let frame = raw as *PanicCleanupFrame;
+        let key = panic_cleanup_key();
+        if key != usize::MAX {
+            pthread_setspecific(key, (*frame).prev as *u8);
+        }
+        atomic_sub(&PANIC_CATCH.depth as *usize, 1);
+        if !(*frame).extra.is_null() {
+            free((*frame).extra as *u8);
+        }
+        free(frame as *u8);
+    }
+}
+
+/// Unwinds and frees the current thread's active [core::panic::catch] cleanup frame, calling
+/// each recorded cleanup function in LIFO order.
+pub fn panic_cleanup_unwind_current() {
+    unchecked {
+        if atomic_load(&PANIC_CATCH.depth as *usize) == 0 {
+            return;
+        }
+        let key = panic_cleanup_key();
+        if key == usize::MAX {
+            return;
+        }
+        let frame = pthread_getspecific(key) as *PanicCleanupFrame;
+        if frame.is_null() {
+            return;
+        }
+        pthread_setspecific(key, (*frame).prev as *u8);
+        atomic_sub(&PANIC_CATCH.depth as *usize, 1);
+        let mut i = (*frame).len;
+        while i > 0 {
+            i -= 1;
+            let entry = if i < PANIC_CLEANUP_INLINE {
+                (*frame).inline_entries[i]
+            } else {
+                (*frame).extra.add(i - PANIC_CLEANUP_INLINE).read()
+            };
+            if entry.unlock != 0 {
+                let unlock = entry.unlock as *u8 as fn(*u8);
+                unlock(entry.ptr as *u8);
+            }
+        }
+        if !(*frame).extra.is_null() {
+            free((*frame).extra as *u8);
+        }
+        free(frame as *u8);
+    }
+}
+
+/// Records an unlock or reset action for the current thread's active [core::panic::catch] frame.
+/// Does nothing when no thread is inside `catch`.
+pub fn panic_cleanup_push(unlock: fn(*u8), ptr: *u8) {
+    unchecked {
+        if atomic_load(&PANIC_CATCH.depth as *usize) == 0 {
+            return;
+        }
+        let key = panic_cleanup_key();
+        if key == usize::MAX {
+            return;
+        }
+        let frame = pthread_getspecific(key) as *PanicCleanupFrame;
+        if frame.is_null() {
+            return;
+        }
+        let entry = PanicCleanupEntry { unlock: unlock as *u8 as usize, ptr: ptr as usize };
+        let index = (*frame).len;
+        if index < PANIC_CLEANUP_INLINE {
+            (*frame).inline_entries[index] = entry;
+            (*frame).len = index + 1;
+            return;
+        }
+        let extra_index = index - PANIC_CLEANUP_INLINE;
+        if extra_index >= (*frame).cap {
+            let new_cap = if (*frame).cap == 0 { 32 } else { (*frame).cap * 2 };
+            let next = realloc((*frame).extra as *u8, new_cap * size_of::<PanicCleanupEntry>()) as *PanicCleanupEntry;
+            if next.is_null() {
+                panic_abort("out of memory while recording a lock for panic recovery", "core/rt.ebe");
+            }
+            (*frame).extra = next;
+            (*frame).cap = new_cap;
+        }
+        (*frame).extra.add(extra_index).write(entry);
+        (*frame).len = index + 1;
+    }
+}
+
+/// Removes the most recent cleanup entry matching `ptr` from the current thread's active
+/// [core::panic::catch] frame. Does nothing when no thread is inside `catch`.
+pub fn panic_cleanup_pop(ptr: *u8) {
+    unchecked {
+        if atomic_load(&PANIC_CATCH.depth as *usize) == 0 {
+            return;
+        }
+        let key = panic_cleanup_key();
+        if key == usize::MAX {
+            return;
+        }
+        let frame = pthread_getspecific(key) as *PanicCleanupFrame;
+        if frame.is_null() {
+            return;
+        }
+        let needle = ptr as usize;
+        let len = (*frame).len;
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            let entry = if i < PANIC_CLEANUP_INLINE {
+                (*frame).inline_entries[i]
+            } else {
+                (*frame).extra.add(i - PANIC_CLEANUP_INLINE).read()
+            };
+            if entry.ptr == needle {
+                let mut j = i;
+                while j + 1 < len {
+                    let next = if j + 1 < PANIC_CLEANUP_INLINE {
+                        (*frame).inline_entries[j + 1]
+                    } else {
+                        (*frame).extra.add(j + 1 - PANIC_CLEANUP_INLINE).read()
+                    };
+                    if j < PANIC_CLEANUP_INLINE {
+                        (*frame).inline_entries[j] = next;
+                    } else {
+                        (*frame).extra.add(j - PANIC_CLEANUP_INLINE).write(next);
+                    }
+                    j += 1;
+                }
+                (*frame).len = len - 1;
+                return;
+            }
+        }
+    }
+}
+
+unchecked fn reset_static(ptr: *u8) {
+    let state = ptr as *usize;
+    let owner = state.add(1);
+    atomic_store(owner, 0);
+    atomic_store(state, STATIC_NEW);
+}
+
+unchecked fn reset_thread_static(ptr: *u8) {
+    (ptr as *usize).write(STATIC_NEW);
+}
+
+/// Initializes the runtime for a library hosted inside another process. It switches standard
+/// output to line buffering without registering `atexit` callbacks or process-wide signal
+/// handlers. Calling this more than once has no extra effect.
+pub fn library_init() {
+    unchecked {
+        let out = out_lock();
+        if (*out).mode == OUT_UNDECIDED {
+            (*out).mode = OUT_LINES;
+            (*out).data = malloc(OUT_CAPACITY) as usize;
+        }
+        out_unlock(out);
+    }
+}
+
+struct LogHook {
+    hook: usize,
+}
+
+static LOG_HOOK: LogHook = LogHook { hook: 0 };
+
+/// Registers a callback that receives output from `print` (level 0), `eprint` (level 1), and
+/// unrecovered panics (level 2). Pass a callback when running inside a host app where stdout and
+/// stderr are discarded.
+pub fn set_log_hook(hook: fn(i32, str)) {
+    unchecked {
+        atomic_store(&LOG_HOOK.hook as *usize, hook as *u8 as usize);
+    }
+}
+
+/// Clears any callback registered by [set_log_hook].
+pub fn clear_log_hook() {
+    unchecked {
+        atomic_store(&LOG_HOOK.hook as *usize, 0);
+    }
+}
+
+fn has_log_hook() -> bool {
+    unchecked { atomic_load(&LOG_HOOK.hook as *usize) != 0 }
+}
+
+fn run_log_hook(level: i32, text: str) {
+    unchecked {
+        let hook = atomic_load(&LOG_HOOK.hook as *usize);
+        if hook == 0 {
+            return;
+        }
+        let hook = hook as *u8 as fn(i32, str);
+        hook(level, text);
     }
 }
 
@@ -587,8 +915,16 @@ unchecked fn static_make<T>(block: *StaticBlock<T>, make: fn() -> T, name: str) 
         }
         if seen == STATIC_NEW {
             atomic_store(owner, me);
+            // `PANIC_CATCH` backs `panic_cleanup_push` itself, so skip tracking while creating it
+            let track = name != "PANIC_CATCH";
+            if track {
+                panic_cleanup_push(reset_static, state as *u8);
+            }
             let value = make();
             (&(*block).value as *T).write(value);
+            if track {
+                panic_cleanup_pop(state as *u8);
+            }
             atomic_store(state, STATIC_READY);
             return;
         }
@@ -643,8 +979,10 @@ pub fn thread_local_get<T>(block: *StaticBlock<T>, make: fn() -> T, name: str) -
                 panic("the static `{}` is used by the code that makes its value", name);
             }
             (*mine).state = STATIC_MAKING;
+            panic_cleanup_push(reset_thread_static, &mut (*mine).state as *usize as *u8);
             let value = make();
             (&(*mine).value as *T).write(value);
+            panic_cleanup_pop(&mut (*mine).state as *usize as *u8);
             (*mine).state = STATIC_READY;
         }
         &(*mine).value

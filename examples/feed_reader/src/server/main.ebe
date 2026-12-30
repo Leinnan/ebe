@@ -1,0 +1,261 @@
+//! A local server for the reader, with synthetic feeds and a stream of new articles.
+//!
+//! ```text
+//! ebe run --bin server -- --port 8737 --every 5
+//! ```
+//!
+//! `GET /feeds`, `/articles`, `/articles/<id>` and `/search?q=<text>` answer JSON, and `/live`
+//! is a stream of server-sent events with one new article every `--every` seconds. A request
+//! with `fail=1` in its query is answered with 503. Everything is made up from the article
+//! numbers and the clock, so the server keeps no state.
+
+use core::http::{Response, write_response};
+use core::io::{BufRead, BufReader, Write};
+use core::json;
+use core::net::{TcpListener, TcpStream};
+use core::process;
+use core::thread;
+use core::time;
+use core::time::Duration;
+use core::url::Url;
+use wire::{Article, Feed, Summary};
+
+/// The number of articles that each feed starts with.
+const STARTING: u32 = 6;
+/// The first number of the articles that are published while the server runs.
+const LIVE: u32 = 1000;
+/// When the oldest article was published, in seconds since 1970.
+const EPOCH: u64 = 1750000000;
+
+/// When the server runs, what it publishes follows from these.
+#[copy]
+struct Clock {
+    /// When the server started, in seconds since 1970.
+    start: u64,
+    /// How often an article is published, in seconds.
+    every: u64,
+}
+
+impl Clock {
+    /// The number of articles published since the server started.
+    fn published(self) -> u32 {
+        ((time::unix_seconds() as u64 - self.start) / self.every) as u32
+    }
+}
+
+fn feeds() -> Vec<Feed> {
+    let names = ["Garden notes", "Harbor log", "Kitchen table"];
+    let mut out: Vec<Feed> = Vec::new();
+    for i in 0..names.len() {
+        out.push(Feed { id: i as u32 + 1, title: String::from(names[i]) });
+    }
+    out
+}
+
+/// The feed of the article `id` and when it was published, or `None` if there is no such article.
+fn placed(id: u32, clock: Clock) -> Option<(u32, u64)> {
+    if id >= LIVE {
+        let n = id - LIVE;
+        if n >= clock.published() {
+            return None;
+        }
+        return Some((n % 3 + 1, clock.start + (n as u64 + 1) * clock.every));
+    }
+    let feed = id / 100;
+    let n = id % 100;
+    if feed < 1 || feed > 3 || n >= STARTING {
+        return None;
+    }
+    Some((feed, EPOCH + (n as u64 * 3 + feed as u64) * 86400))
+}
+
+/// The article numbered `id`.
+fn article(id: u32, clock: Clock) -> Option<Article> {
+    let (feed, _) = placed(id, clock)?;
+    let subjects = ["tomatoes", "tide tables", "sourdough", "bean poles", "the old ferry", "plum jam"];
+    let verbs = ["Looking after", "A morning with", "Notes on", "Waiting for", "Starting over with"];
+    let subject = subjects[(id % 6) as usize];
+    let title = format("{} {}", verbs[(id % 5) as usize], subject);
+    let mut body = format("Entry {} is about {}. The weather held for most of the week. ", id, subject);
+    body.push_str("We wrote down what changed, and what stayed as it was. ");
+    body.push_str("There is more to say next time.");
+    Some(Article { id, feed, title, link: format("https://example.invalid/articles/{}", id), body })
+}
+
+/// The article `id` without its text.
+fn summary(id: u32, clock: Clock) -> Option<Summary> {
+    let article = article(id, clock)?;
+    let (_, published) = placed(id, clock)?;
+    let mut preview = String::new();
+    for c in article.body.as_str().chars() {
+        preview.push_char(c);
+        if c == '.' {
+            break;
+        }
+    }
+    Some(Summary { id, feed: article.feed, title: article.title.clone(), published, preview })
+}
+
+/// Every article, the newest first.
+fn summaries(clock: Clock) -> Vec<Summary> {
+    let mut out: Vec<Summary> = Vec::new();
+    let mut n = clock.published();
+    while n > 0 && out.len() < 20 {
+        n -= 1;
+        if let Some(one) = summary(LIVE + n, clock) {
+            out.push(one);
+        }
+    }
+    let mut i = STARTING;
+    while i > 0 {
+        i -= 1;
+        for feed in 0..3 {
+            if let Some(one) = summary((3 - feed) * 100 + i, clock) {
+                out.push(one);
+            }
+        }
+    }
+    out
+}
+
+fn json_of<T>(value: &T) -> Response {
+    match json::to_string(value) {
+        Ok(text) => Response::json(200, text.as_str()),
+        Err(error) => Response::text(500, format("{}", error).as_str()),
+    }
+}
+
+/// The answer to every request but the live stream.
+fn answer(url: &Url, clock: Clock) -> Response {
+    if url.query_value("fail").is_some() {
+        return Response::text(503, "asked to fail");
+    }
+    let path = url.path();
+    if path == "/feeds" {
+        return json_of(&feeds());
+    }
+    if path == "/articles" {
+        return json_of(&summaries(clock));
+    }
+    if path == "/search" {
+        let wanted = match url.query_value("q") {
+            Some(text) => text.as_str().to_lower(),
+            None => String::new(),
+        };
+        let mut found: Vec<Summary> = Vec::new();
+        for one in summaries(clock).into_iter() {
+            if one.title.as_str().to_lower().contains(wanted.as_str()) {
+                found.push(one);
+            }
+        }
+        return json_of(&found);
+    }
+    if let Some(number) = path.strip_prefix("/articles/") {
+        if let Ok(id) = number.parse_uint() {
+            if let Some(found) = article(id as u32, clock) {
+                return json_of(&found);
+            }
+        }
+    }
+    Response::text(404, "nothing here")
+}
+
+/// Sends each article that is published from now on, until the client is gone.
+fn stream(mut connection: TcpStream, clock: Clock) {
+    let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n");
+    head.push_str("Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if connection.write_str(head.as_str()).is_err() {
+        return;
+    }
+    let mut next = clock.published();
+    let mut quiet: u32 = 0;
+    loop {
+        time::sleep(Duration::from_millis(200));
+        while next < clock.published() {
+            if let Some(one) = summary(LIVE + next, clock) {
+                let data = match json::to_string(&one) {
+                    Ok(text) => text,
+                    Err(_) => return,
+                };
+                let event = format("event: article\ndata: {}\n\n", data);
+                if connection.write_str(event.as_str()).is_err() {
+                    return;
+                }
+            }
+            next += 1;
+        }
+        // a comment now and then, to notice a client that went away
+        quiet += 1;
+        if quiet == 25 {
+            quiet = 0;
+            if connection.write_str(": still here\n\n").is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Reads the request of a connection and answers it.
+fn serve(connection: TcpStream, clock: Clock) {
+    let mut reader = BufReader::new(connection);
+    let mut target = String::new();
+    let mut first = true;
+    loop {
+        let line = match reader.read_line() {
+            Ok(Some(line)) => line,
+            _ => return,
+        };
+        if line.as_str().trim().is_empty() {
+            break;
+        }
+        if first {
+            first = false;
+            let mut parts = line.as_str().split_whitespace();
+            let _ = parts.next();
+            if let Some(path) = parts.next() {
+                target = String::from(path);
+            }
+        }
+    }
+    let mut connection = reader.into_inner();
+    println("GET {}", target);
+    let url = match Url::parse(format("http://localhost{}", target).as_str()) {
+        Ok(url) => url,
+        Err(_) => return,
+    };
+    if url.path() == "/live" {
+        stream(connection, clock);
+        return;
+    }
+    let _ = write_response(&mut connection, &answer(&url, clock), false, false);
+}
+
+/// The value after `name` in `args`, or `default`.
+fn option(args: [String], name: str, default: str) -> String {
+    for i in 0..args.len() {
+        if args[i].as_str() == name && i + 1 < args.len() {
+            return args[i + 1].clone();
+        }
+    }
+    String::from(default)
+}
+
+fn main(args: Vec<String>) {
+    let host = option(args.as_slice(), "--host", "127.0.0.1");
+    let port = option(args.as_slice(), "--port", "8737").as_str().parse_uint().unwrap_or(8737) as u16;
+    let every = option(args.as_slice(), "--every", "5").as_str().parse_uint().unwrap_or(5).max(1);
+    let listener = match TcpListener::bind(host.as_str(), port) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln("cannot listen on {}:{}: {}", host, port, error);
+            process::exit(1);
+        }
+    };
+    let clock = Clock { start: time::unix_seconds() as u64, every };
+    println("serving synthetic feeds on http://{}:{}", host, listener.port());
+    for incoming in listener.incoming() {
+        if let Ok(connection) = incoming {
+            thread::spawn(|| serve(connection, clock)).detach();
+        }
+    }
+}

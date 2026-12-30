@@ -1,0 +1,78 @@
+use shellcore::delta::{Differ, FieldPatch};
+use shellcore::http;
+use shellcore::testing::{AppTester, replay};
+
+#[test]
+fn notes_app_updates_resolves_diffs_and_replays() {
+    let mut tester = AppTester::new(NotesApp {});
+    tester.record();
+
+    let _ = tester.send(NotesEvent::Launch);
+    let _ = tester.send(NotesEvent::AddNote {
+        title: String::from("Alpha"),
+        body: String::from("First"),
+    });
+    let _ = tester.send(NotesEvent::AddNote {
+        title: String::from("Beta"),
+        body: String::from("Second"),
+    });
+    let ids = tester.send(NotesEvent::RefreshFeed);
+    assert_eq(ids.len(), 2);
+
+    let resp: Result<http::Response, http::Error> = Ok(http::Response {
+        status: 200,
+        headers: Vec::new(),
+        body: "Remote".bytes().to_vec(),
+    });
+    let _ = tester.resolve(ids[1], &resp).unwrap();
+
+    let mut differ = Differ::new();
+    let v1 = tester.view();
+    assert_eq(v1.count, 3u32);
+    let d1 = differ.diff(&v1).unwrap();
+    assert(d1.full);
+
+    let _ = tester.send(NotesEvent::EditNote {
+        id: 2,
+        title: String::from("Beta Edited"),
+    });
+    let v2 = tester.view();
+    let d2 = differ.diff(&v2).unwrap();
+    assert(!d2.full);
+    assert_eq(d2.fields.len(), 1);
+    assert_eq(d2.fields[0].name.as_str(), "notes");
+    match &d2.fields[0].patch {
+        FieldPatch::Keyed(k) => {
+            assert_eq(k.keys.len(), 3);
+            assert_eq(k.changed.len(), 1);
+            assert_eq(k.changed[0].index, 1u32);
+        }
+        _ => assert(false),
+    }
+
+    let bytes = tester.recording().unwrap();
+    let replayed = replay::<NotesApp>(NotesApp {}, bytes.as_slice()).unwrap();
+    let rv = replayed.view();
+    assert_eq(rv.count, 3u32);
+    assert_eq(rv.notes[1].title.as_str(), "Beta Edited");
+    assert_eq(rv.notes[2].body.as_str(), "Remote");
+}
+
+#[test]
+fn effects_of_the_shell_keep_what_they_were_asked_for() {
+    let mut tester = AppTester::new(NotesApp {});
+    let _ = tester.send(NotesEvent::AddNote { title: String::from("Alpha"), body: String::from("First") });
+
+    let ids = tester.send(NotesEvent::Share(1));
+    assert_eq(ids.len(), 1);
+    let ids = tester.resolve(ids[0], &true).unwrap();
+    assert_eq(ids.len(), 2);
+    assert_eq(tester.view().last_message.as_str(), "shared 1");
+
+    let ids = tester.send(NotesEvent::Watch);
+    let _ = tester.resolve(ids[0], &String::from("one")).unwrap();
+    let _ = tester.resolve(ids[0], &String::from("two")).unwrap();
+    assert_eq(tester.view().last_message.as_str(), "two");
+    let _ = tester.send(NotesEvent::Unwatch);
+    assert(!tester.is_open(ids[0]));
+}

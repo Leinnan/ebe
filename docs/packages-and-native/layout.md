@@ -176,34 +176,63 @@ An unknown key is an error. The name of an example must be a single file name.
 
 ## Shared libraries (`[lib]`)
 
-A project can be a shared library that programs in other languages load. The library
-exports the `#[export]` functions of the project's root package (see
-[Calling C](../language/calling-c.md#exporting-a-function-by-name)):
+A project can build a dynamic library, a static library, or both for programs in other
+languages. The library exports the `#[export]` functions of the project's root package
+(see [Calling C](../language/calling-c.md#exporting-a-function-by-name)):
 
 ```toml
 [package]
 name = "shapes"
 
 [lib]
-kind = "dynamic"     # a shared library
-name = "shapes"      # the package's name when not given
+kind = ["dynamic", "static"]   # "dynamic", "static", or both
+name = "shapes"                # the package's name when not given
+header = "include/shapes.h"    # optional C header copied by `ebe bundle`
+exports = []                   # optional extra C symbols kept global in static archives
 ```
 
-`ebe build` makes one of these files in `.ebe/build/`, with the project's native archives
+`ebe build` writes the libraries to `.ebe/build/`, with the project's native archives
 linked in:
 
-| System | File | Name the loader uses |
-|---|---|---|
-| macOS | `libshapes.dylib` | install name `@rpath/libshapes.dylib` |
-| Linux | `libshapes.so` | soname `libshapes.so` |
-| Windows | `shapes.dll` | |
+| System | Dynamic file | Static file |
+| --- | --- | --- |
+| macOS and iOS | `libshapes.dylib` (`@rpath/libshapes.dylib`) | `libshapes.a` |
+| Linux and Android | `libshapes.so` (soname `libshapes.so`) | `libshapes.a` |
+| Windows | `shapes.dll` | `shapes.lib` |
+
+When `kind` includes `"static"`, Ebe performs a partial link on Unix targets to keep only
+the `#[export]` symbols, `exports`, and non-`core` native archive symbols global before
+archiving. On Windows, object files are packed directly into the static `.lib` archive.
+`core` subpackages that contain C files compile them only when the program imports that
+subpackage.
 
 A root package that has a `fn main` is also built as a program.
 
 The library contains its own copy of the core library. A program that loads it shares no
-statics with it, so, for example, the library buffers its standard output separately from
-the program. Do not pass values whose layout only Ebe knows, such as a `String` or a `Vec`,
-between the library and the program. Pass numbers and pointers to plain C data.
+statics with it, so the library buffers its standard output separately from the program. Do
+not pass values whose layout only Ebe knows, such as a `String` or a `Vec`, between the
+library and the program. Pass numbers and pointers to plain C data.
 
-An Ebe program loads the library with `core::dylib::Library`. A C program links with
+An Ebe program loads a dynamic library with `core::dylib::Library`. A C program links with
 `-L.ebe/build -lshapes`.
+
+### Bundling libraries
+
+`ebe bundle` packages `[lib]` outputs into a platform layout inside `.ebe/bundle/`:
+
+| Target | Output |
+| --- | --- |
+| macOS, `ios`, `ios-sim` | `<name>.xcframework` in `apple/`, with one slice for each target bundled |
+| `android` | `jniLibs/arm64-v8a/lib<name>.so` (and `include/<header>` when configured) |
+| Windows | `<name>/` holding the `.dll`, `.lib`, and optional header |
+| Linux | `lib/` and optional `include/<header>` |
+
+The three Apple targets share one xcframework, `.ebe/bundle/apple/<profile>/<name>.xcframework`.
+Each run of `ebe bundle` replaces the slice for its target and keeps the other slices, so run it
+for each target after you change the library. Delete the xcframework to start again. A slice holds
+the archive and, for a library with a `header`, the directory `Headers/<module>/` with the header
+and `module.modulemap`, where `<module>` is the library name with every other character replaced
+by `_`. Swift imports the library by that name.
+
+When a project defines helper `[bin]` tools alongside `[lib]`, `ebe bundle` for `ios`,
+`ios-sim`, and `android` bundles the library and skips those helper binaries.

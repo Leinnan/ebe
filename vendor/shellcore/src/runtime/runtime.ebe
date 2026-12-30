@@ -1,0 +1,245 @@
+//! The loop that runs an app: it assigns request IDs, keeps what handles each answer, applies
+//! cancellations and records the session. The C bridge, `AppTester` and `replay` all use it, so
+//! a replayed session behaves as it did on the device.
+
+use core::msgpack;
+use shellcore::app::{App, Command, Continuation, Parts};
+
+/// A request from the core to the shell.
+#[reflect]
+pub enum Outgoing<Effect> {
+    /// Run an effect. Its answer is sent back with `id`.
+    Start { id: u64, effect: Effect },
+    /// Stop the request `id`: its answer is no longer wanted.
+    Cancel { id: u64 },
+}
+
+/// One recorded input of a session.
+#[reflect]
+pub enum RecordedStep {
+    /// The core ran [App::start].
+    Start,
+    /// An encoded event from the shell.
+    Event(#[msgpack(bytes)] Vec<u8>),
+    /// An encoded answer to an open request.
+    Resolve {
+        id: u64,
+        #[msgpack(bytes)]
+        bytes: Vec<u8>,
+    },
+    /// A request canceled by the shell.
+    Cancel(u64),
+}
+
+/// A recorded session, replayed with `shellcore::testing::replay`.
+#[reflect]
+pub struct Recording {
+    /// The schema fingerprint of the core that recorded it.
+    pub schema: u64,
+    /// The ID of the first request of the session.
+    pub first_id: u64,
+    /// The inputs of the session, in order.
+    pub steps: Vec<RecordedStep>,
+}
+
+struct Pending<Event> {
+    id: u64,
+    tag: Option<String>,
+    continuation: Continuation<Event>,
+}
+
+/// The state of a running app.
+pub struct Runtime<A, Model, Effect, Event> {
+    app: A,
+    model: Model,
+    next_id: u64,
+    pending: Vec<Pending<Event>>,
+    recording: Option<Recording>,
+}
+
+impl<A: App<Model = M, Effect = F, Event = E>, M, F, E> Runtime<A, M, F, E> {
+    /// A runtime with a new model, whose first request has the ID `first_id`.
+    pub fn new(app: A, first_id: u64) -> Runtime<A, M, F, E> {
+        let model = app.init();
+        Runtime { app, model, next_id: first_id, pending: Vec::new(), recording: None }
+    }
+
+    /// The app.
+    pub fn app(&self) -> &A {
+        &self.app
+    }
+
+    /// The model.
+    pub fn model(&self) -> &M {
+        &self.model
+    }
+
+    /// The view of the model.
+    pub fn view(&self) -> A::View {
+        self.app.view(&self.model)
+    }
+
+    /// The ID that the next request gets.
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Whether the request `id` still waits for an answer.
+    pub fn is_pending(&self, id: u64) -> bool {
+        self.find(id).is_some()
+    }
+
+    /// Records what happens from now on. `schema` is the fingerprint of the app.
+    pub fn record(&mut self, schema: u64) {
+        self.recording = Some(Recording { schema, first_id: self.next_id, steps: Vec::new() });
+    }
+
+    /// The recorded session, when recording.
+    pub fn recording(&self) -> Option<&Recording> {
+        self.recording.as_ref()
+    }
+
+    /// Runs [App::start].
+    pub fn start(&mut self, out: &mut Vec<Outgoing<F>>) {
+        match &mut self.recording {
+            Some(rec) => rec.steps.push(RecordedStep::Start),
+            None => {}
+        }
+        let command = self.app.start(&mut self.model);
+        self.apply(command, out);
+    }
+
+    /// Sends an event from the shell to [App::update].
+    pub fn update(&mut self, event: E, out: &mut Vec<Outgoing<F>>) {
+        // recorded before it runs, so that the recording of a panic ends with its cause
+        match &mut self.recording {
+            Some(rec) => match msgpack::to_vec(&event) {
+                Ok(bytes) => rec.steps.push(RecordedStep::Event(bytes)),
+                Err(e) => eprintln("shellcore: an event is missing from the recording: {}", e.message),
+            },
+            None => {}
+        }
+        self.dispatch(event, out);
+    }
+
+    /// Passes an answer to the request `id`. An answer to a request that is already finished
+    /// or canceled is ignored.
+    ///
+    /// # Errors
+    ///
+    /// When no request `id` was ever made, or the answer does not decode.
+    pub fn resolve(&mut self, id: u64, bytes: [u8], out: &mut Vec<Outgoing<F>>) -> Result<(), String> {
+        let index = match self.find(id) {
+            Some(index) => index,
+            None => {
+                if id != 0 && id < self.next_id {
+                    return Ok(());
+                }
+                return Err(format("unknown request id {}", id));
+            }
+        };
+        match &mut self.recording {
+            Some(rec) => rec.steps.push(RecordedStep::Resolve { id, bytes: bytes.to_vec() }),
+            None => {}
+        }
+        let is_stream = match &self.pending[index].continuation {
+            Continuation::Stream(_) => true,
+            Continuation::Once(_) => false,
+        };
+        let answer = if is_stream {
+            match &self.pending[index].continuation {
+                Continuation::Stream(handle) => handle(bytes),
+                Continuation::Once(_) => Err(String::from("not a stream")),
+            }
+        } else {
+            let Pending { id: _, tag: _, continuation } = self.pending.remove(index);
+            match continuation {
+                Continuation::Once(handle) => handle(bytes),
+                Continuation::Stream(_) => Err(String::from("not a request")),
+            }
+        };
+        match answer {
+            Ok(event) => {
+                self.dispatch(event, out);
+                Ok(())
+            }
+            Err(message) => Err(format("request {}: the answer does not decode: {}", id, message)),
+        }
+    }
+
+    /// Forgets the request `id`, which the shell canceled or reports as ended.
+    pub fn cancel(&mut self, id: u64) {
+        match self.find(id) {
+            Some(index) => {
+                match &mut self.recording {
+                    Some(rec) => rec.steps.push(RecordedStep::Cancel(id)),
+                    None => {}
+                }
+                let _ = self.pending.remove(index);
+            }
+            None => {}
+        }
+    }
+
+    fn find(&self, id: u64) -> Option<usize> {
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn dispatch(&mut self, event: E, out: &mut Vec<Outgoing<F>>) {
+        let command = self.app.update(event, &mut self.model);
+        self.apply(command, out);
+    }
+
+    fn apply(&mut self, command: Command<F, E>, out: &mut Vec<Outgoing<F>>) {
+        let Parts { effects, continuations, tags, cancels } = command.into_parts();
+        let mut continuations = continuations;
+        let mut tags = tags;
+        for tag in cancels.iter() {
+            self.cancel_tagged(tag.as_str(), out);
+        }
+        // all before any is added, so that the effects of one command do not cancel each other
+        for tag in tags.iter() {
+            match tag {
+                Some(tag) => self.cancel_tagged(tag.as_str(), out),
+                None => {}
+            }
+        }
+        let mut i = 0;
+        for effect in effects.into_iter() {
+            let id = self.next_id;
+            self.next_id += 1;
+            match continuations[i].take() {
+                Some(continuation) => {
+                    self.pending.push(Pending { id, tag: tags[i].take(), continuation });
+                }
+                None => {}
+            }
+            out.push(Outgoing::Start { id, effect });
+            i += 1;
+        }
+    }
+
+    fn cancel_tagged(&mut self, tag: str, out: &mut Vec<Outgoing<F>>) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            let tagged = match &self.pending[i].tag {
+                Some(other) => other.as_str() == tag,
+                None => false,
+            };
+            if tagged {
+                let id = self.pending[i].id;
+                let _ = self.pending.remove(i);
+                out.push(Outgoing::Cancel { id });
+            } else {
+                i += 1;
+            }
+        }
+    }
+}

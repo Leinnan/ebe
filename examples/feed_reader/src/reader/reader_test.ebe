@@ -1,0 +1,376 @@
+use core::json;
+use core::msgpack;
+use core::panic;
+use reader::article;
+use reader::feeds;
+use reader::search;
+use reader::settings;
+use reader::shared::{Effect, Marks};
+use shellcore::delta::{Differ, FieldPatch};
+use shellcore::http;
+use shellcore::kv;
+use shellcore::sse;
+use shellcore::testing::{AppTester, replay};
+use shellcore::time;
+use wire::{Article, Feed, Summary};
+
+const SERVER: str = "http://example.invalid";
+
+fn tester() -> AppTester<ReaderApp, Model, Effect, Event> {
+    AppTester::new(ReaderApp {})
+}
+
+fn json_bytes<T>(value: &T) -> Vec<u8> {
+    let text = json::to_string(value).unwrap();
+    text.as_str().bytes().to_vec()
+}
+
+/// A response of the server that holds `value`.
+fn answer<T>(value: &T) -> Result<http::Response, http::Error> {
+    Ok(http::Response { status: 200, headers: Vec::new(), body: json_bytes(value) })
+}
+
+/// A response with the status `status` and nothing else.
+fn failed(status: u16) -> Result<http::Response, http::Error> {
+    Ok(http::Response { status, headers: Vec::new(), body: Vec::new() })
+}
+
+fn some_feeds() -> Vec<Feed> {
+    let mut out: Vec<Feed> = Vec::new();
+    out.push(Feed { id: 1, title: String::from("Garden") });
+    out.push(Feed { id: 2, title: String::from("Harbor") });
+    out
+}
+
+fn summary(id: u32, feed: u32, title: str) -> Summary {
+    Summary { id, feed, title: String::from(title), published: id as u64, preview: String::from("...") }
+}
+
+fn some_articles() -> Vec<Summary> {
+    let mut out: Vec<Summary> = Vec::new();
+    out.push(summary(200, 2, "Tide tables"));
+    out.push(summary(100, 1, "Tomatoes"));
+    out
+}
+
+fn tomatoes() -> Article {
+    Article {
+        id: 100,
+        feed: 1,
+        title: String::from("Tomatoes"),
+        link: String::from("https://example.invalid/articles/100"),
+        body: String::from("Water them early. Then wait. That is all."),
+    }
+}
+
+/// The ID of the request among `ids` for a URL that ends with `end`.
+fn request_for(tester: &AppTester<ReaderApp, Model, Effect, Event>, ids: [u64], end: str) -> u64 {
+    for id in ids.iter() {
+        match tester.effect(*id) {
+            Some(Effect::Http(request)) => {
+                if request.url.as_str().ends_with(end) {
+                    return *id;
+                }
+            }
+            Some(Effect::Live(request)) => {
+                if request.url.as_str().ends_with(end) {
+                    return *id;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert(false, "no request for {}", end);
+    0
+}
+
+/// The ID of the timer among `ids`.
+fn timer(tester: &AppTester<ReaderApp, Model, Effect, Event>, ids: [u64]) -> u64 {
+    for id in ids.iter() {
+        if let Some(Effect::Time(_)) = tester.effect(*id) {
+            return *id;
+        }
+    }
+    assert(false, "no timer");
+    0
+}
+
+/// Whether one of `ids` stores a value under `wanted`.
+fn stores(tester: &AppTester<ReaderApp, Model, Effect, Event>, ids: [u64], wanted: str) -> bool {
+    for id in ids.iter() {
+        if let Some(Effect::Store(kv::Op::Set { key, value: _ })) = tester.effect(*id) {
+            if key.as_str() == wanted {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sets the server and answers the two requests that follow. Returns the live stream.
+fn connect(tester: &mut AppTester<ReaderApp, Model, Effect, Event>) -> u64 {
+    let ids = tester.send(Event::Settings(settings::Event::Server(String::from(SERVER))));
+    let feeds = request_for(tester, ids.as_slice(), "/feeds");
+    let articles = request_for(tester, ids.as_slice(), "/articles");
+    let live = request_for(tester, ids.as_slice(), "/live");
+    let _ = tester.resolve(feeds, &answer(&some_feeds())).unwrap();
+    let _ = tester.resolve(articles, &answer(&some_articles())).unwrap();
+    live
+}
+
+/// Opens the article about tomatoes and answers the request for it.
+fn open(tester: &mut AppTester<ReaderApp, Model, Effect, Event>) {
+    let ids = tester.send(Event::Article(article::Event::Open(100)));
+    let request = request_for(tester, ids.as_slice(), "/articles/100");
+    let _ = tester.resolve(request, &answer(&tomatoes())).unwrap();
+}
+
+#[test]
+fn lists_and_the_open_article_are_navigation_state_of_the_core() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    let view = tester.view();
+    assert_eq(view.feeds.len(), 2);
+    assert_eq(view.articles.len(), 2);
+    assert_eq(view.feeds[0].unread, 1u32);
+
+    let _ = tester.send(Event::Feeds(feeds::Event::Select(Some(2))));
+    assert_eq(tester.view().articles.len(), 1);
+    assert_eq(tester.view().articles[0].feed.as_str(), "Harbor");
+
+    open(&mut tester);
+    let view = tester.view();
+    let detail = view.article.as_ref().unwrap();
+    assert_eq(detail.feed.as_str(), "Garden");
+    assert_eq(detail.title.as_str(), "Tomatoes");
+    assert(!detail.loading);
+    assert_eq(view.feeds[0].unread, 0u32);
+
+    let _ = tester.send(Event::Article(article::Event::Close));
+    assert(tester.view().article.is_none());
+}
+
+#[test]
+fn a_star_sends_one_row_of_the_list() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    let mut differ = Differ::new();
+    assert(differ.diff(&tester.view()).unwrap().full);
+
+    let ids = tester.send(Event::ToggleStar(200));
+    assert(stores(&tester, ids.as_slice(), "marks"));
+    let delta = differ.diff(&tester.view()).unwrap();
+    assert_eq(delta.fields.len(), 1);
+    assert_eq(delta.fields[0].name.as_str(), "articles");
+    match &delta.fields[0].patch {
+        FieldPatch::Keyed(rows) => {
+            assert_eq(rows.keys.len(), 2);
+            assert_eq(rows.changed.len(), 1);
+        }
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_list_and_can_be_retried() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    let _ = tester.send(Event::Settings(settings::Event::SimulateErrors(true)));
+
+    let ids = tester.send(Event::Feeds(feeds::Event::Refresh));
+    assert(tester.view().loading);
+    let feeds = request_for(&tester, ids.as_slice(), "/feeds?fail=1");
+    let articles = request_for(&tester, ids.as_slice(), "/articles?fail=1");
+    let _ = tester.resolve(feeds, &failed(503)).unwrap();
+    let _ = tester.resolve(articles, &failed(503)).unwrap();
+    let view = tester.view();
+    assert(!view.loading);
+    assert_eq(view.error.as_ref().unwrap().as_str(), "the server answered 503");
+    assert_eq(view.articles.len(), 2);
+
+    let _ = tester.send(Event::Settings(settings::Event::SimulateErrors(false)));
+    let _ = tester.send(Event::Feeds(feeds::Event::Refresh));
+    assert(tester.view().error.is_none());
+}
+
+#[test]
+fn an_article_that_cannot_be_loaded_says_why() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    let ids = tester.send(Event::Article(article::Event::Open(100)));
+    let request = request_for(&tester, ids.as_slice(), "/articles/100");
+    let unreachable: Result<http::Response, http::Error> = Err(http::Error::Network(String::from("no route")));
+    let _ = tester.resolve(request, &unreachable).unwrap();
+    let view = tester.view();
+    let detail = view.article.as_ref().unwrap();
+    assert_eq(detail.id, 100u32);
+    assert_eq(detail.error.as_ref().unwrap().as_str(), "no route");
+}
+
+#[test]
+fn the_stored_copy_and_marks_show_before_the_server_answers() {
+    let mut tester = tester();
+    let ids = tester.start();
+    assert_eq(ids.len(), 3);
+    let marks = Marks { read: [100u32].to_vec(), starred: [200u32].to_vec(), deleted: Vec::new() };
+    let _ = tester.resolve(ids[0], &kv::Output::Value(json_bytes(&marks))).unwrap();
+    let _ = tester.resolve(ids[1], &kv::Output::Value(json_bytes(&some_feeds()))).unwrap();
+    let _ = tester.resolve(ids[2], &kv::Output::Value(json_bytes(&some_articles()))).unwrap();
+    let view = tester.view();
+    assert(view.articles[0].starred);
+    assert(view.articles[1].read);
+
+    let asked = tester.send(Event::Launch(String::from("http://fallback.invalid")));
+    let connected = tester.resolve(asked[0], &kv::Output::Value(SERVER.bytes().to_vec())).unwrap();
+    assert_eq(tester.view().server.as_str(), SERVER);
+    let request = request_for(&tester, connected.as_slice(), "/articles");
+    let stored = tester.resolve(request, &answer(&some_articles())).unwrap();
+    assert(stores(&tester, stored.as_slice(), "cache.articles"));
+}
+
+#[test]
+fn the_first_start_connects_to_the_address_of_the_shell() {
+    let mut tester = tester();
+    let asked = tester.send(Event::Launch(String::from(SERVER)));
+    let connected = tester.resolve(asked[0], &kv::Output::Missing).unwrap();
+    assert_eq(tester.view().server.as_str(), SERVER);
+    let _ = request_for(&tester, connected.as_slice(), "/live");
+}
+
+#[test]
+fn search_waits_for_a_pause_and_a_newer_text_cancels_the_older() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    let typed = tester.send(Event::Search(search::Event::Query(String::from("t"))));
+    let first = timer(&tester, typed.as_slice());
+    let typed = tester.send(Event::Search(search::Event::Query(String::from("ti"))));
+    let second = timer(&tester, typed.as_slice());
+    assert(!tester.is_open(first));
+
+    let asked = tester.resolve(second, &time::Output::Elapsed).unwrap();
+    let request = request_for(&tester, asked.as_slice(), "/search?q=ti");
+    let typed = tester.send(Event::Search(search::Event::Query(String::from("tide"))));
+    let third = timer(&tester, typed.as_slice());
+    assert(!tester.is_open(request));
+
+    let asked = tester.resolve(third, &time::Output::Elapsed).unwrap();
+    let request = request_for(&tester, asked.as_slice(), "/search?q=tide");
+    let mut found: Vec<Summary> = Vec::new();
+    found.push(summary(200, 2, "Tide tables"));
+    let _ = tester.resolve(request, &answer(&found)).unwrap();
+    let view = tester.view();
+    assert(!view.searching);
+    assert_eq(view.results.len(), 1);
+    assert_eq(view.results[0].feed.as_str(), "Harbor");
+
+    let _ = tester.send(Event::Search(search::Event::Query(String::new())));
+    assert_eq(tester.view().results.len(), 0);
+}
+
+#[test]
+fn new_articles_arrive_on_the_stream_and_it_connects_again() {
+    let mut tester = tester();
+    let live = connect(&mut tester);
+    let _ = tester.resolve(live, &sse::Event::Open).unwrap();
+    assert(tester.view().live);
+
+    let news = summary(1000, 1, "Bean poles");
+    let data = json::to_string(&news).unwrap();
+    let message = sse::Event::Message {
+        event: String::from("article"),
+        data,
+        id: String::new(),
+    };
+    let _ = tester.resolve(live, &message).unwrap();
+    let _ = tester.resolve(live, &message).unwrap();
+    let view = tester.view();
+    assert_eq(view.articles.len(), 3);
+    assert_eq(view.articles[0].title.as_str(), "Bean poles");
+
+    let ended = tester.resolve(live, &sse::Event::Closed).unwrap();
+    assert(!tester.view().live);
+    let wait = timer(&tester, ended.as_slice());
+    let again = tester.resolve(wait, &time::Output::Elapsed).unwrap();
+    let _ = request_for(&tester, again.as_slice(), "/live");
+}
+
+#[test]
+fn a_deleted_article_can_be_restored_until_the_timer_ends() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    let ids = tester.send(Event::Feeds(feeds::Event::Delete(100)));
+    let wait = timer(&tester, ids.as_slice());
+    assert_eq(tester.view().undo.as_ref().unwrap().as_str(), "Tomatoes");
+    assert_eq(tester.view().articles.len(), 1);
+
+    let _ = tester.send(Event::Feeds(feeds::Event::Undo));
+    assert(!tester.is_open(wait));
+    assert(tester.view().undo.is_none());
+    assert_eq(tester.view().articles.len(), 2);
+
+    let ids = tester.send(Event::Feeds(feeds::Event::Delete(100)));
+    let wait = timer(&tester, ids.as_slice());
+    let ids = tester.resolve(wait, &time::Output::Elapsed).unwrap();
+    assert(stores(&tester, ids.as_slice(), "marks"));
+    assert(tester.view().undo.is_none());
+    assert_eq(tester.view().articles.len(), 1);
+}
+
+#[test]
+fn sharing_is_an_effect_of_the_shell() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    open(&mut tester);
+    let ids = tester.send(Event::Article(article::Event::Share));
+    match tester.effect(ids[0]) {
+        Some(Effect::Share(share)) => assert_eq(share.title.as_str(), "Tomatoes"),
+        _ => assert(false),
+    }
+    let _ = tester.resolve(ids[0], &true).unwrap();
+    assert(tester.view().article.as_ref().unwrap().shared);
+}
+
+#[test]
+fn a_summary_is_made_by_a_handler_of_the_app() {
+    let mut tester = tester();
+    let _ = connect(&mut tester);
+    open(&mut tester);
+    let ids = tester.send(Event::Article(article::Event::Summarize));
+    let made = match tester.effect(ids[0]) {
+        Some(Effect::Summarize(operation)) => digest(operation.clone()),
+        _ => panic("no summary was asked for"),
+    };
+    let _ = tester.resolve(ids[0], &made).unwrap();
+    let view = tester.view();
+    let shown = view.article.as_ref().unwrap().digest.as_ref().unwrap();
+    assert_eq(shown.words, 8u32);
+    assert_eq(shown.excerpt.as_str(), "Water them early.");
+}
+
+#[test]
+fn an_exported_recording_replays_to_the_same_view() {
+    let mut tester = tester();
+    tester.record();
+    let _ = tester.start();
+    let live = connect(&mut tester);
+    let _ = tester.resolve(live, &sse::Event::Open).unwrap();
+    open(&mut tester);
+    let ids = tester.send(Event::Feeds(feeds::Event::Delete(200)));
+    let _ = tester.resolve(timer(&tester, ids.as_slice()), &time::Output::Elapsed).unwrap();
+
+    let exported = tester.recording().unwrap();
+    let replayed = replay::<ReaderApp>(ReaderApp {}, exported.as_slice()).unwrap();
+    let before = msgpack::to_vec(&tester.view()).unwrap();
+    let after = msgpack::to_vec(&replayed.view()).unwrap();
+    assert_eq(after, before);
+    assert_eq(replayed.requests().len(), tester.requests().len());
+}
+
+#[test(allow_leaks = "skipped destructors on caught panic leak")]
+fn the_crash_button_panics() {
+    let outcome = panic::catch(|| {
+        let mut tester = tester();
+        let _ = tester.send(Event::Crash);
+    });
+    assert(outcome.is_err());
+}

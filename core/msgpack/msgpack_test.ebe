@@ -313,3 +313,97 @@ fn bytes_and_strings_also_read_from_binary_data() {
     assert(packet.bytes.as_slice() == [5u8, 6, 7].as_slice());
     assert(packet.text.as_str() == "hej");
 }
+
+struct OpaqueToken {
+    raw: i32,
+}
+
+#[reflect]
+struct SharedPacket {
+    title: String,
+    items: core::sync::Arc<Vec<i32>>,
+    #[msgpack(bytes)]
+    payload: Vec<u8>,
+    #[reflect(skip)]
+    internal: OpaqueToken,
+}
+
+#[reflect]
+enum CoreEvent {
+    Start,
+    #[reflect(skip)]
+    Internal(OpaqueToken),
+    Data(String),
+}
+
+#[test]
+fn arc_reflect_skip_and_msgpack_bytes_round_trip() {
+    let info = type_info::<SharedPacket>();
+    assert_eq(info.fields.len(), 3);
+    assert_eq(info.fields[1].ty.kind, core::reflect::Kind::Arc);
+
+    let packet = SharedPacket {
+        title: String::from("ok"),
+        items: core::sync::Arc::new([10, 20, 30].as_slice().to_vec()),
+        payload: [0u8, 1, 2, 200, 255].as_slice().to_vec(),
+        internal: OpaqueToken { raw: 7 },
+    };
+    let encoded = to_vec(&packet).unwrap();
+    // array(3), fixstr("ok"), array(3)[10, 20, 30], bin8(5)[0, 1, 2, 200, 255]
+    assert_eq(encoded[0], 0x93u8);
+    assert_eq(encoded[8], 0xc4u8);
+    assert_eq(encoded[9], 5u8);
+
+    let ev = CoreEvent::Data(String::from("hi"));
+    let ev_bytes = to_vec(&ev).unwrap();
+    let ev_back: CoreEvent = from_slice(ev_bytes.as_slice()).unwrap();
+    match ev_back {
+        CoreEvent::Data(s) => assert_eq(s.as_str(), "hi"),
+        _ => assert(false),
+    }
+
+    let internal_ev = CoreEvent::Internal(OpaqueToken { raw: 1 });
+    assert(to_vec(&internal_ev).is_err());
+
+    let ev_info = type_info::<CoreEvent>();
+    assert_eq(ev_info.variants.len(), 3);
+    assert_eq(ev_info.variants[1].fields.len(), 0);
+}
+
+#[reflect]
+struct ArcOnly {
+    count: core::sync::Arc<i32>,
+}
+
+#[test]
+fn arc_decodes_from_msgpack() {
+    let src = ArcOnly { count: core::sync::Arc::new(42) };
+    let bytes = to_vec(&src).unwrap();
+    let back: ArcOnly = from_slice(bytes.as_slice()).unwrap();
+    assert_eq(*back.count, 42);
+}
+
+#[reflect]
+enum Frame {
+    One(#[msgpack(bytes)] Vec<u8>),
+    Two(u32, #[msgpack(bytes)] Vec<u8>),
+}
+
+#[test]
+fn tuple_variants_write_byte_fields_as_binary() {
+    let one = to_vec(&Frame::One([200u8, 201].as_slice().to_vec())).unwrap();
+    // map(1), fixstr("One"), bin8(2)[200, 201]
+    assert(one.as_slice() == [0x81u8, 0xa3, b'O', b'n', b'e', 0xc4, 2, 200, 201].as_slice());
+
+    let two = to_vec(&Frame::Two(5, [7u8].as_slice().to_vec())).unwrap();
+    // map(1), fixstr("Two"), array(2), 5, bin8(1)[7]
+    assert(two.as_slice() == [0x81u8, 0xa3, b'T', b'w', b'o', 0x92, 5, 0xc4, 1, 7].as_slice());
+
+    match from_slice::<Frame>(two.as_slice()).unwrap() {
+        Frame::Two(n, bytes) => {
+            assert_eq(n, 5);
+            assert(bytes.as_slice() == [7u8].as_slice());
+        }
+        _ => assert(false),
+    }
+}

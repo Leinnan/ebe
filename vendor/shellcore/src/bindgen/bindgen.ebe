@@ -1,0 +1,133 @@
+//! Generates the Swift, Kotlin and C# bindings of an app: the runtime of each host, the app's
+//! types and view model, and a `Core` that performs the effects.
+
+use core::fs;
+use shellcore::app::App;
+
+static SWIFT_RUNTIME: str = include_str("../../runtime/swift/ShellcoreRuntime.swift");
+static KOTLIN_RUNTIME: str = include_str("../../runtime/kotlin/ShellcoreRuntime.kt");
+static CSHARP_RUNTIME: str = include_str("../../runtime/csharp/ShellcoreRuntime.cs");
+
+/// Options parsed from command-line arguments.
+pub struct Options {
+    /// The prefix of the generated `Core` and view model types.
+    pub app_name: String,
+    /// The library that C# loads.
+    pub lib_name: String,
+    /// Where to write Swift, if anywhere.
+    pub swift_dir: Option<String>,
+    /// Where to write Kotlin, if anywhere.
+    pub kotlin_dir: Option<String>,
+    /// Where to write C#, if anywhere.
+    pub csharp_dir: Option<String>,
+    /// Whether to write a round-trip check of sample values beside the bindings.
+    pub fixtures: bool,
+    /// Whether the Kotlin view model holds Compose state.
+    pub compose: bool,
+}
+
+/// Parses `--name`, `--lib`, `--swift`, `--kotlin`, `--csharp`, `--fixtures` and `--compose`.
+pub fn parse_args(args: [String], default_name: str, default_lib: str) -> Result<Options, String> {
+    let mut opts = Options {
+        app_name: String::from(default_name),
+        lib_name: String::from(default_lib),
+        swift_dir: None,
+        kotlin_dir: None,
+        csharp_dir: None,
+        fixtures: false,
+        compose: false,
+    };
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--name" && i + 1 < args.len() {
+            opts.app_name = args[i + 1].clone();
+            i += 2;
+        } else if arg == "--lib" && i + 1 < args.len() {
+            opts.lib_name = args[i + 1].clone();
+            i += 2;
+        } else if arg == "--swift" && i + 1 < args.len() {
+            opts.swift_dir = Some(args[i + 1].clone());
+            i += 2;
+        } else if arg == "--kotlin" && i + 1 < args.len() {
+            opts.kotlin_dir = Some(args[i + 1].clone());
+            i += 2;
+        } else if arg == "--csharp" && i + 1 < args.len() {
+            opts.csharp_dir = Some(args[i + 1].clone());
+            i += 2;
+        } else if arg == "--fixtures" {
+            opts.fixtures = true;
+            i += 1;
+        } else if arg == "--compose" {
+            opts.compose = true;
+            i += 1;
+        } else if arg.starts_with("--") {
+            return Err(format("unknown bindgen option `{}`", arg));
+        } else {
+            i += 1;
+        }
+    }
+    Ok(opts)
+}
+
+fn write_file(dir: str, name: str, content: str) -> Result<(), String> {
+    if let Err(e) = fs::create_dir_all(dir) {
+        return Err(format("cannot create `{}`: {}", dir, e));
+    }
+    let mut path = String::from(dir);
+    if !path.is_empty() && !path.as_str().ends_with("/") && !path.as_str().ends_with("\\") {
+        path.push_byte(b'/');
+    }
+    path.push_str(name);
+    match fs::write(path.as_str(), content.bytes()) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format("cannot write `{}`: {}", path, e)),
+    }
+}
+
+/// The name Swift imports the library's C functions under, as `ebe bundle` writes it.
+fn module_name(library: str) -> String {
+    let mut out = String::new();
+    for c in library.chars() {
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9';
+        out.push_char(if plain { c } else { '_' });
+    }
+    out
+}
+
+/// Runs bindgen for `A` using `args` (typically `core::env::args()`).
+pub fn run<A: App + Default>(args: [String], default_name: str, default_lib: str) -> Result<(), String> {
+    let opts = parse_args(args, default_name, default_lib)?;
+    let spec = collect::<A>(opts.app_name.as_str())?;
+    let app = opts.app_name.as_str();
+    let samples = if opts.fixtures { fixtures(&spec)? } else { Vec::new() };
+    if let Some(dir) = &opts.swift_dir {
+        let module = module_name(opts.lib_name.as_str());
+        write_file(dir.as_str(), "ShellcoreRuntime.swift", SWIFT_RUNTIME)?;
+        let code = emit_swift(&spec, module.as_str());
+        write_file(dir.as_str(), format("{}Core.swift", app).as_str(), code.as_str())?;
+        if opts.fixtures {
+            let code = emit_swift_fixtures(&spec, samples.as_slice());
+            write_file(dir.as_str(), format("{}Fixtures.swift", app).as_str(), code.as_str())?;
+        }
+    }
+    if let Some(dir) = &opts.kotlin_dir {
+        write_file(dir.as_str(), "ShellcoreRuntime.kt", KOTLIN_RUNTIME)?;
+        let code = emit_kotlin(&spec, opts.compose);
+        write_file(dir.as_str(), format("{}Core.kt", app).as_str(), code.as_str())?;
+        if opts.fixtures {
+            let code = emit_kotlin_fixtures(&spec, samples.as_slice());
+            write_file(dir.as_str(), format("{}Fixtures.kt", app).as_str(), code.as_str())?;
+        }
+    }
+    if let Some(dir) = &opts.csharp_dir {
+        write_file(dir.as_str(), "ShellcoreRuntime.cs", CSHARP_RUNTIME)?;
+        let code = emit_csharp(&spec, opts.lib_name.as_str());
+        write_file(dir.as_str(), format("{}Core.cs", app).as_str(), code.as_str())?;
+        if opts.fixtures {
+            let code = emit_csharp_fixtures(&spec, samples.as_slice());
+            write_file(dir.as_str(), format("{}Fixtures.cs", app).as_str(), code.as_str())?;
+        }
+    }
+    Ok(())
+}

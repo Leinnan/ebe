@@ -125,6 +125,7 @@ fn base_state() -> &'static BaseState {
                     dev_roots: BTreeSet::new(),
                     names_project: false,
                     openapi_imports: BTreeMap::new(),
+                    known: BTreeMap::new(),
                 };
                 let scope = build_package(&input, &env);
                 env.insert(Arc::new(scope));
@@ -300,6 +301,7 @@ pub fn check_source(source: &str) -> String {
         dev_roots: BTreeSet::new(),
         names_project: false,
         openapi_imports: BTreeMap::new(),
+        known: BTreeMap::new(),
     };
     let scope = build_package(&input, &env);
     for (_, d) in &scope.diagnostics {
@@ -370,7 +372,7 @@ pub fn check_source(source: &str) -> String {
     if parsed.errors.is_empty() {
         let mir_src = ebe_mir::Source::new("src/main.ebe", source);
         for body in &check.bodies {
-            let (_mir, mir_diags) =
+            let (_mir, mir_diags, _pending) =
                 ebe_mir::lower_with_lang(body, &env, &mir_src, base.lang.as_ref());
             for d in &mir_diags {
                 push_diag(&mut diagnostics, d, "move", &lines);

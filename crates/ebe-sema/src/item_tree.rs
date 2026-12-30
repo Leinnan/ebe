@@ -978,6 +978,19 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some((_, place)) = ATTRIBUTES.iter().find(|(known, _)| *known == name) {
+                if name == "reflect"
+                    && reflect
+                    && let Some(args) = attr.args()
+                    && args.len() == 1
+                    && args[0].key == "skip"
+                    && args[0].value.is_empty()
+                {
+                    out.push(MetaAttr {
+                        name,
+                        args: vec![(args[0].key.clone(), args[0].value.clone())],
+                    });
+                    continue;
+                }
                 self.tree.diagnostics.push(Diagnostic::error(
                     span,
                     format!("`#[{name}]` is only allowed on {place}"),
@@ -1608,15 +1621,16 @@ pub fn lower(file: &ast::SourceFile, features: &Features) -> ItemTree {
                     let Some(vname) = v.name() else { continue };
                     let (kind, fields) = if let Some(tuple) = v.tuple_fields() {
                         let fields = tuple
-                            .types()
+                            .fields()
+                            .filter_map(|f| Some((f.ty()?, f)))
                             .enumerate()
-                            .map(|(i, t)| FieldDecl {
+                            .map(|(i, (t, f))| FieldDecl {
                                 name: i.to_string(),
                                 span: node_span(t.syntax()),
                                 ty: lower_type(Some(t)),
                                 is_pub: true,
-                                doc: None,
-                                attrs: Vec::new(),
+                                doc: ast::doc_comment(f.syntax()),
+                                attrs: cx.meta_attrs(f.syntax(), reflect),
                                 constraints: Vec::new(),
                                 deprecated: None,
                                 read_only: false,

@@ -1595,6 +1595,27 @@ fn a_library_exports_functions_that_another_program_loads() {
     );
 }
 
+/// Each link deletes what it did not ask for from its object directory, so the program and
+/// the two libraries must not share one.
+#[test]
+fn a_program_and_both_library_kinds_are_linked_again_after_they_are_removed() {
+    let p = Project::new("both-kinds");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\nkind = [\"dynamic\", \"static\"]\nname = \"shapes\"\n",
+    );
+    p.write(
+        "src/main.ebe",
+        "#[export]\nfn shapes_sides(n: i32) -> i32 {\n    n * 2\n}\n\nfn main() {\n    println(\"{}\", shapes_sides(4));\n}\n",
+    );
+    let built = p.ebe(&["build"]);
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    std::fs::remove_dir_all(p.root.join(".ebe/build")).unwrap();
+    let again = p.ebe(&["build"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+}
+
 /// `ebe doctor` works outside a project, names the compiler and the C compiler, and gives
 /// every check a status that tools can read.
 #[test]

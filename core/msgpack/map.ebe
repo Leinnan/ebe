@@ -117,6 +117,9 @@ fn put(value: Ref, named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), E
         }
         Kind::Enum => {
             let variant = value.variant().unwrap();
+            if is_reflect_skipped(variant.attrs) {
+                return fail(format("variant `{}::{}` is marked `#[reflect(skip)]`", info.name, variant.name));
+            }
             let name = variant_name(info, variant);
             match variant.kind {
                 VariantKind::Unit => write_str(out, name.as_str()),
@@ -124,12 +127,12 @@ fn put(value: Ref, named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), E
                     write_map_len(out, 1);
                     write_str(out, name.as_str());
                     if variant.fields.len() == 1 {
-                        put(value.field_at(0), named, out, next)?;
+                        put_with_attrs(value.field_at(0), variant.fields[0].attrs, named, out, next)?;
                     } else {
                         write_array_len(out, variant.fields.len());
                         let mut i = 0;
                         while i < variant.fields.len() {
-                            put(value.field_at(i), named, out, next)?;
+                            put_with_attrs(value.field_at(i), variant.fields[i].attrs, named, out, next)?;
                             i += 1;
                         }
                     }
@@ -141,7 +144,7 @@ fn put(value: Ref, named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), E
                 }
             }
         }
-        Kind::Ref | Kind::Box => return put(value.deref(), named, out, next),
+        Kind::Ref | Kind::Box | Kind::Arc => return put(value.deref(), named, out, next),
         Kind::Pointer | Kind::Opaque => return fail(format("a `{}` cannot be written as MessagePack", info.name)),
     }
     Ok(())
@@ -169,9 +172,26 @@ fn put_fields(value: Ref, owner: [Attr], named: bool, out: &mut Vec<u8>, depth: 
         if named {
             write_str(out, field_name(fields[*k], owner).as_str());
         }
-        put(value.field_at(*k), named, out, depth)?;
+        put_with_attrs(value.field_at(*k), fields[*k].attrs, named, out, depth)?;
     }
     Ok(())
+}
+
+fn put_with_attrs(value: Ref, attrs: [Attr], named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
+    if pack_flag(attrs, "bytes") {
+        let mut target = value;
+        while target.kind() == Kind::Ref || target.kind() == Kind::Box || target.kind() == Kind::Arc {
+            target = target.deref();
+        }
+        match target.as_bytes() {
+            Some(bytes) => {
+                write_bin(out, bytes);
+                return Ok(());
+            }
+            None => {}
+        }
+    }
+    put(value, named, out, depth)
 }
 
 /// Whether `skip_empty` leaves the value out.
@@ -271,6 +291,10 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
         Kind::Box => {
             let inner = take(r, info.args[0], path, next)?;
             return built(reflect::Value::boxed(info, inner), path);
+        }
+        Kind::Arc => {
+            let inner = take(r, info.args[0], path, next)?;
+            return built(reflect::Value::arc(info, inner), path);
         }
         _ => {}
     }
@@ -380,11 +404,14 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
                         i += 1;
                     }
                 }
-                // `serde_bytes` and other writers of bytes as binary data
+                // `serde_bytes` and `#[msgpack(bytes)]` write byte sequences as binary data
                 Head::Bin(bytes) => {
                     let element = info.args[0];
                     if element.kind != Kind::Uint || element.size != 1 {
                         return mismatch(path, info, &head);
+                    }
+                    if info.path == "Vec<u8>" {
+                        return Ok(reflect::Value::of(bytes.to_vec()));
                     }
                     for b in bytes {
                         built(list.as_mut().push(built(reflect::Value::from_u64(element, b as u64), path)?), path)?;
@@ -411,7 +438,7 @@ fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<refl
             Ok(map)
         }
         Kind::Enum => take_variant(r, head, info, path, next),
-        Kind::Option | Kind::Box | Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
+        Kind::Option | Kind::Box | Kind::Arc | Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
             at_path(path, format("a `{}` cannot be read from MessagePack", info.name))
         }
     }
@@ -597,6 +624,9 @@ fn take_variant(r: &mut Reader, head: Head, info: &TypeInfo, path: str, depth: u
                 Some(v) => v,
                 None => return no_variant(info, &head, path),
             };
+            if is_reflect_skipped(variant.attrs) {
+                return at_path(path, format("variant `{}::{}` is marked `#[reflect(skip)]`", info.name, variant.name));
+            }
             match variant.kind {
                 VariantKind::Unit => built(built(Builder::variant(info, variant.name), path)?.finish(), path),
                 _ => at_path(path, format("variant `{}` has fields, which are missing", variant.name)),
@@ -608,6 +638,9 @@ fn take_variant(r: &mut Reader, head: Head, info: &TypeInfo, path: str, depth: u
                 Some(v) => v,
                 None => return no_variant(info, &key, path),
             };
+            if is_reflect_skipped(variant.attrs) {
+                return at_path(path, format("variant `{}::{}` is marked `#[reflect(skip)]`", info.name, variant.name));
+            }
             let inner_path = join(path, variant.name);
             let at = inner_path.as_str();
             let mut builder = built(Builder::variant(info, variant.name), at)?;
@@ -650,6 +683,15 @@ fn take_variant(r: &mut Reader, head: Head, info: &TypeInfo, path: str, depth: u
 
 // --- names --------------------------------------------------------------------------------------
 
+fn is_reflect_skipped(attrs: [Attr]) -> bool {
+    for attr in attrs {
+        if attr.name == "reflect" && attr.get("skip").is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 fn pack_arg(attrs: [Attr], key: str) -> Option<str> {
     for attr in attrs {
         if attr.name == "msgpack" {
@@ -672,8 +714,10 @@ fn field_name(field: Field, owner: [Attr]) -> String {
     renamed(field.name, field.attrs, owner)
 }
 
-/// The name a variant is written as.
-fn variant_name(info: &TypeInfo, variant: Variant) -> String {
+/// The name that a variant of the enum `info` is written as: its `rename`, or its name in the
+/// case that the enum's `rename_all` asks for. A code generator for another language uses it
+/// to write and read the same names.
+pub fn variant_name(info: &TypeInfo, variant: Variant) -> String {
     renamed(variant.name, variant.attrs, info.attrs)
 }
 

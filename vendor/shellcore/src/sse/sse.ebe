@@ -1,0 +1,48 @@
+//! Server-Sent Events: a stream of messages from an HTTP server, run by the shell with the
+//! platform's own HTTP stack.
+//!
+//! The stream is open until the request is canceled, so tag it:
+//! `sse::subscribe(url, Effect::Sse, Event::Live).tagged("live")`, and later
+//! `Command::cancel("live")`.
+
+use shellcore::app::{Command, Operation};
+use shellcore::http;
+
+/// Opens a stream.
+#[reflect]
+pub struct Request {
+    /// The absolute URL of the stream.
+    pub url: String,
+    /// The headers to send.
+    pub headers: Vec<http::Header>,
+}
+
+/// One report about a stream.
+#[reflect]
+pub enum Event {
+    /// The server accepted the stream.
+    Open,
+    /// One event of the server. `event` is its type, `message` when the server names none.
+    Message {
+        event: String,
+        data: String,
+        id: String,
+    },
+    /// The server ended the stream. No more events follow.
+    Closed,
+    /// The stream failed. No more events follow.
+    Error(String),
+}
+
+impl Operation for Request {
+    type Output = Event;
+}
+
+/// Opens a stream from `url`; `map` turns each [Event] into an event of the app.
+pub fn subscribe<Effect, AppEvent>(
+    url: str,
+    wrap: fn(Request) -> Effect,
+    map: send |Event| -> AppEvent,
+) -> Command<Effect, AppEvent> {
+    Command::stream(wrap(Request { url: String::from(url), headers: Vec::new() }), map)
+}

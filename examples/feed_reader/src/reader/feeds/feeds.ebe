@@ -1,0 +1,293 @@
+//! The feeds and the list of their articles: loading, the offline copy, new articles that arrive
+//! while the app runs, and deleting with a time to undo it.
+
+use reader::shared::{ArticleRow, Context, Effect, MarkStore, Marks, decode, parse, render, row};
+use shellcore::app::Command;
+use shellcore::http;
+use shellcore::kv;
+use shellcore::sse;
+use shellcore::time;
+use wire::{Feed, Summary};
+
+/// How long a deleted article can still be restored, in milliseconds.
+pub const UNDO_MS: u64 = 5000;
+
+/// How long the reader waits before it connects to the live stream again.
+pub const RECONNECT_MS: u64 = 2000;
+
+/// What happens to the feeds.
+#[reflect]
+pub enum Event {
+    /// Loads the feeds and articles again, after the user pulled the list down or asked to retry.
+    Refresh,
+    /// The answer to the request for the feeds.
+    FeedsLoaded(Result<http::Response, http::Error>),
+    /// The answer to the request for the articles.
+    ArticlesLoaded(Result<http::Response, http::Error>),
+    /// The stored copy of the feeds.
+    CachedFeeds(kv::Output),
+    /// The stored copy of the articles.
+    CachedArticles(kv::Output),
+    /// A copy was stored.
+    Stored(kv::Output),
+    /// Shows the articles of one feed, or of all.
+    Select(Option<u32>),
+    /// Deletes an article, which can be undone for [UNDO_MS].
+    Delete(u32),
+    /// Restores the deleted article.
+    Undo,
+    /// The time to undo the deletion of this article is over.
+    Expired(u32),
+    /// What happens on the live stream.
+    Live(sse::Event),
+    /// Connects to the live stream again.
+    Reconnect,
+}
+
+/// The state of the feeds.
+pub struct Model {
+    /// The feeds.
+    pub feeds: Vec<Feed>,
+    /// The articles of all feeds, the newest first.
+    pub articles: Vec<Summary>,
+    /// The feed whose articles are shown, or all.
+    pub selected: Option<u32>,
+    /// Whether a request is open.
+    pub loading: bool,
+    /// Why the last refresh failed.
+    pub error: Option<String>,
+    /// The article that was deleted and can still be restored.
+    pub deleting: Option<Summary>,
+    /// Whether the live stream is connected.
+    pub live: bool,
+}
+
+/// One feed in the list of feeds.
+#[reflect]
+pub struct FeedRow {
+    /// The number of the feed.
+    pub id: u32,
+    /// Its name.
+    pub title: String,
+    /// How many of its articles were not opened.
+    pub unread: u32,
+}
+
+impl Model {
+    /// No feeds.
+    pub fn new() -> Model {
+        Model {
+            feeds: Vec::new(),
+            articles: Vec::new(),
+            selected: None,
+            loading: false,
+            error: None,
+            deleting: None,
+            live: false,
+        }
+    }
+
+    /// The name of the feed `id`, empty when it is not known.
+    pub fn title_of(&self, id: u32) -> str {
+        for feed in self.feeds.iter() {
+            if feed.id == id {
+                return feed.title.as_str();
+            }
+        }
+        ""
+    }
+
+    /// Whether the article `id` is shown in lists.
+    pub fn visible(&self, id: u32, marks: &Marks) -> bool {
+        if marks.deleted.contains(&id) {
+            return false;
+        }
+        match &self.deleting {
+            Some(article) => article.id != id,
+            None => true,
+        }
+    }
+
+    /// The rows of the selected feed.
+    pub fn rows(&self, marks: &Marks) -> Vec<ArticleRow> {
+        let mut out: Vec<ArticleRow> = Vec::new();
+        for article in self.articles.iter() {
+            let selected = match self.selected {
+                Some(feed) => article.feed == feed,
+                None => true,
+            };
+            if selected && self.visible(article.id, marks) {
+                out.push(row(article, self.title_of(article.feed), marks));
+            }
+        }
+        out
+    }
+
+    /// The feeds with their counts of unread articles.
+    pub fn feed_rows(&self, marks: &Marks) -> Vec<FeedRow> {
+        let mut out: Vec<FeedRow> = Vec::new();
+        for feed in self.feeds.iter() {
+            let mut unread: u32 = 0;
+            for article in self.articles.iter() {
+                if article.feed == feed.id && self.visible(article.id, marks) && !marks.read.contains(&article.id) {
+                    unread += 1;
+                }
+            }
+            out.push(FeedRow { id: feed.id, title: feed.title.clone(), unread });
+        }
+        out
+    }
+}
+
+/// Loads the stored copies, to show something before the server answers.
+pub fn load_cache() -> Command<Effect, Event> {
+    kv::get("cache.feeds", Effect::Store, Event::CachedFeeds)
+        .and(kv::get("cache.articles", Effect::Store, Event::CachedArticles))
+}
+
+/// Asks the server for the feeds and their articles.
+fn refresh(model: &mut Model, context: &Context) -> Command<Effect, Event> {
+    model.loading = true;
+    model.error = None;
+    let feeds = http::get(context.url("/feeds", None).as_str())
+        .send(Effect::Http, Event::FeedsLoaded)
+        .tagged("feeds");
+    let articles = http::get(context.url("/articles", None).as_str())
+        .send(Effect::Http, Event::ArticlesLoaded)
+        .tagged("articles");
+    render().and(feeds).and(articles)
+}
+
+/// The stream of new articles.
+fn listen(context: &Context) -> Command<Effect, Event> {
+    sse::subscribe(context.url("/live", None).as_str(), Effect::Live, Event::Live).tagged("live")
+}
+
+/// Loads everything from a server that was just set, and listens for new articles.
+pub fn connect(model: &mut Model, context: &Context) -> Command<Effect, Event> {
+    refresh(model, context).and(listen(context))
+}
+
+/// Keeps the body of a successful response for the next start.
+fn keep(key: str, result: &Result<http::Response, http::Error>) -> Command<Effect, Event> {
+    match result {
+        Ok(response) if response.status < 300 => {
+            kv::set(key, response.body.clone(), Effect::Store, Event::Stored)
+        }
+        _ => Command::done(),
+    }
+}
+
+/// The deletion that waits becomes final.
+fn commit(model: &mut Model, marks: &mut MarkStore) {
+    if let Some(article) = &model.deleting {
+        marks.delete(article.id);
+    }
+    model.deleting = None;
+}
+
+/// Changes the feeds for one event.
+pub fn update(
+    event: Event,
+    model: &mut Model,
+    marks: &mut MarkStore,
+    context: &Context,
+) -> Command<Effect, Event> {
+    match event {
+        Event::Refresh => refresh(model, context),
+        Event::FeedsLoaded(result) => {
+            let stored = keep("cache.feeds", &result);
+            match decode::<Vec<Feed>>(result) {
+                Ok(feeds) => model.feeds = feeds,
+                Err(message) => model.error = Some(message),
+            }
+            stored.and(render())
+        }
+        Event::ArticlesLoaded(result) => {
+            model.loading = false;
+            let stored = keep("cache.articles", &result);
+            match decode::<Vec<Summary>>(result) {
+                Ok(articles) => model.articles = articles,
+                Err(message) => model.error = Some(message),
+            }
+            stored.and(render())
+        }
+        Event::CachedFeeds(output) => {
+            if let kv::Output::Value(bytes) = output {
+                if model.feeds.is_empty() {
+                    if let Ok(feeds) = parse::<Vec<Feed>>(bytes.as_slice()) {
+                        model.feeds = feeds;
+                    }
+                }
+            }
+            render()
+        }
+        Event::CachedArticles(output) => {
+            if let kv::Output::Value(bytes) = output {
+                if model.articles.is_empty() {
+                    if let Ok(articles) = parse::<Vec<Summary>>(bytes.as_slice()) {
+                        model.articles = articles;
+                    }
+                }
+            }
+            render()
+        }
+        Event::Stored(_) => Command::done(),
+        Event::Select(feed) => {
+            model.selected = feed;
+            render()
+        }
+        Event::Delete(id) => {
+            // a second deletion ends the time to undo the first
+            commit(model, marks);
+            for article in model.articles.iter() {
+                if article.id == id {
+                    model.deleting = Some(article.clone());
+                }
+            }
+            let timer = time::after(UNDO_MS, Effect::Time, || Event::Expired(id)).tagged("undo");
+            timer.and(render())
+        }
+        Event::Undo => {
+            model.deleting = None;
+            Command::cancel("undo").and(render())
+        }
+        Event::Expired(id) => {
+            let waiting = match &model.deleting {
+                Some(article) => article.id == id,
+                None => false,
+            };
+            if waiting {
+                commit(model, marks);
+            }
+            render()
+        }
+        Event::Live(event) => match event {
+            sse::Event::Open => {
+                model.live = true;
+                render()
+            }
+            sse::Event::Message { event: kind, data, id: _ } => {
+                if kind.as_str() != "article" {
+                    return Command::done();
+                }
+                match parse::<Summary>(data.as_str().bytes()) {
+                    Ok(article) => {
+                        let id = article.id;
+                        if !model.articles.iter().any(|other| other.id == id) {
+                            model.articles.insert(0, article);
+                        }
+                        render()
+                    }
+                    Err(_) => Command::done(),
+                }
+            }
+            sse::Event::Closed | sse::Event::Error(_) => {
+                model.live = false;
+                let again = time::after(RECONNECT_MS, Effect::Time, || Event::Reconnect).tagged("reconnect");
+                again.and(render())
+            }
+        },
+        Event::Reconnect => listen(context),
+    }
+}

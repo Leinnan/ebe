@@ -1,0 +1,523 @@
+//! The C ABI of a core, behind `native/shim.c` and `shellcore.h`. Every call runs inside
+//! `core::panic::catch`.
+//!
+//! An app library exports one function:
+//!
+//! ```text
+//! #[export("shellcore_app")]
+//! pub fn app() -> *u8 {
+//!     shellcore::bridge::bridge::<MyApp>()
+//! }
+//! ```
+
+use core::msgpack;
+use core::panic;
+use core::sync::Mutex;
+use shellcore::app::{App, CoreConfig, Registry};
+use shellcore::delta::Differ;
+use shellcore::middleware;
+use shellcore::middleware::{Completion, Middleware, WakeTarget};
+use shellcore::runtime::{Outgoing, Runtime};
+use shellcore::schema;
+
+/// Status codes matching `native/shellcore.h`.
+pub const STATUS_OK: i32 = 0;
+/// The call failed and left the core unchanged. `shellcore_error` returns the reason.
+pub const STATUS_ERROR: i32 = 1;
+/// The core panicked and was started again. `shellcore_error` returns the panic message.
+pub const STATUS_RESET: i32 = 2;
+
+extern "C" {
+    fn shellcore_shim_anchor();
+    fn malloc(size: usize) -> *u8;
+    fn memcpy(dst: *u8, src: *u8, n: usize) -> *u8;
+}
+
+#[copy]
+struct VTable {
+    anchor: fn(),
+    init_runtime: fn(),
+    set_log_cb: fn(fn(i32, *u8, usize)),
+    core_new: fn(*u8, usize, *u8, *u8, **u8, *usize) -> *u8,
+    core_start: fn(*u8, **u8, *usize) -> i32,
+    core_update: fn(*u8, *u8, usize, **u8, *usize) -> i32,
+    core_resolve: fn(*u8, u64, *u8, usize, **u8, *usize) -> i32,
+    core_cancel: fn(*u8, u64) -> i32,
+    core_poll: fn(*u8, **u8, *usize) -> i32,
+    core_view: fn(*u8, **u8, *usize) -> i32,
+    core_view_delta: fn(*u8, **u8, *usize) -> i32,
+    core_recording: fn(*u8, **u8, *usize) -> i32,
+    core_crash_recording: fn(*u8, **u8, *usize) -> i32,
+    core_schema: fn(*u8) -> u64,
+    core_error: fn(*u8, **u8, *usize),
+    core_free: fn(*u8),
+}
+
+struct LogSink {
+    callback: usize,
+}
+
+static LOG_SINK: LogSink = LogSink { callback: 0 };
+
+fn forward_log(level: i32, text: str) {
+    unchecked {
+        let raw = atomic_load(&LOG_SINK.callback as *usize);
+        if raw == 0 {
+            return;
+        }
+        let callback = raw as *u8 as fn(i32, *u8, usize);
+        callback(level, text.ptr(), text.len());
+    }
+}
+
+fn install_log_cb(callback: fn(i32, *u8, usize)) {
+    unchecked {
+        atomic_store(&LOG_SINK.callback as *usize, callback as *u8 as usize);
+    }
+    core::set_log_hook(forward_log);
+}
+
+unchecked fn write_buf(bytes: [u8], out_ptr: **u8, out_len: *usize) {
+    if out_ptr.is_null() || out_len.is_null() {
+        return;
+    }
+    out_ptr.write(null());
+    out_len.write(0);
+    if bytes.len() == 0 {
+        return;
+    }
+    let buffer = malloc(bytes.len());
+    if buffer.is_null() {
+        return;
+    }
+    memcpy(buffer, bytes.ptr(), bytes.len());
+    out_ptr.write(buffer);
+    out_len.write(bytes.len());
+}
+
+unchecked fn input(ptr: *u8, len: usize) -> [u8] {
+    if ptr.is_null() || len == 0 { [].as_slice() } else { slice_from_raw(ptr, len) }
+}
+
+/// The state behind a `ShellcoreCore`.
+struct CoreState<A, Model, Effect, Event> {
+    runtime: Runtime<A, Model, Effect, Event>,
+    middleware: Middleware,
+    differ: Differ,
+    schema: u64,
+    record: bool,
+    crash: Vec<u8>,
+    last_error: String,
+}
+
+struct CoreHandle<A, Model, Effect, Event> {
+    state: Mutex<CoreState<A, Model, Effect, Event>>,
+}
+
+/// Hands the requests of the core-side handlers to the middleware, and keeps the rest for the
+/// shell.
+fn route<Effect>(middleware: &mut Middleware, outgoing: Vec<Outgoing<Effect>>) -> Result<Vec<u8>, String> {
+    let mut shell: Vec<Outgoing<Effect>> = Vec::new();
+    for item in outgoing.into_iter() {
+        match item {
+            Outgoing::Start { id, effect } => {
+                let mut claimed = false;
+                {
+                    let value = core::reflect::of(&effect);
+                    if value.kind() == core::reflect::Kind::Enum && value.fields().len() == 1 {
+                        let mut operation = value.field_at(0);
+                        while operation.kind() == core::reflect::Kind::Box
+                            || operation.kind() == core::reflect::Kind::Arc
+                        {
+                            operation = operation.deref();
+                        }
+                        let type_id = operation.info().id;
+                        if middleware.handles(type_id) {
+                            let mut payload = Vec::new();
+                            match msgpack::write(operation, false, &mut payload) {
+                                Ok(_) => {}
+                                Err(e) => return Err(format("request {}: {}", id, e.message)),
+                            }
+                            middleware.dispatch(id, type_id, payload);
+                            claimed = true;
+                        }
+                    }
+                }
+                if !claimed {
+                    shell.push(Outgoing::Start { id, effect });
+                }
+            }
+            Outgoing::Cancel { id } => {
+                if !middleware.cancel(id) {
+                    shell.push(Outgoing::Cancel { id });
+                }
+            }
+        }
+    }
+    if shell.is_empty() {
+        return Ok(Vec::new());
+    }
+    match msgpack::to_vec(&shell) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(e.message.clone()),
+    }
+}
+
+/// Starts the core again after a panic: a new model, no open requests, a full view next. The
+/// old runtime is leaked rather than dropped, since the panic may have left it half changed.
+fn reset<A: App + Default>(
+    st: &mut CoreState<A, A::Model, A::Effect, A::Event>,
+    caught: panic::Panic,
+    out: &mut Vec<u8>,
+) {
+    let message = format("{}: {}", caught.location(), caught.message());
+    eprintln("shellcore: the core panicked and starts again: {}", message);
+    match st.runtime.recording() {
+        Some(recording) => match msgpack::to_vec(recording) {
+            Ok(bytes) => st.crash = bytes,
+            Err(e) => eprintln("shellcore: the recording of the panic is lost: {}", e.message),
+        },
+        None => {}
+    }
+    st.middleware.clear();
+    st.differ.reset();
+    st.last_error = message;
+
+    let next_id = st.runtime.next_id();
+    let st_ref = st as *CoreState<A, A::Model, A::Effect, A::Event>;
+    let out_ref = out as *Vec<u8>;
+    let started = panic::catch(|| {
+        let st = unchecked { &mut *st_ref };
+        // IDs go on where they were, so that a late answer to the old core is ignored
+        let mut runtime: Runtime<A, A::Model, A::Effect, A::Event> = Runtime::new(A::default(), next_id);
+        if st.record {
+            runtime.record(st.schema);
+        }
+        let _ = core::leak(core::replace(&mut st.runtime, runtime));
+        let mut outgoing = Vec::new();
+        st.runtime.start(&mut outgoing);
+        match route(&mut st.middleware, outgoing) {
+            Ok(bytes) => unchecked {
+                *out_ref = bytes;
+            },
+            Err(e) => eprintln("shellcore: {}", e),
+        }
+    });
+    match started {
+        Ok(_) => {}
+        Err(p) => {
+            st.last_error = format("the core panics while starting: {}: {}", p.location(), p.message());
+            eprintln("shellcore: {}", st.last_error);
+        }
+    }
+}
+
+/// Runs `work` on the core behind `raw`, inside `panic::catch`. The shell receives the bytes
+/// that `work` puts into its buffer, also when `work` fails.
+fn enter<A: App + Default>(
+    raw: *u8,
+    out_ptr: **u8,
+    out_len: *usize,
+    work: once |&mut CoreState<A, A::Model, A::Effect, A::Event>, &mut Vec<u8>| -> Result<(), String>,
+) -> i32 {
+    if raw.is_null() {
+        return STATUS_ERROR;
+    }
+    let handle = unchecked { &*(raw as *CoreHandle<A, A::Model, A::Effect, A::Event>) };
+    let mut guard = handle.state.lock();
+    let st = &mut *guard;
+    let st_ref = st as *CoreState<A, A::Model, A::Effect, A::Event>;
+    let mut out: Vec<u8> = Vec::new();
+    let out_ref = &mut out as *Vec<u8>;
+    let result = panic::catch(|| {
+        let st = unchecked { &mut *st_ref };
+        let out = unchecked { &mut *out_ref };
+        work(st, out)
+    });
+    let status = match result {
+        Ok(Ok(_)) => {
+            st.last_error = String::new();
+            STATUS_OK
+        }
+        Ok(Err(message)) => {
+            st.last_error = message;
+            STATUS_ERROR
+        }
+        Err(p) => {
+            out.clear();
+            reset::<A>(st, p, &mut out);
+            STATUS_RESET
+        }
+    };
+    unchecked {
+        write_buf(out.as_slice(), out_ptr, out_len);
+    }
+    status
+}
+
+fn create<A: App + Default>(
+    cfg_ptr: *u8,
+    cfg_len: usize,
+    wake_fn: *u8,
+    wake_ctx: *u8,
+) -> Result<*u8, String> {
+    let bytes = unchecked { input(cfg_ptr, cfg_len) };
+    let config = if bytes.len() == 0 {
+        CoreConfig::default()
+    } else {
+        match msgpack::from_slice::<CoreConfig>(bytes) {
+            Ok(config) => config,
+            Err(e) => return Err(format("invalid core config: {}", e.message)),
+        }
+    };
+    let mut registry = Registry::new();
+    A::operations(&mut registry);
+    let fingerprint = schema::fingerprint::<A>(&registry);
+    match config.schema {
+        Some(expected) if expected != fingerprint => {
+            return Err(format(
+                "schema mismatch: the shell was generated for {}, and the core is {}; run bindgen again",
+                expected,
+                fingerprint
+            ));
+        }
+        _ => {}
+    }
+    let app = A::default();
+    let wake = if wake_fn.is_null() {
+        WakeTarget::None
+    } else {
+        WakeTarget::Native { wake_fn: wake_fn as usize, wake_ctx: wake_ctx as usize }
+    };
+    let handlers = middleware::standard_handlers(&app, &config);
+    let middleware = Middleware::new(handlers, config.worker_threads as usize, wake);
+    let mut runtime: Runtime<A, A::Model, A::Effect, A::Event> = Runtime::new(app, 1);
+    if config.record {
+        runtime.record(fingerprint);
+    }
+    let state: CoreState<A, A::Model, A::Effect, A::Event> = CoreState {
+        runtime,
+        middleware,
+        differ: Differ::new(),
+        schema: fingerprint,
+        record: config.record,
+        crash: Vec::new(),
+        last_error: String::new(),
+    };
+    let handle = Box::into_raw(Box::new(CoreHandle { state: Mutex::new(state) })) as *u8;
+    unchecked {
+        core::keep_reachable(handle);
+    }
+    Ok(handle)
+}
+
+fn core_new_impl<A: App + Default>(
+    cfg_ptr: *u8,
+    cfg_len: usize,
+    wake_fn: *u8,
+    wake_ctx: *u8,
+    err_ptr: **u8,
+    err_len: *usize,
+) -> *u8 {
+    let message = match panic::catch(|| create::<A>(cfg_ptr, cfg_len, wake_fn, wake_ctx)) {
+        Ok(Ok(handle)) => return handle,
+        Ok(Err(message)) => message,
+        Err(p) => format("{}: {}", p.location(), p.message()),
+    };
+    unchecked {
+        write_buf(message.as_str().bytes(), err_ptr, err_len);
+    }
+    null()
+}
+
+fn core_start_impl<A: App + Default>(raw: *u8, out_ptr: **u8, out_len: *usize) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        let mut outgoing = Vec::new();
+        st.runtime.start(&mut outgoing);
+        *out = route(&mut st.middleware, outgoing)?;
+        Ok(())
+    })
+}
+
+fn core_update_impl<A: App + Default>(
+    raw: *u8,
+    ev_ptr: *u8,
+    ev_len: usize,
+    out_ptr: **u8,
+    out_len: *usize,
+) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        let bytes = unchecked { input(ev_ptr, ev_len) };
+        let event: A::Event = match msgpack::from_slice(bytes) {
+            Ok(event) => event,
+            Err(e) => return Err(format("invalid event: {}", e.message)),
+        };
+        let mut outgoing = Vec::new();
+        st.runtime.update(event, &mut outgoing);
+        *out = route(&mut st.middleware, outgoing)?;
+        Ok(())
+    })
+}
+
+fn core_resolve_impl<A: App + Default>(
+    raw: *u8,
+    id: u64,
+    data_ptr: *u8,
+    data_len: usize,
+    out_ptr: **u8,
+    out_len: *usize,
+) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        let bytes = unchecked { input(data_ptr, data_len) };
+        let mut outgoing = Vec::new();
+        let answered = st.runtime.resolve(id, bytes, &mut outgoing);
+        *out = route(&mut st.middleware, outgoing)?;
+        answered
+    })
+}
+
+fn core_cancel_impl<A: App + Default>(raw: *u8, id: u64) -> i32 {
+    enter::<A>(raw, null(), null(), |st, _out| {
+        st.runtime.cancel(id);
+        let _ = st.middleware.cancel(id);
+        Ok(())
+    })
+}
+
+fn core_poll_impl<A: App + Default>(raw: *u8, out_ptr: **u8, out_len: *usize) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        let mut outgoing = Vec::new();
+        let mut failures = String::new();
+        for completion in st.middleware.drain().into_iter() {
+            let Completion { id, result } = completion;
+            let failure = match result {
+                Ok(bytes) => match st.runtime.resolve(id, bytes.as_slice(), &mut outgoing) {
+                    Ok(_) => None,
+                    Err(message) => Some(message),
+                },
+                Err(message) => {
+                    st.runtime.cancel(id);
+                    Some(message)
+                }
+            };
+            match failure {
+                Some(message) => {
+                    if !failures.is_empty() {
+                        failures.push_str("; ");
+                    }
+                    failures.push_str(message.as_str());
+                }
+                None => {}
+            }
+        }
+        *out = route(&mut st.middleware, outgoing)?;
+        if failures.is_empty() { Ok(()) } else { Err(failures) }
+    })
+}
+
+fn core_view_impl<A: App + Default>(raw: *u8, out_ptr: **u8, out_len: *usize) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        let view = st.runtime.view();
+        match msgpack::to_vec(&view) {
+            Ok(bytes) => {
+                *out = bytes;
+                Ok(())
+            }
+            Err(e) => Err(e.message.clone()),
+        }
+    })
+}
+
+fn core_view_delta_impl<A: App + Default>(raw: *u8, out_ptr: **u8, out_len: *usize) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        let view = st.runtime.view();
+        let delta = st.differ.diff(&view)?;
+        match msgpack::to_vec(&delta) {
+            Ok(bytes) => {
+                *out = bytes;
+                Ok(())
+            }
+            Err(e) => Err(e.message.clone()),
+        }
+    })
+}
+
+fn core_recording_impl<A: App + Default>(raw: *u8, out_ptr: **u8, out_len: *usize) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        match st.runtime.recording() {
+            Some(recording) => match msgpack::to_vec(recording) {
+                Ok(bytes) => {
+                    *out = bytes;
+                    Ok(())
+                }
+                Err(e) => Err(e.message.clone()),
+            },
+            None => Ok(()),
+        }
+    })
+}
+
+fn core_crash_recording_impl<A: App + Default>(raw: *u8, out_ptr: **u8, out_len: *usize) -> i32 {
+    enter::<A>(raw, out_ptr, out_len, |st, out| {
+        *out = st.crash.clone();
+        Ok(())
+    })
+}
+
+fn core_schema_impl<A: App>(raw: *u8) -> u64 {
+    if raw.is_null() {
+        return 0;
+    }
+    let handle = unchecked { &*(raw as *CoreHandle<A, A::Model, A::Effect, A::Event>) };
+    handle.state.lock().schema
+}
+
+fn core_error_impl<A: App>(raw: *u8, out_ptr: **u8, out_len: *usize) {
+    if raw.is_null() {
+        return;
+    }
+    let handle = unchecked { &*(raw as *CoreHandle<A, A::Model, A::Effect, A::Event>) };
+    let guard = handle.state.lock();
+    unchecked {
+        write_buf(guard.last_error.as_str().bytes(), out_ptr, out_len);
+    }
+}
+
+fn core_free_impl<A: App>(raw: *u8) {
+    if raw.is_null() {
+        return;
+    }
+    unchecked {
+        let _ = Box::from_raw(raw as *CoreHandle<A, A::Model, A::Effect, A::Event>);
+    }
+}
+
+/// The table of functions that `native/shim.c` calls for the app `A`.
+pub fn bridge<A: App + Default>() -> *u8 {
+    let vt = unchecked {
+        shellcore_shim_anchor();
+        VTable {
+            anchor: shellcore_shim_anchor,
+            init_runtime: core::library_init,
+            set_log_cb: install_log_cb,
+            core_new: core_new_impl::<A>,
+            core_start: core_start_impl::<A>,
+            core_update: core_update_impl::<A>,
+            core_resolve: core_resolve_impl::<A>,
+            core_cancel: core_cancel_impl::<A>,
+            core_poll: core_poll_impl::<A>,
+            core_view: core_view_impl::<A>,
+            core_view_delta: core_view_delta_impl::<A>,
+            core_recording: core_recording_impl::<A>,
+            core_crash_recording: core_crash_recording_impl::<A>,
+            core_schema: core_schema_impl::<A>,
+            core_error: core_error_impl::<A>,
+            core_free: core_free_impl::<A>,
+        }
+    };
+    let table = Box::into_raw(Box::new(vt)) as *u8;
+    unchecked {
+        core::keep_reachable(table);
+    }
+    table
+}

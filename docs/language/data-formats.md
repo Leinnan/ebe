@@ -503,7 +503,7 @@ fn main() {
 | `None`, `()` | nil. |
 | `Some(x)` | `x` alone, so `Some(None)` reads back as `None`. |
 | `char`, `String` | Text. |
-| `Vec<u8>` | An array of numbers. Reading also accepts binary data. |
+| `Vec<u8>` | An array of numbers, or binary data when marked `#[msgpack(bytes)]`. Reading accepts either form. |
 | struct | An array of its fields (`to_vec`), or a map from field names to values (`to_vec_named`). |
 | enum variant without fields | Its name. |
 | enum variant with fields | A map from its name to the field, to an array of the fields, or to the fields of a record as a struct's fields are written. Reading also accepts a variant's number, as older writers wrote it. |
@@ -519,6 +519,9 @@ fn main() {
   `#[default]` (see [the table above](#attributes-the-formats-share)). `rename` and
   `rename_all` name variants, and name fields only when they are written in maps.
 * `#[msgpack(skip)]` fields are neither written nor read.
+* `#[msgpack(bytes)]` on a `Vec<u8>` field writes binary MessagePack data instead of an
+  array of integers. Reading also decodes binary data directly into `Vec<u8>`.
+* Encoding or decoding an enum variant marked `#[reflect(skip)]` returns an error.
 * `#[msgpack(skip_empty)]` leaves a field out when it is empty: `None`, a collection with
   nothing in it, zero, `false`, or a struct whose fields are all empty. In an array this
   removes the element, so use it only on fields at the end of a struct.

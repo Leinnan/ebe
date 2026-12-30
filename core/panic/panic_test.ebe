@@ -1,0 +1,138 @@
+use core::Cell;
+use core::sync::{Mutex, Once, RwLock};
+
+#[test]
+fn catch_returns_ok_value() {
+    let res = catch(|| 40 + 2);
+    assert_eq(res.ok(), Some(42));
+}
+
+#[test(allow_leaks = "skipped destructors on caught panic leak")]
+fn catch_recovers_from_panic_message() {
+    let res: Result<(), Panic> = catch(|| {
+        panic("boom {}", 7);
+    });
+    let err = res.err().unwrap();
+    assert_eq(err.message(), "boom 7");
+    assert(err.location().len() > 0);
+}
+
+#[test(allow_leaks = "skipped destructors on caught panic leak")]
+fn catch_recovers_from_bounds_and_div_zero() {
+    let items = [1, 2, 3];
+    let res: Result<i32, Panic> = catch(|| {
+        let i = 9;
+        items[i]
+    });
+    assert(res.is_err());
+    assert(res.err().unwrap().message().contains("out of bounds"));
+
+    let res2: Result<i32, Panic> = catch(|| {
+        let z = 0;
+        10 / z
+    });
+    assert(res2.is_err());
+    assert(res2.err().unwrap().message().contains("division by zero"));
+}
+
+#[test(allow_leaks = "skipped destructors on caught panic leak")]
+fn catch_nested_preserves_outer_state() {
+    let outer = catch(|| {
+        let inner: Result<(), Panic> = catch(|| {
+            panic("inner");
+        });
+        assert_eq(inner.err().unwrap().message(), "inner");
+        123
+    });
+    assert_eq(outer.ok(), Some(123));
+
+    let outer2: Result<(), Panic> = catch(|| {
+        let inner: Result<(), Panic> = catch(|| {
+            panic("inner2");
+        });
+        assert(inner.is_err());
+        panic("outer2");
+    });
+    assert_eq(outer2.err().unwrap().message(), "outer2");
+}
+
+#[test(allow_leaks = "skipped destructors on caught panic leak")]
+fn catch_releases_locks_taken_inside_guard() {
+    let m = Mutex::new(10);
+    let rw = RwLock::new(20);
+    let once = Once::new();
+    let (mr, rwr, or) = (&m, &rw, &once);
+    let res: Result<(), Panic> = catch(|| {
+        let _g = mr.lock();
+        let _w = rwr.write();
+        or.call(|| {
+            panic("inside once");
+        });
+    });
+    assert(res.is_err());
+    assert_eq(*m.lock(), 10);
+    assert_eq(*rw.write(), 20);
+    assert(!once.is_done());
+    let ran = Cell::new(false);
+    let ran_ref = &ran;
+    once.call(|| {
+        ran_ref.set(true);
+    });
+    assert(ran.get());
+    assert(once.is_done());
+}
+
+#[test(allow_leaks = "skipped destructors on caught panic leak")]
+fn catch_leaves_outer_lock_held() {
+    let outer = Mutex::new(1);
+    let inner = Mutex::new(2);
+    let _g = outer.lock();
+    let ir = &inner;
+    let res: Result<(), Panic> = catch(|| {
+        let _ig = ir.lock();
+        panic("inner lock panic");
+    });
+    assert(res.is_err());
+    assert(outer.try_lock().is_none());
+    assert_eq(*inner.lock(), 2);
+}
+
+static FLAKY_TRIES: Mutex<i32> = Mutex::new(0);
+static FLAKY_VAL: i32 = make_flaky();
+
+fn make_flaky() -> i32 {
+    let mut tries = FLAKY_TRIES.lock();
+    *tries += 1;
+    if *tries == 1 {
+        panic("first init fails");
+    }
+    99
+}
+
+#[test(allow_leaks = "skipped destructors on caught panic leak")]
+fn catch_resets_static_initializer() {
+    let first: Result<i32, Panic> = catch(|| FLAKY_VAL);
+    assert(first.is_err());
+    assert_eq(first.err().unwrap().message(), "first init fails");
+    assert_eq(FLAKY_VAL, 99);
+}
+
+static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn capture_log(level: i32, text: str) {
+    CAPTURED_LOGS.lock().push(format("{}:{}", level, text));
+}
+
+#[test]
+fn library_init_and_log_hook_capture_output() {
+    core::library_init();
+    core::library_init();
+    core::set_log_hook(capture_log);
+    println("hello host");
+    eprint("warn host");
+    core::clear_log_hook();
+    let lines = CAPTURED_LOGS.lock();
+    assert_eq(lines.len(), 2);
+    assert_eq(lines[0].as_str(), "0:hello host\n");
+    assert_eq(lines[1].as_str(), "1:warn host");
+}

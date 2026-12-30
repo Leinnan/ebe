@@ -162,7 +162,7 @@ impl Report {
                 .map(|p| {
                     let ebe = self.median(&p.name, ebe, scenario)?;
                     let cargo = self.median(&p.name, cargo, scenario)?;
-                    (ebe > 0.0).then(|| cargo / ebe)
+                    (ebe > 0.0).then_some(cargo / ebe)
                 })
                 .collect();
             let known: Vec<f64> = per_project.iter().flatten().copied().collect();

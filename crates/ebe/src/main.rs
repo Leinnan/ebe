@@ -1890,8 +1890,58 @@ fn run() -> Result<ExitCode, String> {
                 );
                 return Ok(ExitCode::SUCCESS);
             }
-            let bundled =
-                bundle_programs(&root, options, &response.outputs, response.phone.as_ref())?;
+            let mut made = Vec::new();
+            let manifest = ebe_engine::read_manifest(&root)?;
+            let machine = ebe_sema::target::current();
+            let target = ebe_engine::metadata::MetadataTarget::for_target(machine);
+            let lib_only_phone = manifest.lib.is_some()
+                && !response.libraries.is_empty()
+                && response.phone.is_none()
+                && matches!(
+                    target,
+                    ebe_engine::metadata::MetadataTarget::Ios
+                        | ebe_engine::metadata::MetadataTarget::Android
+                );
+            if !response.outputs.is_empty() && !lib_only_phone {
+                let bundled =
+                    bundle_programs(&root, options, &response.outputs, response.phone.as_ref())?;
+                made.extend(bundled.made);
+            }
+            if !response.libraries.is_empty() {
+                // one xcframework holds the slices of every Apple target
+                let system = match target {
+                    ebe_engine::metadata::MetadataTarget::Ios
+                    | ebe_engine::metadata::MetadataTarget::MacOs => "apple",
+                    _ => target.name(),
+                };
+                let into = ebe_engine::feature_directory(
+                    root.join(".ebe").join("bundle").join(system).join(options.profile_name()),
+                );
+                let lib_name = manifest
+                    .lib
+                    .as_ref()
+                    .and_then(|l| l.name.clone())
+                    .unwrap_or_else(|| manifest.package.name.clone());
+                let header =
+                    manifest.lib.as_ref().and_then(|l| l.header.as_deref()).map(|h| root.join(h));
+                let arch = match machine.arch {
+                    ebe_sema::target::Arch::X86_64 => "x86_64",
+                    _ => "aarch64",
+                };
+                let bundled = ebe_engine::library::bundle_libraries(
+                    &lib_name,
+                    header.as_deref(),
+                    &response.libraries,
+                    target,
+                    machine.is_simulator(),
+                    arch,
+                    &into,
+                )?;
+                for note in &bundled.notes {
+                    eprintln!("note: {note}");
+                }
+                made.extend(bundled.made);
+            }
             progress::summary(
                 progress::mode(),
                 "Finished",
@@ -1899,9 +1949,9 @@ fn run() -> Result<ExitCode, String> {
                 response.counters.as_ref(),
             );
             let mut listed = std::collections::BTreeSet::new();
-            for (_, made) in &bundled.made {
-                if listed.insert(made.clone()) {
-                    println!("Bundled {}", made.strip_prefix(&root).unwrap_or(made).display());
+            for (_, path) in &made {
+                if listed.insert(path.clone()) {
+                    println!("Bundled {}", path.strip_prefix(&root).unwrap_or(path).display());
                 }
             }
             Ok(ExitCode::SUCCESS)

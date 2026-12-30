@@ -1,0 +1,241 @@
+//! Recovering from panics on the current thread.
+//!
+//! [catch] runs a closure and turns a panic raised inside it into `Err(Panic)` instead of
+//! aborting the process. Use it at a boundary where a bug must not take down the host process,
+//! such as an exported C library entry point.
+//!
+//! Locks taken through `core::sync::Mutex`, `core::sync::RwLock` and `core::sync::Once` inside
+//! [catch] are released when a panic is caught, and a `static` initializer in progress is reset
+//! so later uses can run it again.
+//!
+//! Destructors and `defer` statements for frames unwound by a panic do not run, so memory and
+//! other resources owned only by those frames leak. Stack overflows, memory faults, allocator
+//! errors and panics on `wasm32-emscripten` still abort.
+
+/// A panic caught by [catch], with its message and source location (`file:line`).
+pub struct Panic {
+    /// The panic message.
+    pub message: String,
+    /// The source location where the panic occurred.
+    pub location: String,
+}
+
+impl Panic {
+    /// Returns the panic message as a string slice.
+    pub fn message(&self) -> str {
+        self.message.as_str()
+    }
+
+    /// Returns the source location as a string slice.
+    pub fn location(&self) -> str {
+        self.location.as_str()
+    }
+}
+
+impl Fmt for Panic {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.location.as_str());
+        out.push_str(": ");
+        out.push_str(self.message.as_str());
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+extern "C" {
+    fn ebe_panic_guard(body: fn(*u8), ctx: *u8) -> i32;
+    fn ebe_panic_jump() -> !;
+    fn malloc(size: usize) -> *u8;
+    fn free(ptr: *u8);
+    fn memcpy(dst: *u8, src: *u8, n: usize) -> *u8;
+}
+
+#[cfg(all(not(arch = "wasm32"), family = "unix"))]
+extern "C" {
+    fn pthread_key_create(key: *usize, destroy: fn(*u8)) -> i32;
+    fn pthread_getspecific(key: usize) -> *u8;
+    fn pthread_setspecific(key: usize, value: *u8) -> i32;
+    fn sched_yield() -> i32;
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn FlsAlloc(callback: fn(*u8)) -> u32;
+    fn FlsGetValue(index: u32) -> *u8;
+    fn FlsSetValue(index: u32, value: *u8) -> i32;
+    fn SwitchToThread() -> i32;
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_key_create(key: *usize, destroy: fn(*u8)) -> i32 {
+    let index = FlsAlloc(destroy);
+    if index == 0xFFFFFFFF {
+        return 1;
+    }
+    key.write(index as usize);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_getspecific(key: usize) -> *u8 {
+    FlsGetValue(key as u32)
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_setspecific(key: usize, value: *u8) -> i32 {
+    if FlsSetValue(key as u32, value) == 0 { 1 } else { 0 }
+}
+
+#[cfg(os = "windows")]
+unchecked fn sched_yield() -> i32 {
+    SwitchToThread();
+    0
+}
+
+#[cfg(not(arch = "wasm32"))]
+struct RecordKey {
+    state: usize,
+    key: usize,
+}
+
+#[cfg(not(arch = "wasm32"))]
+static RECORD_KEY: RecordKey = RecordKey { state: 0, key: 0 };
+
+#[cfg(not(arch = "wasm32"))]
+struct PanicRecord {
+    prev: *PanicRecord,
+    unwinding: usize,
+    msg_ptr: *u8,
+    msg_len: usize,
+    loc_ptr: *u8,
+    loc_len: usize,
+}
+
+#[cfg(not(arch = "wasm32"))]
+struct CatchState<R> {
+    f: Option<once || -> R>,
+    result: Option<R>,
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn noop_destroy(_ptr: *u8) {}
+
+#[cfg(not(arch = "wasm32"))]
+unchecked fn record_key() -> usize {
+    let state = &RECORD_KEY.state as *usize;
+    let key = &RECORD_KEY.key as *usize;
+    while atomic_load(state) != 2 {
+        if atomic_cas(state, 0, 1) == 0 {
+            let mut made: usize = 0;
+            if pthread_key_create(&mut made as *usize, noop_destroy) != 0 {
+                atomic_store(state, 0);
+                return usize::MAX;
+            }
+            atomic_store(key, made);
+            atomic_store(state, 2);
+        } else {
+            sched_yield();
+        }
+    }
+    atomic_load(key)
+}
+
+#[cfg(not(arch = "wasm32"))]
+unchecked fn copy_bytes(bytes: [u8]) -> *u8 {
+    if bytes.len() == 0 {
+        return null();
+    }
+    let buf = malloc(bytes.len());
+    if !buf.is_null() {
+        memcpy(buf, bytes.ptr(), bytes.len());
+    }
+    buf
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn on_panic(message: str, location: str) {
+    unchecked {
+        let key = record_key();
+        if key == usize::MAX {
+            return;
+        }
+        let rec = pthread_getspecific(key) as *PanicRecord;
+        if rec.is_null() || (*rec).unwinding != 0 {
+            return;
+        }
+        (*rec).unwinding = 1;
+        (*rec).msg_len = message.len();
+        (*rec).msg_ptr = copy_bytes(message.bytes());
+        (*rec).loc_len = location.len();
+        (*rec).loc_ptr = copy_bytes(location.bytes());
+        pthread_setspecific(key, (*rec).prev as *u8);
+        core::panic_cleanup_unwind_current();
+        ebe_panic_jump()
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+unchecked fn run_body<R>(ctx: *u8) {
+    let state = &mut *(ctx as *CatchState<R>);
+    if let Some(f) = state.f.take() {
+        state.result = Some(f());
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+unchecked fn take_string(ptr: *u8, len: usize) -> String {
+    if ptr.is_null() || len == 0 {
+        return String::new();
+    }
+    let out = String::from_utf8_lossy(slice_from_raw(ptr, len));
+    free(ptr);
+    out
+}
+
+/// Runs `f` and catches a panic raised on the current thread.
+///
+/// Returns `Ok` with the value returned by `f`, or `Err` with the caught [Panic]. Locks taken
+/// inside `f` through `core::sync` are released and static initializers in progress are reset.
+/// Destructors and `defer` statements skipped by the jump do not run.
+///
+/// On `wasm32-emscripten`, panics still abort and this calls `f` directly.
+#[cfg(not(arch = "wasm32"))]
+pub fn catch<R>(f: once || -> R) -> Result<R, Panic> {
+    core::set_panic_catch_handler(on_panic);
+    let key = unchecked { record_key() };
+    if key == usize::MAX {
+        return Ok(f());
+    }
+    let mut rec = PanicRecord {
+        prev: unchecked { pthread_getspecific(key) as *PanicRecord },
+        unwinding: 0,
+        msg_ptr: null(),
+        msg_len: 0,
+        loc_ptr: null(),
+        loc_len: 0,
+    };
+    let prev = rec.prev;
+    let rec_ptr = &mut rec as *PanicRecord;
+    unchecked {
+        pthread_setspecific(key, rec_ptr as *u8);
+    }
+    let cleanup = core::panic_cleanup_begin();
+    let mut state = CatchState { f: Some(f), result: None };
+    let caught = unchecked { ebe_panic_guard(run_body::<R>, &mut state as *CatchState<R> as *u8) };
+    if caught == 0 {
+        unchecked {
+            pthread_setspecific(key, prev as *u8);
+        }
+        core::panic_cleanup_end(cleanup);
+        Ok(state.result.take().unwrap())
+    } else {
+        let message = unchecked { take_string(rec.msg_ptr, rec.msg_len) };
+        let location = unchecked { take_string(rec.loc_ptr, rec.loc_len) };
+        Err(Panic { message, location })
+    }
+}
+
+/// Runs `f` and returns its result. On `wasm32-emscripten`, panics still abort.
+#[cfg(arch = "wasm32")]
+pub fn catch<R>(f: once || -> R) -> Result<R, Panic> {
+    Ok(f())
+}

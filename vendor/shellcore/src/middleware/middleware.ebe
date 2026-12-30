@@ -1,0 +1,374 @@
+//! Runs the core-side handlers: a thread for each serial handler, a shared pool for parallel
+//! ones and one thread for every delayed answer. A finished answer is queued, and the shell is
+//! woken to call `shellcore_poll`.
+//!
+//! Handlers run inside `core::panic::catch`, so a bug in one is reported to the core and does
+//! not end the host process.
+
+use core::panic;
+use core::sync::{Arc, Condvar, Mutex, Sender, channel};
+use core::thread;
+use core::thread::{JoinHandle, Pool};
+use core::time::{Duration, Instant};
+use shellcore::app::{App, CoreConfig, Handler, Handlers, Work};
+use shellcore::kv;
+use shellcore::log;
+use shellcore::random;
+use shellcore::time;
+
+/// The handlers of `app`: the built-in ones, then those of [App::handlers], which replace
+/// them.
+pub fn standard_handlers<A: App>(app: &A, config: &CoreConfig) -> Handlers {
+    let mut handlers = Handlers::new();
+    kv::register(&mut handlers, config.storage_dir.clone());
+    time::register(&mut handlers);
+    random::register(&mut handlers);
+    log::register(&mut handlers);
+    app.handlers(&mut handlers, config);
+    handlers
+}
+
+/// The answer of a core-side handler, waiting for `shellcore_poll`.
+pub struct Completion {
+    /// The request that finished.
+    pub id: u64,
+    /// The MessagePack-encoded answer, or why there is none.
+    pub result: Result<Vec<u8>, String>,
+}
+
+/// The callback of the shell, which asks it to call `shellcore_poll`.
+#[copy]
+pub enum WakeTarget {
+    /// No callback: the shell polls on its own.
+    None,
+    /// A C function and the pointer it is given.
+    Native {
+        wake_fn: usize,
+        wake_ctx: usize,
+    },
+}
+
+impl WakeTarget {
+    /// Calls the callback.
+    pub fn wake(&self) {
+        match *self {
+            WakeTarget::None => {}
+            WakeTarget::Native { wake_fn, wake_ctx } => {
+                if wake_fn != 0 {
+                    unchecked {
+                        let callback = wake_fn as *u8 as fn(*u8);
+                        callback(wake_ctx as *u8);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where finished answers go, shared with the worker threads.
+struct Shared {
+    queue: Mutex<Vec<Completion>>,
+    wake: WakeTarget,
+}
+
+impl Shared {
+    fn finish(&self, id: u64, path: str, replies: bool, result: Result<Vec<u8>, String>) {
+        let result = match result {
+            Ok(bytes) => Ok(bytes),
+            Err(message) => {
+                let message = format("request {}: the handler of `{}` failed: {}", id, path, message);
+                eprintln("shellcore: {}", message);
+                Err(message)
+            }
+        };
+        if replies {
+            self.queue.lock().push(Completion { id, result });
+            self.wake.wake();
+        }
+    }
+}
+
+struct Timer {
+    id: u64,
+    due: Instant,
+    output: Vec<u8>,
+}
+
+struct TimerQueue {
+    timers: Vec<Timer>,
+    stop: bool,
+}
+
+struct Alarm {
+    queue: Mutex<TimerQueue>,
+    changed: Condvar,
+}
+
+enum Lane {
+    Serial {
+        jobs: Option<Sender<(u64, Vec<u8>)>>,
+        thread: Option<JoinHandle<()>>,
+    },
+    Parallel(Arc<sync |[u8]| -> Result<Vec<u8>, String>>),
+    Delayed(send |[u8]| -> Result<(u64, Vec<u8>), String>),
+}
+
+struct Slot {
+    type_id: u64,
+    path: str,
+    replies: bool,
+    lane: Lane,
+}
+
+/// Runs the handlers of one core.
+pub struct Middleware {
+    slots: Vec<Slot>,
+    shared: Arc<Shared>,
+    pool: Option<Pool>,
+    alarm: Arc<Alarm>,
+    timer_thread: Option<JoinHandle<()>>,
+    /// The answered requests that are still running here.
+    running: Set<u64>,
+}
+
+impl Middleware {
+    /// Starts the threads that `handlers` needs. `workers` is the size of the pool for
+    /// parallel handlers, two when zero.
+    pub fn new(handlers: Handlers, workers: usize, wake: WakeTarget) -> Middleware {
+        let shared = Arc::new(Shared { queue: Mutex::new(Vec::new()), wake });
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut parallel = false;
+        let mut delayed = false;
+        for handler in handlers.into_list().into_iter() {
+            let Handler { type_id, path, replies, work } = handler;
+            let lane = match work {
+                Work::Serial(work) => start_serial(shared.clone(), path, replies, work),
+                Work::Parallel(work) => {
+                    parallel = true;
+                    Lane::Parallel(work)
+                }
+                Work::Delayed(work) => {
+                    delayed = true;
+                    Lane::Delayed(work)
+                }
+            };
+            slots.push(Slot { type_id, path, replies, lane });
+        }
+        let pool = if parallel { Some(Pool::new(if workers == 0 { 2 } else { workers })) } else { None };
+        let alarm = Arc::new(Alarm {
+            queue: Mutex::new(TimerQueue { timers: Vec::new(), stop: false }),
+            changed: Condvar::new(),
+        });
+        let timer_thread = if delayed { Some(start_timers(alarm.clone(), shared.clone())) } else { None };
+        Middleware { slots, shared, pool, alarm, timer_thread, running: Set::new() }
+    }
+
+    /// Whether the core runs the operation of type `type_id` itself.
+    pub fn handles(&self, type_id: u64) -> bool {
+        self.slot(type_id).is_some()
+    }
+
+    /// Runs the request `id` with its encoded operation. [Middleware::handles] must be true
+    /// for `type_id`.
+    pub fn dispatch(&mut self, id: u64, type_id: u64, payload: Vec<u8>) {
+        let index = match self.slot(type_id) {
+            Some(index) => index,
+            None => return,
+        };
+        let path = self.slots[index].path;
+        let replies = self.slots[index].replies;
+        if replies {
+            let _ = self.running.insert(id);
+        }
+        match &self.slots[index].lane {
+            Lane::Serial { jobs, thread: _ } => match jobs {
+                Some(jobs) => {
+                    if jobs.send((id, payload)).is_err() {
+                        self.shared.finish(id, path, replies, Err(String::from("its thread stopped")));
+                    }
+                }
+                None => {}
+            },
+            Lane::Parallel(work) => {
+                let work = work.clone();
+                let shared = self.shared.clone();
+                match &self.pool {
+                    Some(pool) => pool.run(|| {
+                        let result = run_caught(|| (*work)(payload.as_slice()));
+                        shared.finish(id, path, replies, result);
+                    }),
+                    None => {}
+                }
+            }
+            Lane::Delayed(work) => {
+                let caught = panic::catch(|| work(payload.as_slice()));
+                let scheduled = match caught {
+                    Ok(result) => result,
+                    Err(p) => Err(format("{}: {}", p.location(), p.message())),
+                };
+                match scheduled {
+                    Ok((delay, output)) => {
+                        if replies {
+                            let due = Instant::now() + Duration::from_millis(delay);
+                            self.alarm.queue.lock().timers.push(Timer { id, due, output });
+                            self.alarm.changed.notify_all();
+                        }
+                    }
+                    Err(message) => self.shared.finish(id, path, replies, Err(message)),
+                }
+            }
+        }
+    }
+
+    /// Cancels the request `id` if it runs here: a delayed answer is dropped, and other work
+    /// finishes with an answer that nothing handles. `false` for a request of the shell.
+    pub fn cancel(&mut self, id: u64) -> bool {
+        if !self.running.remove(&id) {
+            return false;
+        }
+        let mut queue = self.alarm.queue.lock();
+        let mut i = 0;
+        while i < queue.timers.len() {
+            if queue.timers[i].id == id {
+                let _ = queue.timers.remove(i);
+                break;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Takes the finished answers.
+    pub fn drain(&mut self) -> Vec<Completion> {
+        let mut out: Vec<Completion> = Vec::new();
+        core::swap(&mut *self.shared.queue.lock(), &mut out);
+        for completion in out.iter() {
+            let _ = self.running.remove(&completion.id);
+        }
+        out
+    }
+
+    /// Drops the delayed and the queued answers. Running work still finishes, and its answer
+    /// is ignored because its request is gone.
+    pub fn clear(&mut self) {
+        self.alarm.queue.lock().timers.clear();
+        self.shared.queue.lock().clear();
+        self.running.clear();
+    }
+
+    fn slot(&self, type_id: u64) -> Option<usize> {
+        let mut i = 0;
+        while i < self.slots.len() {
+            if self.slots[i].type_id == type_id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+impl Drop for Middleware {
+    fn drop(&mut self) {
+        // delayed answers are dropped, so that closing the core never waits for a timer
+        {
+            let mut queue = self.alarm.queue.lock();
+            queue.stop = true;
+        }
+        self.alarm.changed.notify_all();
+        match self.timer_thread.take() {
+            Some(thread) => thread.join(),
+            None => {}
+        }
+        // a serial thread stops when its channel closes, after the job it is running
+        let mut i = 0;
+        while i < self.slots.len() {
+            match &mut self.slots[i].lane {
+                Lane::Serial { jobs, thread } => {
+                    *jobs = None;
+                    match thread.take() {
+                        Some(thread) => thread.join(),
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn run_caught(work: once || -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    match panic::catch(work) {
+        Ok(result) => result,
+        Err(p) => Err(format("{}: {}", p.location(), p.message())),
+    }
+}
+
+fn start_serial(
+    shared: Arc<Shared>,
+    path: str,
+    replies: bool,
+    work: send |[u8]| -> Result<Vec<u8>, String>,
+) -> Lane {
+    let (jobs, inbox) = channel::<(u64, Vec<u8>)>();
+    let thread = thread::spawn(|| {
+        loop {
+            match inbox.recv() {
+                Some((id, payload)) => {
+                    let handler = &work;
+                    let result = run_caught(|| (*handler)(payload.as_slice()));
+                    shared.finish(id, path, replies, result);
+                }
+                None => break,
+            }
+        }
+    });
+    Lane::Serial { jobs: Some(jobs), thread: Some(thread) }
+}
+
+fn start_timers(alarm: Arc<Alarm>, shared: Arc<Shared>) -> JoinHandle<()> {
+    thread::spawn(|| {
+        loop {
+            match next_timer(&*alarm) {
+                Some(timer) => {
+                    let Timer { id, due: _, output } = timer;
+                    shared.finish(id, "a delayed operation", true, Ok(output));
+                }
+                None => break,
+            }
+        }
+    })
+}
+
+/// Waits for the earliest timer to be due and takes it. `None` when the core closes.
+fn next_timer(alarm: &Alarm) -> Option<Timer> {
+    let mut queue = alarm.queue.lock();
+    loop {
+        if queue.stop {
+            return None;
+        }
+        let mut earliest: Option<usize> = None;
+        let mut i = 0;
+        while i < queue.timers.len() {
+            let sooner = match earliest {
+                Some(best) => queue.timers[i].due.since(queue.timers[best].due) == Duration::zero(),
+                None => true,
+            };
+            if sooner {
+                earliest = Some(i);
+            }
+            i += 1;
+        }
+        match earliest {
+            Some(index) => {
+                let wait = queue.timers[index].due.remaining();
+                if wait == Duration::zero() {
+                    return Some(queue.timers.remove(index));
+                }
+                let _ = alarm.changed.wait_timeout(&mut queue, wait);
+            }
+            None => alarm.changed.wait(&mut queue),
+        }
+    }
+}

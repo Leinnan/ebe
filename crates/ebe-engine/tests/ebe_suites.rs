@@ -132,6 +132,7 @@ const VENDOR_SUITES: &[&str] = &[
     "phosphor",
     "raven",
     "sdl3",
+    "shellcore",
     "texenc",
     "ufbx",
     "world",

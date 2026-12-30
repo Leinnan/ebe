@@ -360,3 +360,68 @@ fn android_an_exported_app_project_builds_with_gradle() {
     }
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// What `vendor/shellcore/native/shellcore.h` declares.
+const SHELLCORE_C: &[&str] = &[
+    "shellcore_new",
+    "shellcore_set_logger",
+    "shellcore_start",
+    "shellcore_update",
+    "shellcore_resolve",
+    "shellcore_cancel",
+    "shellcore_poll",
+    "shellcore_view",
+    "shellcore_view_delta",
+    "shellcore_recording",
+    "shellcore_crash_recording",
+    "shellcore_schema",
+    "shellcore_error",
+    "shellcore_buffer_free",
+    "shellcore_free",
+];
+
+/// What the Kotlin class `NativeBridge` declares as `external`.
+const SHELLCORE_JNI: &[&str] = &[
+    "nativeNew",
+    "nativeStart",
+    "nativeUpdate",
+    "nativeResolve",
+    "nativeCancel",
+    "nativePoll",
+    "nativeView",
+    "nativeViewDelta",
+    "nativeRecording",
+    "nativeCrashRecording",
+    "nativeSchema",
+    "nativeError",
+    "nativeFree",
+];
+
+/// The names a shared library defines for the programs that load it.
+fn dynamic_symbols(library: &Path) -> Vec<String> {
+    use object::{Object, ObjectSymbol};
+    let bytes = std::fs::read(library).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    file.dynamic_symbols()
+        .filter(|symbol| symbol.is_definition())
+        .filter_map(|symbol| symbol.name().ok().map(str::to_string))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs the LLVM backend, the Android NDK and the Rust target for it"]
+fn android_a_shellcore_library_exports_its_c_and_jni_functions() {
+    let dir = repository().join("examples/notes_core");
+    ebe_ok(&dir, &["build", "--target", "android", "--backend", "llvm", "--release"]);
+    let library = dir.join(".ebe/target/aarch64-linux-android/release/libnotes_core.so");
+    let defined = dynamic_symbols(&library);
+    let jni =
+        SHELLCORE_JNI.iter().map(|name| format!("Java_dev_ebe_shellcore_NativeBridge_{name}"));
+    let missing: Vec<String> = SHELLCORE_C
+        .iter()
+        .map(|name| name.to_string())
+        .chain(jni)
+        .filter(|name| !defined.contains(name))
+        .collect();
+    assert!(missing.is_empty(), "{} does not export {missing:?}", library.display());
+}

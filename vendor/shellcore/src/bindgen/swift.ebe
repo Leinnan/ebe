@@ -1,0 +1,593 @@
+//! The Swift emitter for macOS and iOS: value types, an `@Observable` view model, the protocol
+//! of the app's effects and the `Core` of `runtime/swift/Driver.swift`.
+
+use core::reflect::VariantKind;
+
+static SWIFT_DRIVER: str = include_str("../../runtime/swift/Driver.swift");
+
+fn sw_escape(name: String) -> String {
+    match name.as_str() {
+        "Any" | "as" | "associatedtype" | "await" | "break" | "case" | "catch" | "class" | "continue"
+            | "default" | "defer" | "deinit" | "do" | "else" | "enum" | "extension" | "fallthrough"
+            | "false" | "fileprivate" | "for" | "func" | "guard" | "if" | "import" | "in" | "init"
+            | "inout" | "internal" | "is" | "let" | "nil" | "open" | "operator" | "private" | "protocol"
+            | "public" | "repeat" | "rethrows" | "return" | "self" | "Self" | "static" | "struct"
+            | "subscript" | "super" | "switch" | "throw" | "throws" | "true" | "try" | "typealias"
+            | "var" | "where" | "while" => format("`{}`", name),
+        _ => name,
+    }
+}
+
+fn sw_name(name: str) -> String {
+    sw_escape(camel_case(name))
+}
+
+/// The label of an argument in a call, where a keyword needs no backticks.
+fn sw_label(name: str) -> String {
+    let label = camel_case(name);
+    match label.as_str() {
+        "inout" | "var" | "let" => sw_escape(label),
+        _ => label,
+    }
+}
+
+fn sw_doc(c: &mut Code, doc: str) {
+    if doc.is_empty() {
+        return;
+    }
+    for line in doc.lines() {
+        c.line(format("/// {}", line).as_str());
+    }
+}
+
+fn sw_type(ty: &Ty) -> String {
+    match ty {
+        Ty::Bool => String::from("Bool"),
+        Ty::Int(size) => format("Int{}", *size * 8),
+        Ty::Uint(size) => format("UInt{}", *size * 8),
+        Ty::Float(size) => String::from(if *size == 4 { "Float" } else { "Double" }),
+        Ty::Char => String::from("Character"),
+        Ty::Str => String::from("String"),
+        Ty::Unit => String::from("ShellcoreUnit"),
+        Ty::Bytes => String::from("[UInt8]"),
+        Ty::Option(inner) => format("{}?", sw_type(&**inner)),
+        Ty::List(inner) => format("[{}]", sw_type(&**inner)),
+        Ty::Map(key, value) => format("[{}: {}]", sw_type(&**key), sw_type(&**value)),
+        Ty::Named { name, unit_enum: _ } => name.clone(),
+    }
+}
+
+/// The statement that writes `value` to the writer `w`.
+fn sw_encode(ty: &Ty, value: str, depth: usize) -> String {
+    match ty {
+        Ty::Bool => format("w.writeBool({})", value),
+        Ty::Int(_) => format("w.writeInt(Int64({}))", value),
+        Ty::Uint(_) => format("w.writeUInt(UInt64({}))", value),
+        Ty::Float(size) => format("w.write{}({})", if *size == 4 { "Float" } else { "Double" }, value),
+        Ty::Char => format("w.writeChar({})", value),
+        Ty::Str => format("w.writeString({})", value),
+        Ty::Unit => String::from("w.writeNil()"),
+        Ty::Bytes => format("w.writeBytes({})", value),
+        Ty::Option(inner) => {
+            let item = format("v{}", depth);
+            let body = sw_encode(&**inner, item.as_str(), depth + 1);
+            format("w.writeOptional({}) {{ w, {} in {} }}", value, item, body)
+        }
+        Ty::List(inner) => {
+            let item = format("v{}", depth);
+            let body = sw_encode(&**inner, item.as_str(), depth + 1);
+            format("w.writeList({}) {{ w, {} in {} }}", value, item, body)
+        }
+        Ty::Map(key, held) => {
+            let item = format("v{}", depth);
+            let first = sw_encode(&**key, item.as_str(), depth + 1);
+            let second = sw_encode(&**held, item.as_str(), depth + 1);
+            format(
+                "w.writeMap({}, {{ w, {} in {} }}, {{ w, {} in {} }})",
+                value,
+                item,
+                first,
+                item,
+                second
+            )
+        }
+        Ty::Named { name: _, unit_enum: _ } => format("{}.encode(into: &w)", value),
+    }
+}
+
+/// The expression that reads a value from the reader `r`.
+fn sw_decode(ty: &Ty) -> String {
+    match ty {
+        Ty::Bool => String::from("try r.readBool()"),
+        Ty::Int(size) => {
+            if *size == 8 { String::from("try r.readInt()") } else { format("try Int{}(r.readInt())", *size * 8) }
+        }
+        Ty::Uint(size) => {
+            if *size == 8 { String::from("try r.readUInt()") } else { format("try UInt{}(r.readUInt())", *size * 8) }
+        }
+        Ty::Float(size) => String::from(if *size == 4 { "try r.readFloat()" } else { "try r.readDouble()" }),
+        Ty::Char => String::from("try r.readChar()"),
+        Ty::Str => String::from("try r.readString()"),
+        Ty::Unit => String::from("try r.readUnit()"),
+        Ty::Bytes => String::from("try r.readBytes()"),
+        Ty::Option(inner) => format("try r.readOptional {{ r in {} }}", sw_decode(&**inner)),
+        Ty::List(inner) => format("try r.readList {{ r in {} }}", sw_decode(&**inner)),
+        Ty::Map(key, value) => format("try r.readMap({{ r in {} }}, {{ r in {} }})", sw_decode(&**key), sw_decode(&**value)),
+        Ty::Named { name, unit_enum: _ } => format("try {}.decode(from: &r)", name),
+    }
+}
+
+fn sw_property(c: &mut Code, member: &Member) {
+    sw_doc(c, member.doc);
+    let name = sw_name(member.name.as_str());
+    if !member.boxed {
+        c.line(format("public var {}: {}", name, sw_type(&member.ty)).as_str());
+        return;
+    }
+    // a struct cannot hold itself: the value goes behind an array
+    let stored = format("_{}", camel_case(member.name.as_str()));
+    match &member.ty {
+        Ty::Option(inner) => {
+            let held = sw_type(&**inner);
+            c.line(format("private var {}: [{}]", stored, held).as_str());
+            c.open(format("public var {}: {}? {{", name, held).as_str());
+            c.line(format("get {{ {}.first }}", stored).as_str());
+            c.line(format("set {{ {} = newValue.map {{ [$0] }} ?? [] }}", stored).as_str());
+            c.close("}");
+        }
+        _ => {
+            let held = sw_type(&member.ty);
+            c.line(format("private var {}: [{}]", stored, held).as_str());
+            c.open(format("public var {}: {} {{", name, held).as_str());
+            c.line(format("get {{ {}[0] }}", stored).as_str());
+            c.line(format("set {{ {} = [newValue] }}", stored).as_str());
+            c.close("}");
+        }
+    }
+}
+
+fn sw_initializer(c: &mut Code, members: [Member]) {
+    let mut parameters = String::new();
+    for i in 0..members.len() {
+        if i > 0 {
+            parameters.push_str(", ");
+        }
+        parameters.push_str(format("{}: {}", sw_name(members[i].name.as_str()), sw_type(&members[i].ty)).as_str());
+    }
+    c.open(format("public init({}) {{", parameters).as_str());
+    for i in 0..members.len() {
+        let name = sw_name(members[i].name.as_str());
+        if !members[i].boxed {
+            c.line(format("self.{} = {}", name, name).as_str());
+            continue;
+        }
+        let stored = format("_{}", camel_case(members[i].name.as_str()));
+        match &members[i].ty {
+            Ty::Option(_) => c.line(format("self.{} = {}.map {{ [$0] }} ?? []", stored, name).as_str()),
+            _ => c.line(format("self.{} = [{}]", stored, name).as_str()),
+        }
+    }
+    c.close("}");
+}
+
+fn sw_decode_fields(host: str, members: [Member]) -> String {
+    let mut arguments = String::new();
+    for i in 0..members.len() {
+        if i > 0 {
+            arguments.push_str(", ");
+        }
+        arguments.push_str(format("{}: {}", sw_label(members[i].name.as_str()), sw_decode(&members[i].ty)).as_str());
+    }
+    format("{}({})", host, arguments)
+}
+
+/// Adds `Identifiable` to a row of a keyed list, by its key.
+fn sw_identity(c: &mut Code, members: [Member], key: &Option<String>) {
+    let key = match key {
+        Some(key) => key,
+        None => return,
+    };
+    if key.as_str() == "id" {
+        return;
+    }
+    for i in 0..members.len() {
+        if members[i].name.as_str() == key.as_str() {
+            let name = sw_name(members[i].name.as_str());
+            c.line(format("public var id: {} {{ {} }}", sw_type(&members[i].ty), name).as_str());
+        }
+    }
+}
+
+fn sw_is_identifiable(members: [Member], key: &Option<String>) -> bool {
+    match key {
+        Some(key) => key.as_str() == "id" || !members.iter().any(|member| member.name.as_str() == "id"),
+        None => false,
+    }
+}
+
+fn sw_record(c: &mut Code, decl: &Decl, members: [Member]) {
+    let host = decl.host.as_str();
+    sw_doc(c, decl.doc);
+    let identifiable = sw_is_identifiable(members, &decl.key);
+    let more = if identifiable { ", Identifiable" } else { "" };
+    c.open(format("public struct {}: ShellcoreValue, Hashable{} {{", host, more).as_str());
+    for i in 0..members.len() {
+        sw_property(c, &members[i]);
+    }
+    if identifiable {
+        sw_identity(c, members, &decl.key);
+    }
+    c.line("");
+    sw_initializer(c, members);
+    c.line("");
+    c.open("public func encode(into w: inout MsgPackWriter) {");
+    c.line(format("w.writeArrayHeader({})", members.len()).as_str());
+    for i in 0..members.len() {
+        let value = format("self.{}", sw_name(members[i].name.as_str()));
+        c.line(sw_encode(&members[i].ty, value.as_str(), 0).as_str());
+    }
+    c.close("}");
+    c.line("");
+    c.open(format("public static func decode(from r: inout MsgPackReader) throws -> {} {{", host).as_str());
+    c.line(format("try r.expectArray({})", members.len()).as_str());
+    c.line(format("return {}", sw_decode_fields(host, members)).as_str());
+    c.close("}");
+    c.close("}");
+}
+
+fn sw_newtype(c: &mut Code, decl: &Decl, member: &Member) {
+    let host = decl.host.as_str();
+    let name = sw_name(member.name.as_str());
+    sw_doc(c, decl.doc);
+    c.open(format("public struct {}: ShellcoreValue, Hashable {{", host).as_str());
+    sw_property(c, member);
+    c.line("");
+    let value_type = sw_type(&member.ty);
+    c.open(format("public init({}: {}) {{", name, value_type).as_str());
+    if member.boxed {
+        let stored = format("_{}", camel_case(member.name.as_str()));
+        match &member.ty {
+            Ty::Option(_) => c.line(format("self.{} = {}.map {{ [$0] }} ?? []", stored, name).as_str()),
+            _ => c.line(format("self.{} = [{}]", stored, name).as_str()),
+        }
+    } else {
+        c.line(format("self.{} = {}", name, name).as_str());
+    }
+    c.close("}");
+    c.line("");
+    c.open("public func encode(into w: inout MsgPackWriter) {");
+    c.line(sw_encode(&member.ty, format("self.{}", name).as_str(), 0).as_str());
+    c.close("}");
+    c.line("");
+    c.open(format("public static func decode(from r: inout MsgPackReader) throws -> {} {{", host).as_str());
+    c.line(format("return {}({}: {})", host, name, sw_decode(&member.ty)).as_str());
+    c.close("}");
+    c.close("}");
+}
+
+/// The parameters of a case: the types, with labels when the fields have names.
+fn sw_case_types(case: &Case) -> String {
+    let mut out = String::new();
+    for i in 0..case.fields.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if case.kind == VariantKind::Record {
+            out.push_str(format("{}: ", sw_name(case.fields[i].name.as_str())).as_str());
+        }
+        out.push_str(sw_type(&case.fields[i].ty).as_str());
+    }
+    out
+}
+
+fn sw_encode_case(c: &mut Code, case: &Case) {
+    let name = sw_name(case.name);
+    let wire = quoted(case.wire.as_str(), false);
+    if case.kind == VariantKind::Unit {
+        c.line(format("case .{}: w.writeString({})", name, wire).as_str());
+        return;
+    }
+    let mut bindings = String::new();
+    for i in 0..case.fields.len() {
+        if i > 0 {
+            bindings.push_str(", ");
+        }
+        bindings.push_str(format("let v{}", i).as_str());
+    }
+    c.line(format("case .{}({}):", name, bindings).as_str());
+    c.indent(1);
+    c.line(format("w.writeVariant({})", wire).as_str());
+    let single = case.kind == VariantKind::Tuple && case.fields.len() == 1;
+    if !single {
+        c.line(format("w.writeArrayHeader({})", case.fields.len()).as_str());
+    }
+    for i in 0..case.fields.len() {
+        let value = format("v{}", i);
+        c.line(sw_encode(&case.fields[i].ty, value.as_str(), case.fields.len()).as_str());
+    }
+    c.outdent(1);
+}
+
+fn sw_decode_case(c: &mut Code, case: &Case) {
+    let name = sw_name(case.name);
+    let wire = quoted(case.wire.as_str(), false);
+    c.line(format("case {}:", wire).as_str());
+    c.indent(1);
+    if case.kind == VariantKind::Unit {
+        c.line(format("return .{}", name).as_str());
+        c.outdent(1);
+        return;
+    }
+    let single = case.kind == VariantKind::Tuple && case.fields.len() == 1;
+    if !single {
+        c.line(format("try r.expectArray({})", case.fields.len()).as_str());
+    }
+    let mut arguments = String::new();
+    for i in 0..case.fields.len() {
+        if i > 0 {
+            arguments.push_str(", ");
+        }
+        if case.kind == VariantKind::Record {
+            arguments.push_str(format("{}: ", sw_label(case.fields[i].name.as_str())).as_str());
+        }
+        arguments.push_str(sw_decode(&case.fields[i].ty).as_str());
+    }
+    c.line(format("return .{}({})", name, arguments).as_str());
+    c.outdent(1);
+}
+
+fn sw_choice(c: &mut Code, decl: &Decl, cases: [Case], unit_only: bool, recursive: bool) {
+    let host = decl.host.as_str();
+    sw_doc(c, decl.doc);
+    let indirect = if recursive { "indirect " } else { "" };
+    let more = if unit_only { ", CaseIterable" } else { "" };
+    c.open(format("public {}enum {}: ShellcoreValue, Hashable{} {{", indirect, host, more).as_str());
+    for i in 0..cases.len() {
+        sw_doc(c, cases[i].doc);
+        let name = sw_name(cases[i].name);
+        if cases[i].kind == VariantKind::Unit {
+            c.line(format("case {}", name).as_str());
+        } else {
+            c.line(format("case {}({})", name, sw_case_types(&cases[i])).as_str());
+        }
+    }
+    c.line("");
+    c.open("public func encode(into w: inout MsgPackWriter) {");
+    c.line("switch self {");
+    for i in 0..cases.len() {
+        sw_encode_case(c, &cases[i]);
+    }
+    c.line("}");
+    c.close("}");
+    c.line("");
+    c.open(format("public static func decode(from r: inout MsgPackReader) throws -> {} {{", host).as_str());
+    c.line("let variant = try r.readVariantHeader()");
+    c.line("switch variant.name {");
+    for i in 0..cases.len() {
+        sw_decode_case(c, &cases[i]);
+    }
+    c.line("default:");
+    c.indent(1);
+    c.line(format("throw ShellcoreError.decodeError(\"unknown variant of {}: \\(variant.name)\")", host).as_str());
+    c.outdent(1);
+    c.line("}");
+    c.close("}");
+    c.close("}");
+}
+
+fn sw_view_model(c: &mut Code, spec: &Spec) {
+    let app = spec.app_name.as_str();
+    c.line("/// The state of the view, which SwiftUI observes.");
+    c.line("@MainActor");
+    c.line("@Observable");
+    c.open(format("public final class {}ViewModel {{", app).as_str());
+    for field in spec.view_fields.iter() {
+        sw_doc(c, field.member.doc);
+        let name = sw_name(field.member.name.as_str());
+        c.line(format("public private(set) var {}: {}", name, sw_type(&field.member.ty)).as_str());
+    }
+    for field in spec.view_fields.iter() {
+        match &field.key {
+            Some(key) => {
+                let stored = camel_case(field.member.name.as_str());
+                c.line(format("@ObservationIgnored private var {}Rows: [[UInt8]: {}] = [:]", stored, key.row).as_str());
+            }
+            None => {}
+        }
+    }
+    c.line("");
+    c.open(format("public init(_ view: {}) {{", spec.view_name).as_str());
+    for field in spec.view_fields.iter() {
+        let name = sw_name(field.member.name.as_str());
+        c.line(format("self.{} = view.{}", name, name).as_str());
+    }
+    c.close("}");
+    c.line("");
+    c.line("/// Applies the changes that `shellcore_view_delta` wrote.");
+    c.open("public func apply(_ bytes: [UInt8]) throws {");
+    c.open("for change in try ShellcoreViewDelta.decode(bytes).fields {");
+    c.line("switch change.name {");
+    for field in spec.view_fields.iter() {
+        let name = sw_name(field.member.name.as_str());
+        c.line(format("case {}:", quoted(field.member.name.as_str(), false)).as_str());
+        c.indent(1);
+        match &field.key {
+            None => {
+                c.open("if case .value(let payload) = change.patch {");
+                c.line("var r = MsgPackReader(payload)");
+                c.line(format("self.{} = {}", name, sw_decode(&field.member.ty)).as_str());
+                c.close("}");
+            }
+            Some(key) => {
+                let rows = format("{}Rows", camel_case(field.member.name.as_str()));
+                c.open("if case .keyed(let keys, let changed) = change.patch {");
+                c.open("for row in changed {");
+                c.line(format("{}[keys[row.index]] = try {}.fromMsgPack(row.value)", rows, key.row).as_str());
+                c.close("}");
+                c.line(format("var kept: [[UInt8]: {}] = [:]", key.row).as_str());
+                c.line(format("var list: [{}] = []", key.row).as_str());
+                c.open("for key in keys {");
+                c.open(format("if let row = {}[key] {{", rows).as_str());
+                c.line("kept[key] = row");
+                c.line("list.append(row)");
+                c.close("}");
+                c.close("}");
+                c.line(format("{} = kept", rows).as_str());
+                c.line(format("self.{} = list", name).as_str());
+                c.close("}");
+            }
+        }
+        c.outdent(1);
+    }
+    c.line("default:");
+    c.indent(1);
+    c.line("break");
+    c.outdent(1);
+    c.line("}");
+    c.close("}");
+    c.close("}");
+    c.close("}");
+}
+
+fn sw_protocol(c: &mut Code, spec: &Spec) {
+    c.line("/// The effects that the app performs itself.");
+    c.line("@MainActor");
+    c.open(format("public protocol {}Effects {{", spec.app_name).as_str());
+    for effect in spec.effects.iter() {
+        match effect.runner {
+            Runner::Shell => {}
+            _ => continue,
+        }
+        sw_doc(c, effect.doc);
+        let name = sw_name(effect.variant);
+        let op = sw_type(&effect.op);
+        match &effect.reply {
+            None => c.line(format("func {}(_ request: {})", name, op).as_str()),
+            Some(reply) => {
+                if effect.streaming {
+                    c.line(
+                        format(
+                            "func {}(_ request: {}, reply: @escaping @MainActor ({}) -> Void) async",
+                            name,
+                            op,
+                            sw_type(reply)
+                        )
+                            .as_str(),
+                    );
+                } else {
+                    c.line(format("func {}(_ request: {}) async -> {}", name, op, sw_type(reply)).as_str());
+                }
+            }
+        }
+    }
+    c.close("}");
+}
+
+/// The expression that encodes `value`, an answer of type `ty`.
+fn sw_bytes_of(ty: &Ty, value: str) -> String {
+    match ty {
+        Ty::Named { name: _, unit_enum: _ } => format("{}.toMsgPack()", value),
+        _ => format("shellcoreEncode {{ w in {} }}", sw_encode(ty, value, 0)),
+    }
+}
+
+/// The arms of the driver's switch over the effects.
+fn sw_cases(c: &mut Code, spec: &Spec) {
+    for effect in spec.effects.iter() {
+        let name = sw_name(effect.variant);
+        match effect.runner {
+            Runner::Render => c.line(format("case .{}: render = true", name).as_str()),
+            Runner::Core => c.line(format("case .{}: break  // the core answers it", name).as_str()),
+            Runner::Sse => c.line(format("case .{}(let request): stream(id, request)", name).as_str()),
+            Runner::Http => {
+                c.line(format("case .{}(let request):", name).as_str());
+                c.line("    answer(id) { [session] in await Self.perform(request, session).toMsgPack() }");
+            }
+            Runner::Shell => {
+                c.line(format("case .{}(let request):", name).as_str());
+                c.indent(1);
+                match &effect.reply {
+                    None => c.line(format("effects.{}(request)", name).as_str()),
+                    Some(reply) => {
+                        if effect.streaming {
+                            c.open("tasks[id] = Task { [weak self, effects] in");
+                            let body = sw_bytes_of(reply, "value");
+                            c.line(format("await effects.{}(request) {{ value in self?.reply(id, {}) }}", name, body).as_str());
+                            c.line("self?.end(id)");
+                            c.close("}");
+                        } else {
+                            c.open("answer(id) { [effects] in");
+                            c.line(format("let value = await effects.{}(request)", name).as_str());
+                            c.line(format("return {}", sw_bytes_of(reply, "value")).as_str());
+                            c.close("}");
+                        }
+                    }
+                }
+                c.outdent(1);
+            }
+        }
+    }
+}
+
+/// The Swift source of the app: its types, view model, effects protocol and `Core`. `module` is
+/// the name of the C module in the library's bundle.
+pub fn emit_swift(spec: &Spec, module: str) -> String {
+    let app = spec.app_name.as_str();
+    let mut c = Code::new();
+    c.line("// Generated by shellcore::bindgen. Do not edit.");
+    c.line("");
+    c.line("import Foundation");
+    c.line("import Observation");
+    c.line(format("#if canImport({})", module).as_str());
+    c.line(format("import {}", module).as_str());
+    c.line("#endif");
+    c.line("");
+    c.line(format("public let {}SchemaHash: UInt64 = {}", app, spec.schema_hash).as_str());
+    for decl in spec.decls.iter() {
+        c.line("");
+        match &decl.shape {
+            Shape::Record(members) => sw_record(&mut c, decl, members.as_slice()),
+            Shape::Newtype(member) => sw_newtype(&mut c, decl, &**member),
+            Shape::Choice { cases, unit_only, recursive } => {
+                sw_choice(&mut c, decl, cases.as_slice(), *unit_only, *recursive)
+            }
+        }
+    }
+    c.line("");
+    sw_view_model(&mut c, spec);
+
+    let mut parameters: Vec<String> = Vec::new();
+    if has_shell_effects(spec) {
+        c.line("");
+        sw_protocol(&mut c, spec);
+        parameters.push(format("effects: any {}Effects", app));
+    }
+    parameters.push(String::from("config: ShellcoreConfig = ShellcoreConfig()"));
+    let keep = driver_sections(spec);
+    if keep.as_slice().iter().any(|name| *name == "NETWORK") {
+        parameters.push(String::from("session: URLSession = .shared"));
+    }
+
+    let mut cases = Code::new();
+    cases.indent(3);
+    sw_cases(&mut cases, spec);
+
+    let mut driver = sections(SWIFT_DRIVER, keep.as_slice())
+        .as_str()
+        .replace("__APP__", app)
+        .as_str()
+        .replace("__PARAMETERS__", join_list(parameters.as_slice(), ", ").as_str())
+        .as_str()
+        .replace("__EVENT__", spec.event_name.as_str())
+        .as_str()
+        .replace("__VIEW__", spec.view_name.as_str())
+        .as_str()
+        .replace("__EFFECT__", spec.effect_name.as_str());
+    driver = fill_types(driver, spec);
+    driver = driver.as_str().replace("__CASES__\n", cases.finish().as_str());
+
+    let mut out = c.finish();
+    out.push_byte(b'\n');
+    out.push_str(driver.as_str());
+    out
+}

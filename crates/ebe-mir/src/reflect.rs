@@ -33,7 +33,9 @@ pub struct ReflectLang {
     op_fmt: DefId,
     op_default: DefId,
     op_box_new: DefId,
+    op_arc_new: Option<DefId>,
     boxed: Option<DefId>,
+    arc: Option<DefId>,
     lists: Vec<ListLang>,
     maps: Vec<MapLang>,
 }
@@ -111,7 +113,9 @@ impl ReflectLang {
             op_fmt: f("op_fmt")?,
             op_default: f("op_default")?,
             op_box_new: f("op_box_new")?,
+            op_arc_new: env.core_package_fn("core/sync", "reflect_arc_new"),
             boxed: env.core_type("Box"),
+            arc: env.core_package_type("core/sync", "Arc"),
             lists: vec![
                 list("Vec", "list", true)?,
                 list("Deque", "deque", false)?,
@@ -159,6 +163,12 @@ fn text(s: &str) -> ConstValue {
 
 fn doc(doc: &Option<String>) -> ConstValue {
     text(doc.as_deref().unwrap_or(""))
+}
+
+fn has_reflect_skip(attrs: &[MetaAttr]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.name == "reflect" && a.args.iter().any(|(k, v)| k == "skip" && v.is_empty()))
 }
 
 impl Cx<'_> {
@@ -221,6 +231,9 @@ impl Cx<'_> {
     ) -> Result<ConstValue, String> {
         let mut out = Vec::new();
         for (i, f) in fields.iter().enumerate() {
+            if has_reflect_skip(&f.attrs) {
+                continue;
+            }
             out.push(self.record(
                 self.lang.field,
                 vec![
@@ -244,13 +257,18 @@ impl Cx<'_> {
                 VariantKind::Tuple => "Tuple",
                 VariantKind::Record => "Record",
             };
+            let fields = if has_reflect_skip(&v.attrs) {
+                ConstValue::Slice(Vec::new())
+            } else {
+                self.fields(ty, targs, Some(i as u32), &v.fields)?
+            };
             out.push(self.record(
                 self.lang.variant,
                 vec![
                     ("name", text(&v.name)),
                     ("value", ConstValue::Int(v.value)),
                     ("kind", self.unit_variant(self.lang.variant_kind, kind)?),
-                    ("fields", self.fields(ty, targs, Some(i as u32), &v.fields)?),
+                    ("fields", fields),
                     ("doc", doc(&v.doc)),
                     ("attrs", self.attrs(&v.attrs)?),
                 ],
@@ -316,6 +334,11 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
                     Some(Ty::Dyn(_)) | None => plain("Opaque", Vec::new()),
                     Some(_) => plain("Box", targs.clone()),
                 }
+            } else if is(lang.arc) {
+                match targs.first() {
+                    Some(Ty::Dyn(_)) | None => plain("Opaque", Vec::new()),
+                    Some(_) => plain("Arc", targs.clone()),
+                }
             } else {
                 let shape = match &adt.kind {
                     AdtKind::Struct(fields) => Shape {
@@ -360,6 +383,7 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
         ("map_insert", ConstValue::Null),
         ("default", ConstValue::Null),
         ("box_new", ConstValue::Null),
+        ("arc_new", ConstValue::Null),
     ];
     let mut set = |name: &str, value: ConstValue| {
         if let Some(slot) = ops.iter_mut().find(|(n, _)| *n == name) {
@@ -412,6 +436,11 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
             }
         }
         "Box" => set("box_new", op(lang.op_box_new, shape.args.clone())),
+        "Arc" => {
+            if let Some(op_arc_new) = lang.op_arc_new {
+                set("arc_new", op(op_arc_new, shape.args.clone()));
+            }
+        }
         _ => {}
     }
 

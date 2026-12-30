@@ -36,7 +36,7 @@ fn main() {
 |---|---|
 | `name`, `path` | The type's name, such as `Vec<Player>`, and the same name with the packages of its types, such as `Vec<game::Player>`. Types of the root package and of `core` have no package in `path`. `type_name::<T>()` returns `path` for any type. |
 | `id` | A number computed from the packages and names in the type. It is the same in every build and different for every type. `type_id::<T>()` returns it for any type. |
-| `kind` | One of `Bool`, `Int`, `Uint`, `Float`, `Char`, `Str`, `Unit`, `Struct`, `Tuple`, `Enum`, `Option`, `String`, `List` (a `Vec`, `Deque`, `Set`, `SortedSet` or `Heap`), `Map` (a `Map` or `SortedMap`), `Box`, `Array`, `Slice`, `Ref`, `Pointer` and `Opaque` (a function or a closure). |
+| `kind` | One of `Bool`, `Int`, `Uint`, `Float`, `Char`, `Str`, `Unit`, `Struct`, `Tuple`, `Enum`, `Option`, `String`, `List` (a `Vec`, `Deque`, `Set`, `SortedSet` or `Heap`), `Map` (a `Map` or `SortedMap`), `Box`, `Arc`, `Array`, `Slice`, `Ref`, `Pointer` and `Opaque` (a function or a closure). |
 | `size`, `align` | The values that `size_of` and `align_of` return. |
 | `fields` | The fields of a struct or a tuple, each with `name`, `ty`, `offset`, `is_pub`, `doc` and `attrs`. The fields of a tuple are named `_0`, `_1` and so on. |
 | `variants` | The variants of an enum, each with `name`, `value` (the number the variant casts to), `kind` (`Unit`, `Tuple` or `Record`), `fields`, `doc` and `attrs`. A value of the enum starts with a `u32` that holds the position of its variant. |
@@ -50,9 +50,12 @@ Rules for descriptions:
 * Every type has exactly one description, so `a.is(b)` (or `a == b`) returns whether two
   descriptions belong to the same type.
 * Numbers, `bool`, `char`, `str`, `()`, references, slices, arrays, tuples, `String`,
-  `Option`, `Result`, `Box` and the collections `Vec`, `Deque`, `Set`, `SortedSet`, `Heap`,
-  `Map` and `SortedMap` can be described whenever the types they contain can be. `Arc`,
-  `Rc`, `Cell` and the locks cannot be described.
+  `Option`, `Result`, `Box`, `Arc` and the collections `Vec`, `Deque`, `Set`, `SortedSet`,
+  `Heap`, `Map` and `SortedMap` can be described whenever the types they contain can be.
+  `Cell` and the locks cannot be described. `core` does not provide `Rc`.
+* A field or enum variant marked `#[reflect(skip)]` is exempt from the reflectability and
+  `#[default]` requirements. The field is omitted from `TypeInfo.fields`. The variant stays
+  in `TypeInfo.variants` with empty `fields` so discriminant indices do not shift.
 * Raw pointers, functions and closures can always be described, but only by name, kind and
   size. Their descriptions do not include the type a pointer points to or what a closure
   captured.
@@ -140,13 +143,14 @@ listed in this order:
 
 `Map` and `SortedMap` have the kind `Map`.
 
-A `Box<T>` has the kind `Box`, and `args[0]` is `T`. `deref()` returns the value inside, and
-`Value::boxed(info, inner)` makes a box. So a type can contain itself through a box, as in
+A `Box<T>` has the kind `Box` and an `Arc<T>` has the kind `Arc`. For both, `args[0]` is
+`T`, `deref()` returns the value inside, and `Value::boxed(info, inner)` or
+`Value::arc(info, inner)` constructs one. So a type can contain itself through a box, as in
 `left: Option<Box<Tree>>`, and still be described. A `Box<dyn Trait>` cannot be a field of a
 `#[reflect]` type, because the type of its value is known only when the program runs.
 
 The formats built on reflection write a list as their array, a map as their map, and a box
-as the value inside it.
+or `Arc` as the value inside it.
 
 ## Data formats
 

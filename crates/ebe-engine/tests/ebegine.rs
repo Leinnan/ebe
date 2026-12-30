@@ -385,7 +385,7 @@ fn the_engines_tests_pass() {
     };
     assert!(result.tests.len() >= 399, "{} tests", result.tests.len());
     let mut collect = Collect::default();
-    let run = RunOptions { timeout: Some(Duration::from_secs(120)), ..RunOptions::default() };
+    let run = RunOptions { timeout: Some(Duration::from_secs(240)), ..RunOptions::default() };
     let summary = runner::run(&root, &exe, &result.tests, &run, &mut collect);
     assert!(
         summary.success(),

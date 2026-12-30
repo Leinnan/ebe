@@ -90,18 +90,57 @@ pub struct OpenApiSpecConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lib {
-    /// `"dynamic"`: a shared library, `lib<name>.dylib` on macOS, `lib<name>.so` on Linux and
-    /// `<name>.dll` on Windows.
-    pub kind: LibKind,
+    /// `"dynamic"`, `"static"`, or a list such as `["dynamic", "static"]`.
+    pub kind: LibKinds,
     /// What the library is called; the package's name when not given.
     #[serde(default)]
     pub name: Option<String>,
+    /// Public C header bundled with the library (for example in an `.xcframework`).
+    #[serde(default)]
+    pub header: Option<String>,
+    /// C symbol names to keep global in a static library. When empty, all `#[export]`
+    /// symbols and global symbols defined in non-core native archives are kept.
+    #[serde(default)]
+    pub exports: Vec<String>,
+}
+
+impl Lib {
+    /// Whether `[lib]` asks for a shared library.
+    pub fn has_dynamic(&self) -> bool {
+        self.kind.contains(LibKind::Dynamic)
+    }
+
+    /// Whether `[lib]` asks for a static library.
+    pub fn has_static(&self) -> bool {
+        self.kind.contains(LibKind::Static)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum LibKinds {
+    One(LibKind),
+    Many(Vec<LibKind>),
+}
+
+impl LibKinds {
+    pub fn contains(&self, wanted: LibKind) -> bool {
+        match self {
+            LibKinds::One(kind) => *kind == wanted,
+            LibKinds::Many(kinds) => kinds.contains(&wanted),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, LibKinds::Many(kinds) if kinds.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LibKind {
     Dynamic,
+    Static,
 }
 
 /// `[bin.<name>]`: a program of the project, the `fn main` of one of its packages.
@@ -1451,7 +1490,8 @@ pub fn materialise_core(target: &Path) -> Result<(), String> {
         files: &mut Vec<(PathBuf, &'static [u8])>,
     ) {
         for file in dir.files() {
-            if file.path().extension().and_then(|e| e.to_str()) != Some("ebe") {
+            let ext = file.path().extension().and_then(|e| e.to_str());
+            if !matches!(ext, Some("ebe" | "c" | "h")) {
                 continue;
             }
             let dest = target.join(file.path());
@@ -1541,7 +1581,7 @@ pub fn materialise_core(target: &Path) -> Result<(), String> {
 }
 
 /// The first line of the marker file of a copy of the core library.
-const CORE_LISTING: &str = "ebe core sources v2";
+const CORE_LISTING: &str = "ebe core sources v3";
 
 /// What tells a file of the core library's copy that was not touched from one that was,
 /// without reading it.
@@ -1608,7 +1648,11 @@ fn core_is_as_listed(target: &Path, sentinel: &Path, files: &[(PathBuf, &'static
     let mut existing = Vec::new();
     let mut errors = BTreeMap::new();
     collect(target, &mut existing, &mut errors);
-    errors.is_empty() && existing.len() == files.len()
+    let expected_ebe = files
+        .iter()
+        .filter(|(dest, _)| dest.extension().and_then(|e| e.to_str()) == Some("ebe"))
+        .count();
+    errors.is_empty() && existing.len() == expected_ebe
 }
 
 /// Whether a source file holds tests only: `shapes_test.ebe`. Such a file belongs to its
@@ -2143,7 +2187,9 @@ mod tests {
         }
         let marker = dir.join(ebe_cache::shared::CORE_VERIFIED);
         let listed = std::fs::read_to_string(&marker).unwrap();
-        assert_eq!(listed.lines().count(), original.len() + 1, "{listed}");
+        let listed_ebe = listed.lines().skip(1).filter(|l| l.ends_with(".ebe")).count();
+        assert_eq!(listed_ebe, original.len(), "{listed}");
+        assert!(listed.lines().any(|l| l.ends_with("panic/guard.c")), "{listed}");
 
         // a start that finds everything as listed writes nothing
         let written = |name: &str| std::fs::metadata(dir.join(name)).unwrap().modified().unwrap();

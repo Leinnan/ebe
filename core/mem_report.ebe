@@ -298,6 +298,13 @@ unchecked fn write_leak_groups(scan: *LeakScan) {
     if !groups.is_null() && !table.is_null() {
         let mut last = LastType { word: 0, size: 0 };
         let mut found = 0;
+        // Add root blocks to their groups in allocation order so the named types do not depend
+        // on where the allocator placed them in memory.
+        let block_group = malloc(count * size_of::<usize>()) as *usize;
+        let order = malloc(count * size_of::<usize>()) as *usize;
+        let spare = malloc(count * size_of::<usize>()) as *usize;
+        let ordered = !block_group.is_null() && !order.is_null() && !spare.is_null();
+        let mut total = 0;
         c = 1;
         while c <= components {
             if owners.owner.add(c).read() == c {
@@ -327,7 +334,8 @@ unchecked fn write_leak_groups(scan: *LeakScan) {
                     found += 1;
                     table.add(slot).write(found);
                 }
-                let group = groups.add(table.add(slot).read() - 1);
+                let group_index = table.add(slot).read() - 1;
+                let group = groups.add(group_index);
                 (*group).roots += 1;
                 if first.add(AT_SERIAL).read() < ((*group).first as *usize).add(AT_SERIAL).read() {
                     (*group).first = first as usize;
@@ -336,12 +344,31 @@ unchecked fn write_leak_groups(scan: *LeakScan) {
                 (*group).owned_bytes += owned_bytes.add(c).read();
                 m = from;
                 while m < to {
-                    add_to_group(group, (*scan).blocks.add(owners.members.add(m).read()).read() as *usize, &mut last as *LastType);
+                    let block = owners.members.add(m).read();
+                    if ordered {
+                        block_group.add(block).write(group_index);
+                        order.add(total).write(block);
+                        total += 1;
+                    } else {
+                        add_to_group(group, (*scan).blocks.add(block).read() as *usize, &mut last as *LastType);
+                    }
                     m += 1;
                 }
             }
             c += 1;
         }
+        if ordered && total > 0 {
+            sort_by_serial((*scan).blocks, order, total, spare);
+            let mut i = 0;
+            while i < total {
+                let block = order.add(i).read();
+                add_to_group(groups.add(block_group.add(block).read()), (*scan).blocks.add(block).read() as *usize, &mut last as *LastType);
+                i += 1;
+            }
+        }
+        free(spare as *u8);
+        free(order as *u8);
+        free(block_group as *u8);
         write_largest_groups(groups, found);
     }
     if shared_blocks > 0 {
@@ -514,6 +541,55 @@ unchecked fn write_total(total: *TypeTotal, sized: bool) {
         }
     }
     write_whole(2, line.text());
+}
+
+/// Orders `indices[0..count]` by the allocation serial of each block in `blocks`.
+unchecked fn sort_by_serial(blocks: *usize, indices: *usize, count: usize, spare: *usize) {
+    let mut width = 1;
+    let mut src = indices;
+    let mut dst = spare;
+    while width < count {
+        let mut left = 0;
+        while left < count {
+            let mid = if left + width < count { left + width } else { count };
+            let end = if mid + width < count { mid + width } else { count };
+            let (mut i, mut j, mut out) = (left, mid, left);
+            while i < mid && j < end {
+                let a = (blocks.add(src.add(i).read()).read() as *usize).add(AT_SERIAL).read();
+                let b = (blocks.add(src.add(j).read()).read() as *usize).add(AT_SERIAL).read();
+                if a <= b {
+                    dst.add(out).write(src.add(i).read());
+                    i += 1;
+                } else {
+                    dst.add(out).write(src.add(j).read());
+                    j += 1;
+                }
+                out += 1;
+            }
+            while i < mid {
+                dst.add(out).write(src.add(i).read());
+                i += 1;
+                out += 1;
+            }
+            while j < end {
+                dst.add(out).write(src.add(j).read());
+                j += 1;
+                out += 1;
+            }
+            left = end;
+        }
+        let tmp = src;
+        src = dst;
+        dst = tmp;
+        width *= 2;
+    }
+    if src != indices {
+        let mut i = 0;
+        while i < count {
+            indices.add(i).write(src.add(i).read());
+            i += 1;
+        }
+    }
 }
 
 /// Puts the types of a group in order of their bytes, the most first.

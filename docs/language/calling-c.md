@@ -123,8 +123,26 @@ The name becomes the function's symbol in the program or library. C code linked 
 program, the system's loader (`dlsym`, `core::dylib`) and plugins all find the function by
 that name. Two exports with the same name in one program are an error, and `ebe check`
 reports it at both. A project with a `[lib]` table
-builds a shared library that exports them (see
+builds a dynamic or static library that exports them (see
 [Shared libraries](../packages-and-native/layout.md#shared-libraries-lib)).
+
+### Initializing a hosted library
+
+A library has no `main` function, so `core::library_init()` prepares the library runtime
+without installing process-wide signal handlers or `atexit` callbacks. It switches
+standard output to line buffering.
+
+`core::set_log_hook(hook)` routes output from `print`, `eprint`, and unrecovered panics to
+a host callback `fn(level: i32, text: str)`:
+
+| Level | Source |
+| --- | --- |
+| `0` | Standard output |
+| `1` | Standard error |
+| `2` | Unrecovered panic message (also written to standard error) |
+
+Call `core::clear_log_hook()` to remove the callback. See [shellcore](../shellcore.md) for
+a bridge that calls `library_init` and forwards logs automatically.
 
 ## Closures as callbacks
 

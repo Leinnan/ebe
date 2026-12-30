@@ -1,0 +1,55 @@
+//! Random bytes capability, run by the core with the system's entropy source.
+
+use core::rand;
+use shellcore::app::{Command, Handlers, Operation};
+
+/// The most bytes one request can ask for.
+pub const LIMIT: u32 = 1048576;
+
+/// Requests `len` random bytes.
+#[reflect]
+#[copy]
+pub struct Request {
+    /// How many bytes, at most [LIMIT].
+    pub len: u32,
+}
+
+/// The answer to a [Request].
+#[reflect]
+pub enum Output {
+    /// The random bytes.
+    Bytes(#[msgpack(bytes)] Vec<u8>),
+    /// Why there are none.
+    Err(String),
+}
+
+impl Operation for Request {
+    type Output = Output;
+}
+
+/// Asks for `len` random bytes.
+pub fn bytes<Effect, Event>(
+    len: u32,
+    wrap: fn(Request) -> Effect,
+    map: send once |Output| -> Event,
+) -> Command<Effect, Event> {
+    Command::ask(wrap(Request { len }), map)
+}
+
+fn fill(request: Request) -> Output {
+    if request.len > LIMIT {
+        return Output::Err(format("{} random bytes is more than the limit of {}", request.len, LIMIT));
+    }
+    let len = request.len as usize;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    out.resize(len, 0u8);
+    match rand::fill_entropy(out.as_mut_slice()) {
+        Ok(_) => Output::Bytes(out),
+        Err(e) => Output::Err(format("{}", e)),
+    }
+}
+
+/// Registers the core-side handler of [Request].
+pub fn register(handlers: &mut Handlers) {
+    handlers.parallel::<Request>(fill);
+}

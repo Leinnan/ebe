@@ -1,0 +1,73 @@
+//! Measures the reader with 10,000 articles: how long `view` and the delta take, and how many
+//! bytes the shell receives.
+//!
+//! ```text
+//! ebe run --bin bench --release --backend llvm
+//! ```
+
+use core::json;
+use core::msgpack;
+use core::time::Instant;
+use reader::{Event, Model, ReaderApp};
+use reader::settings;
+use reader::shared::Effect;
+use shellcore::delta::Differ;
+use shellcore::http;
+use shellcore::testing::AppTester;
+use wire::Summary;
+
+const ROWS: u32 = 10000;
+
+fn answer<T>(value: &T) -> Result<http::Response, http::Error> {
+    let text = json::to_string(value).unwrap();
+    Ok(http::Response { status: 200, headers: Vec::new(), body: text.as_str().bytes().to_vec() })
+}
+
+fn milliseconds(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Computes the view and its delta, and prints the time and the size of each.
+fn measure(name: str, tester: &AppTester<ReaderApp, Model, Effect, Event>, differ: &mut Differ) {
+    let start = Instant::now();
+    let shown = tester.view();
+    let view_ms = milliseconds(start);
+    let start = Instant::now();
+    let delta = differ.diff(&shown).unwrap();
+    let diff_ms = milliseconds(start);
+    let bytes = msgpack::to_vec(&delta).unwrap().len();
+    println("{}: view={:.2}ms delta={:.2}ms size={} bytes", name, view_ms, diff_ms, bytes);
+}
+
+fn main() {
+    let mut tester = AppTester::new(ReaderApp {});
+    let ids = tester.send(Event::Settings(settings::Event::Server(String::from(
+        "http://example.invalid",
+    ))));
+    let mut articles: Vec<Summary> = Vec::with_capacity(ROWS as usize);
+    for i in 0..ROWS {
+        articles.push(Summary {
+            id: i + 1,
+            feed: i % 3 + 1,
+            title: format("Article {}", i),
+            published: i as u64,
+            preview: String::from("A first sentence of an ordinary length."),
+        });
+    }
+    let response = answer(&articles);
+    for id in ids.iter() {
+        let wanted = match tester.effect(*id) {
+            Some(Effect::Http(request)) => request.url.as_str().ends_with("/articles"),
+            _ => false,
+        };
+        if wanted {
+            let _ = tester.resolve(*id, &response).unwrap();
+        }
+    }
+    assert(tester.view().articles.len() == ROWS as usize, "the articles did not arrive");
+
+    let mut differ = Differ::new();
+    measure("first view", &tester, &mut differ);
+    let _ = tester.send(Event::ToggleStar(ROWS / 2));
+    measure("one star", &tester, &mut differ);
+}

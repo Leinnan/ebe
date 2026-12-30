@@ -2019,7 +2019,22 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         if adt.reflect {
             let is_reflect =
                 |id: DefId| adts.get(&id).map(|a| a.reflect).or(env.adt(id).map(|a| a.reflect));
-            for f in adt.all_fields() {
+            let has_reflect_skip = |attrs: &[MetaAttr]| {
+                attrs.iter().any(|a| {
+                    a.name == "reflect" && a.args.iter().any(|(k, v)| k == "skip" && v.is_empty())
+                })
+            };
+            let check_fields: Vec<&FieldDef> = match &adt.kind {
+                AdtKind::Struct(fields) => {
+                    fields.iter().filter(|f| !has_reflect_skip(&f.attrs)).collect()
+                }
+                AdtKind::Enum(variants) => variants
+                    .iter()
+                    .filter(|v| !has_reflect_skip(&v.attrs))
+                    .flat_map(|v| v.fields.iter().filter(|f| !has_reflect_skip(&f.attrs)))
+                    .collect(),
+            };
+            for f in check_fields {
                 // an array has no `Default`: what reads a document without the field would
                 // only find out then
                 if matches!(f.ty, Ty::Array(..))

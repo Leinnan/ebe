@@ -1,0 +1,576 @@
+//! The Kotlin emitter for Android and the JVM: data and sealed classes, a view model, the
+//! interface of the app's effects and the `Core` of `runtime/kotlin/Driver.kt`.
+
+use core::reflect::VariantKind;
+
+static KOTLIN_DRIVER: str = include_str("../../runtime/kotlin/Driver.kt");
+
+fn kt_escape(name: String) -> String {
+    match name.as_str() {
+        "as" | "break" | "class" | "continue" | "do" | "else" | "false" | "for" | "fun" | "if" | "in"
+            | "interface" | "is" | "null" | "object" | "package" | "return" | "super" | "this" | "throw"
+            | "true" | "try" | "typealias" | "typeof" | "val" | "var" | "when" | "while" => format("`{}`", name),
+        _ => name,
+    }
+}
+
+fn kt_name(name: str) -> String {
+    kt_escape(camel_case(name))
+}
+
+fn kt_doc(c: &mut Code, doc: str) {
+    if doc.is_empty() {
+        return;
+    }
+    c.line("/**");
+    for line in doc.lines() {
+        // Kotlin comments nest, so `/*` in a doc comment would open one
+        let safe = String::from(line).as_str().replace("/*", "/ *");
+        c.line(format(" * {}", safe.as_str().replace("*/", "* /")).as_str());
+    }
+    c.line(" */");
+}
+
+/// `name`, with `package` before it when a variant of the enclosing class has the same name.
+fn kt_qualify(name: str, package: str, hidden: [str]) -> String {
+    if hidden.iter().any(|other| *other == name) {
+        format("{}.{}", package, name)
+    } else {
+        String::from(name)
+    }
+}
+
+/// The type `ty`, written where the names in `hidden` mean something else.
+fn kt_type(ty: &Ty, hidden: [str]) -> String {
+    match ty {
+        Ty::Bool => kt_qualify("Boolean", "kotlin", hidden),
+        Ty::Int(size) => {
+            let name = match *size {
+                1 => "Byte",
+                2 => "Short",
+                4 => "Int",
+                _ => "Long",
+            };
+            kt_qualify(name, "kotlin", hidden)
+        }
+        Ty::Uint(size) => {
+            let name = match *size {
+                1 => "UByte",
+                2 => "UShort",
+                4 => "UInt",
+                _ => "Long",
+            };
+            kt_qualify(name, "kotlin", hidden)
+        }
+        Ty::Float(size) => kt_qualify(if *size == 4 { "Float" } else { "Double" }, "kotlin", hidden),
+        Ty::Char => kt_qualify("Char", "kotlin", hidden),
+        Ty::Str => kt_qualify("String", "kotlin", hidden),
+        Ty::Unit => kt_qualify("Unit", "kotlin", hidden),
+        Ty::Bytes => kt_qualify("ByteArray", "kotlin", hidden),
+        Ty::Option(inner) => format("{}?", kt_type(&**inner, hidden)),
+        Ty::List(inner) => {
+            format("{}<{}>", kt_qualify("List", "kotlin.collections", hidden), kt_type(&**inner, hidden))
+        }
+        Ty::Map(key, value) => format(
+            "{}<{}, {}>",
+            kt_qualify("Map", "kotlin.collections", hidden),
+            kt_type(&**key, hidden),
+            kt_type(&**value, hidden)
+        ),
+        Ty::Named { name, unit_enum: _ } => kt_qualify(name.as_str(), "dev.ebe.shellcore", hidden),
+    }
+}
+
+/// The statement that writes `value` to the writer `w`.
+fn kt_encode(ty: &Ty, value: str, depth: usize) -> String {
+    match ty {
+        Ty::Bool => format("w.writeBool({})", value),
+        Ty::Int(size) => {
+            if *size == 8 { format("w.writeInt({})", value) } else { format("w.writeInt({}.toLong())", value) }
+        }
+        Ty::Uint(size) => {
+            if *size == 8 { format("w.writeUInt({})", value) } else { format("w.writeUInt({}.toLong())", value) }
+        }
+        Ty::Float(size) => format("w.write{}({})", if *size == 4 { "Float" } else { "Double" }, value),
+        Ty::Char => format("w.writeChar({})", value),
+        Ty::Str => format("w.writeString({})", value),
+        Ty::Unit => String::from("w.writeNil()"),
+        Ty::Bytes => format("w.writeBytes({})", value),
+        Ty::Option(inner) => {
+            let item = format("v{}", depth);
+            let body = kt_encode(&**inner, item.as_str(), depth + 1);
+            format("w.writeOptional({}) {{ {} -> {} }}", value, item, body)
+        }
+        Ty::List(inner) => {
+            let item = format("v{}", depth);
+            let body = kt_encode(&**inner, item.as_str(), depth + 1);
+            format("w.writeList({}) {{ {} -> {} }}", value, item, body)
+        }
+        Ty::Map(key, held) => {
+            let item = format("v{}", depth);
+            let first = kt_encode(&**key, item.as_str(), depth + 1);
+            let second = kt_encode(&**held, item.as_str(), depth + 1);
+            format("w.writeMap({}, {{ {} -> {} }}, {{ {} -> {} }})", value, item, first, item, second)
+        }
+        Ty::Named { name: _, unit_enum: _ } => format("{}.encode(w)", value),
+    }
+}
+
+/// The expression that reads a value from the reader `r`.
+fn kt_decode(ty: &Ty, hidden: [str]) -> String {
+    match ty {
+        Ty::Bool => String::from("r.readBool()"),
+        Ty::Int(size) => {
+            let to = match *size {
+                1 => ".toByte()",
+                2 => ".toShort()",
+                4 => ".toInt()",
+                _ => "",
+            };
+            format("r.readInt(){}", to)
+        }
+        Ty::Uint(size) => {
+            let to = match *size {
+                1 => ".toUByte()",
+                2 => ".toUShort()",
+                4 => ".toUInt()",
+                _ => "",
+            };
+            format("r.readUInt(){}", to)
+        }
+        Ty::Float(size) => String::from(if *size == 4 { "r.readFloat()" } else { "r.readDouble()" }),
+        Ty::Char => String::from("r.readChar()"),
+        Ty::Str => String::from("r.readString()"),
+        Ty::Unit => String::from("r.readNil()"),
+        Ty::Bytes => String::from("r.readBytes()"),
+        Ty::Option(inner) => format("r.readOptional {{ {} }}", kt_decode(&**inner, hidden)),
+        Ty::List(inner) => format("r.readList {{ {} }}", kt_decode(&**inner, hidden)),
+        Ty::Map(key, value) => {
+            format("r.readMap({{ {} }}, {{ {} }})", kt_decode(&**key, hidden), kt_decode(&**value, hidden))
+        }
+        Ty::Named { name, unit_enum: _ } => {
+            format("{}.decode(r)", kt_qualify(name.as_str(), "dev.ebe.shellcore", hidden))
+        }
+    }
+}
+
+/// The arguments of a constructor call that reads each of `members`.
+fn kt_decode_all(members: [Member], hidden: [str]) -> String {
+    let mut out = String::new();
+    for i in 0..members.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(kt_decode(&members[i].ty, hidden).as_str());
+    }
+    out
+}
+
+fn kt_properties(c: &mut Code, opening: str, members: [Member], closing: str, hidden: [str]) {
+    c.open(opening);
+    for i in 0..members.len() {
+        kt_doc(c, members[i].doc);
+        let name = kt_name(members[i].name.as_str());
+        c.line(format("val {}: {},", name, kt_type(&members[i].ty, hidden)).as_str());
+    }
+    c.close(closing);
+}
+
+fn kt_record(c: &mut Code, decl: &Decl, members: [Member]) {
+    let host = decl.host.as_str();
+    let hidden: Vec<str> = Vec::new();
+    kt_doc(c, decl.doc);
+    if members.is_empty() {
+        c.open(format("data object {} : ShellcoreValue, ShellcoreDecoder<{}> {{", host, host).as_str());
+        c.line("override fun encode(w: MsgPackWriter) { w.writeArrayHeader(0) }");
+        c.line("");
+        c.open(format("override fun decode(r: MsgPackReader): {} {{", host).as_str());
+        c.line("r.expectArray(0)");
+        c.line(format("return {}", host).as_str());
+        c.close("}");
+        c.close("}");
+        return;
+    }
+    kt_properties(
+        c,
+        format("data class {}(", host).as_str(),
+        members,
+        ") : ShellcoreValue {",
+        hidden.as_slice()
+    );
+    c.indent(1);
+    c.open("override fun encode(w: MsgPackWriter) {");
+    c.line(format("w.writeArrayHeader({})", members.len()).as_str());
+    for i in 0..members.len() {
+        let value = format("this.{}", kt_name(members[i].name.as_str()));
+        c.line(kt_encode(&members[i].ty, value.as_str(), 0).as_str());
+    }
+    c.close("}");
+    c.line("");
+    c.open(format("companion object : ShellcoreDecoder<{}> {{", host).as_str());
+    c.open(format("override fun decode(r: MsgPackReader): {} {{", host).as_str());
+    c.line(format("r.expectArray({})", members.len()).as_str());
+    c.line(format("return {}({})", host, kt_decode_all(members, hidden.as_slice())).as_str());
+    c.close("}");
+    c.close("}");
+    c.close("}");
+}
+
+fn kt_newtype(c: &mut Code, decl: &Decl, member: &Member) {
+    let host = decl.host.as_str();
+    let hidden: Vec<str> = Vec::new();
+    let name = kt_name(member.name.as_str());
+    kt_doc(c, decl.doc);
+    c.open(format("data class {}(val {}: {}) : ShellcoreValue {{", host, name, kt_type(&member.ty, hidden.as_slice())).as_str());
+    c.open("override fun encode(w: MsgPackWriter) {");
+    c.line(kt_encode(&member.ty, format("this.{}", name).as_str(), 0).as_str());
+    c.close("}");
+    c.line("");
+    c.open(format("companion object : ShellcoreDecoder<{}> {{", host).as_str());
+    c.line(
+        format("override fun decode(r: MsgPackReader): {} = {}({})", host, host, kt_decode(&member.ty, hidden.as_slice()))
+            .as_str(),
+    );
+    c.close("}");
+    c.close("}");
+}
+
+fn kt_unknown(c: &mut Code, host: str) {
+    c.line(
+        format(
+            "else -> throw ShellcoreException(ShellcoreStatus.ERROR, \"unknown variant of {}: $name\")",
+            host
+        )
+            .as_str(),
+    );
+}
+
+fn kt_unit_enum(c: &mut Code, decl: &Decl, cases: [Case]) {
+    let host = decl.host.as_str();
+    kt_doc(c, decl.doc);
+    c.open(format("enum class {} : ShellcoreValue {{", host).as_str());
+    for i in 0..cases.len() {
+        kt_doc(c, cases[i].doc);
+        let end = if i + 1 == cases.len() { ";" } else { "," };
+        c.line(format("{}{}", pascal_case(cases[i].name), end).as_str());
+    }
+    c.line("");
+    c.open("override fun encode(w: MsgPackWriter) {");
+    c.open("w.writeString(when (this) {");
+    for i in 0..cases.len() {
+        c.line(format("{} -> {}", pascal_case(cases[i].name), quoted(cases[i].wire.as_str(), true)).as_str());
+    }
+    c.close("})");
+    c.close("}");
+    c.line("");
+    c.open(format("companion object : ShellcoreDecoder<{}> {{", host).as_str());
+    c.open(format("override fun decode(r: MsgPackReader): {} =", host).as_str());
+    c.open("when (val name = r.readVariantHeader().first) {");
+    for i in 0..cases.len() {
+        c.line(format("{} -> {}", quoted(cases[i].wire.as_str(), true), pascal_case(cases[i].name)).as_str());
+    }
+    kt_unknown(c, host);
+    c.close("}");
+    c.outdent(1);
+    c.close("}");
+    c.close("}");
+}
+
+fn kt_sealed(c: &mut Code, decl: &Decl, cases: [Case]) {
+    let host = decl.host.as_str();
+    // inside the class the variants hide every other type of the same name
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..cases.len() {
+        names.push(pascal_case(cases[i].name));
+    }
+    let mut hidden: Vec<str> = Vec::new();
+    for name in names.iter() {
+        hidden.push(name.as_str());
+    }
+    let own = kt_qualify(host, "dev.ebe.shellcore", hidden.as_slice());
+
+    kt_doc(c, decl.doc);
+    c.open(format("sealed class {} : ShellcoreValue {{", host).as_str());
+    for i in 0..cases.len() {
+        kt_doc(c, cases[i].doc);
+        let name = names[i].as_str();
+        if cases[i].fields.is_empty() {
+            c.line(format("data object {} : {}()", name, own).as_str());
+        } else {
+            let closing = format(") : {}()", own);
+            kt_properties(
+                c,
+                format("data class {}(", name).as_str(),
+                cases[i].fields.as_slice(),
+                closing.as_str(),
+                hidden.as_slice()
+            );
+        }
+    }
+    c.line("");
+    c.open("override fun encode(w: MsgPackWriter) {");
+    c.open("when (this) {");
+    for i in 0..cases.len() {
+        let name = names[i].as_str();
+        let wire = quoted(cases[i].wire.as_str(), true);
+        if cases[i].kind == VariantKind::Unit {
+            c.line(format("is {} -> w.writeString({})", name, wire).as_str());
+            continue;
+        }
+        c.open(format("is {} -> {{", name).as_str());
+        c.line(format("w.writeVariant({})", wire).as_str());
+        let single = cases[i].kind == VariantKind::Tuple && cases[i].fields.len() == 1;
+        if !single {
+            c.line(format("w.writeArrayHeader({})", cases[i].fields.len()).as_str());
+        }
+        for j in 0..cases[i].fields.len() {
+            let value = format("this.{}", kt_name(cases[i].fields[j].name.as_str()));
+            c.line(kt_encode(&cases[i].fields[j].ty, value.as_str(), 0).as_str());
+        }
+        c.close("}");
+    }
+    c.close("}");
+    c.close("}");
+    c.line("");
+    c.open(format("companion object : ShellcoreDecoder<{}> {{", own).as_str());
+    c.open(format("override fun decode(r: MsgPackReader): {} =", own).as_str());
+    c.open("when (val name = r.readVariantHeader().first) {");
+    for i in 0..cases.len() {
+        let name = names[i].as_str();
+        let wire = quoted(cases[i].wire.as_str(), true);
+        if cases[i].kind == VariantKind::Unit {
+            c.line(format("{} -> {}", wire, name).as_str());
+            continue;
+        }
+        let single = cases[i].kind == VariantKind::Tuple && cases[i].fields.len() == 1;
+        let call = format("{}({})", name, kt_decode_all(cases[i].fields.as_slice(), hidden.as_slice()));
+        if single {
+            c.line(format("{} -> {}", wire, call).as_str());
+        } else {
+            c.open(format("{} -> {{", wire).as_str());
+            c.line(format("r.expectArray({})", cases[i].fields.len()).as_str());
+            c.line(call.as_str());
+            c.close("}");
+        }
+    }
+    kt_unknown(c, host);
+    c.close("}");
+    c.outdent(1);
+    c.close("}");
+    c.close("}");
+}
+
+fn kt_view_model(c: &mut Code, spec: &Spec, compose: bool) {
+    let hidden: Vec<str> = Vec::new();
+    c.line(format("/** The state of the view{}. */", if compose { ", which Compose observes" } else { "" }).as_str());
+    c.open(format("class {}ViewModel(view: {}) {{", spec.app_name, spec.view_name).as_str());
+    for field in spec.view_fields.iter() {
+        kt_doc(c, field.member.doc);
+        let name = kt_name(field.member.name.as_str());
+        let held = kt_type(&field.member.ty, hidden.as_slice());
+        if compose {
+            c.line(format("var {}: {} by mutableStateOf(view.{})", name, held, name).as_str());
+        } else {
+            c.line(format("var {}: {} = view.{}", name, held, name).as_str());
+        }
+        c.line("    private set");
+    }
+    // Compose observes its state by itself
+    if !compose {
+        c.line("/** Called after a render changed a property. */");
+        c.line("var onChange: (() -> Unit)? = null");
+    }
+    for field in spec.view_fields.iter() {
+        match &field.key {
+            Some(key) => c.line(
+                format(
+                    "private var {}Rows = HashMap<java.nio.ByteBuffer, {}>()",
+                    camel_case(field.member.name.as_str()),
+                    key.row
+                )
+                    .as_str(),
+            ),
+            None => {}
+        }
+    }
+    c.line("");
+    c.line("/** Applies the changes that `shellcore_view_delta` wrote. */");
+    c.open("fun apply(bytes: ByteArray) {");
+    c.line("val changes = ViewDelta.decode(bytes).fields");
+    c.open("for ((name, patch) in changes) {");
+    c.open("when (name) {");
+    for field in spec.view_fields.iter() {
+        let name = kt_name(field.member.name.as_str());
+        let wire = quoted(field.member.name.as_str(), true);
+        match &field.key {
+            None => {
+                c.open(format("{} -> if (patch is FieldPatch.Value) {{", wire).as_str());
+                c.line("val r = MsgPackReader(patch.bytes)");
+                c.line(format("this.{} = {}", name, kt_decode(&field.member.ty, hidden.as_slice())).as_str());
+                c.close("}");
+            }
+            Some(key) => {
+                let rows = format("{}Rows", camel_case(field.member.name.as_str()));
+                c.open(format("{} -> if (patch is FieldPatch.Keyed) {{", wire).as_str());
+                c.open("for ((index, row) in patch.changed) {");
+                c.line(
+                    format("{}[java.nio.ByteBuffer.wrap(patch.keys[index])] = {}.fromMsgPack(row)", rows, key.row)
+                        .as_str(),
+                );
+                c.close("}");
+                c.line(format("val kept = HashMap<java.nio.ByteBuffer, {}>()", key.row).as_str());
+                c.open(format("this.{} = patch.keys.mapNotNull {{ bytes ->", name).as_str());
+                c.line("val key = java.nio.ByteBuffer.wrap(bytes)");
+                c.line(format("{}[key]?.also {{ kept[key] = it }}", rows).as_str());
+                c.close("}");
+                c.line(format("{} = kept", rows).as_str());
+                c.close("}");
+            }
+        }
+    }
+    c.close("}");
+    c.close("}");
+    if !compose {
+        c.line("if (changes.isNotEmpty()) onChange?.invoke()");
+    }
+    c.close("}");
+    c.close("}");
+}
+
+fn kt_interface(c: &mut Code, spec: &Spec) {
+    let hidden: Vec<str> = Vec::new();
+    c.line("/**");
+    c.line(" * The effects that the app performs itself. Each is called on the main thread, and `reply`");
+    c.line(" * may be called from any thread.");
+    c.line(" */");
+    c.open(format("interface {}Effects {{", spec.app_name).as_str());
+    for effect in spec.effects.iter() {
+        match effect.runner {
+            Runner::Shell => {}
+            _ => continue,
+        }
+        kt_doc(c, effect.doc);
+        let name = kt_name(effect.variant);
+        let op = kt_type(&effect.op, hidden.as_slice());
+        match &effect.reply {
+            None => c.line(format("fun {}(request: {})", name, op).as_str()),
+            Some(reply) => {
+                let held = kt_type(reply, hidden.as_slice());
+                if effect.streaming {
+                    c.line(format("fun {}(request: {}, reply: ({}) -> Unit): () -> Unit", name, op, held).as_str());
+                } else {
+                    c.line(format("fun {}(request: {}, reply: ({}) -> Unit)", name, op, held).as_str());
+                }
+            }
+        }
+    }
+    c.close("}");
+}
+
+/// The expression that encodes `value`, an answer of type `ty`.
+fn kt_bytes_of(ty: &Ty, value: str) -> String {
+    match ty {
+        Ty::Named { name: _, unit_enum: _ } => format("{}.toMsgPack()", value),
+        _ => format("shellcoreEncode {{ w -> {} }}", kt_encode(ty, value, 0)),
+    }
+}
+
+/// The branches of the driver's `when` over the effects.
+fn kt_cases(c: &mut Code, spec: &Spec) {
+    for effect in spec.effects.iter() {
+        let case = format("is {}.{}", spec.effect_name, pascal_case(effect.variant));
+        let name = kt_name(effect.variant);
+        match effect.runner {
+            Runner::Render => c.line(format("{} -> render = true", case).as_str()),
+            Runner::Core => c.line(format("{} -> {{}} // the core answers it", case).as_str()),
+            Runner::Sse => c.line(format("{} -> stream(id, effect.f0)", case).as_str()),
+            Runner::Http => {
+                c.open(format("{} -> {{", case).as_str());
+                c.line("running[id] = {}");
+                c.line("network.execute { answer(id, perform(effect.f0).toMsgPack()) }");
+                c.close("}");
+            }
+            Runner::Shell => match &effect.reply {
+                None => c.line(format("{} -> effects.{}(effect.f0)", case, name).as_str()),
+                Some(reply) => {
+                    c.open(format("{} -> {{", case).as_str());
+                    c.line("running[id] = {}");
+                    let bytes = kt_bytes_of(reply, "it");
+                    if effect.streaming {
+                        c.line(format("val stop = effects.{}(effect.f0) {{ reply(id, {}) }}", name, bytes).as_str());
+                        c.line("if (running.containsKey(id)) running[id] = stop else stop()");
+                    } else {
+                        c.line(format("effects.{}(effect.f0) {{ answer(id, {}) }}", name, bytes).as_str());
+                    }
+                    c.close("}");
+                }
+            },
+        }
+    }
+}
+
+/// The Kotlin source of the app: its types, view model, effects interface and `Core`. With
+/// `compose`, the view model holds Compose state.
+pub fn emit_kotlin(spec: &Spec, compose: bool) -> String {
+    let app = spec.app_name.as_str();
+    let mut c = Code::new();
+    c.line("// Generated by shellcore::bindgen. Do not edit.");
+    c.line("");
+    c.line("package dev.ebe.shellcore");
+    c.line("");
+    if compose {
+        c.line("import androidx.compose.runtime.getValue");
+        c.line("import androidx.compose.runtime.mutableStateOf");
+        c.line("import androidx.compose.runtime.setValue");
+        c.line("");
+    }
+    c.line(format("val {}_SCHEMA_HASH: Long = {}uL.toLong()", app, spec.schema_hash).as_str());
+    for decl in spec.decls.iter() {
+        c.line("");
+        match &decl.shape {
+            Shape::Record(members) => kt_record(&mut c, decl, members.as_slice()),
+            Shape::Newtype(member) => kt_newtype(&mut c, decl, &**member),
+            Shape::Choice { cases, unit_only, recursive: _ } => {
+                if *unit_only && !cases.is_empty() {
+                    kt_unit_enum(&mut c, decl, cases.as_slice());
+                } else {
+                    kt_sealed(&mut c, decl, cases.as_slice());
+                }
+            }
+        }
+    }
+    c.line("");
+    kt_view_model(&mut c, spec, compose);
+
+    let mut parameters = String::from("    private val main: java.util.concurrent.Executor,\n");
+    if has_shell_effects(spec) {
+        c.line("");
+        kt_interface(&mut c, spec);
+        parameters.push_str(format("    private val effects: {}Effects,\n", app).as_str());
+    }
+    parameters.push_str("    config: ShellcoreConfig = ShellcoreConfig(),\n");
+
+    let mut cases = Code::new();
+    cases.indent(6);
+    kt_cases(&mut cases, spec);
+
+    let keep = driver_sections(spec);
+    let mut driver = sections(KOTLIN_DRIVER, keep.as_slice())
+        .as_str()
+        .replace("__PARAMETERS__\n", parameters.as_str())
+        .as_str()
+        .replace("__APP__", app)
+        .as_str()
+        .replace("__EVENT__", spec.event_name.as_str())
+        .as_str()
+        .replace("__VIEW__", spec.view_name.as_str())
+        .as_str()
+        .replace("__EFFECT__", spec.effect_name.as_str());
+    driver = fill_types(driver, spec);
+    driver = driver.as_str().replace("__CASES__\n", cases.finish().as_str());
+
+    let mut out = c.finish();
+    out.push_byte(b'\n');
+    out.push_str(driver.as_str());
+    out
+}

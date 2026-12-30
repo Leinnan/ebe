@@ -246,6 +246,16 @@ export const USER_DOCS: DocEntryMeta[] = [
     llms: 'guide',
   },
   {
+    slug: 'shellcore',
+    sourcePath: 'docs/shellcore.md',
+    section: 'Language and native code',
+    title: 'Shared app cores with shellcore',
+    navTitle: 'Shared app cores',
+    description:
+      'Sharing one pure Ebe app core across Swift, Kotlin, and C# native shells with `vendor/shellcore`: C ABI, MessagePack, keyed view deltas, middleware, panic recovery, replay, and bindgen.',
+    llms: 'guide',
+  },
+  {
     slug: 'porting-from-rust-bevy',
     sourcePath: 'docs/porting-from-rust-bevy.md',
     section: 'Language and native code',
