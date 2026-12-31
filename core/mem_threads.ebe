@@ -74,8 +74,9 @@ unchecked fn search_threads(stopped: &Stopped, scan: *LeakScan) {
             if own {
                 search_stack(scan, if from < low { low } else { from }, top);
             } else {
-                // a stack that is not known, or a signal handler on a stack of its own
-                search_stack(scan, from, mapping_end(from));
+                // a stack that is not known, or a signal handler on a stack of its own; take
+                // the upper bound from `sp` so a red zone in the guard page still searches up
+                search_stack(scan, from, mapping_end(sp));
                 if low != 0 && top > low {
                     search_stack(scan, low, top);
                 }
@@ -349,7 +350,6 @@ extern "C" {
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
     fn vm_deallocate(task: u32, address: usize, size: usize) -> i32;
     fn vm_region_64(task: u32, address: *usize, size: *usize, flavor: i32, info: *u32, count: *u32, object: *u32) -> i32;
-    fn pthread_from_mach_thread_np(thread: u32) -> usize;
 }
 
 // The state of a thread: the general registers, then those for floating point and vectors,
@@ -444,24 +444,9 @@ unchecked fn stop_other_threads() -> Stopped {
             if stopped.count == known {
                 break;
             }
-            // the bounds of the stacks take a lock, so they are asked before any thread is
-            // suspended; a thread found later has its stack searched to the end of its mapping
-            if known == 0 {
-                let mut k = 0;
-                while k < stopped.count {
-                    let record = records.add(k * THREAD_RECORD);
-                    let thread = pthread_from_mach_thread_np(record.add(AT_ID).read() as u32);
-                    if thread != 0 {
-                        let top = pthread_get_stackaddr_np(thread) as usize;
-                        let size = pthread_get_stacksize_np(thread);
-                        if top > size {
-                            record.add(AT_STACK_TOP).write(top);
-                            record.add(AT_STACK_LOW).write(top - size);
-                        }
-                    }
-                    k += 1;
-                }
-            }
+            // Stack bounds are found after suspension via `vm_region_64` in `search_threads`;
+            // querying `pthread_from_mach_thread_np` before suspension races with exiting
+            // detached threads whose `pthread_t` may already be freed.
             let mut k = known;
             while k < stopped.count {
                 let record = records.add(k * THREAD_RECORD);

@@ -704,8 +704,14 @@ fn core_native_packages(ws: &Workspace, active_paths: &[String]) -> Vec<NativePa
         }
     }
     let mut packages = Vec::new();
+    let mut rematerialised = false;
     for subpkg in subpkgs {
         let dir = ws.core.join(subpkg);
+        if !dir.is_dir() && !rematerialised {
+            // A running daemon can outlive a deleted `.ebe/builds/<id>/core` directory.
+            let _ = crate::workspace::materialise_core(&ws.core);
+            rematerialised = true;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let mut sources: Vec<String> = entries
             .flatten()

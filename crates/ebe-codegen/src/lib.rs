@@ -787,43 +787,25 @@ fn link_static(
         .collect();
     let (archived, loose): (Vec<&PathBuf>, Vec<&PathBuf>) =
         objects.iter().partition(|o| o.extension().is_some_and(|e| e == "a"));
-    let mut all_archives: Vec<&PathBuf> = archived;
-    all_archives.extend(static_archives);
+    let mut all_archives: Vec<&PathBuf> = archived.clone();
+    all_archives.extend(static_archives.iter().copied());
 
     let parent = output.parent().unwrap_or(Path::new("."));
     let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("lib");
     let merged = parent.join(format!("{stem}.merged.o"));
     let export_list = parent.join(format!("{stem}.exports"));
+    let scratch = parent.join(format!("{stem}.objs"));
     let cleanup = |merged: &Path, export_list: &Path| {
         let _ = std::fs::remove_file(merged);
         let _ = std::fs::remove_file(export_list);
+        let _ = std::fs::remove_dir_all(&scratch);
     };
 
     if target.is_windows() {
         // Windows COFF linkers have no `ld -r`: unpack any input archives into a scratch folder
         // and archive all objects directly.
-        let scratch = parent.join(format!("{stem}.objs"));
-        let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(&scratch)
-            .map_err(|e| format!("cannot create {}: {e}", scratch.display()))?;
         let mut members: Vec<PathBuf> = loose.into_iter().cloned().collect();
-        for (idx, archive_path) in all_archives.iter().enumerate() {
-            let bytes = std::fs::read(archive_path)
-                .map_err(|e| format!("cannot read {}: {e}", archive_path.display()))?;
-            let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice())
-                .map_err(|e| format!("cannot parse {}: {e}", archive_path.display()))?;
-            for (m_idx, member) in archive.members().enumerate() {
-                let member =
-                    member.map_err(|e| format!("bad member in {}: {e}", archive_path.display()))?;
-                let data = member
-                    .data(bytes.as_slice())
-                    .map_err(|e| format!("bad member in {}: {e}", archive_path.display()))?;
-                let dest = scratch.join(format!("{idx}_{m_idx}.obj"));
-                std::fs::write(&dest, data)
-                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-                members.push(dest);
-            }
-        }
+        unpack_archives(&all_archives, &scratch, "obj", &mut members)?;
         let _ = std::fs::remove_file(output);
         let status = Command::new(&ar_tool)
             .arg("rcs")
@@ -877,9 +859,16 @@ fn link_static(
         if !unique_exports.is_empty() {
             cmd.arg("-exported_symbols_list").arg(&export_list);
         }
+        // Ebe's own object archives have no symbol table, which Apple's `ld -r -force_load`
+        // rejects on older Xcode versions: unpack them and pass the loose objects directly.
+        let mut apple_objects: Vec<PathBuf> = loose.into_iter().cloned().collect();
+        if let Err(err) = unpack_archives(&archived, &scratch, "o", &mut apple_objects) {
+            cleanup(&merged, &export_list);
+            return Err(err);
+        }
         cmd.arg("-o").arg(&merged);
-        cmd.args(&loose);
-        for archive in &all_archives {
+        cmd.args(&apple_objects);
+        for archive in &static_archives {
             cmd.arg("-force_load").arg(archive);
         }
         cmd.output().map_err(|e| format!("could not run `{linker}`: {e}"))?
@@ -1005,6 +994,39 @@ fn optimize<'a>(
         std::borrow::Cow::Owned(split) => std::borrow::Cow::Owned(split),
         std::borrow::Cow::Borrowed(_) => body,
     }
+}
+
+/// Unpack each archive in `archives` into `scratch` and append the extracted object paths to `out`.
+fn unpack_archives(
+    archives: &[&PathBuf],
+    scratch: &Path,
+    ext: &str,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if archives.is_empty() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_dir_all(scratch);
+    std::fs::create_dir_all(scratch)
+        .map_err(|e| format!("cannot create {}: {e}", scratch.display()))?;
+    for (idx, archive_path) in archives.iter().enumerate() {
+        let bytes = std::fs::read(archive_path)
+            .map_err(|e| format!("cannot read {}: {e}", archive_path.display()))?;
+        let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice())
+            .map_err(|e| format!("cannot parse {}: {e}", archive_path.display()))?;
+        for (m_idx, member) in archive.members().enumerate() {
+            let member =
+                member.map_err(|e| format!("bad member in {}: {e}", archive_path.display()))?;
+            let data = member
+                .data(bytes.as_slice())
+                .map_err(|e| format!("bad member in {}: {e}", archive_path.display()))?;
+            let dest = scratch.join(format!("{idx}_{m_idx}.{ext}"));
+            std::fs::write(&dest, data)
+                .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            out.push(dest);
+        }
+    }
+    Ok(())
 }
 
 /// Whether the linker arguments would push a short command line (Windows' 32K limit, or an

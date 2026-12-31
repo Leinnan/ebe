@@ -62,6 +62,7 @@ fn run(command: &mut Command) -> String {
 }
 
 /// Whether `program` with `argument` runs.
+#[cfg(unix)]
 fn found(program: &str, argument: &str) -> bool {
     Command::new(program).arg(argument).output().is_ok_and(|out| out.status.success())
 }
@@ -69,6 +70,7 @@ fn found(program: &str, argument: &str) -> bool {
 /// A built app and its generated bindings.
 struct App {
     /// The directory of the shared library.
+    #[cfg(unix)]
     build: PathBuf,
     /// The file of the shared library.
     library: PathBuf,
@@ -92,7 +94,12 @@ fn app(dir: &Path, name: &str) -> App {
         std::env::consts::DLL_SUFFIX
     ));
     assert!(library.is_file(), "{} was not built", library.display());
-    App { build, library, generated }
+    App {
+        #[cfg(unix)]
+        build,
+        library,
+        generated,
+    }
 }
 
 /// Copies the directory `from` to `to`.
@@ -192,7 +199,7 @@ fn headers() -> PathBuf {
     repository().join("vendor").join("shellcore").join("native")
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn link_to(command: &mut Command, app: &App, linker: &str) {
     command.arg(&app.library).args([linker, "-rpath", linker]).arg(&app.build);
 }
